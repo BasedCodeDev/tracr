@@ -1016,8 +1016,11 @@ impl Manager {
         framed: bool,
         worktree: Option<&WorktreeLabel>,
     ) -> bool {
+        const TITLE: &str = " Codex ";
+        // One cell for the corner and one for the stroke after the title.
+        let frame_width = area.width.min(TITLE.len() as u16 + 2);
         let border = Block::default()
-            .borders(Borders::ALL)
+            .borders(Borders::LEFT | Borders::TOP)
             .border_type(if focused {
                 BorderType::Thick
             } else {
@@ -1028,13 +1031,19 @@ impl Manager {
             } else {
                 Color::DarkGray
             }))
-            .title(" Codex ");
+            .title(TITLE);
         self.area = if framed { border.inner(area) } else { area };
         let Some(s) = self.sessions.iter_mut().find(|s| Some(s.id) == self.active) else {
             return false;
         };
         if framed {
-            frame.render_widget(border, area);
+            frame.render_widget(
+                border,
+                Rect {
+                    width: frame_width,
+                    ..area
+                },
+            );
         }
         let inner = self.area;
         if inner.width == 0 || inner.height == 0 {
@@ -1096,11 +1105,13 @@ impl Manager {
             }
         }
         let (row, col) = screen.cursor_position();
-        let top = if framed {
-            Rect::new(inner.x, area.y, inner.width, 1)
-        } else {
-            Rect::new(area.x, area.y, area.width, 1)
-        };
+        let heading_width = if framed { frame_width } else { 0 };
+        let top = Rect::new(
+            area.x + heading_width,
+            area.y,
+            area.width - heading_width,
+            1,
+        );
         let worktree_line = worktree.map(|label| label.line(top.width));
         let label_width = worktree_line.as_ref().map_or(0, |line| line.width() as u16);
         if let Some(line) = worktree_line {
@@ -1581,22 +1592,35 @@ mod tests {
         };
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 10)).unwrap();
-        for framed in [false, true] {
+        for (framed, focused) in [(false, true), (true, true), (true, false)] {
             terminal
                 .draw(|frame| {
-                    manager.draw_with_worktree(frame, frame.area(), true, framed, Some(&label));
+                    manager.draw_with_worktree(frame, frame.area(), focused, framed, Some(&label));
                 })
                 .unwrap();
-            let right = if framed { 39 } else { 40 };
             let buffer = terminal.backend().buffer();
-            assert_eq!(buffer[(right - 1, 0)].symbol(), "*");
-            assert_eq!(buffer[(right - 1, 0)].fg, crate::git_render::DIRTY_COLOR);
-            assert_eq!(buffer[(right - 9, 0)].symbol(), "f");
-            assert_eq!(buffer[(right - 9, 0)].fg, crate::git_render::BRANCH_COLOR);
+            assert_eq!(buffer[(39, 0)].symbol(), "*");
+            assert_eq!(buffer[(39, 0)].fg, crate::git_render::DIRTY_COLOR);
+            assert_eq!(buffer[(31, 0)].symbol(), "f");
+            assert_eq!(buffer[(31, 0)].fg, crate::git_render::BRANCH_COLOR);
             assert_eq!(
                 manager.sessions[0].size,
-                if framed { (8, 38) } else { (10, 40) }
+                if framed { (9, 39) } else { (10, 40) }
             );
+            if framed {
+                let (expected_heading, border_color, left_edge) = if focused {
+                    ("┏ Codex ━", Color::Cyan, "┃")
+                } else {
+                    ("┌ Codex ─", Color::DarkGray, "│")
+                };
+                let heading = (0..9).map(|x| buffer[(x, 0)].symbol()).collect::<String>();
+                assert_eq!(heading, expected_heading);
+                assert_eq!(buffer[(8, 0)].fg, border_color);
+                assert_eq!(buffer[(9, 0)].symbol(), " ");
+                assert_eq!(buffer[(39, 1)].symbol(), " ");
+                assert_eq!(buffer[(0, 9)].symbol(), left_edge);
+                assert_eq!(buffer[(1, 9)].symbol(), " ");
+            }
         }
         manager.sessions[0]
             .parser
@@ -1611,6 +1635,15 @@ mod tests {
         let row: String = (0..40).map(|x| buffer[(x, 0)].symbol()).collect();
         assert!(row.contains("lines"));
         assert!(row.ends_with("feature *"));
+
+        terminal
+            .draw(|frame| {
+                manager.draw_with_worktree(frame, Rect::new(5, 2, 10, 6), true, true, Some(&label));
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let row: String = (5..15).map(|x| buffer[(x, 2)].symbol()).collect();
+        assert_eq!(row, "┏ Codex ━*");
     }
 
     fn key(code: KeyCode, modifiers: KeyModifiers) -> Event {
@@ -2830,7 +2863,7 @@ time.sleep(60)
                 manager.draw(frame, Rect::new(10, 2, 30, 12), true, true);
             })
             .unwrap();
-        assert_eq!(manager.sessions[0].size, (10, 28));
+        assert_eq!(manager.sessions[0].size, (11, 29));
         assert_eq!(terminal.backend().buffer()[(0, 0)].symbol(), "O");
         assert_eq!(terminal.backend().buffer()[(10, 2)].symbol(), "┏");
         assert_eq!(terminal.backend().buffer()[(10, 2)].fg, Color::Cyan);
