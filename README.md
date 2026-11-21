@@ -580,10 +580,11 @@ From the browser, press **g** for Open terminals (including newly started sessio
 The navigator lists open terminals with aligned provider and status columns; use
 ↑/↓ or j/k to select, Enter to attach, and g or Escape to return.
 Open terminals also appear directly beneath their folders in the Folders drawer,
-even when those folders are collapsed. Select a terminal row and press **Enter**
-to attach or **Left** to return to its folder. Press **Delete** in the navigator
-or **x** in Folders or Sessions to request closure. Press **Enter** to confirm
-or **Escape** to cancel.
+even when those folders are collapsed. Up and Down stop on the folder row when
+it has zero or one terminal. With multiple terminals, they stop on each terminal
+row. Press **Enter** to attach or **x** to close from a terminal row or a folder
+with one terminal. Press **Left** from a terminal row to return to its folder.
+You can also use **x** in Sessions or the navigator. Closure requires confirmation.
 New terminals keep their own entries until closed; tracr does not infer their
 Codex session identity from timing or directory names.
 

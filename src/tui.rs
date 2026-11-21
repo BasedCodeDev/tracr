@@ -412,6 +412,48 @@ impl FolderPaneRow {
     }
 }
 
+fn folder_navigation_stops(rows: &[FolderPaneRow]) -> impl DoubleEndedIterator<Item = usize> + '_ {
+    // A folder's terminal rows are consecutive and sit immediately after it.
+    let is_terminal = move |index| matches!(rows.get(index), Some(FolderPaneRow::Terminal { .. }));
+    (0..rows.len()).filter(move |&index| {
+        if is_terminal(index) {
+            is_terminal(index + 1) || (index > 0 && is_terminal(index - 1))
+        } else {
+            !(is_terminal(index + 1) && is_terminal(index + 2))
+        }
+    })
+}
+
+fn folder_navigation_target(
+    rows: &[FolderPaneRow],
+    current: Option<usize>,
+    delta: isize,
+) -> Option<usize> {
+    let target = current.unwrap_or(0).saturating_add_signed(delta);
+    let mut stops = folder_navigation_stops(rows);
+    if delta < 0 {
+        stops
+            .rfind(|&index| index <= target)
+            .or_else(|| folder_navigation_stops(rows).next())
+            .filter(|&index| current.is_none_or(|current| index <= current))
+    } else {
+        stops
+            .find(|&index| index >= target)
+            .or_else(|| folder_navigation_stops(rows).next_back())
+            .filter(|&index| current.is_none_or(|current| index >= current))
+    }
+}
+
+fn folder_terminal_ids<'a>(
+    terminals: &'a crate::inline_terminal::Manager,
+    folder: &'a FolderFilter,
+) -> impl Iterator<Item = u64> + 'a {
+    terminals.open_terminals().filter_map(move |terminal| {
+        matches!(folder, FolderFilter::Path(path) if terminal.folder == *path)
+            .then_some(terminal.id)
+    })
+}
+
 pub struct View {
     pub folder_navigation: FolderNavigation,
     /// Scoped to the displayed frame and its next input; cleared before updates.
@@ -610,12 +652,11 @@ impl View {
     }
 
     fn folder_selection(&self, browser: &Browser, rows: &[FolderPaneRow]) -> Option<usize> {
-        self.selected_folder_terminal
+        self.selected_folder_terminal(browser)
             .and_then(|selected| {
-                rows.iter().position(|row| {
-                    matches!(row, FolderPaneRow::Terminal { id, folder, .. } if *id == selected
-                        && matches!(&browser.folder, FolderFilter::Path(path) if path == folder))
-                })
+                rows.iter().position(
+                    |row| matches!(row, FolderPaneRow::Terminal { id, .. } if *id == selected),
+                )
             })
             .or_else(|| {
                 rows.iter().position(
@@ -626,14 +667,21 @@ impl View {
 
     fn selected_folder_terminal(&self, browser: &Browser) -> Option<u64> {
         let selected = self.selected_folder_terminal?;
-        let FolderFilter::Path(path) = &browser.folder else {
-            return None;
-        };
-        self.terminals
-            .borrow()
-            .open_terminals()
-            .any(|terminal| terminal.id == selected && terminal.folder == *path)
+        let terminals = self.terminals.borrow();
+        let mut ids = folder_terminal_ids(&terminals, &browser.folder);
+        let first = ids.next()?;
+        let second = ids.next()?;
+        (first == selected || second == selected || ids.any(|id| id == selected))
             .then_some(selected)
+    }
+
+    fn folder_terminal_target(&self, browser: &Browser) -> Option<u64> {
+        self.selected_folder_terminal(browser).or_else(|| {
+            let terminals = self.terminals.borrow();
+            let mut ids = folder_terminal_ids(&terminals, &browser.folder);
+            let first = ids.next()?;
+            ids.next().is_none().then_some(first)
+        })
     }
 
     fn select_folder_row(&mut self, browser: &mut Browser, row: &FolderPaneRow) {
@@ -2358,6 +2406,7 @@ pub(crate) fn render_picker(
 enum Command {
     ToggleDrawer,
     OpenTerminals,
+    OpenFolderTerminal,
     CloseTerminal,
     CreateWorktree,
     DiscardWorktree,
@@ -2427,6 +2476,7 @@ fn available_when_folders_hidden(command: Command) -> bool {
             | Command::PaneLeft
             | Command::PaneRight
             | Command::EnterFolder
+            | Command::OpenFolderTerminal
             | Command::PreviousPane
     )
 }
@@ -2462,6 +2512,7 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
         }
     }
     use Command::*;
+    let has_folder_terminal = view.context() == 0 && view.folder_terminal_target(browser).is_some();
     let mut entries = vec![
         (Help, "General", "?", "Help / actions"),
         (Quit, "General", "q / Ctrl-C", "Quit tracr"),
@@ -2501,10 +2552,14 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
             "Select Folders",
         ),
         (
-            EnterFolder,
+            if has_folder_terminal {
+                OpenFolderTerminal
+            } else {
+                EnterFolder
+            },
             "Folders",
             "Enter",
-            if view.selected_folder_terminal(browser).is_some() {
+            if has_folder_terminal {
                 "Open terminal"
             } else {
                 "Open location / session (drawer stays open)"
@@ -2524,7 +2579,7 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
     ];
     entries.retain(|entry| {
         (entry.0 != Recover || view.recovery_available)
-            && (entry.0 != EnterFolder || view.context() == 0)
+            && (!matches!(entry.0, EnterFolder | OpenFolderTerminal) || view.context() == 0)
             && (entry.0 != PreviousPane || view.context() == 1)
             && (!matches!(entry.0, PageUp | PageDown | FirstItem | LastItem) || view.context() != 2)
     });
@@ -2782,7 +2837,7 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
         entries.push((OpenTerminals, "Terminals", "g", "Open terminals"));
     }
     let can_close_terminal = if view.context() == 0 {
-        view.selected_folder_terminal(browser).is_some()
+        has_folder_terminal
     } else {
         has_terminal_picker
     };
@@ -2963,6 +3018,11 @@ fn worktree_unavailable(browser: &Browser, view: &View) -> Option<String> {
 
 fn unavailable(command: Command, browser: &Browser, view: &View) -> Option<String> {
     match command {
+        Command::OpenFolderTerminal | Command::CloseTerminal
+            if view.context() == 0 && view.folder_terminal_target(browser).is_none() =>
+        {
+            Some("Select an open terminal first.".into())
+        }
         Command::FolderFocus
             if browser.focus_root.is_none() && !matches!(browser.folder, FolderFilter::Path(_)) =>
         {
@@ -4426,16 +4486,6 @@ fn creation_sources(browser: &Browser) -> Vec<usize> {
         .collect()
 }
 fn enter_folder(browser: &mut Browser, view: &mut View) -> Action {
-    if let Some(id) = view.selected_folder_terminal(browser) {
-        if view.terminals.borrow_mut().activate(id) {
-            if view.drawer_open {
-                view.toggle_drawer();
-            }
-            view.focus = 1;
-            view.git_focus = false;
-        }
-        return Action::Continue;
-    }
     if !matches!(browser.folder, FolderFilter::Path(_)) {
         return Action::Continue;
     }
@@ -5067,6 +5117,9 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
         KeyCode::Home => Command::FirstItem,
         KeyCode::End => Command::LastItem,
         KeyCode::Enter if key.kind == KeyEventKind::Repeat => return Action::Continue,
+        KeyCode::Enter if view.focus == 0 && view.folder_terminal_target(browser).is_some() => {
+            Command::OpenFolderTerminal
+        }
         KeyCode::Enter if view.focus == 0 => Command::EnterFolder,
         KeyCode::Enter
             if view.focus == 1 && can_create(browser) && browser.visible().is_empty() =>
@@ -5300,9 +5353,21 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
             view.git_zoomed = false;
             view.terminals.borrow_mut().picker = true;
         }
+        Command::OpenFolderTerminal => {
+            if let Some(id) = view.folder_terminal_target(browser) {
+                if view.terminals.borrow_mut().activate(id) {
+                    if view.drawer_open {
+                        view.toggle_drawer();
+                    }
+                    view.focus = 1;
+                    view.git_focus = false;
+                }
+            }
+            return Action::Continue;
+        }
         Command::CloseTerminal => {
             if view.context() == 0 {
-                if let Some(id) = view.selected_folder_terminal(browser) {
+                if let Some(id) = view.folder_terminal_target(browser) {
                     view.terminals.borrow_mut().request_close_id(id);
                 }
             } else {
@@ -5380,12 +5445,9 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
             match view.focus {
                 0 => {
                     let rows = view.folder_rows(browser);
-                    let i = view.folder_selection(browser, &rows).unwrap_or(0);
-                    if let Some(row) = rows.get(
-                        i.saturating_add_signed(delta)
-                            .min(rows.len().saturating_sub(1)),
-                    ) {
-                        view.select_folder_row(browser, row);
+                    let current = view.folder_selection(browser, &rows);
+                    if let Some(index) = folder_navigation_target(&rows, current, delta) {
+                        view.select_folder_row(browser, &rows[index]);
                     }
                 }
                 1 => browser.move_selection(delta),
@@ -5397,8 +5459,13 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
             match view.focus {
                 0 => {
                     let rows = view.folder_rows(browser);
-                    if let Some(row) = if first { rows.first() } else { rows.last() } {
-                        view.select_folder_row(browser, row);
+                    let mut stops = folder_navigation_stops(&rows);
+                    if let Some(index) = if first {
+                        stops.next()
+                    } else {
+                        stops.next_back()
+                    } {
+                        view.select_folder_row(browser, &rows[index]);
                     }
                 }
                 1 => {
@@ -7093,6 +7160,91 @@ mod cleanup_tests {
         terminals.active.unwrap()
     }
 
+    fn confirm_terminal_close(view: &View, id: u64) {
+        let mut terminals = view.terminals.borrow_mut();
+        assert!(terminals.has_overlay());
+        terminals
+            .input(&Event::Key(KeyEvent::new(
+                KeyCode::Char('y'),
+                KeyModifiers::NONE,
+            )))
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while terminals.open_terminals().any(|terminal| terminal.id == id) {
+            terminals.poll();
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn folder_navigation_skips_redundant_stops_in_both_directions() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_owned();
+        let single = root.join("a-single");
+        let multiple = root.join("b-multiple");
+        let nested = multiple.join("nested");
+        let empty = root.join("c-empty");
+        for folder in [&single, &nested, &empty] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let mut browser = Browser::new(vec![]);
+        browser.open_folder(empty.clone());
+        browser.select_folder(FolderFilter::Path(root.clone()));
+        browser.toggle_folder_focus();
+        browser.expanded.insert(multiple.clone());
+        let mut view = folder_view();
+        launch_folder_terminal(&view, &single, "Single");
+        let first = launch_folder_terminal(&view, &multiple, "First");
+        let second = launch_folder_terminal(&view, &multiple, "Second");
+        launch_folder_terminal(&view, &nested, "Nested");
+        view.sync_terminal_folders(&mut browser);
+
+        view.folder_page_size.set(2);
+        for (key, folder, terminal) in [
+            (KeyCode::Home, &root, None),
+            (KeyCode::Down, &single, None),
+            (KeyCode::Char('j'), &multiple, Some(first)),
+            (KeyCode::Down, &multiple, Some(second)),
+            (KeyCode::Down, &nested, None),
+            (KeyCode::Down, &empty, None),
+            (KeyCode::Down, &empty, None),
+            (KeyCode::Up, &nested, None),
+            (KeyCode::Char('k'), &multiple, Some(second)),
+            (KeyCode::Up, &multiple, Some(first)),
+            (KeyCode::Left, &multiple, None),
+            (KeyCode::Up, &single, None),
+            (KeyCode::Up, &root, None),
+            (KeyCode::PageDown, &multiple, Some(first)),
+            (KeyCode::PageDown, &nested, None),
+            (KeyCode::PageUp, &multiple, Some(first)),
+            (KeyCode::End, &empty, None),
+            (KeyCode::PageUp, &nested, None),
+            (KeyCode::Up, &multiple, Some(second)),
+            (KeyCode::Up, &multiple, Some(first)),
+        ] {
+            press(&mut browser, &mut view, key);
+            assert_eq!(
+                browser.folder,
+                FolderFilter::Path(folder.clone()),
+                "{key:?}"
+            );
+            assert_eq!(view.selected_folder_terminal(&browser), terminal, "{key:?}");
+        }
+
+        // The terminal under the cursor becomes the sole terminal in its group.
+        view.terminals.borrow_mut().request_close_id(second);
+        confirm_terminal_close(&view, second);
+        let rows = view.folder_rows(&browser);
+        assert_eq!(view.selected_folder_terminal(&browser), None);
+        assert!(matches!(
+            &rows[view.folder_selection(&browser, &rows).unwrap()],
+            FolderPaneRow::Folder(row) if row.filter == FolderFilter::Path(multiple)
+        ));
+        press(&mut browser, &mut view, KeyCode::Down);
+        assert_eq!(browser.folder, FolderFilter::Path(nested));
+    }
+
     #[test]
     fn folder_terminal_rows_follow_the_visible_worktree_hierarchy() {
         let temp = tempfile::tempdir().unwrap();
@@ -7225,24 +7377,8 @@ mod cleanup_tests {
         assert!(!view.terminals.borrow().has_overlay());
         assert_eq!(view.terminals.borrow().open_terminals().count(), 2);
 
-        let close = |view: &mut View, browser: &mut Browser, id| {
-            press(browser, view, KeyCode::Char('x'));
-            assert!(view.terminals.borrow().has_overlay());
-            let mut terminals = view.terminals.borrow_mut();
-            terminals
-                .input(&Event::Key(KeyEvent::new(
-                    KeyCode::Char('y'),
-                    KeyModifiers::NONE,
-                )))
-                .unwrap();
-            let deadline = std::time::Instant::now() + Duration::from_secs(3);
-            while terminals.open_terminals().any(|terminal| terminal.id == id) {
-                terminals.poll();
-                assert!(std::time::Instant::now() < deadline);
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        };
-        close(&mut view, &mut browser, second);
+        press(&mut browser, &mut view, KeyCode::Char('x'));
+        confirm_terminal_close(&view, second);
         assert_eq!(view.terminals.borrow().active, Some(first));
         assert_eq!(view.selected_folder_terminal(&browser), None);
         let rows = view.folder_rows(&browser);
@@ -7251,9 +7387,22 @@ mod cleanup_tests {
             FolderPaneRow::Folder(row) if row.filter == parent
         ));
 
-        press(&mut browser, &mut view, KeyCode::Down);
-        assert_eq!(view.selected_folder_terminal(&browser), Some(first));
-        close(&mut view, &mut browser, first);
+        press(&mut browser, &mut view, KeyCode::End);
+        assert_eq!(browser.folder, parent);
+        assert_eq!(view.selected_folder_terminal(&browser), None);
+        assert!(
+            menu_entries(&browser, &view)
+                .iter()
+                .any(|entry| entry.command == Command::OpenFolderTerminal)
+        );
+        view.terminals.borrow_mut().background();
+        press(&mut browser, &mut view, KeyCode::Enter);
+        assert!(!view.drawer_open);
+        assert_eq!(view.terminals.borrow().active, Some(first));
+
+        view.toggle_drawer();
+        press(&mut browser, &mut view, KeyCode::Char('x'));
+        confirm_terminal_close(&view, first);
         assert!(view.sync_terminal_folders(&mut browser));
         assert_eq!(browser.folder, FolderFilter::Path(temp.path().to_owned()));
         assert!(view.terminals.borrow().is_empty());
