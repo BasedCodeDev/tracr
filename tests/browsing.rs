@@ -1373,7 +1373,7 @@ async fn linked_checkout_is_projected_under_repository_and_aggregates_sessions()
             .collect();
         assert!(
             lines.iter().any(|line| line.contains(" app ")
-                && line.trim_end_matches([' ', '┃', '│', '🮇']).ends_with('1')),
+                && line.trim_end_matches([' ', '┃', '│', '🮇']).ends_with("1 1")),
             "{}",
             lines.join("\n")
         );

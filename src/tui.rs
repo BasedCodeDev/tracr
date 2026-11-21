@@ -3545,7 +3545,10 @@ fn folder_attention_line(row: &crate::browser::FolderRow, width: usize) -> Line<
         if count == 0
             || !matches!(
                 status,
-                RuntimeStatus::Waiting { .. } | RuntimeStatus::Error | RuntimeStatus::Running
+                RuntimeStatus::Waiting { .. }
+                    | RuntimeStatus::Error
+                    | RuntimeStatus::Idle
+                    | RuntimeStatus::Running
             )
         {
             continue;
@@ -9604,14 +9607,15 @@ mod folder_viewport_tests {
             let style = Style::default().fg(super::activity_color(status).unwrap_or(Color::Reset));
             let name = super::folder_tree_name(&row, "│  └─ ".into(), style);
             let cue = super::folder_attention_line(&row, 40);
-            assert_eq!(cue.to_string(), "3 1 1");
+            assert_eq!(cue.to_string(), "3 1 2 1");
             assert_eq!(cue.spans[0].style.fg, colors[0]);
             assert_eq!(cue.spans[2].style.fg, colors[1]);
-            assert_eq!(cue.spans[4].style.fg, colors[3]);
+            assert_eq!(cue.spans[4].style.fg, colors[2]);
+            assert_eq!(cue.spans[6].style.fg, colors[3]);
             let line = super::folder_row_line(name.clone(), &row, 40, style);
             assert_eq!(line.width(), 40);
             assert!(line.to_string().contains("◇ project * "));
-            assert!(line.to_string().ends_with("3 1 1"));
+            assert!(line.to_string().ends_with("3 1 2 1"));
             for span in name.spans {
                 if span.content.contains(['│', '└', '─']) {
                     assert_eq!(span.style.fg, Some(Color::White));
@@ -9667,10 +9671,11 @@ mod folder_viewport_tests {
             filter: FolderFilter::Unlinked,
             label: "Unlinked folders".into(),
             depth: 0,
-            count: 178,
+            count: 180,
             status_counts: FolderStatusCounts {
                 waiting: 123,
                 error: 45,
+                idle: 2,
                 running: 10,
                 ..Default::default()
             },
@@ -9682,7 +9687,8 @@ mod folder_viewport_tests {
             (4, "123…"),
             (6, "123 45"),
             (7, "123 45…"),
-            (9, "123 45 10"),
+            (9, "123 45 2…"),
+            (11, "123 45 2 10"),
         ] {
             assert_eq!(
                 super::folder_attention_line(&row, width).to_string(),
@@ -9697,6 +9703,7 @@ mod folder_viewport_tests {
             (3, "… …"),
             (5, "… 123"),
             (9, "… 123 45…"),
+            (10, "… 123 45 2"),
         ] {
             assert_eq!(
                 super::folder_row_line(Line::raw("Unlinked folders"), &row, width, style)
