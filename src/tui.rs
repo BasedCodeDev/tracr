@@ -391,6 +391,7 @@ pub enum FolderPaneRow {
         folder: PathBuf,
         label: String,
         depth: usize,
+        status: Span<'static>,
     },
 }
 
@@ -402,10 +403,11 @@ impl FolderPaneRow {
         }
     }
 
+    #[cfg(test)]
     fn text(&self) -> String {
         match self {
             Self::Folder(row) => format!("{} ({})", safe_text(&row.label), row.count),
-            Self::Terminal { label, .. } => safe_text(label),
+            Self::Terminal { label, .. } => label.clone(),
         }
     }
 }
@@ -560,8 +562,11 @@ impl View {
             let folders = browser.folder_rows();
             let terminals = self.terminals.borrow();
             let mut by_folder: BTreeMap<&Path, Vec<_>> = BTreeMap::new();
-            for (id, folder, title) in terminals.open_terminals() {
-                by_folder.entry(folder).or_default().push((id, title));
+            for terminal in terminals.open_terminals() {
+                by_folder
+                    .entry(terminal.folder.as_path())
+                    .or_default()
+                    .push(terminal);
             }
             let mut rows = Vec::with_capacity(folders.len());
             for row in folders {
@@ -574,17 +579,18 @@ impl View {
                 let depth = row.depth + 1;
                 rows.push(FolderPaneRow::Folder(row));
                 if let Some((folder, entries)) = children {
-                    rows.extend(entries.into_iter().map(|(id, title)| {
-                        let marker = if terminals.active == Some(id) {
+                    rows.extend(entries.into_iter().map(|terminal| {
+                        let marker = if terminals.active == Some(terminal.id) {
                             "◆"
                         } else {
                             "○"
                         };
                         FolderPaneRow::Terminal {
-                            id,
+                            id: terminal.id,
                             folder: folder.clone(),
-                            label: format!("{marker} {title}"),
+                            label: format!("{marker} {}", safe_text(&terminal.title)),
                             depth,
+                            status: terminal.status_span(browser),
                         }
                     }));
                 }
@@ -598,7 +604,7 @@ impl View {
             self.terminals
                 .borrow()
                 .open_terminals()
-                .map(|(_, folder, _)| folder.to_owned())
+                .map(|terminal| terminal.folder.clone())
                 .collect(),
         )
     }
@@ -626,7 +632,7 @@ impl View {
         self.terminals
             .borrow()
             .open_terminals()
-            .any(|(id, folder, _)| id == selected && folder == path)
+            .any(|terminal| terminal.id == selected && terminal.folder == *path)
             .then_some(selected)
     }
 
@@ -3678,6 +3684,32 @@ fn folder_row_line(
     name
 }
 
+fn terminal_tree_line(
+    prefix: String,
+    terminal_label: &str,
+    status: &Span<'static>,
+    width: usize,
+) -> Line<'static> {
+    use unicode_width::UnicodeWidthStr;
+
+    let first_title_column = prefix.width() + "○ ".width();
+    let status_width = status.width();
+    // Leave one column for the title and one between the title and status.
+    let show_status = width >= first_title_column + 2 + status_width;
+    let label_width = if show_status {
+        width - status_width - 1
+    } else {
+        width
+    };
+    let mut line = Line::from(ellipsize(prefix + terminal_label, label_width));
+    if show_status {
+        let padding = width - line.width() - status_width;
+        line.spans.push(Span::raw(" ".repeat(padding)));
+        line.spans.push(status.clone());
+    }
+    line
+}
+
 fn folder_title(browser: &Browser, width: u16) -> String {
     use unicode_width::UnicodeWidthStr;
     let prefix = "Folders · ";
@@ -3770,8 +3802,8 @@ fn draw_pane(frame: &mut Frame<'_>, area: Rect, pane: usize, browser: &Browser, 
                             let name = folder_tree_name(row, prefix, style);
                             folder_row_line(name, row, width, style)
                         }
-                        FolderPaneRow::Terminal { label, .. } => {
-                            Line::from(ellipsize(prefix + &safe_text(label), width))
+                        FolderPaneRow::Terminal { label, status, .. } => {
+                            terminal_tree_line(prefix, label, status, width)
                         }
                     })
                 })
@@ -7141,7 +7173,7 @@ mod cleanup_tests {
         press(&mut browser, &mut view, KeyCode::PageDown);
         assert_eq!(view.selected_folder_terminal(&browser), Some(second));
 
-        for width in [34, 100] {
+        for width in [14, 34, 100] {
             let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(width, 9)).unwrap();
             terminal
                 .draw(|frame| draw_pane(frame, frame.area(), 0, &browser, &view))
@@ -7153,11 +7185,17 @@ mod cleanup_tests {
                 .chunks(usize::from(width))
                 .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
                 .collect();
+            if width == 14 {
+                assert_eq!(rows.iter().filter(|row| row.contains("○ S…")).count(), 2);
+                assert!(rows.iter().all(|row| !row.contains("open")));
+                continue;
+            }
             assert!(rows.iter().any(|row| row.contains("└─ terminal-only (0)")));
             for prefix in ["├─ ○ Shared", "└─ ○ Shared"] {
                 let row = rows.iter().find(|row| row.contains(prefix)).unwrap();
                 assert_eq!(row.contains('…'), width == 34);
                 assert_eq!(row.contains("terminal title"), width == 100);
+                assert!(row.ends_with("open┃"));
             }
         }
 
@@ -7198,7 +7236,7 @@ mod cleanup_tests {
                 )))
                 .unwrap();
             let deadline = std::time::Instant::now() + Duration::from_secs(3);
-            while terminals.open_terminals().any(|(open, _, _)| open == id) {
+            while terminals.open_terminals().any(|terminal| terminal.id == id) {
                 terminals.poll();
                 assert!(std::time::Instant::now() < deadline);
                 std::thread::sleep(Duration::from_millis(10));
@@ -7219,6 +7257,119 @@ mod cleanup_tests {
         assert!(view.sync_terminal_folders(&mut browser));
         assert_eq!(browser.folder, FolderFilter::Path(temp.path().to_owned()));
         assert!(view.terminals.borrow().is_empty());
+    }
+
+    #[test]
+    fn terminal_status_is_shared_and_colored_in_folder_and_picker_rows() {
+        use crate::{browser::Update, domain::RuntimeStatus};
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut browser = entry_fixture(1, 1);
+        let key = browser.visible()[0].key.clone();
+        browser.open_folder(temp.path().to_owned());
+        browser.toggle_folder_focus();
+        let mut view = folder_view();
+        view.terminals
+            .borrow_mut()
+            .launch(
+                &crate::domain::LaunchCommand {
+                    executable: "/bin/sh".into(),
+                    args: vec!["-c".into(), "exec sleep 30".into()],
+                    cwd: temp.path().into(),
+                    env: vec![],
+                },
+                Some(key.clone()),
+                "Tracked terminal".into(),
+            )
+            .unwrap();
+        let tracked = view.terminals.borrow().active.unwrap();
+        let other = launch_folder_terminal(&view, temp.path(), "Other terminal");
+        view.sync_terminal_folders(&mut browser);
+        view.terminals.borrow_mut().picker = true;
+
+        let input = |view: &View, code| {
+            view.terminals
+                .borrow_mut()
+                .input(&Event::Key(KeyEvent::new(code, KeyModifiers::NONE)))
+                .unwrap();
+        };
+        let locate = |cells: &[ratatui::buffer::Cell], text: &str| {
+            cells.windows(text.len()).position(|window| {
+                window
+                    .iter()
+                    .zip(text.bytes())
+                    .all(|(cell, letter)| cell.symbol().as_bytes() == [letter])
+            })
+        };
+        let assert_status = |view: &View, browser: &Browser, label: &str, color, selected| {
+            let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 12)).unwrap();
+            for picker in [false, true] {
+                terminal
+                    .draw(|frame| {
+                        if picker {
+                            view.terminals.borrow().draw_overlay(frame, browser);
+                        } else {
+                            draw_pane(frame, frame.area(), 0, browser, view);
+                        }
+                    })
+                    .unwrap();
+                let (row, title) = terminal
+                    .backend()
+                    .buffer()
+                    .content
+                    .chunks(100)
+                    .find_map(|row| locate(row, "Tracked terminal").map(|title| (row, title)))
+                    .unwrap();
+                assert_eq!(row[title].fg, Color::Reset);
+                assert_eq!(row[title].modifier.contains(Modifier::BOLD), selected);
+                let start = locate(&row[title..], label).unwrap() + title;
+                assert!(row[start..start + label.len()].iter().all(|cell| {
+                    cell.fg == color && cell.modifier.contains(Modifier::BOLD) == selected
+                }));
+                if picker {
+                    assert_eq!(row[start - 14].symbol(), "c");
+                    assert_eq!(row[start - 14].fg, Color::Reset);
+                } else {
+                    assert_eq!(start + label.len(), 99);
+                }
+            }
+        };
+
+        for (runtime, label, color) in [
+            (RuntimeStatus::Unknown, "open", Color::Reset),
+            (RuntimeStatus::Unloaded, "open", Color::Reset),
+            (RuntimeStatus::Idle, "idle", Color::Rgb(255, 255, 170)),
+            (
+                RuntimeStatus::Waiting {
+                    approval: true,
+                    input: false,
+                },
+                "waiting",
+                Color::Rgb(255, 165, 0),
+            ),
+            (RuntimeStatus::Error, "error", Color::Red),
+            (RuntimeStatus::Running, "working", Color::Green),
+        ] {
+            let statuses = match runtime {
+                RuntimeStatus::Unknown | RuntimeStatus::Unloaded => BTreeMap::new(),
+                _ => BTreeMap::from([(key.clone(), runtime)]),
+            };
+            browser.apply(Update::Live {
+                generation: browser.generation,
+                source: 0,
+                statuses,
+                error: (runtime == RuntimeStatus::Unknown).then(|| "offline".into()),
+            });
+            view.selected_folder_terminal = Some(other);
+            input(&view, KeyCode::End);
+            assert_status(&view, &browser, label, color, false);
+            view.selected_folder_terminal = Some(tracked);
+            input(&view, KeyCode::Home);
+            assert_status(&view, &browser, label, color, true);
+        }
+        input(&view, KeyCode::Char('x'));
+        input(&view, KeyCode::Char('y'));
+        assert_status(&view, &browser, "closing", Color::DarkGray, true);
     }
 
     #[test]

@@ -1,5 +1,5 @@
 //! Owned PTYs. Output is parsed, never written to the outer terminal.
-use crate::domain::{LaunchCommand, SessionKey};
+use crate::domain::{LaunchCommand, RuntimeStatus, SessionKey};
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -8,8 +8,9 @@ use ratatui::{
     Frame,
     layout::{Constraint, Rect},
     style::{Color, Modifier, Style},
+    text::Span,
     widgets::{
-        Block, BorderType, Borders, Clear, Padding, Paragraph, Row, Table, TableState, Wrap,
+        Block, BorderType, Borders, Cell, Clear, Padding, Paragraph, Row, Table, TableState, Wrap,
     },
 };
 use std::{
@@ -117,12 +118,12 @@ enum Ownership {
     Preview,
 }
 
-struct Session {
+pub(crate) struct Session {
     ownership: Ownership,
-    id: u64,
+    pub(crate) id: u64,
     key: Option<SessionKey>,
-    title: String,
-    folder: std::path::PathBuf,
+    pub(crate) title: String,
+    pub(crate) folder: std::path::PathBuf,
     master: Box<dyn MasterPty + Send>,
     child: Box<dyn portable_pty::Child + Send + Sync>,
     writer: mpsc::SyncSender<Vec<u8>>,
@@ -147,6 +148,29 @@ struct Session {
     output_closed: bool,
 }
 impl Session {
+    pub(crate) fn status_span(&self, browser: &crate::browser::Browser) -> Span<'static> {
+        if self.stopping.is_some() {
+            return Span::styled("closing", Style::default().fg(Color::DarkGray));
+        }
+        let runtime = self
+            .key
+            .as_ref()
+            .map_or(RuntimeStatus::Unknown, |key| browser.runtime_status(key));
+        let label = match runtime {
+            RuntimeStatus::Idle => "idle",
+            RuntimeStatus::Running => "working",
+            RuntimeStatus::Waiting { .. } => "waiting",
+            RuntimeStatus::Error => "error",
+            RuntimeStatus::Unknown | RuntimeStatus::Unloaded => "open",
+        };
+        let color = if runtime == RuntimeStatus::Error {
+            Color::Red
+        } else {
+            crate::tui::activity_color(runtime).unwrap_or(Color::Reset)
+        };
+        Span::styled(label, Style::default().fg(color))
+    }
+
     fn signal(&self, signal: i32) {
         if let Some(pid) = self.pid {
             // SAFETY: portable-pty starts the owned child in a new session/process group.
@@ -261,10 +285,8 @@ impl Manager {
         self.sessions.is_empty()
     }
 
-    pub(crate) fn open_terminals(&self) -> impl Iterator<Item = (u64, &std::path::Path, &str)> {
-        self.sessions
-            .iter()
-            .map(|session| (session.id, session.folder.as_path(), session.title.as_str()))
+    pub(crate) fn open_terminals(&self) -> impl Iterator<Item = &Session> {
+        self.sessions.iter()
     }
 
     pub(crate) fn worktree_terminals(&self, root: &std::path::Path) -> Vec<DiscardTerminal> {
@@ -1291,25 +1313,14 @@ impl Manager {
                     .key
                     .as_ref()
                     .map_or("terminal", |key| key.provider.0.as_str());
-                let status = if s.stopping.is_some() {
-                    "closing"
-                } else {
-                    match s.key.as_ref().map(|key| browser.runtime_status(key)) {
-                        Some(crate::domain::RuntimeStatus::Idle) => "idle",
-                        Some(crate::domain::RuntimeStatus::Running) => "working",
-                        Some(crate::domain::RuntimeStatus::Waiting { .. }) => "waiting",
-                        Some(crate::domain::RuntimeStatus::Error) => "error",
-                        _ => "open",
-                    }
-                };
                 let cells = if show_details {
                     vec![
-                        title,
-                        crate::browser::safe_text(provider),
-                        status.to_owned(),
+                        Cell::from(title),
+                        Cell::from(crate::browser::safe_text(provider)),
+                        Cell::from(s.status_span(browser)),
                     ]
                 } else {
-                    vec![title]
+                    vec![Cell::from(title)]
                 };
                 Row::new(cells)
             });
