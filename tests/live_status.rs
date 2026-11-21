@@ -384,24 +384,34 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
     let rows = render(&browser, 100, 20);
     assert!(rows[18].contains(summary));
     assert!(rows.iter().any(|row| has_cue(row, " app (8)", "3 1 1")));
-    assert!(rows.iter().any(|row| has_cue(row, " work (8)", "3 1 1")));
-    assert!(!rows.iter().any(|row| row.contains(" child ")));
+    assert!(rows.iter().any(|row| has_cue(row, " work ", "3 1 1")));
     assert!(
-        rows.iter()
-            .any(|row| has_cue(row, "Unlinked folders (1)", "1"))
+        !rows
+            .iter()
+            .any(|row| row.contains(" work (8)") || row.contains(" child "))
     );
     assert!(
         rows.iter()
-            .any(|row| has_cue(row, "Unknown folders (1)", "(1)"))
+            .any(|row| has_cue(row, "Unlinked folders ", "1"))
+    );
+    assert!(
+        rows.iter()
+            .any(|row| has_cue(row, "Unknown folders", "Unknown folders"))
     );
 
     browser.expanded.insert("/work/app".into());
     let rows = render(&browser, 100, 20);
-    assert!(rows.iter().any(|row| has_cue(row, " child (7)", "3 1")));
+    assert!(rows.iter().any(|row| has_cue(row, " child ", "3 1")));
     assert!(!rows.iter().any(|row| row.contains(" leaf ")));
+    browser.folder = FolderFilter::Path("/work/app/child".into());
+    let rows = render(&browser, 100, 20);
+    assert!(rows.iter().any(|row| has_cue(row, " child (7)", "3 1")));
+    assert!(rows.iter().any(|row| has_cue(row, " app ", "3 1 1")));
+    assert!(!rows.iter().any(|row| row.contains(" app (8)")));
+    browser.folder = app.clone();
     browser.expanded.insert("/work/app/child".into());
     let rows = render(&browser, 100, 20);
-    assert!(rows.iter().any(|row| has_cue(row, " leaf (7)", "3 1")));
+    assert!(rows.iter().any(|row| has_cue(row, " leaf ", "3 1")));
 
     let narrow = render(&browser, 38, 18);
     assert!(narrow[15].contains("3 waiting · 1 error · 1 idle"));
@@ -411,6 +421,8 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
     browser.folder = FolderFilter::Unknown;
     let narrow = render(&browser, 38, 18);
     assert!(narrow[15].contains("1 idle"));
+    assert!(narrow.iter().any(|row| row.contains("Unknown folders (1)")));
+    assert!(!narrow.iter().any(|row| row.contains(" app (8)")));
     assert_eq!(view.folder_page_size.get(), page_size);
     browser.folder = app.clone();
 
@@ -442,7 +454,7 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
         )
     );
     let rows = render(&browser, 100, 20);
-    assert!(rows.iter().any(|row| has_cue(row, " quiet (1)", "1")));
+    assert!(rows.iter().any(|row| has_cue(row, " quiet ", "1")));
     assert!(rows.iter().any(|row| has_cue(row, " app (9)", "3 1 1")));
     for status in statuses.values_mut() {
         if matches!(status, Waiting { .. } | Error) {
@@ -457,7 +469,7 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
     });
     let rows = render(&browser, 100, 20);
     assert!(rows.iter().any(|row| has_cue(row, " app (9)", "1")));
-    assert!(rows.iter().any(|row| has_cue(row, " quiet (1)", "(1)")));
+    assert!(rows.iter().any(|row| has_cue(row, " quiet ", "quiet")));
     assert!(!rows[18].contains(" waiting") && !rows[18].contains(" error"));
 }
 

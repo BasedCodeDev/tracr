@@ -3574,36 +3574,40 @@ fn folder_attention_line(row: &crate::browser::FolderRow, width: usize) -> Line<
 fn folder_row_line(
     mut name: Line<'static>,
     row: &crate::browser::FolderRow,
+    selected: bool,
     width: usize,
     text_style: Style,
 ) -> Line<'static> {
     if width == 0 {
         return Line::default();
     }
-    let number = row.count.to_string();
-    let total = if number.len() + 2 <= width {
-        format!("({number})")
-    } else if number.len() <= width {
-        number
-    } else {
-        "…".into()
-    };
-    let total = Span::raw(total);
-    // Allow one name cell and both gaps before allocating space to cues.
-    let cue = folder_attention_line(row, width.saturating_sub(total.width() + 3));
+    let total = selected.then(|| {
+        let number = row.count.to_string();
+        Span::raw(if number.len() + 2 <= width {
+            format!("({number})")
+        } else if number.len() <= width {
+            number
+        } else {
+            "…".into()
+        })
+    });
+    let total_width = total.as_ref().map_or(0, |span| span.width() + 1);
+    // Allow one name cell and a gap before the cues, in addition to the total.
+    let cue = folder_attention_line(row, width.saturating_sub(total_width + 2));
     let cue_width = cue.width();
-    let name_width =
-        width.saturating_sub(total.width() + 1 + cue_width + usize::from(cue_width > 0));
+    let name_width = width.saturating_sub(total_width + cue_width + usize::from(cue_width > 0));
     if name_width == 0 {
         name = Line::default();
     } else if name.width() > name_width {
         name = graph_viewport(name.spans, 0, name_width - 1);
         name.spans.push(Span::styled("…", text_style));
     }
-    if name.width() > 0 {
-        name.spans.push(Span::raw(" "));
+    if let Some(total) = total {
+        if name.width() > 0 {
+            name.spans.push(Span::raw(" "));
+        }
+        name.spans.push(total);
     }
-    name.spans.push(total);
     if cue_width > 0 {
         let gap = width - name.width() - cue_width;
         name.spans.push(Span::raw(" ".repeat(gap)));
@@ -3669,11 +3673,18 @@ fn draw_pane(frame: &mut Frame<'_>, area: Rect, pane: usize, browser: &Browser, 
             let items: Vec<_> = folders
                 .iter()
                 .zip(folder_tree_prefixes(&folders))
-                .map(|(row, prefix)| {
+                .enumerate()
+                .map(|(index, (row, prefix))| {
                     let style = activity_color(browser.folder_activity(&row.filter))
                         .map_or(Style::default(), |color| Style::default().fg(color));
                     let name = folder_tree_name(row, prefix, style);
-                    ListItem::new(folder_row_line(name, row, width, style))
+                    ListItem::new(folder_row_line(
+                        name,
+                        row,
+                        selected == Some(index),
+                        width,
+                        style,
+                    ))
                 })
                 .collect();
             frame.render_widget(block, area);
@@ -9622,7 +9633,7 @@ mod folder_viewport_tests {
             assert_eq!(cue.spans[0].style.fg, colors[0]);
             assert_eq!(cue.spans[2].style.fg, colors[1]);
             assert_eq!(cue.spans[4].style.fg, colors[3]);
-            let line = super::folder_row_line(name.clone(), &row, 40, style);
+            let line = super::folder_row_line(name.clone(), &row, true, 40, style);
             assert_eq!(line.width(), 40);
             assert!(line.to_string().contains("◇ project * (15)"));
             for span in name.spans {
@@ -9712,7 +9723,7 @@ mod folder_viewport_tests {
             (9, "… (178) …"),
         ] {
             assert_eq!(
-                super::folder_row_line(Line::raw("Unlinked folders"), &row, width, style)
+                super::folder_row_line(Line::raw("Unlinked folders"), &row, true, width, style)
                     .to_string(),
                 expected
             );
@@ -9746,11 +9757,12 @@ mod folder_viewport_tests {
                 ..Default::default()
             },
         );
-        let short = super::folder_row_line(Line::raw("a"), &running, 15, style);
-        let long = super::folder_row_line(Line::raw("└─ ◇ 界界"), &mixed, 15, style);
+        let short = super::folder_row_line(Line::raw("a"), &running, true, 15, style);
+        let long = super::folder_row_line(Line::raw("└─ ◇ 界界"), &mixed, false, 15, style);
         let clean = super::folder_row_line(
             Line::raw("└─ ◇ 界界"),
             &row(0, Default::default()),
+            false,
             15,
             style,
         );
@@ -9759,8 +9771,8 @@ mod folder_viewport_tests {
             short.spans.last().unwrap().style.fg,
             Some(ratatui::style::Color::Green)
         );
-        assert_eq!(long.to_string(), "└─ ◇  … (2) 1 1");
-        assert_eq!(clean.to_string(), "└─ ◇ 界界 (0)");
+        assert_eq!(long.to_string(), "└─ ◇ 界界   1 1");
+        assert_eq!(clean.to_string(), "└─ ◇ 界界");
     }
 
     #[test]
