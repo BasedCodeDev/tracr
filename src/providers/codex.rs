@@ -154,7 +154,10 @@ impl Rpc {
                 ));
             }
             if let Some(error) = message.get("error") {
-                return Err(ProviderError::Unavailable(error.to_string()));
+                return Err(ProviderError::CodexRpc {
+                    packet: error.clone(),
+                    diagnostics: String::new(),
+                });
             }
             return message
                 .get("result")
@@ -189,14 +192,18 @@ impl Rpc {
                     String::from_utf8_lossy(&s.iter().copied().collect::<Vec<_>>()).into_owned()
                 })
                 .unwrap_or_default();
-            return Err(ProviderError::Unavailable(format!(
-                "{error}{}",
-                if tail.is_empty() {
-                    String::new()
-                } else {
-                    format!("; stderr: {tail}")
-                }
-            )));
+            let diagnostics = if tail.is_empty() {
+                String::new()
+            } else {
+                format!("; stderr: {tail}")
+            };
+            return Err(match error {
+                ProviderError::CodexRpc { packet, .. } => ProviderError::CodexRpc {
+                    packet,
+                    diagnostics,
+                },
+                error => ProviderError::Unavailable(format!("{error}{diagnostics}")),
+            });
         }
         result
     }
@@ -210,11 +217,9 @@ impl Rpc {
         .map_err(|_| ProviderError::Unavailable("Deletion readback timed out".into()))?;
         match result {
             Ok(_) => Ok(false),
-            Err(ProviderError::Unavailable(raw))
-                if serde_json::from_str::<Value>(&raw).is_ok_and(|packet| {
-                    packet["code"].as_i64() == Some(-32600)
-                        && packet["message"].as_str() == Some(&format!("thread not loaded: {id}"))
-                }) =>
+            Err(ProviderError::CodexRpc { packet, .. })
+                if packet["code"].as_i64() == Some(-32600)
+                    && packet["message"].as_str() == Some(&format!("thread not loaded: {id}")) =>
             {
                 Ok(true)
             }

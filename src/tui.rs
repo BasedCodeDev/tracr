@@ -2845,7 +2845,7 @@ fn unavailable(command: Command, browser: &Browser, view: &View) -> Option<Strin
             Some("Select a session first.".into())
         }
         Command::Relink => relink_unavailable(browser),
-        Command::ArchiveSession => session_archive_target(browser, view).err(),
+        Command::ArchiveSession => session_archive_target(browser).err(),
         Command::DeleteSession => session_delete_target(browser).err(),
         Command::MoveFolder => crate::folder_move_ui::unavailable(browser),
         Command::Create => {
@@ -3972,6 +3972,8 @@ pub enum Action {
     ApplyDiscard,
     RetryDiscard,
     ReleaseDiscardIdle,
+    ReviewArchiveRelease,
+    CopyArchiveReport,
     ReviewDiscardTerminals,
     ConfirmDiscardTerminals,
     CloseDiscard,
@@ -4033,7 +4035,6 @@ fn session_delete_target(
 
 fn session_archive_target(
     browser: &Browser,
-    view: &View,
 ) -> Result<crate::worktree_discard::SessionTarget, String> {
     let target = codex_session_target(browser)?;
     if target.session.archived {
@@ -4041,13 +4042,6 @@ fn session_archive_target(
     }
     if browser.state_path.is_none() {
         return Err("Persistent state is required to coordinate session archiving.".into());
-    }
-    let key = &target.session.key;
-    if !view.terminals.borrow().session_terminals(key).is_empty() {
-        return Err("Close the session’s Tracr terminal before archiving.".into());
-    }
-    if crate::session_archive::turn_active(browser.runtime_status(key)) {
-        return Err(crate::session_archive::ACTIVE_TURN.into());
     }
     Ok(target)
 }
@@ -5251,10 +5245,6 @@ pub async fn run_with_startup_trace(
     // Task slots use the same main/drawer index as dialog_area.
     let mut pending: [Option<PendingResume>; 2] = [None, None];
     let mut relink_task: [Option<tokio::task::JoinHandle<RelinkResult>>; 2] = [None, None];
-    let mut archive_task: Option<(
-        crate::domain::SessionKey,
-        tokio::task::JoinHandle<Result<(), String>>,
-    )> = None;
     let mut folder_task: [Option<tokio::task::JoinHandle<FolderMoveResult>>; 2] = [None, None];
     let (relink_tx, mut relink_rx): (Vec<_>, Vec<_>) = (0..2)
         .map(|_| tokio::sync::mpsc::unbounded_channel::<String>())
@@ -5424,7 +5414,6 @@ pub async fn run_with_startup_trace(
             if hidden_tick { modal_deadline = now + Duration::from_millis(100); }
             let activity = view.discard.as_ref().is_some_and(|modal| modal.ready()) || view.folder_navigation.ready(now, input_waiting) || hidden_tick || view.commit_info.as_ref().is_some_and(|info| info.ready()) || view.git_details.as_ref().is_some_and(|info| info.ready()) || reload_requested || view.worktree_create.as_ref().is_some_and(|modal| modal.ready()) || resized || (!defer_git && (candidates_dirty || git_discovery.needs_poll() || view.history.needs_poll())) || copy_ready || picker_ready || modal_timer
                 || pending[usize::from(view.dialog_area)].as_ref().is_some_and(|p| p.task.is_finished())
-                || archive_task.as_ref().is_some_and(|(_, task)| task.is_finished())
                 || relink_task[usize::from(view.dialog_area)].as_ref().is_some_and(|task| task.is_finished()) || folder_task[usize::from(view.dialog_area)].as_ref().is_some_and(|task| task.is_finished())
                 || !relink_rx[usize::from(view.dialog_area)].is_empty() || !folder_rx[usize::from(view.dialog_area)].is_empty()
                 || signals.terminate.load(std::sync::atomic::Ordering::Relaxed) || signals.interrupt.load(std::sync::atomic::Ordering::Relaxed);
@@ -5509,37 +5498,30 @@ pub async fn run_with_startup_trace(
             }
             // Finish the bounded operation and archive restoration before exiting.
             if (signals.terminate.load(std::sync::atomic::Ordering::Relaxed)
-                || signals.interrupt.load(std::sync::atomic::Ordering::Relaxed)) && archive_task.is_none() && relink_task.iter().all(Option::is_none) && folder_task.iter().all(Option::is_none) && !view.discard.as_ref().is_some_and(|modal| modal.executing()) && !view.worktree_create.as_ref().is_some_and(|modal| modal.executing) && !view.hidden_dialogs.worktree_create.as_ref().is_some_and(|modal| modal.executing) {
+                || signals.interrupt.load(std::sync::atomic::Ordering::Relaxed)) && relink_task.iter().all(Option::is_none) && folder_task.iter().all(Option::is_none) && !view.discard.as_ref().is_some_and(|modal| modal.executing()) && !view.worktree_create.as_ref().is_some_and(|modal| modal.executing) && !view.hidden_dialogs.worktree_create.as_ref().is_some_and(|modal| modal.executing) {
                 break;
             }
             // Reload is distinct from termination: never interrupt interactive Codex.
             // Background terminals and mutations must also settle first.
-            if reload_requested && view.terminals.borrow().is_empty() && archive_task.is_none() && relink_task.iter().all(Option::is_none) && folder_task.iter().all(Option::is_none)
+            if reload_requested && view.terminals.borrow().is_empty() && relink_task.iter().all(Option::is_none) && folder_task.iter().all(Option::is_none)
                 && !view.discard.as_ref().is_some_and(|modal| modal.executing())
                 && !view.worktree_create.as_ref().is_some_and(|modal| modal.executing) && !view.hidden_dialogs.worktree_create.as_ref().is_some_and(|modal| modal.executing) {
                 reloading = true;
                 break;
             }
-            if archive_task.as_ref().is_some_and(|(_, task)| task.is_finished()) {
-                let (key, task) = archive_task.take().expect("finished archive");
-                let result = task.await.map_err(|error| error.to_string()).and_then(|result| result);
-                view.message = Some(match result {
-                    Ok(()) => {
-                        browser.mark_session_archived(&key);
-                        "Codex session archived.".into()
-                    }
-                    Err(error) => format!("Could not archive session. {error}"),
-                });
-                discovery.refresh(&mut browser);
-            }
             if let Some(modal) = view.discard.as_mut().filter(|modal| modal.ready()) {
                 while input_reader.poll(Duration::ZERO)? { let _ = input_reader.read()?; }
                 let session = modal.session_key().is_some();
+                let refreshing_archive = modal.archive_attempt_ready();
                 if let Some(result) = modal.tick().await {
                     use crate::worktree_discard_ui::Discarded;
 
                     view.discard = None;
                     match result {
+                        Ok(Discarded::Archived(key)) => {
+                            browser.mark_session_archived(&key);
+                            view.message = Some("Codex session archived.".into());
+                        }
                         Ok(Discarded::Session(key)) => {
                             browser.remove_session(&key);
                             view.message = Some("Codex session deleted.".into());
@@ -5580,6 +5562,8 @@ pub async fn run_with_startup_trace(
                         view.history.request_refresh();
                         candidates_dirty = true;
                     }
+                    discovery.refresh(&mut browser);
+                } else if refreshing_archive {
                     discovery.refresh(&mut browser);
                 }
             }
@@ -5779,7 +5763,6 @@ pub async fn run_with_startup_trace(
                 .into_iter().chain(view.drawer_reminder.get().deadline).min();
             }
             let busy = view.session_preview.borrow().active() || terminal_copy.is_some() || !view.terminals.borrow().is_empty() || browser.loading() || git_discovery.pending() || view.history.loading() || pending.iter().any(Option::is_some) || relink_task.iter().any(Option::is_some) || folder_task.iter().any(Option::is_some)
-                || archive_task.is_some()
                 || view.relink.is_some() || view.folder_move.is_some() || view.worktree_create.is_some() || view.discard.is_some()
                 || view.error_dialog.as_ref().is_some_and(|dialog| dialog.copy_task.is_some())
                 || view.info.as_ref().is_some_and(|info| info.dialog.copy_task.is_some());
@@ -5837,7 +5820,6 @@ pub async fn run_with_startup_trace(
                     continue;
                 }
                 let mutation_running = relink_task.iter().any(Option::is_some) || folder_task.iter().any(Option::is_some)
-                    || archive_task.is_some()
                     || view.discard.as_ref().is_some_and(|m| m.executing())
                     || view.worktree_create.as_ref().is_some_and(|m| m.executing)
                     || view.hidden_dialogs.worktree_create.as_ref().is_some_and(|m| m.executing);
@@ -5893,24 +5875,29 @@ pub async fn run_with_startup_trace(
                     }
                     match action {
                         Action::ArchiveSession => {
-                            if archive_task.is_some() {
-                                view.message = Some("Wait for the current archive operation to finish.".into());
-                                continue;
-                            }
-                            if pending.iter().any(Option::is_some) {
-                                view.message = Some("Wait for resume preparation to finish before archiving.".into());
-                                continue;
-                            }
-                            match session_archive_target(&browser, &view) {
+                            let target = if pending.iter().any(Option::is_some) {
+                                Err("Wait for resume preparation to finish, then try archiving again.".into())
+                            } else {
+                                session_archive_target(&browser)
+                            };
+                            match target {
                                 Ok(target) => {
                                     let Some(state) = relocation_state.clone() else { continue };
-                                    let key = target.session.key.clone();
-                                    view.message = Some("Archiving Codex session…".into());
-                                    archive_task = Some((key, tokio::spawn(async move {
-                                        crate::session_archive::archive(&state, &target).await
-                                    })));
+                                    let local = view.terminals.borrow().session_terminals(&target.session.key);
+                                    view.message = None;
+                                    view.discard = Some(crate::worktree_discard_ui::Modal::for_archive(state, target, local));
                                 }
-                                Err(reason) => view.message = Some(reason),
+                                Err(reason) => {
+                                    view.error_dialog = Some(crate::error_dialog::ErrorDialog::new(
+                                        "Archive session", "Could not start archiving.", reason,
+                                    ));
+                                }
+                            }
+                        }
+                        Action::ReviewArchiveRelease => {}
+                        Action::CopyArchiveReport => {
+                            if let Some(modal) = &mut view.discard {
+                                modal.copy_archive_report();
                             }
                         }
                         Action::OpenSessionDelete => {
@@ -6122,10 +6109,6 @@ pub async fn run_with_startup_trace(
                             }
                         }
                         Action::ResumeSelected => {
-                            if archive_task.as_ref().is_some_and(|(key, _)| Some(key) == browser.selected.as_ref()) {
-                                view.message = Some("Wait for the session archive to finish.".into());
-                                continue;
-                            }
                             if browser.selected.as_ref().is_some_and(|key| view.terminals.borrow_mut().attach(key)) {
                                 if let Some(folder) = view.terminals.borrow().active_folder() { browser.open_folder(folder); }
                                 let mut terminals = view.terminals.borrow_mut();

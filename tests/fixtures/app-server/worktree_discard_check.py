@@ -124,7 +124,9 @@ def fake():
             result = {'data': rows[start:start + limit],
                       'nextCursor': str(start + limit) if start + limit < len(rows) else None}
         elif method == 'thread/read':
-            if tid in chats:
+            if state.get('writer_on_read') == tid:
+                error = f'thread {tid} already has an active writer'
+            elif tid in chats:
                 chat = chats[tid]
                 result = {'thread': {**chat, 'updatedAt': chat.get('readUpdatedAt', chat['updatedAt'])}}
             elif state.get('unverified') == tid:
@@ -135,6 +137,9 @@ def fake():
             state.setdefault('archive_requests', []).append(tid)
             if state.get('reject_archive') == tid:
                 error = 'injected archive failure'
+            elif (state.get('writer_on_archive') == tid
+                  or tid in state.get('shared', {}).get('loaded', {})):
+                error = f'thread {tid} already has an active writer'
             elif state.get('unverified_archive') != tid:
                 chats[tid]['archived'] = True
             save_state(store, state)
@@ -661,6 +666,8 @@ def check_selected_sessions(root, binary):
         t.send(b'A')
         t.expect('terminal before archiving.')
         assert not json.loads(store.read_text()).get('archive_requests')
+        t.send(b'\x1b')
+        t.wait(lambda: 'terminal before archiving.' not in t.text())
         t.send(b'\x1b[3~')
         t.expect('1 terminal in Tracr')
 
@@ -775,24 +782,39 @@ def check_archive(root, binary):
         t.send(b'A')
         t.expect('This session is already archived.')
         assert archive_requests(first, second)[second['id']]['archived']
+        t.send(b'\x1b')
+        t.wait(lambda: 'This session is already archived.' not in t.text())
 
         t.send(b'a\x1b[H')
         t.inspect('ID: ' + busy['id'])
         t.send(b'A')
-        t.expect('Wait for the active Codex turn')
+        t.expect('Finish the active turn in Codex')
         archive_requests(first, second)
+        t.send(b'\x1b')
+        t.wait(lambda: 'Finish the active turn in Codex' not in t.text())
 
         t.send(b'j')
         t.inspect('ID: ' + rejected['id'])
         t.send(b'A')
         t.expect('injected archive failure')
+        t.expect('Copy message')
         assert not archive_requests(first, second, rejected)[rejected['id']]['archived']
+        t.send(b'\x1b')
+        t.wait(lambda: 'injected archive failure' not in t.text())
 
         t.send(b'j')
         t.inspect('ID: ' + unverified['id'])
         t.send(b'A')
         t.expect('Codex archive could not be verified.')
         assert not archive_requests(first, second, rejected, unverified)[unverified['id']]['archived']
+        # The original request may have succeeded despite unverified readback.
+        # Retry checks Codex again before sending another archive RPC.
+        saved = json.loads(store.read_text())
+        saved['chats'][unverified['id']]['archived'] = True
+        save_state(store, saved)
+        t.send(b'\t\r')
+        t.expect('Codex session archived.')
+        archive_requests(first, second, rejected, unverified)
         t.send(b'ra')
         t.wait(lambda: '[archived] ' + first['name'] in t.text()
                and '[archived] ' + second['name'] in t.text())
@@ -810,8 +832,118 @@ def check_archive(root, binary):
     try:
         t.expect('Read-only conversation')
         t.send(b'A')
+        t.expect('Could not start archiving.')
         t.expect('Fixture data is browse-only.')
         archive_requests(first, second, rejected, unverified)
+        t.send(b'\x1b')
+        t.wait(lambda: 'Could not start archiving.' not in t.text())
+        t.finish()
+    finally:
+        t.close()
+
+
+def check_archive_recovery(root, binary):
+    root.mkdir()
+    home, folder = root / 'codex', root / 'project'
+    home.mkdir()
+    folder.mkdir()
+    sessions = home / 'sessions'
+    sessions.mkdir()
+    tid = str(UUID(int=42))
+    rollout = sessions / 'release.jsonl'
+    rollout.write_text(json.dumps({'type': 'session_meta', 'payload': {'id': tid}}) + '\n'
+                       + json.dumps({'type': 'turn_context', 'payload': {
+                           'active_permission_profile': None}}) + '\n')
+    selected = dict(id=tid, cwd=str(folder), name='Session with an active writer',
+                    preview='Session with an active writer', createdAt=42, updatedAt=42,
+                    archived=False, source='cli', status={'type': 'notLoaded'},
+                    canAcceptDirectInput=True, path=str(rollout))
+    other = {**selected, 'id': str(UUID(int=41)), 'name': 'Other session',
+             'createdAt': 41, 'updatedAt': 41}
+    store = home / 'threads.json'
+    save_state(store, dict(chats={tid: selected, other['id']: other}, deleted=[]))
+    env = {**os.environ, 'XDG_STATE_HOME': str(root / 'state'), 'TMPDIR': str(root)}
+    env.pop('TRACR_DEV_CONTROL', None)
+    t = Terminal([binary, '--codex-home', str(home), '--codex-bin',
+                  str(Path(__file__).resolve()), str(folder)], env)
+    release_log = home / 'release.log'
+
+    def update(**fields):
+        save_state(store, {**json.loads(store.read_text()), **fields})
+
+    def counts(requests, releases):
+        saved = json.loads(store.read_text())
+        assert saved.get('archive_requests', []) == [tid] * requests
+        assert not saved['deleted'] and not saved['chats'][other['id']]['archived']
+        calls = release_log.read_text().splitlines() if release_log.exists() else []
+        assert calls == ['thread/resume', 'thread/unsubscribe'] * releases
+
+    def confirm_release():
+        t.expect('Release idle session…')
+        t.send(b'\t\t\r')
+        t.expect('Release this idle Codex session?')
+        t.expect('>[ Back ]')
+
+    try:
+        t.inspect('ID: ' + tid)
+        update(writer_on_read=tid)
+        t.send(b'A')
+        t.expect('A Codex client still has this session open.')
+        t.expect(f'{tid} already has an active writer')
+        assert 'Release idle session…' not in t.text()
+        t.send(b'\x1b')
+        t.wait(lambda: 'A Codex client still has this session open.' not in t.text())
+        counts(0, 0)
+        update(writer_on_read=None, writer_on_archive=tid)
+        t.send(b'A')
+        t.expect('A Codex client still has this session open.')
+        t.send(b'j')
+        t.send(b'\x1b')
+        t.wait(lambda: 'A Codex client still has this session open.' not in t.text())
+        counts(1, 0)
+        assert not json.loads(store.read_text())['chats'][tid]['archived']
+        t.inspect('ID: ' + tid)
+
+        update(writer_on_archive=None)
+        t.send(b'\r')
+        t.expect('DISPOSABLE CODING TERMINAL')
+        t.send(b'\x02')
+        t.expect('Open here')
+        t.send(b'A')
+        t.expect('Close listed terminals…')
+        t.send(b'\x1b[Z\r')
+        t.expect('Close 1 terminal?')
+        assert not (home / 'terminal-closing').exists()
+        t.send(b'\t\r')
+        t.expect('The Tracr terminal closed.')
+        counts(1, 0)
+
+        update(shared={'loaded': {tid: {'type': 'idle'}}, 'attached': True})
+        t.send(b'\t\r')
+        confirm_release()
+        counts(2, 0)
+        update(shared={'loaded': {tid: {'type': 'active', 'activeFlags': []}}})
+        t.send(b'\t\r')
+        t.expect('no longer confirmed idle')
+        counts(2, 0)
+
+        update(shared={'loaded': {tid: {'type': 'idle'}}, 'attached': True})
+        t.send(b'\t\r')
+        confirm_release()
+        t.send(b'\t\r')
+        t.expect('Close the attached Codex client')
+        counts(3, 1)
+
+        update(shared={'loaded': {tid: {'type': 'idle'}}})
+        t.send(b'\t\r')
+        confirm_release()
+        t.send(b'\t\r')
+        t.expect('The idle session was released.')
+        counts(4, 2)
+        t.send(b'\t\r')
+        t.expect('Codex session archived.')
+        counts(5, 2)
+        assert json.loads(store.read_text())['chats'][tid]['archived']
         t.finish()
     finally:
         t.close()
@@ -949,5 +1081,6 @@ if __name__ == '__main__':
                 check_local_terminals(root / 'local-terminals', binary)
                 check_selected_sessions(root / 'selected-sessions', binary)
                 check_archive(root / 'archive-sessions', binary)
+                check_archive_recovery(root / 'archive-recovery', binary)
                 check_fake(root, binary)
         print('worktree discard: passed')
