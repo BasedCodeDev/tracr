@@ -304,7 +304,10 @@ With fewer than 12 content rows, only the focused drawer panel is shown.
   From Sessions with no active terminal, Tab / Shift+Tab returns to the remembered
   drawer panel, then cycles only between Folders and Git. Outside a repository,
   focus stays on Folders. Active terminals receive Tab normally.
-- **Right Arrow** from either drawer panel focuses the session area.
+- In Folders, **Right Arrow** expands a collapsed folder with children and keeps
+  it selected. Press Right again to focus Sessions. On a leaf or an aggregate
+  row such as Unlinked folders, Right focuses Sessions immediately. In Git
+  Worktrees, Right focuses Sessions, or commit details in expanded Git history.
 - **Left Arrow** from Sessions returns to the remembered drawer panel when no
   Codex terminal is active. Inside Codex or a dialog, arrow keys retain their usual behavior.
 - **Escape** closes a dialog or search first, then focuses Sessions. The drawer stays
