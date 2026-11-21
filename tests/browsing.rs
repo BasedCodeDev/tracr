@@ -1273,7 +1273,13 @@ async fn linked_checkout_is_projected_under_repository_and_aggregates_sessions()
     records[0].cwd = Some("/scratch/feature/src".into());
     records[1].cwd = Some("/projects/app/src".into());
     let statuses = std::collections::BTreeMap::from([
-        (records[0].key.clone(), RuntimeStatus::Running),
+        (
+            records[0].key.clone(),
+            RuntimeStatus::Waiting {
+                approval: false,
+                input: true,
+            },
+        ),
         (records[1].key.clone(), RuntimeStatus::Idle),
     ]);
     browser.begin_refresh();
@@ -1342,11 +1348,40 @@ async fn linked_checkout_is_projected_under_repository_and_aggregates_sessions()
     assert!(!rows.iter().any(|r| r.label.starts_with("Worktrees")));
     assert_eq!(rows[feature].depth, rows[group].depth + 1);
     assert_eq!(rows[feature].count, 1);
-    assert_eq!(rows[feature].status_counts.running, 1);
+    assert_eq!(rows[feature].status_counts.waiting, 1);
     assert_eq!(rows[feature].status_counts.idle, 0);
     assert_eq!(rows[group].count, 2);
-    assert_eq!(rows[group].status_counts.running, 1);
+    assert_eq!(rows[group].status_counts.waiting, 1);
     assert_eq!(rows[group].status_counts.idle, 1);
+    {
+        use ratatui::{Terminal, backend::TestBackend};
+        use tracr::tui::{View, draw};
+        let view = View {
+            drawer_open: true,
+            dialog_area: true,
+            focus: 0,
+            ..Default::default()
+        };
+        let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
+        let lines: Vec<String> = terminal
+            .backend()
+            .buffer()
+            .content
+            .chunks(100)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+            .collect();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains(" app ") && line.contains("1 waiting"))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("◇ main") && line.contains("1 waiting"))
+        );
+    }
     browser.expanded.insert("/scratch/feature".into());
     let expanded_rows = browser.folder_rows();
     let child = expanded_rows
@@ -1835,7 +1870,7 @@ async fn worktree_labels_and_scope_titles_use_repository_identity() {
 }
 
 #[tokio::test]
-async fn folder_pane_pins_counts_when_selection_and_width_change() {
+async fn folder_pane_pins_attention_when_selection_and_width_change() {
     use ratatui::{Terminal, backend::TestBackend};
     use tracr::tui::{View, draw};
     let mut browser = loaded().await;
@@ -1845,6 +1880,28 @@ async fn folder_pane_pins_counts_when_selection_and_width_change() {
     )
     .into();
     browser.open_folder(path.clone());
+    let mut records = browser.all();
+    records[0].cwd = Some(path.clone());
+    records[0].archived = false;
+    let key = records[0].key.clone();
+    browser.begin_refresh();
+    browser.apply(Update::Page {
+        generation: browser.generation,
+        source: 0,
+        sessions: records,
+        warnings: vec![],
+    });
+    browser.apply(Update::Finished {
+        generation: browser.generation,
+        source: 0,
+        error: None,
+    });
+    browser.apply(Update::Live {
+        generation: browser.generation,
+        source: 0,
+        statuses: std::collections::BTreeMap::from([(key, RuntimeStatus::Error)]),
+        error: None,
+    });
     let view = View {
         focus: 0,
         drawer_open: true,
@@ -1889,9 +1946,13 @@ async fn folder_pane_pins_counts_when_selection_and_width_change() {
             .unwrap();
         assert!(selected.contains("feature-with-界"), "{selected}");
         assert!(selected.contains('…'), "{selected}");
-        assert!(selected.contains("(0)"), "{selected}");
+        assert!(selected.contains("1 error"), "{selected}");
         assert!(before[0].contains("Folders"));
-        let end = |line: &str| line.chars().position(|c| c == ')').unwrap();
+        let end = |line: &str| {
+            let label = "1 error";
+            let start = line.rfind(label).unwrap();
+            line[..start].chars().count() + label.len() - 1
+        };
         let parent = before
             .iter()
             .find(|line| line.contains("long-parent"))
@@ -1911,7 +1972,7 @@ async fn folder_pane_pins_counts_when_selection_and_width_change() {
             .iter()
             .find(|line| line.contains("Unlinked folders"))
             .unwrap();
-        assert_eq!(end(selected), end(selected_after));
+        assert!(!selected_after.contains("error"));
     }
 }
 

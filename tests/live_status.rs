@@ -192,7 +192,7 @@ fn folder_colors_follow_visible_descendants_and_waiting_wins() {
     let buffer = terminal.backend().buffer();
     assert!(buffer.content.chunks(140).any(|row| {
         let text: String = row.iter().map(|cell| cell.symbol()).collect();
-        text.contains(" app ") && text.contains("(1 1)")
+        text.contains(" app ") && text.contains("1 waiting")
     }));
     assert!(
         buffer
@@ -247,16 +247,29 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
     let mut statuses = BTreeMap::new();
     for (index, (cwd, status, archived)) in [
         (Some("/work/app"), Some(Running), false),
-        (Some("/work/app/child"), Some(Idle), false),
-        (Some("/work/app/child"), Some(waiting(true, false)), false),
-        (Some("/work/app/child"), Some(waiting(false, true)), false),
-        (Some("/work/app/child"), Some(waiting(true, true)), false),
-        (Some("/work/app/child"), Some(Unloaded), false),
-        (Some("/work/app/child"), None, false),
-        (Some("/work/app/child"), Some(Error), false),
-        (Some("/work/app/child"), Some(Running), true),
+        (Some("/work/app/child/leaf"), Some(Idle), false),
+        (
+            Some("/work/app/child/leaf"),
+            Some(waiting(true, false)),
+            false,
+        ),
+        (
+            Some("/work/app/child/leaf"),
+            Some(waiting(false, true)),
+            false,
+        ),
+        (
+            Some("/work/app/child/leaf"),
+            Some(waiting(true, true)),
+            false,
+        ),
+        (Some("/work/app/child/leaf"), Some(Unloaded), false),
+        (Some("/work/app/child/leaf"), None, false),
+        (Some("/work/app/child/leaf"), Some(Error), false),
+        (Some("/work/app/child/leaf"), Some(Running), true),
         (Some("/missing"), Some(Error), false),
         (None, Some(Idle), false),
+        (Some("/work/quiet"), Some(waiting(false, true)), true),
     ]
     .into_iter()
     .enumerate()
@@ -351,8 +364,8 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
         focus: 0,
         ..Default::default()
     };
-    let mut terminal = Terminal::new(TestBackend::new(18, 15)).unwrap();
-    let mut selected_folder_line = |browser: &Browser| {
+    let render = |browser: &Browser, width, height| {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
             .draw(|frame| tracr::tui::draw(frame, browser, &view))
             .unwrap();
@@ -360,20 +373,62 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
             .backend()
             .buffer()
             .content
-            .chunks(18)
-            .find(|row| row[1].symbol() == ">")
-            .unwrap()
-            .iter()
-            .map(|cell| cell.symbol())
-            .collect::<String>()
+            .chunks(usize::from(width))
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+            .collect::<Vec<_>>()
     };
-    assert!(selected_folder_line(&browser).contains("(3 1 1 1 1 1)"));
+    let cue = "3 waiting · 1 error";
+    let summary = "3 waiting · 1 error · 1 idle · 1 running · 1 unknown · 1 unloaded";
+    let rows = render(&browser, 100, 20);
+    assert!(rows[18].contains(summary));
+    assert!(
+        rows.iter()
+            .any(|row| row.contains(" app ") && row.contains(cue))
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row.contains(" work ") && row.contains(cue))
+    );
+    assert!(!rows.iter().any(|row| row.contains(" child ")));
+    assert!(
+        rows.iter()
+            .any(|row| row.contains("Unlinked folders") && row.contains("1 error"))
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row.contains("Unknown folders") && !row.contains("idle"))
+    );
+
+    browser.expanded.insert("/work/app".into());
+    let rows = render(&browser, 100, 20);
+    assert!(
+        rows.iter()
+            .any(|row| row.contains(" child ") && row.contains(cue))
+    );
+    assert!(!rows.iter().any(|row| row.contains(" leaf ")));
+    browser.expanded.insert("/work/app/child".into());
+    let rows = render(&browser, 100, 20);
+    assert!(
+        rows.iter()
+            .any(|row| row.contains(" leaf ") && row.contains(cue))
+    );
+
+    let narrow = render(&browser, 38, 18);
+    assert!(narrow[15].contains("3 waiting · 1 error · 1 idle"));
+    assert!(narrow[16].contains("1 running · 1 unknown · 1 unloaded"));
+    assert!(!narrow[15..17].iter().any(|row| row.contains('🮇')));
+    let page_size = view.folder_page_size.get();
+    browser.folder = FolderFilter::Unknown;
+    let narrow = render(&browser, 38, 18);
+    assert!(narrow[15].contains("1 idle"));
+    assert_eq!(view.folder_page_size.get(), page_size);
+    browser.folder = app.clone();
 
     statuses.insert(running_key, Idle);
     browser.apply(Update::Live {
         generation: 1,
         source: 0,
-        statuses,
+        statuses: statuses.clone(),
         error: None,
     });
     let updated = FolderStatusCounts {
@@ -382,7 +437,10 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
         ..expected
     };
     assert_eq!(counts(&browser, app.clone()), (8, updated.clone()));
-    assert!(selected_folder_line(&browser).contains("(3 1 2 1 1)"));
+    assert!(
+        render(&browser, 100, 20)[18]
+            .contains("3 waiting · 1 error · 2 idle · 1 unknown · 1 unloaded")
+    );
     browser.include_archived = true;
     assert_eq!(
         counts(&browser, app),
@@ -393,6 +451,29 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
                 ..updated
             }
         )
+    );
+    let rows = render(&browser, 100, 20);
+    assert!(
+        rows.iter()
+            .any(|row| row.contains(" quiet ") && row.contains("1 waiting"))
+    );
+    for status in statuses.values_mut() {
+        if matches!(status, Waiting { .. } | Error) {
+            *status = Idle;
+        }
+    }
+    browser.apply(Update::Live {
+        generation: 1,
+        source: 0,
+        statuses,
+        error: None,
+    });
+    let rows = render(&browser, 100, 20);
+    assert!(rows.iter().any(|row| row.contains(" app ")));
+    assert!(
+        !rows
+            .iter()
+            .any(|row| row.contains(" waiting") || row.contains(" error"))
     );
 }
 
