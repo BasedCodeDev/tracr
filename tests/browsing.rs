@@ -2079,11 +2079,9 @@ async fn focused_folder_ui_shows_scope_and_blocks_navigation_above_root() {
         KeyEvent::new(KeyCode::Char('f'), KeyModifiers::ALT),
     );
     assert!(browser.focus_root.is_none()); // Alt+F is no longer folder zoom.
-    handle_key(
-        &mut browser,
-        &mut view,
-        KeyEvent::new(KeyCode::Char('z'), KeyModifiers::ALT),
-    );
+    let zoom = KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE);
+    handle_key(&mut browser, &mut view, zoom);
+    assert!(browser.focus_root.is_some());
     for _ in 0..3 {
         handle_key(
             &mut browser,
@@ -2107,7 +2105,7 @@ async fn focused_folder_ui_shows_scope_and_blocks_navigation_above_root() {
             .collect::<String>()
     };
     assert!(text(&terminal).contains("Folders · /focused/project"));
-    assert!(!text(&terminal).contains("Alt+Z"));
+    assert!(!text(&terminal).contains("z Exit zoom"));
     let mut narrow = Terminal::new(TestBackend::new(20, 12)).unwrap();
     narrow.draw(|frame| draw(frame, &browser, &view)).unwrap();
     assert!(text(&narrow).contains("Folders · …project"));
@@ -2119,22 +2117,15 @@ async fn focused_folder_ui_shows_scope_and_blocks_navigation_above_root() {
     terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
     assert!(text(&terminal).contains("Search within folder"));
     assert!(text(&terminal).contains("Within: /focused/project"));
-    handle_key(
-        &mut browser,
-        &mut view,
-        KeyEvent::new(KeyCode::Char('z'), KeyModifiers::ALT),
-    );
+    handle_key(&mut browser, &mut view, zoom);
+    assert_eq!(view.search_query, "z");
     assert!(browser.focus_root.is_some()); // Dialog input must not toggle focus.
     handle_key(
         &mut browser,
         &mut view,
         KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
     );
-    handle_key(
-        &mut browser,
-        &mut view,
-        KeyEvent::new(KeyCode::Char('z'), KeyModifiers::ALT),
-    );
+    handle_key(&mut browser, &mut view, zoom);
     assert!(browser.focus_root.is_none());
     terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
     assert!(!text(&terminal).contains("Folders ·"));

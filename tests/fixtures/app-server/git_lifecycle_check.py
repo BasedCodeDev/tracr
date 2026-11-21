@@ -119,7 +119,7 @@ os.execv(os.environ['GIT_TEST_REAL'], [os.environ['GIT_TEST_REAL'], *args])
                 terminal.expect('[HEAD]')
                 terminal.expect_selected_commit('History 099')
                 terminal.send(b'\x1b[Z');terminal.expect_focus('Folders')
-                terminal.send(b'\x1bz')  # Reveal the main checkout outside the focused worktree.
+                terminal.send(b'z')  # Reveal the main checkout outside the focused worktree.
                 for direction in [b'\x1b[A'] * 40 + [b'\x1b[B'] * 100:
                     if any(re.search(r'> .*project \(', terminal.line(row)) for row in range(terminal.dimensions[0])):
                         break

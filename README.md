@@ -339,7 +339,7 @@ With fewer than 12 content rows, only the focused drawer panel is shown.
   restores the selected drawer panel.
   The top-right `↑` border marker indicates rows above the preview; the
   bottom-right `↓` indicates rows below it or more history available to load.
-- With Git focused, **Alt+Z** opens Git history on the left and a compact commit
+- With Git focused, `z` opens Git history on the left and a compact commit
   information panel on the right. Details follow the selected commit automatically,
   including the related commit for branch labels and session rows, and keeps your
   chosen Overview, Files or Details tab as you browse. Each new commit
@@ -347,10 +347,10 @@ With fewer than 12 content rows, only the focused drawer panel is shown.
   remain visible until the replacement is ready.
   Tab or Shift+Tab switches focus between history and details. Press `i` to focus
   details and use its tabs, scrolling and copy shortcuts; Escape, Backspace or `i`
-  returns focus to history without leaving zoom. **Alt+Z** restores the normal
+  returns focus to history without leaving zoom. `z` restores the normal
   layout from either panel, as shown at the bottom-right of Commit Info.
   Alt+arrows navigate within the split. Dialogs close before panel focus changes.
-  Outside zoom, `i` still opens the commit-information modal; folder zoom is unchanged.
+  Outside zoom, `i` opens the commit-information modal.
 - In Git history (WorkTrees), `i` opens information for the highlighted commit:
   full hash, parents, refs, author and committer dates, full message, and file
   change statistics. Overview, Files, and Details tabs separate the message,
@@ -531,10 +531,10 @@ this keeps the drawer open and preserves its focus; from coding, it returns to
 the session list. Dialogs retain input priority.
 **Alt+F**, **Tab / Shift+Tab**, **Alt+arrow keys**, and **Alt+Enter** reach Codex
 when coding owns input. Tracr dialogs retain their own Tab navigation.
-In Folders, **Alt+Z** zooms into the selected folder as the tree root, hiding ancestors
+In Folders, `z` zooms into the selected folder as the tree root, hiding ancestors
 and unrelated branches. Its descendants and displayed worktrees remain navigable,
 including worktrees outside that directory. Search is restricted to this context;
-the search dialog and Folders title show the focused path. Press Alt+Z in Folders
+the search dialog and Folders title show the focused path. Press `z` in Folders
 again to clear focus without changing the current selection. Navigation outside
 the context through another panel clears focus with a notice.
 
