@@ -27,7 +27,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const VERSION: u16 = 1;
+const VERSION: u16 = 2;
 const SOCKET: &str = "terminals.sock";
 const MAX_REQUEST: usize = 32 * 1024 * 1024;
 const MAX_REPLY: usize = 128 * 1024 * 1024;
@@ -160,6 +160,7 @@ pub(crate) enum Request {
         title: String,
         size: (u16, u16),
         preview: bool,
+        only_if_empty: bool,
     },
     Attach(u64),
     Promote(u64),
@@ -585,6 +586,7 @@ impl Host {
                 title,
                 size,
                 preview,
+                only_if_empty,
             } => {
                 let command = LaunchCommand::from(*command);
                 if self
@@ -596,6 +598,15 @@ impl Host {
                     return Err(io::Error::other(
                         "A session or worktree operation is using this folder",
                     ));
+                }
+                if let Some(terminal) = manager.host_reuse_launch(
+                    client,
+                    key.as_ref(),
+                    &command.cwd,
+                    preview,
+                    only_if_empty,
+                )? {
+                    return Ok(Reply::Launched(terminal));
                 }
                 if !manager.host_can_launch(client, preview) {
                     return Err(io::Error::other("Too many Tracr terminals are open"));
@@ -690,6 +701,16 @@ mod tests {
     }
 
     fn launch(host: &mut Host, client: u64, preview: bool) -> io::Result<Terminal> {
+        launch_with_policy(host, client, preview, None, false)
+    }
+
+    fn launch_with_policy(
+        host: &mut Host,
+        client: u64,
+        preview: bool,
+        key: Option<SessionKey>,
+        only_if_empty: bool,
+    ) -> io::Result<Terminal> {
         let reply = host.request(
             client,
             Request::Launch {
@@ -699,10 +720,11 @@ mod tests {
                     args: vec!["60".into()],
                     env: Vec::new(),
                 })),
-                key: None,
+                key,
                 title: "fixture".into(),
                 size: (20, 80),
                 preview,
+                only_if_empty,
             },
         )?;
         let Reply::Launched(terminal) = reply else {
@@ -716,6 +738,36 @@ mod tests {
         let mut parser = vt100::Parser::default();
         parser.apply_view(display.screen);
         parser.screen().size()
+    }
+
+    #[test]
+    fn simultaneous_folder_entry_reuses_the_terminal_and_explicit_creation_still_works() {
+        let mut host = host_with_clients();
+        let first = launch_with_policy(&mut host, 1, false, None, true).unwrap();
+        let second = launch_with_policy(&mut host, 2, false, None, true).unwrap();
+        assert_eq!(first.id, second.id);
+        assert_ne!(first.control, second.control);
+        assert_eq!(host.manager.host_catalog(2, false).len(), 1);
+        assert_ne!(launch(&mut host, 2, false).unwrap().id, first.id);
+        assert!(launch_with_policy(&mut host, 1, false, None, true).is_err());
+        assert_eq!(host.manager.host_catalog(2, false).len(), 2);
+    }
+
+    #[test]
+    fn resuming_the_same_key_reuses_the_pty_and_respects_closing() {
+        let mut host = host_with_clients();
+        let key = SessionKey {
+            provider: crate::domain::ProviderId("codex".into()),
+            source_id: crate::domain::SourceId("source".into()),
+            native_id: "session".into(),
+        };
+        let first = launch_with_policy(&mut host, 1, false, Some(key.clone()), false).unwrap();
+        assert!(launch_with_policy(&mut host, 2, true, Some(key.clone()), false).is_err());
+        let second = launch_with_policy(&mut host, 2, false, Some(key.clone()), false).unwrap();
+        assert_eq!(first.id, second.id);
+        host.request(2, Request::Stop(second.id)).unwrap();
+        assert!(launch_with_policy(&mut host, 1, false, Some(key), false).is_err());
+        assert_eq!(host.manager.host_catalog(1, false).len(), 1);
     }
 
     #[test]

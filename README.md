@@ -601,10 +601,11 @@ closes that terminal and refreshes session metadata. Terminals last as long as
 the background process runs, up to logout if the system ends user processes,
 a crash, or reboot.
 
-Opening a session from the regular Sessions list reuses the window's known terminal
-or opens an independent Codex UI. Codex provides shared conversation behavior between
-independent UIs through its own shared server. Attach from the Folders drawer or
-**g** to open an exact running terminal. Inside tmux with its default prefix, press
+Opening a saved session from Sessions reuses its running Tracr terminal across
+windows. If two windows enter an empty folder at once, they share the terminal
+created by the first window. Press **n** to deliberately start another session.
+Attach from the Folders drawer or **g** to open an exact running terminal.
+Inside tmux with its default prefix, press
 Ctrl+B twice to send the background shortcut through to Tracr. Ctrl+C belongs to Codex while its terminal is
 focused.
 

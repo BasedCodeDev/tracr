@@ -156,7 +156,8 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         observer.expect_focus('Folders')
         observer.expect('○ New session')
         observer.send(b'\x1b[B')
-        observer.expect('> ├─ listed (2)')
+        observer.wait(lambda: any('>' in line and '○ New session' in line
+                                  for line in observer.text().splitlines()))
         observer.send(b'\r')
         observer.expect('HISTORY-0199')
         reopened.expect('Read-only')
@@ -180,6 +181,34 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         reopened.wait(lambda: 'Open terminals' not in reopened.text())
         reopened.finish()
         observer.finish()
+
+        # Both windows see an empty folder and press Enter before either can
+        # depend on the next shared-terminal inventory poll.
+        empty = root / 'empty'
+        empty.mkdir()
+        race_command = [*command[:-1], str(empty)]
+        race = [Terminal(race_command, start_in_sessions=False) for _ in range(2)]
+        windows.extend(race)
+        for window in race:
+            window.expect_focus('Folders')
+            window.expect('No sessions currently shown')
+        for window in race:
+            window.send(b'\r')
+        for window in race:
+            window.expect('COMPOSER')
+        launches = [json.loads(path.read_text()) for path in root.glob('launch-*.json')]
+        created = [launch for launch in launches if launch['cwd'] == str(empty)]
+        assert len(created) == 1, created
+        race[1].send(b'\x02')
+        picker(race[1])
+        race[1].expect('Open terminals (1)')
+        close_selected(race[1], created[0]['pid'])
+        race[1].expect('No open terminals')
+        race[1].send(b'g')
+        race[1].wait(lambda: 'Open terminals' not in race[1].text())
+        race[0].wait(lambda: 'COMPOSER' not in race[0].text())
+        for window in race:
+            window.finish()
 
         # The host removes its socket once both the terminals and clients are gone.
         deadline = time.monotonic() + 5

@@ -189,7 +189,9 @@ impl Manager {
         command: &LaunchCommand,
         key: Option<SessionKey>,
         title: String,
+        only_if_empty: bool,
     ) -> io::Result<()> {
+        self.last_poll = None;
         let client = self.remote.as_ref().expect("remote manager");
         let reply = client.borrow_mut().call(Request::Launch {
             command: Box::new(command.into()),
@@ -197,19 +199,24 @@ impl Manager {
             title,
             size: host_size((self.area.height, self.area.width)),
             preview: self.preview,
+            only_if_empty,
         })?;
         let Reply::Launched(terminal) = reply else {
             return Err(io::Error::other("Unexpected terminal launch reply"));
         };
         let id = terminal.id;
-        self.sessions
-            .push(Session::from_host(client.clone(), terminal));
+        let folder = terminal.folder.path();
+        let session = Session::from_host(client.clone(), terminal);
+        if let Some(existing) = self.sessions.iter_mut().find(|session| session.id == id) {
+            *existing = session;
+        } else {
+            self.sessions.push(session);
+        }
         self.known.insert(id);
         self.active = Some(id);
         if !self.preview {
-            self.folder_views.insert(command.cwd.clone(), id);
+            self.folder_views.insert(folder, id);
         }
-        self.last_poll = None;
         Ok(())
     }
 
@@ -336,6 +343,45 @@ impl Manager {
                     .sessions
                     .iter()
                     .any(|s| s.preview_owner == Some(client) && s.stopping.is_none()))
+    }
+
+    pub(crate) fn host_reuse_launch(
+        &mut self,
+        client: u64,
+        key: Option<&SessionKey>,
+        folder: &std::path::Path,
+        preview: bool,
+        only_if_empty: bool,
+    ) -> io::Result<Option<host::Terminal>> {
+        let mut matches = self.sessions.iter().filter(|session| {
+            (key.is_some() && session.key.as_ref() == key)
+                || (only_if_empty && session.folder == folder)
+        });
+        let Some(session) = matches.next() else {
+            return Ok(None);
+        };
+        if matches.next().is_some() {
+            return Err(io::Error::other(
+                "Open terminals already exist. Choose one from Sessions.",
+            ));
+        }
+        if session.is_closing() {
+            return Err(io::Error::other(
+                "The existing terminal is closing. Wait for it to exit.",
+            ));
+        }
+        if preview || session.preview_owner.is_some() {
+            return Err(io::Error::other(
+                "The session already has an open terminal.",
+            ));
+        }
+        let id = session.id;
+        self.host_attach(client, id)?;
+        Ok(self
+            .sessions
+            .iter()
+            .find(|session| session.id == id)
+            .map(|session| session.catalog_entry(client)))
     }
 
     pub(crate) fn host_launch(

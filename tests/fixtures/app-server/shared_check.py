@@ -17,6 +17,13 @@ from real_status_check import Owner, probe
 from diagnostics import run_cli, scratch_dir
 
 
+def take_control(client):
+    client.send(b'\x02g')
+    client.expect('Open terminals (1)')
+    client.send(b'\r')
+    client.wait(lambda: 'Open terminals' not in client.text() and 'Read-only' not in client.text())
+
+
 def main():
     binary, codex = (str(Path(p).resolve()) for p in sys.argv[1:])
     root = Path(scratch_dir(prefix='tracr-shared-'))
@@ -88,11 +95,13 @@ def main():
             submit_status(client)
             client.wait(lambda: tid in client.text())
             verify_status(client.text(), tid, str(project))
-        result['checks'].append('two ordinary resumes display the same session')
+        result['checks'].append('two ordinary resumes share one terminal')
         first, second = clients
+        first.expect('Read-only')
         second.resize(40, 120)
         first.resize(60, 180)
-        result['checks'].append('independent terminal dimensions')
+        first.expect('Read-only')
+        result['checks'].append('the latest attachment controls the terminal')
         # Connect using a relative path to stay below AF_UNIX's pathname limit.
         previous = Path.cwd()
         try:
@@ -102,6 +111,7 @@ def main():
             os.chdir(previous)
         assert tid in owner.call('thread/loaded/list', {})['data']
         for number, sender in enumerate([first, second], 1):
+            take_control(sender)
             prompt = f'SHARED_INPUT_{number}'
             sender.send(prompt.encode())
             sender.expect(prompt)
@@ -114,15 +124,10 @@ def main():
         assert len(turns) == 3, 'expected fixture turn plus two UI turns'
         assert len({turn['id'] for turn in turns}) == 3, 'duplicate turns'
         result['checks'].append('input from either UI produces one response visible in both')
-        second.send(b'\x02')
-        second.expect('Open here')
-        second.send(b'x')
-        second.expect('Close this terminal?')
-        second.send(b'y')
-        second.wait(lambda: 'Close this terminal?' not in second.text())
-        second.send(b'q')
+        second.send(b'\x02q')
         second.wait(lambda: second.child.poll() is not None)
         assert second.child.returncode == 0
+        take_control(first)
         first.send(b'SHARED_INPUT_3')
         first.expect('SHARED_INPUT_3')
         time.sleep(.3)

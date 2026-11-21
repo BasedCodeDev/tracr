@@ -630,7 +630,9 @@ impl Manager {
         title: String,
     ) -> Result<()> {
         if self.remote.is_some() {
-            return self.launch_remote(command, key, title).map_err(Into::into);
+            return self
+                .launch_remote(command, key, title, false)
+                .map_err(Into::into);
         }
         self.launch_local(command, key, title, false)
     }
@@ -795,6 +797,11 @@ impl Manager {
         command: &LaunchCommand,
         title: String,
     ) -> Result<()> {
+        if self.remote.is_some() {
+            return self
+                .launch_remote(command, None, title, true)
+                .map_err(Into::into);
+        }
         self.launch(command, None, title)
     }
     pub fn poll(&mut self) -> (bool, Vec<ExitNotice>) {
