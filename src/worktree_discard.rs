@@ -112,6 +112,7 @@ pub(crate) struct SessionTarget {
 #[derive(PartialEq, Eq)]
 pub(crate) struct SessionPlan {
     chat: Chat,
+    listed_updated: i64,
     home_identity: (u64, u64),
 }
 
@@ -1362,7 +1363,14 @@ async fn inspect_session(
     let current = matches
         .next()
         .ok_or("The selected session is missing from Codex. Refresh the list.")?;
-    if matches.next().is_some() || parse_chat(&current.0, current.1)? != chat {
+    let mut listed_chat = parse_chat(&current.0, current.1)?;
+    let listed_updated = listed_chat.updated;
+    // Codex can advance the catalog timestamp on archive while keeping the
+    // saved conversation timestamp. Recheck both against the reviewed plan.
+    if chat.archived && listed_updated >= chat.updated {
+        listed_chat.updated = chat.updated;
+    }
+    if matches.next().is_some() || listed_chat != chat {
         return Err("The selected session changed. Refresh and review it again.".into());
     }
 
@@ -1413,6 +1421,7 @@ async fn inspect_session(
     if status == RuntimeStatus::Unloaded {
         return Ok(Ok(SessionPlan {
             chat,
+            listed_updated,
             home_identity,
         }));
     }

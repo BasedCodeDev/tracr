@@ -71,4 +71,5 @@ pub mod search;
 pub mod worktree_report;
 
 pub mod move_session;
+mod session_archive;
 pub mod session_preview;
