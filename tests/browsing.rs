@@ -1377,8 +1377,11 @@ async fn linked_checkout_is_projected_under_repository_and_aggregates_sessions()
             "{}",
             lines.join("\n")
         );
-        assert!(lines.iter().any(|line| line.contains("◇ main ")
-            && line.trim_end_matches([' ', '┃', '│', '🮇']).ends_with("1 1")));
+        assert!(lines.iter().any(|line| {
+            line.split_once("◇ main ").is_some_and(|(_, counts)| {
+                counts.trim_end_matches([' ', '┃', '│', '🮇']).trim_start() == "1"
+            })
+        }));
     }
     browser.expanded.insert("/scratch/feature".into());
     let expanded_rows = browser.folder_rows();
@@ -1944,10 +1947,10 @@ async fn folder_pane_pins_attention_when_selection_and_width_change() {
             .unwrap();
         assert!(selected.contains("feature-with-界"), "{selected}");
         assert!(selected.contains('…'), "{selected}");
-        assert!(
-            selected
-                .trim_end_matches([' ', '┃', '│', '🮇'])
-                .ends_with("1 1"),
+        let (_, counts) = selected.split_once('…').unwrap();
+        assert_eq!(
+            counts.trim_end_matches([' ', '┃', '│', '🮇']).trim_start(),
+            "1",
             "{selected}"
         );
         assert!(before[0].contains("Folders"));
@@ -1977,7 +1980,7 @@ async fn folder_pane_pins_attention_when_selection_and_width_change() {
         assert!(
             selected_after
                 .trim_end_matches([' ', '┃', '│', '🮇'])
-                .ends_with('0')
+                .ends_with("Unlinked folders")
         );
     }
 }
