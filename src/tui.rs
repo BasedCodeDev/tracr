@@ -3445,114 +3445,25 @@ fn folder_tree_name(
     Line::from(spans)
 }
 
-const FOLDER_STATUS_SEPARATOR: &str = " · ";
-
-fn folder_status_groups(
-    row: &crate::browser::FolderRow,
-) -> [(usize, crate::domain::RuntimeStatus, &'static str); 6] {
+fn folder_attention_line(row: &crate::browser::FolderRow, width: usize) -> Line<'static> {
     use crate::domain::RuntimeStatus;
 
     let counts = &row.status_counts;
-    [
+    let groups = [
         (
             counts.waiting,
             RuntimeStatus::Waiting {
                 approval: true,
                 input: false,
             },
-            "waiting",
         ),
-        (
-            counts.error,
-            RuntimeStatus::Error,
-            if counts.error == 1 { "error" } else { "errors" },
-        ),
-        (counts.idle, RuntimeStatus::Idle, "idle"),
-        (counts.running, RuntimeStatus::Running, "running"),
-        (counts.unknown, RuntimeStatus::Unknown, "unknown"),
-        (counts.unloaded, RuntimeStatus::Unloaded, "unloaded"),
-    ]
-}
-
-fn folder_status_spans(
-    groups: &[(usize, crate::domain::RuntimeStatus, &str)],
-) -> Vec<Span<'static>> {
-    groups
-        .iter()
-        .filter(|(count, _, _)| *count > 0)
-        .map(|(count, status, label)| {
-            Span::styled(
-                format!("{count} {label}"),
-                Style::default().fg(session_status_color(*status)),
-            )
-        })
-        .collect()
-}
-
-fn folder_status_width(groups: &[Span<'_>]) -> usize {
-    groups.iter().map(Span::width).sum::<usize>()
-        + groups.len().saturating_sub(1) * Span::raw(FOLDER_STATUS_SEPARATOR).width()
-}
-
-/// Wrap between whole groups. Keep priority order when the last line overflows.
-fn folder_status_lines(
-    mut groups: &[Span<'static>],
-    width: usize,
-    height: usize,
-) -> Vec<Line<'static>> {
-    let mut lines = Vec::new();
-    let separator = Span::raw(FOLDER_STATUS_SEPARATOR);
-    let ellipsis = Span::raw("…");
-    while width > 0 && lines.len() < height && !groups.is_empty() {
-        let mut spans = Vec::new();
-        let mut used = 0;
-        while let Some((group, rest)) = groups.split_first() {
-            let gap = if spans.is_empty() {
-                0
-            } else {
-                separator.width()
-            };
-            if used + gap + group.width() > width {
-                break;
-            }
-            if gap > 0 {
-                spans.push(separator.clone());
-            }
-            spans.push(group.clone());
-            used += gap + group.width();
-            groups = rest;
-        }
-        if !groups.is_empty() && (spans.is_empty() || lines.len() + 1 == height) {
-            if used + ellipsis.width() > width {
-                spans.pop();
-                spans.pop(); // Remove the separator before the removed group, if any.
-            }
-            spans.push(ellipsis.clone());
-            lines.push(Line::from(spans));
-            break;
-        }
-        lines.push(Line::from(spans));
-    }
-    lines
-}
-
-fn folder_attention_line(row: &crate::browser::FolderRow, width: usize) -> Line<'static> {
-    use crate::domain::RuntimeStatus;
-
+        (counts.error, RuntimeStatus::Error),
+        (counts.idle, RuntimeStatus::Idle),
+        (counts.running, RuntimeStatus::Running),
+    ];
     let mut spans = Vec::new();
     let mut used = 0;
-    for (count, status, _) in folder_status_groups(row) {
-        if count == 0
-            || !matches!(
-                status,
-                RuntimeStatus::Waiting { .. }
-                    | RuntimeStatus::Error
-                    | RuntimeStatus::Idle
-                    | RuntimeStatus::Running
-            )
-        {
-            continue;
-        }
+    for (count, status) in groups.into_iter().filter(|(count, _)| *count > 0) {
         let number = count.to_string();
         let gap = usize::from(used > 0);
         let next = used + gap + number.len();
@@ -3625,30 +3536,7 @@ fn draw_pane(frame: &mut Frame<'_>, area: Rect, pane: usize, browser: &Browser, 
             let selected = folders.iter().position(|row| row.filter == browser.folder);
             let title = folder_title(browser, area.width.saturating_sub(2));
             let block = pane_block(&title, view.context() == 0);
-            let body = block.inner(area);
-            let summary = |row: &crate::browser::FolderRow| {
-                if row.count == 0 {
-                    vec![Span::raw("No sessions")]
-                } else {
-                    folder_status_spans(&folder_status_groups(row))
-                }
-            };
-            let summary_width = usize::from(body.width);
-            let summary_height = if summary_width == 0 || body.height <= 1 || folders.is_empty() {
-                0
-            } else {
-                // Reserve the same space regardless of which folder is selected.
-                let wraps = body.height > 2
-                    && folders
-                        .iter()
-                        .any(|row| folder_status_width(&summary(row)) > summary_width);
-                1 + u16::from(wraps)
-            };
-            let list_body = Rect {
-                y: body.y + summary_height,
-                height: body.height - summary_height,
-                ..body
-            };
+            let list_body = block.inner(area);
             let visible_rows = usize::from(list_body.height);
             let scrolling = folders.len() > visible_rows;
             let list_area = Rect {
@@ -3667,15 +3555,6 @@ fn draw_pane(frame: &mut Frame<'_>, area: Rect, pane: usize, browser: &Browser, 
                 })
                 .collect();
             frame.render_widget(block, area);
-            if let Some(index) = selected.filter(|_| summary_height > 0) {
-                let lines = folder_status_lines(
-                    &summary(&folders[index]),
-                    summary_width,
-                    usize::from(summary_height),
-                );
-                let summary_area = Rect::new(body.x, body.y, body.width, summary_height);
-                frame.render_widget(Paragraph::new(lines).right_aligned(), summary_area);
-            }
             // Keep the selection centered in the available tree rows.
             view.folder_page_size.set(visible_rows);
             let top = selected
@@ -6382,11 +6261,11 @@ mod cleanup_tests {
         press(&mut browser, &mut view, KeyCode::Home);
         assert_eq!(browser.folder, rows[0].filter);
         press(&mut browser, &mut view, KeyCode::PageDown);
-        assert_eq!(browser.folder, rows[5].filter);
+        assert_eq!(browser.folder, rows[6].filter);
         press(&mut browser, &mut view, KeyCode::End);
         assert_eq!(browser.folder, rows.last().unwrap().filter);
         press(&mut browser, &mut view, KeyCode::PageUp);
-        assert_eq!(browser.folder, rows[rows.len() - 6].filter);
+        assert_eq!(browser.folder, rows[rows.len() - 7].filter);
 
         browser.open_folder("/tmp".into());
         view.toggle_drawer();
@@ -9287,17 +9166,17 @@ mod cleanup_tests {
         let rows = browser.folder_rows();
         let last = rows.len() - 1;
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(160, 9)).unwrap();
-        // The summary leaves five tree rows, centered on screen row five.
+        // Six tree rows use the interior, with the lower middle on screen row five.
         for (selected, top, cursor) in [
-            (0, 0, 3),
-            (3, 1, 5),
-            (10, 8, 5),
-            (11, 9, 5),
-            (10, 8, 5),
-            (last, last - 4, 7),
-            (last - 1, last - 4, 6),
-            (last - 2, last - 4, 5),
-            (last - 3, last - 5, 5),
+            (0, 0, 2),
+            (3, 0, 5),
+            (10, 7, 5),
+            (11, 8, 5),
+            (10, 7, 5),
+            (last, last - 5, 7),
+            (last - 1, last - 5, 6),
+            (last - 2, last - 5, 5),
+            (last - 3, last - 6, 5),
         ] {
             browser.folder = rows[selected].filter.clone();
             terminal
@@ -9305,27 +9184,24 @@ mod cleanup_tests {
                 .unwrap();
             let buffer = terminal.backend().buffer();
             assert_eq!(buffer[(1, cursor)].symbol(), ">");
-            let first: String = (0..160).map(|x| buffer[(x, 3)].symbol()).collect();
+            let first: String = (0..160).map(|x| buffer[(x, 2)].symbol()).collect();
             assert!(first.contains(&rows[top].label), "{first}");
-            let thumb: Vec<_> = (3..8)
+            let thumb: Vec<_> = (2..8)
                 .filter(|y| buffer[(158, *y)].fg == Color::Rgb(112, 112, 112))
                 .collect();
             assert!(!thumb.is_empty());
             if selected == 0 {
-                assert_eq!(thumb.first(), Some(&3));
+                assert_eq!(thumb.first(), Some(&2));
             }
             if selected == last {
                 assert_eq!(thumb.last(), Some(&7));
             }
-            let summary: String = (1..159).map(|x| buffer[(x, 2)].symbol()).collect();
-            assert!(summary.ends_with("No sessions"));
-            assert!(!summary.contains('🮇'));
             assert_eq!(browser.folder, rows[selected].filter);
         }
         // Resize the same selection, including zero/one usable row.
         browser.folder = rows[10].filter.clone();
         for (height, cursor) in [
-            (8, Some(5)),
+            (8, Some(4)),
             (13, Some(7)),
             (5, Some(3)),
             (4, Some(2)),
@@ -9364,7 +9240,7 @@ mod cleanup_tests {
         terminal
             .draw(|frame| draw_pane(frame, frame.area(), 0, &browser, &view))
             .unwrap();
-        assert_eq!(terminal.backend().buffer()[(1, 3)].symbol(), ">");
+        assert_eq!(terminal.backend().buffer()[(1, 2)].symbol(), ">");
     }
 
     #[test]
@@ -9565,38 +9441,6 @@ mod folder_viewport_tests {
                 error: 1,
             },
         };
-        let groups = super::folder_status_spans(&super::folder_status_groups(&row));
-        let colors: Vec<_> = groups.iter().map(|span| span.style.fg).collect();
-        assert_eq!(
-            colors,
-            [
-                Some(Color::Rgb(255, 165, 0)),
-                Some(Color::Red),
-                Some(Color::Rgb(255, 255, 170)),
-                Some(Color::Green),
-                Some(Color::Magenta),
-                Some(Color::Cyan),
-            ]
-        );
-        let text = |width, height| {
-            super::folder_status_lines(&groups, width, height)
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(
-            text(70, 1),
-            ["3 waiting · 1 error · 2 idle · 1 running · 4 unknown · 4 unloaded"]
-        );
-        assert_eq!(
-            text(37, 2),
-            [
-                "3 waiting · 1 error · 2 idle",
-                "1 running · 4 unknown · 4 unloaded"
-            ]
-        );
-        assert_eq!(text(19, 2), ["3 waiting · 1 error", "2 idle · 1 running…"]);
-        assert_eq!(text(8, 2), ["…"]);
         for status in [
             RuntimeStatus::Running,
             RuntimeStatus::Idle,
@@ -9610,10 +9454,10 @@ mod folder_viewport_tests {
             let name = super::folder_tree_name(&row, "│  └─ ".into(), style);
             let cue = super::folder_attention_line(&row, 40);
             assert_eq!(cue.to_string(), "3 1 2 1");
-            assert_eq!(cue.spans[0].style.fg, colors[0]);
-            assert_eq!(cue.spans[2].style.fg, colors[1]);
-            assert_eq!(cue.spans[4].style.fg, colors[2]);
-            assert_eq!(cue.spans[6].style.fg, colors[3]);
+            assert_eq!(cue.spans[0].style.fg, Some(Color::Rgb(255, 165, 0)));
+            assert_eq!(cue.spans[2].style.fg, Some(Color::Red));
+            assert_eq!(cue.spans[4].style.fg, Some(Color::Rgb(255, 255, 170)));
+            assert_eq!(cue.spans[6].style.fg, Some(Color::Green));
             let line = super::folder_row_line(name.clone(), &row, 40, style);
             assert_eq!(line.width(), 40);
             assert!(line.to_string().contains("◇ project * "));

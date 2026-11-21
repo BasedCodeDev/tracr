@@ -382,9 +382,9 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
             after.trim_end_matches([' ', '┃', '│', '🮇']).trim_start() == cue
         })
     };
-    let summary = "3 waiting · 1 error · 1 idle · 1 running · 1 unknown · 1 unloaded";
     let rows = render(&browser, 100, 20);
-    assert!(rows[2].trim_end_matches(['┃', '│']).ends_with(summary));
+    assert!(rows[2].contains("Unlinked folders"));
+    assert!(!rows.iter().any(|row| row.contains("1 unloaded")));
     assert!(rows.iter().any(|row| has_cue(row, " app ", "3 1 1 1")));
     assert!(rows.iter().any(|row| has_cue(row, " work ", "3 1 1 1")));
     assert!(!rows.iter().any(|row| row.contains(" child ")));
@@ -408,21 +408,11 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
     assert!(rows.iter().any(|row| has_cue(row, " leaf ", "3 1 1")));
 
     let narrow = render(&browser, 38, 18);
-    assert!(
-        narrow[2]
-            .trim_end_matches(['┃', '│'])
-            .ends_with("3 waiting · 1 error · 1 idle")
-    );
-    assert!(
-        narrow[3]
-            .trim_end_matches(['┃', '│'])
-            .ends_with("1 running · 1 unknown · 1 unloaded")
-    );
-    assert!(!narrow[2..4].iter().any(|row| row.contains('🮇')));
+    assert!(narrow[2].contains("Unlinked folders"));
+    assert!(!narrow.iter().any(|row| row.contains("1 unloaded")));
     let page_size = view.folder_page_size.get();
     browser.folder = FolderFilter::Unknown;
     let narrow = render(&browser, 38, 18);
-    assert!(narrow[2].trim_end_matches(['┃', '│']).ends_with("1 idle"));
     assert!(
         narrow
             .iter()
@@ -446,7 +436,6 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
     };
     assert_eq!(counts(&browser, app.clone()), (8, updated.clone()));
     let rows = render(&browser, 100, 20);
-    assert!(rows[2].contains("3 waiting · 1 error · 2 idle · 1 unknown · 1 unloaded"));
     assert!(rows.iter().any(|row| has_cue(row, " app ", "3 1 2")));
     browser.include_archived = true;
     assert_eq!(
@@ -476,7 +465,6 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
     let rows = render(&browser, 100, 20);
     assert!(rows.iter().any(|row| has_cue(row, " app ", "6 1")));
     assert!(rows.iter().any(|row| has_cue(row, " quiet ", "1")));
-    assert!(!rows[2].contains(" waiting") && !rows[2].contains(" error"));
 }
 
 #[test]
