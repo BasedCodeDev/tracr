@@ -192,7 +192,7 @@ fn folder_colors_follow_visible_descendants_and_waiting_wins() {
     let buffer = terminal.backend().buffer();
     assert!(buffer.content.chunks(140).any(|row| {
         let text: String = row.iter().map(|cell| cell.symbol()).collect();
-        text.contains("app (1 1)")
+        text.contains(" app ") && text.contains("(1 1)")
     }));
     assert!(
         buffer
