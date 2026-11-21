@@ -1377,8 +1377,8 @@ async fn linked_checkout_is_projected_under_repository_and_aggregates_sessions()
             "{}",
             lines.join("\n")
         );
-        assert!(lines.iter().any(|line| line.contains("◇ main (1)")
-            && line.trim_end_matches([' ', '┃', '│', '🮇']).ends_with('1')));
+        assert!(lines.iter().any(|line| line.contains("◇ main ")
+            && line.trim_end_matches([' ', '┃', '│', '🮇']).ends_with("1 1")));
     }
     browser.expanded.insert("/scratch/feature".into());
     let expanded_rows = browser.folder_rows();
@@ -1944,7 +1944,12 @@ async fn folder_pane_pins_attention_when_selection_and_width_change() {
             .unwrap();
         assert!(selected.contains("feature-with-界"), "{selected}");
         assert!(selected.contains('…'), "{selected}");
-        assert!(selected.contains("… (1)"), "{selected}");
+        assert!(
+            selected
+                .trim_end_matches([' ', '┃', '│', '🮇'])
+                .ends_with("1 1"),
+            "{selected}"
+        );
         assert!(before[0].contains("Folders"));
         let end = |line: &str| {
             let start = line.rfind('1').unwrap();
@@ -1969,7 +1974,11 @@ async fn folder_pane_pins_attention_when_selection_and_width_change() {
             .iter()
             .find(|line| line.contains("Unlinked folders"))
             .unwrap();
-        assert!(selected_after.contains("Unlinked folders (0)"));
+        assert!(
+            selected_after
+                .trim_end_matches([' ', '┃', '│', '🮇'])
+                .ends_with('0')
+        );
     }
 }
 

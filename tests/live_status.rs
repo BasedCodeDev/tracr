@@ -192,7 +192,7 @@ fn folder_colors_follow_visible_descendants_and_waiting_wins() {
     let buffer = terminal.backend().buffer();
     assert!(buffer.content.chunks(140).any(|row| {
         let text: String = row.iter().map(|cell| cell.symbol()).collect();
-        text.contains(" app (2)") && text.trim_end_matches([' ', '┃', '│']).ends_with("1 1")
+        text.contains(" app ") && text.trim_end_matches([' ', '┃', '│']).ends_with("1 1 2")
     }));
     assert!(
         buffer
@@ -378,26 +378,21 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
             .collect::<Vec<_>>()
     };
     let has_cue = |row: &str, label: &str, cue: &str| {
-        row.contains(label) && row.trim_end_matches([' ', '┃', '│', '🮇']).ends_with(cue)
+        row.split_once(label).is_some_and(|(_, after)| {
+            after.trim_end_matches([' ', '┃', '│', '🮇']).trim_start() == cue
+        })
     };
     let summary = "3 waiting · 1 error · 1 idle · 1 running · 1 unknown · 1 unloaded";
     let rows = render(&browser, 100, 20);
     assert!(rows[18].contains(summary));
-    assert!(rows.iter().any(|row| has_cue(row, " app (8)", "3 1 1")));
+    assert!(rows.iter().any(|row| has_cue(row, " app ", "3 1 1 8")));
     assert!(rows.iter().any(|row| has_cue(row, " work ", "3 1 1")));
-    assert!(
-        !rows
-            .iter()
-            .any(|row| row.contains(" work (8)") || row.contains(" child "))
-    );
+    assert!(!rows.iter().any(|row| row.contains(" child ")));
     assert!(
         rows.iter()
             .any(|row| has_cue(row, "Unlinked folders ", "1"))
     );
-    assert!(
-        rows.iter()
-            .any(|row| has_cue(row, "Unknown folders", "Unknown folders"))
-    );
+    assert!(rows.iter().any(|row| has_cue(row, "Unknown folders", "")));
 
     browser.expanded.insert("/work/app".into());
     let rows = render(&browser, 100, 20);
@@ -405,9 +400,8 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
     assert!(!rows.iter().any(|row| row.contains(" leaf ")));
     browser.folder = FolderFilter::Path("/work/app/child".into());
     let rows = render(&browser, 100, 20);
-    assert!(rows.iter().any(|row| has_cue(row, " child (7)", "3 1")));
+    assert!(rows.iter().any(|row| has_cue(row, " child ", "3 1 7")));
     assert!(rows.iter().any(|row| has_cue(row, " app ", "3 1 1")));
-    assert!(!rows.iter().any(|row| row.contains(" app (8)")));
     browser.folder = app.clone();
     browser.expanded.insert("/work/app/child".into());
     let rows = render(&browser, 100, 20);
@@ -421,8 +415,12 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
     browser.folder = FolderFilter::Unknown;
     let narrow = render(&browser, 38, 18);
     assert!(narrow[15].contains("1 idle"));
-    assert!(narrow.iter().any(|row| row.contains("Unknown folders (1)")));
-    assert!(!narrow.iter().any(|row| row.contains(" app (8)")));
+    assert!(
+        narrow
+            .iter()
+            .any(|row| has_cue(row, "Unknown folders", "1"))
+    );
+    assert!(narrow.iter().any(|row| has_cue(row, " app ", "3 1 1")));
     assert_eq!(view.folder_page_size.get(), page_size);
     browser.folder = app.clone();
 
@@ -441,7 +439,7 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
     assert_eq!(counts(&browser, app.clone()), (8, updated.clone()));
     let rows = render(&browser, 100, 20);
     assert!(rows[18].contains("3 waiting · 1 error · 2 idle · 1 unknown · 1 unloaded"));
-    assert!(rows.iter().any(|row| has_cue(row, " app (8)", "3 1")));
+    assert!(rows.iter().any(|row| has_cue(row, " app ", "3 1 8")));
     browser.include_archived = true;
     assert_eq!(
         counts(&browser, app),
@@ -455,7 +453,7 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
     );
     let rows = render(&browser, 100, 20);
     assert!(rows.iter().any(|row| has_cue(row, " quiet ", "1")));
-    assert!(rows.iter().any(|row| has_cue(row, " app (9)", "3 1 1")));
+    assert!(rows.iter().any(|row| has_cue(row, " app ", "3 1 1 9")));
     for status in statuses.values_mut() {
         if matches!(status, Waiting { .. } | Error) {
             *status = Idle;
@@ -468,8 +466,8 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
         error: None,
     });
     let rows = render(&browser, 100, 20);
-    assert!(rows.iter().any(|row| has_cue(row, " app (9)", "1")));
-    assert!(rows.iter().any(|row| has_cue(row, " quiet ", "quiet")));
+    assert!(rows.iter().any(|row| has_cue(row, " app ", "1 9")));
+    assert!(rows.iter().any(|row| has_cue(row, " quiet ", "")));
     assert!(!rows[18].contains(" waiting") && !rows[18].contains(" error"));
 }
 
