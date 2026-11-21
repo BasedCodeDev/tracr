@@ -583,7 +583,7 @@ impl View {
                         FolderPaneRow::Terminal {
                             id,
                             folder: folder.clone(),
-                            label: format!("{marker} #{id} {title}"),
+                            label: format!("{marker} {title}"),
                             depth,
                         }
                     }));
@@ -3484,6 +3484,30 @@ fn draw_search(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
     );
 }
 
+pub(crate) fn ellipsize(mut text: String, width: usize) -> String {
+    use unicode_segmentation::UnicodeSegmentation;
+    use unicode_width::UnicodeWidthStr;
+
+    if width == 0 {
+        return String::new();
+    }
+    if text.width() <= width {
+        return text;
+    }
+    let mut available = width - 1;
+    let mut end = 0;
+    for grapheme in text.graphemes(true) {
+        let Some(remaining) = available.checked_sub(grapheme.width()) else {
+            break;
+        };
+        available = remaining;
+        end += grapheme.len();
+    }
+    text.truncate(end);
+    text.push('…');
+    text
+}
+
 /// Slice terminal columns without splitting graphemes or wide glyphs.
 fn graph_viewport(spans: Vec<Span<'static>>, offset: usize, width: usize) -> Line<'static> {
     use unicode_segmentation::UnicodeSegmentation;
@@ -3747,7 +3771,7 @@ fn draw_pane(frame: &mut Frame<'_>, area: Rect, pane: usize, browser: &Browser, 
                             folder_row_line(name, row, width, style)
                         }
                         FolderPaneRow::Terminal { label, .. } => {
-                            graph_viewport(vec![Span::raw(prefix + &safe_text(label))], 0, width)
+                            Line::from(ellipsize(prefix + &safe_text(label), width))
                         }
                     })
                 })
@@ -7077,16 +7101,16 @@ mod cleanup_tests {
             folder_tree_labels(&view.folder_rows(&browser)),
             [
                 "main (0)",
-                "├─ ○ #1 Main process",
+                "├─ ○ Main process",
                 "└─ ◇ feature (0)",
                 "   └─ src (0)",
-                "      └─ ○ #2 Nested process",
+                "      └─ ○ Nested process",
             ]
         );
         browser.expanded.remove(&main);
         assert_eq!(
             folder_tree_labels(&view.folder_rows(&browser)),
-            ["main (0)", "└─ ○ #1 Main process"]
+            ["main (0)", "└─ ○ Main process"]
         );
     }
 
@@ -7097,9 +7121,11 @@ mod cleanup_tests {
         std::fs::create_dir(&folder).unwrap();
         let mut browser = Browser::new(vec![]);
         browser.open_folder(temp.path().to_owned());
+        browser.toggle_folder_focus();
         let mut view = folder_view();
-        let first = launch_folder_terminal(&view, &folder, "First process");
-        let second = launch_folder_terminal(&view, &folder, "Second process");
+        let title = "Shared 界👩‍💻 from the same long terminal title";
+        let first = launch_folder_terminal(&view, &folder, title);
+        let second = launch_folder_terminal(&view, &folder, title);
         view.terminals.borrow_mut().background();
         view.sync_terminal_folders(&mut browser);
         let parent = FolderFilter::Path(folder.clone());
@@ -7114,6 +7140,27 @@ mod cleanup_tests {
         view.folder_page_size.set(2);
         press(&mut browser, &mut view, KeyCode::PageDown);
         assert_eq!(view.selected_folder_terminal(&browser), Some(second));
+
+        for width in [34, 100] {
+            let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(width, 9)).unwrap();
+            terminal
+                .draw(|frame| draw_pane(frame, frame.area(), 0, &browser, &view))
+                .unwrap();
+            let rows: Vec<_> = terminal
+                .backend()
+                .buffer()
+                .content
+                .chunks(usize::from(width))
+                .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+                .collect();
+            assert!(rows.iter().any(|row| row.contains("└─ terminal-only (0)")));
+            for prefix in ["├─ ○ Shared", "└─ ○ Shared"] {
+                let row = rows.iter().find(|row| row.contains(prefix)).unwrap();
+                assert_eq!(row.contains('…'), width == 34);
+                assert_eq!(row.contains("terminal title"), width == 100);
+            }
+        }
+
         press(&mut browser, &mut view, KeyCode::Up);
         assert_eq!(view.selected_folder_terminal(&browser), Some(first));
         press(&mut browser, &mut view, KeyCode::Enter);
@@ -9835,6 +9882,22 @@ mod folder_viewport_tests {
             width,
         )
         .to_string()
+    }
+
+    #[test]
+    fn ellipsis_fits_without_splitting_graphemes() {
+        for (text, width, expected) in [
+            ("short", 10, "short"),
+            ("exact", 5, "exact"),
+            ("界", 0, ""),
+            ("界", 1, "…"),
+            ("a界", 3, "a界"),
+            ("ab界x", 4, "ab…"),
+            ("ab👩‍💻xyz", 5, "ab👩‍💻…"),
+            ("a\u{301}bc", 2, "a\u{301}…"),
+        ] {
+            assert_eq!(super::ellipsize(text.into(), width), expected);
+        }
     }
 
     #[test]

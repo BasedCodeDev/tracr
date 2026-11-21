@@ -1255,6 +1255,23 @@ impl Manager {
                 rows_area,
             );
         } else {
+            let selected = self.confirmation.is_none().then_some(self.selected);
+            let highlight = "> ";
+            let spacing = 2;
+            let show_details = rows_area.width >= 45;
+            let mut widths = vec![Constraint::Fill(1)];
+            let mut title_width = usize::from(rows_area.width);
+            if selected.is_some() {
+                title_width = title_width.saturating_sub(highlight.len());
+            }
+            if show_details {
+                let (provider_width, status_width) = (12, 8);
+                widths.extend([
+                    Constraint::Length(provider_width),
+                    Constraint::Length(status_width),
+                ]);
+                title_width -= usize::from(provider_width + status_width + 2 * spacing);
+            }
             let rows = sessions.iter().enumerate().map(|(index, s)| {
                 let branch = if index + 1 == sessions.len() {
                     "└─"
@@ -1266,10 +1283,9 @@ impl Manager {
                 } else {
                     "○"
                 };
-                let title = format!(
-                    "{branch} {marker} #{} {}",
-                    s.id,
-                    crate::browser::safe_text(&s.title)
+                let title = crate::tui::ellipsize(
+                    format!("{branch} {marker} {}", crate::browser::safe_text(&s.title)),
+                    title_width,
                 );
                 let provider = s
                     .key
@@ -1286,7 +1302,7 @@ impl Manager {
                         _ => "open",
                     }
                 };
-                let cells = if inner.width >= 45 {
+                let cells = if show_details {
                     vec![
                         title,
                         crate::browser::safe_text(provider),
@@ -1297,21 +1313,11 @@ impl Manager {
                 };
                 Row::new(cells)
             });
-            let widths = if inner.width >= 45 {
-                vec![
-                    Constraint::Min(1),
-                    Constraint::Length(12),
-                    Constraint::Length(8),
-                ]
-            } else {
-                vec![Constraint::Min(1)]
-            };
             let table = Table::new(rows, widths)
-                .column_spacing(2)
-                .highlight_symbol("> ")
+                .column_spacing(spacing)
+                .highlight_symbol(highlight)
                 .row_highlight_style(Style::default().add_modifier(Modifier::BOLD));
-            let mut state = TableState::default()
-                .with_selected(self.confirmation.is_none().then_some(self.selected));
+            let mut state = TableState::default().with_selected(selected);
             frame.render_stateful_widget(table, rows_area, &mut state);
             crate::scrollbar::draw(
                 frame,
@@ -2215,15 +2221,18 @@ time.sleep(60)
     #[test]
     fn picker_enter_reattaches_without_restarting() {
         let mut manager = Manager::default();
-        manager
-            .launch(
-                &command("import time; time.sleep(60)"),
-                None,
-                "picker".into(),
-            )
-            .unwrap();
-        let id = manager.active;
+        for _ in 0..2 {
+            manager
+                .launch(
+                    &command("import time; time.sleep(60)"),
+                    None,
+                    "picker".into(),
+                )
+                .unwrap();
+        }
+        let id = manager.sessions[0].id;
         let pid = manager.sessions[0].pid;
+        let other = manager.sessions[1].id;
         manager.background();
         manager.picker = true;
         manager
@@ -2248,8 +2257,17 @@ time.sleep(60)
             Input::Reattached
         ));
         assert!(!manager.picker);
-        assert_eq!(manager.active, id);
+        assert_eq!(manager.active, Some(id));
         assert_eq!(manager.sessions[0].pid, pid);
+
+        manager.picker = true;
+        manager
+            .input(&key(KeyCode::Down, KeyModifiers::NONE))
+            .unwrap();
+        manager
+            .input(&key(KeyCode::Delete, KeyModifiers::NONE))
+            .unwrap();
+        assert!(matches!(manager.confirmation, Some(Confirmation::Close(id)) if id == other));
     }
 
     #[test]
@@ -2533,7 +2551,11 @@ time.sleep(60)
             .input(&key(KeyCode::Delete, KeyModifiers::NONE))
             .unwrap();
         assert!(manager.picker && manager.confirmation.is_none());
-        for title in ["First", "Second", "Last 界"] {
+        for title in [
+            "First",
+            "Second 界👩‍💻 with a title that is far longer than the visible picker column",
+            "Last 界",
+        ] {
             manager
                 .launch(&command("import time; time.sleep(30)"), None, title.into())
                 .unwrap();
@@ -2559,6 +2581,11 @@ time.sleep(60)
                     .map(|cell| cell.symbol())
                     .collect::<String>();
                 assert!(text.contains("Last 界"));
+                assert!(text.contains("○ Second"));
+                assert!(text.contains('…'));
+                assert!(!text.contains("#1"));
+                assert!(!text.contains("#2"));
+                assert!(!text.contains("#3"));
                 let highlighted: Vec<_> = buffer
                     .content
                     .iter()
