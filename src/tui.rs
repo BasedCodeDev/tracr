@@ -3448,8 +3448,6 @@ fn folder_tree_line(
     } else {
         let counts = &row.status_counts;
         let groups = [
-            (counts.running, RuntimeStatus::Running),
-            (counts.idle, RuntimeStatus::Idle),
             (
                 counts.waiting,
                 RuntimeStatus::Waiting {
@@ -3457,9 +3455,11 @@ fn folder_tree_line(
                     input: false,
                 },
             ),
-            (counts.unloaded, RuntimeStatus::Unloaded),
-            (counts.unknown, RuntimeStatus::Unknown),
             (counts.error, RuntimeStatus::Error),
+            (counts.idle, RuntimeStatus::Idle),
+            (counts.running, RuntimeStatus::Running),
+            (counts.unknown, RuntimeStatus::Unknown),
+            (counts.unloaded, RuntimeStatus::Unloaded),
         ];
         spans.push(Span::styled(" (", text_style));
         for (index, (count, status)) in groups
@@ -9422,8 +9422,8 @@ mod folder_viewport_tests {
             RuntimeStatus::Unknown,
         ] {
             let line = super::folder_tree_line(&row, "│  └─ ".into(), status);
-            assert_eq!(line.to_string(), "│  └─ ◇ project * (1 2 3 4 4 1)");
-            let tail = " (1 2 3 4 4 1)";
+            assert_eq!(line.to_string(), "│  └─ ◇ project * (3 1 2 1 4 4)");
+            let tail = " (3 1 2 1 4 4)";
             let offset = line.width() - tail.len();
             let suffix = super::graph_viewport(line.spans, offset, tail.len());
             assert_eq!(suffix.to_string(), tail);
@@ -9436,12 +9436,12 @@ mod folder_viewport_tests {
             assert_eq!(
                 digit_colors,
                 [
-                    Some(Color::Green),
-                    Some(Color::Rgb(255, 255, 170)),
                     Some(Color::Rgb(255, 165, 0)),
-                    Some(Color::Cyan),
-                    Some(Color::Magenta),
                     Some(Color::Red),
+                    Some(Color::Rgb(255, 255, 170)),
+                    Some(Color::Green),
+                    Some(Color::Magenta),
+                    Some(Color::Cyan),
                 ]
             );
             for offset in [0, 1, 3, 4, 6] {

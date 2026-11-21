@@ -367,7 +367,7 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
             .map(|cell| cell.symbol())
             .collect::<String>()
     };
-    assert!(selected_folder_line(&browser).contains("(1 1 3 1 1 1)"));
+    assert!(selected_folder_line(&browser).contains("(3 1 1 1 1 1)"));
 
     statuses.insert(running_key, Idle);
     browser.apply(Update::Live {
@@ -382,7 +382,7 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
         ..expected
     };
     assert_eq!(counts(&browser, app.clone()), (8, updated.clone()));
-    assert!(selected_folder_line(&browser).contains("(2 3 1 1 1)"));
+    assert!(selected_folder_line(&browser).contains("(3 1 2 1 1)"));
     browser.include_archived = true;
     assert_eq!(
         counts(&browser, app),
