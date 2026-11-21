@@ -4,9 +4,9 @@ use std::{
     path::{Path, PathBuf},
 };
 use tracr::{
-    browser::{Browser, FolderFilter, SourceSpec, Update},
+    browser::{Browser, FolderFilter, FolderStatusCounts, SourceSpec, Update},
     config::{SourceConfig, source_id},
-    domain::{ProviderId, RuntimeStatus, SessionKey},
+    domain::{FolderStatus, ProviderId, RuntimeStatus, SessionKey, SessionSummary},
     providers::codex_live::LiveClient,
 };
 fn setup(settings: serde_json::Value) -> (tempfile::TempDir, PathBuf, SourceConfig) {
@@ -121,7 +121,6 @@ fn snapshots_are_source_and_generation_scoped() {
 #[test]
 fn folder_colors_follow_visible_descendants_and_waiting_wins() {
     use ratatui::{Terminal, backend::TestBackend, style::Color};
-    use tracr::domain::SessionSummary;
     let mut browser = Browser::new(vec![SourceSpec::Fixture("fixture".into())]);
     browser.open_folder("/work/app".into());
     browser.begin_refresh();
@@ -191,6 +190,10 @@ fn folder_colors_follow_visible_descendants_and_waiting_wins() {
         .draw(|f| tracr::tui::draw(f, &browser, &view))
         .unwrap();
     let buffer = terminal.backend().buffer();
+    assert!(buffer.content.chunks(140).any(|row| {
+        let text: String = row.iter().map(|cell| cell.symbol()).collect();
+        text.contains(" app ") && text.trim_end_matches([' ', '┃', '│']).ends_with("1 1")
+    }));
     assert!(
         buffer
             .content
@@ -228,6 +231,240 @@ fn folder_colors_follow_visible_descendants_and_waiting_wins() {
         browser.folder_activity(&folder("/work")),
         RuntimeStatus::Unknown
     );
+}
+
+#[test]
+fn folder_status_counts_roll_up_and_follow_live_updates() {
+    use RuntimeStatus::*;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    let waiting = |approval, input| Waiting { approval, input };
+    let mut browser = Browser::new(vec![SourceSpec::Fixture("fixture".into())]);
+    browser.open_folder("/work/app".into());
+    browser.expanded.remove(Path::new("/work/app"));
+    browser.begin_refresh();
+    let mut sessions = Vec::new();
+    let mut statuses = BTreeMap::new();
+    for (index, (cwd, status, archived)) in [
+        (Some("/work/app"), Some(Running), false),
+        (Some("/work/app/child/leaf"), Some(Idle), false),
+        (
+            Some("/work/app/child/leaf"),
+            Some(waiting(true, false)),
+            false,
+        ),
+        (
+            Some("/work/app/child/leaf"),
+            Some(waiting(false, true)),
+            false,
+        ),
+        (
+            Some("/work/app/child/leaf"),
+            Some(waiting(true, true)),
+            false,
+        ),
+        (Some("/work/app/child/leaf"), Some(Unloaded), false),
+        (Some("/work/app/child/leaf"), None, false),
+        (Some("/work/app/child/leaf"), Some(Error), false),
+        (Some("/work/app/child/leaf"), Some(Running), true),
+        (Some("/missing"), Some(Error), false),
+        (None, Some(Idle), false),
+        (Some("/work/quiet"), Some(waiting(false, true)), true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let session: SessionSummary = serde_json::from_value(json!({
+            "key": {"provider":"codex","source_id":"fixture","native_id":index.to_string()},
+            "title":"Session", "cwd":cwd,"created_at":1,"updated_at":2,
+            "archived":archived,"source_kind":null,"git":null
+        }))
+        .unwrap();
+        if let Some(status) = status {
+            statuses.insert(session.key.clone(), status);
+        }
+        sessions.push(session);
+    }
+    let running_key = sessions[0].key.clone();
+    browser.apply(Update::Page {
+        generation: 1,
+        source: 0,
+        sessions,
+        warnings: vec![],
+    });
+    browser.apply(Update::Finished {
+        generation: 1,
+        source: 0,
+        error: None,
+    });
+    browser.apply(Update::Folder {
+        generation: 1,
+        path: "/missing".into(),
+        status: FolderStatus::Unlinked,
+    });
+    browser.apply(Update::Live {
+        generation: 1,
+        source: 0,
+        statuses: statuses.clone(),
+        error: None,
+    });
+
+    let app = FolderFilter::Path("/work/app".into());
+    let counts = |browser: &Browser, filter| {
+        let row = browser
+            .folder_rows()
+            .into_iter()
+            .find(|row| row.filter == filter)
+            .unwrap();
+        (row.count, row.status_counts)
+    };
+    let expected = FolderStatusCounts {
+        running: 1,
+        idle: 1,
+        waiting: 3,
+        unloaded: 1,
+        unknown: 1,
+        error: 1,
+    };
+    assert_eq!(counts(&browser, app.clone()), (8, expected.clone()));
+    assert_eq!(
+        counts(&browser, FolderFilter::Path("/work".into())),
+        (8, expected.clone())
+    );
+    assert!(
+        browser
+            .folder_rows()
+            .iter()
+            .all(|row| row.filter != FolderFilter::Path("/work/app/child".into()))
+    );
+    assert_eq!(
+        counts(&browser, FolderFilter::Unlinked),
+        (
+            1,
+            FolderStatusCounts {
+                error: 1,
+                ..Default::default()
+            }
+        )
+    );
+    assert_eq!(
+        counts(&browser, FolderFilter::Unknown),
+        (
+            1,
+            FolderStatusCounts {
+                idle: 1,
+                ..Default::default()
+            }
+        )
+    );
+
+    let view = tracr::tui::View {
+        drawer_open: true,
+        dialog_area: true,
+        focus: 0,
+        ..Default::default()
+    };
+    let render = |browser: &Browser, width, height| {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| tracr::tui::draw(frame, browser, &view))
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .chunks(usize::from(width))
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+    };
+    let has_cue = |row: &str, label: &str, cue: &str| {
+        row.split_once(label).is_some_and(|(_, after)| {
+            after.trim_end_matches([' ', '┃', '│', '🮇']).trim_start() == cue
+        })
+    };
+    let rows = render(&browser, 100, 20);
+    assert!(rows[2].contains("Unlinked folders"));
+    assert!(!rows.iter().any(|row| row.contains("1 unloaded")));
+    assert!(rows.iter().any(|row| has_cue(row, " app ", "3 1 1 1")));
+    assert!(rows.iter().any(|row| has_cue(row, " work ", "3 1 1 1")));
+    assert!(!rows.iter().any(|row| row.contains(" child ")));
+    assert!(
+        rows.iter()
+            .any(|row| has_cue(row, "Unlinked folders ", "1"))
+    );
+    assert!(rows.iter().any(|row| has_cue(row, "Unknown folders", "1")));
+
+    browser.expanded.insert("/work/app".into());
+    let rows = render(&browser, 100, 20);
+    assert!(rows.iter().any(|row| has_cue(row, " child ", "3 1 1")));
+    assert!(!rows.iter().any(|row| row.contains(" leaf ")));
+    browser.folder = FolderFilter::Path("/work/app/child".into());
+    let rows = render(&browser, 100, 20);
+    assert!(rows.iter().any(|row| has_cue(row, " child ", "3 1 1")));
+    assert!(rows.iter().any(|row| has_cue(row, " app ", "3 1 1 1")));
+    browser.folder = app.clone();
+    browser.expanded.insert("/work/app/child".into());
+    let rows = render(&browser, 100, 20);
+    assert!(rows.iter().any(|row| has_cue(row, " leaf ", "3 1 1")));
+
+    let narrow = render(&browser, 38, 18);
+    assert!(narrow[2].contains("Unlinked folders"));
+    assert!(!narrow.iter().any(|row| row.contains("1 unloaded")));
+    let page_size = view.folder_page_size.get();
+    browser.folder = FolderFilter::Unknown;
+    let narrow = render(&browser, 38, 18);
+    assert!(
+        narrow
+            .iter()
+            .any(|row| has_cue(row, "Unknown folders", "1"))
+    );
+    assert!(narrow.iter().any(|row| has_cue(row, " app ", "3 1 1 1")));
+    assert_eq!(view.folder_page_size.get(), page_size);
+    browser.folder = app.clone();
+
+    statuses.insert(running_key, Idle);
+    browser.apply(Update::Live {
+        generation: 1,
+        source: 0,
+        statuses: statuses.clone(),
+        error: None,
+    });
+    let updated = FolderStatusCounts {
+        running: 0,
+        idle: 2,
+        ..expected
+    };
+    assert_eq!(counts(&browser, app.clone()), (8, updated.clone()));
+    let rows = render(&browser, 100, 20);
+    assert!(rows.iter().any(|row| has_cue(row, " app ", "3 1 2")));
+    browser.include_archived = true;
+    assert_eq!(
+        counts(&browser, app),
+        (
+            9,
+            FolderStatusCounts {
+                running: 1,
+                ..updated
+            }
+        )
+    );
+    let rows = render(&browser, 100, 20);
+    assert!(rows.iter().any(|row| has_cue(row, " quiet ", "1")));
+    assert!(rows.iter().any(|row| has_cue(row, " app ", "3 1 2 1")));
+    for status in statuses.values_mut() {
+        if matches!(status, Waiting { .. } | Error) {
+            *status = Idle;
+        }
+    }
+    browser.apply(Update::Live {
+        generation: 1,
+        source: 0,
+        statuses,
+        error: None,
+    });
+    let rows = render(&browser, 100, 20);
+    assert!(rows.iter().any(|row| has_cue(row, " app ", "6 1")));
+    assert!(rows.iter().any(|row| has_cue(row, " quiet ", "1")));
 }
 
 #[test]

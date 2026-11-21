@@ -202,6 +202,35 @@ pub struct FolderRow {
     pub label: String,
     pub depth: usize,
     pub count: usize,
+    pub status_counts: FolderStatusCounts,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FolderStatusCounts {
+    pub running: usize,
+    pub idle: usize,
+    pub waiting: usize,
+    pub unloaded: usize,
+    pub unknown: usize,
+    pub error: usize,
+}
+
+impl FolderStatusCounts {
+    fn record(&mut self, status: RuntimeStatus) {
+        let count = match status {
+            RuntimeStatus::Running => &mut self.running,
+            RuntimeStatus::Idle => &mut self.idle,
+            RuntimeStatus::Waiting { .. } => &mut self.waiting,
+            RuntimeStatus::Unloaded => &mut self.unloaded,
+            RuntimeStatus::Unknown => &mut self.unknown,
+            RuntimeStatus::Error => &mut self.error,
+        };
+        *count += 1;
+    }
+
+    fn total(&self) -> usize {
+        self.running + self.idle + self.waiting + self.unloaded + self.unknown + self.error
+    }
 }
 #[derive(Serialize)]
 pub struct SourceDiagnostic {
@@ -792,27 +821,30 @@ impl Browser {
             .all()
             .into_iter()
             .filter(|s| self.include_archived || !s.archived)
+            .map(|session| {
+                let status = self.runtime_status(&session.key);
+                (session, status)
+            })
             .collect();
-        let count = |f: &FolderFilter| {
-            sessions
-                .iter()
-                // Tree totals include descendants; the session pane uses exact matches.
-                .filter(|s| self.subtree_matches(s, f))
-                .count()
+        let row = |filter, label, depth| {
+            let mut status_counts = FolderStatusCounts::default();
+            // Tree totals include descendants; the session pane uses exact matches.
+            for (session, status) in &sessions {
+                if self.subtree_matches(session, &filter) {
+                    status_counts.record(*status);
+                }
+            }
+            FolderRow {
+                filter,
+                label,
+                depth,
+                count: status_counts.total(),
+                status_counts,
+            }
         };
         let mut rows = vec![
-            FolderRow {
-                filter: FolderFilter::Unlinked,
-                label: "Unlinked folders".into(),
-                depth: 0,
-                count: count(&FolderFilter::Unlinked),
-            },
-            FolderRow {
-                filter: FolderFilter::Unknown,
-                label: "Unknown folders".into(),
-                depth: 0,
-                count: count(&FolderFilter::Unknown),
-            },
+            row(FolderFilter::Unlinked, "Unlinked folders".into(), 0),
+            row(FolderFilter::Unknown, "Unknown folders".into(), 0),
         ];
         let mut paths = BTreeSet::new();
         if let Some(path) = &self.initial_folder {
@@ -821,7 +853,7 @@ impl Browser {
         if let Some(root) = &self.focus_root {
             paths.extend(root.ancestors().map(PathBuf::from));
         }
-        for session in &sessions {
+        for (session, _) in &sessions {
             if let Some(path) = session.cwd.as_ref().filter(|p| p.is_absolute()) {
                 paths.extend(
                     path.ancestors()
@@ -861,18 +893,16 @@ impl Browser {
                 Some(FolderStatus::Inaccessible { .. }) => " [inaccessible]",
                 _ => "",
             };
-            let filter = FolderFilter::Path(path.clone());
-            rows.push(FolderRow {
-                count: count(&filter),
-                filter,
-                depth: path.components().count().saturating_sub(1),
-                label: format!(
+            rows.push(row(
+                FolderFilter::Path(path.clone()),
+                format!(
                     "{}{status}",
                     path.file_name()
                         .unwrap_or(path.as_os_str())
                         .to_string_lossy()
                 ),
-            });
+                path.components().count().saturating_sub(1),
+            ));
             for repo in self.repositories.values().filter(|r| {
                 r.worktrees.first().is_some_and(|w| w.path == path) && r.worktrees.len() > 1
             }) {
@@ -893,12 +923,9 @@ impl Browser {
                     });
                 }
                 for worktree in worktrees {
-                    let filter = FolderFilter::Path(worktree.path.clone());
-                    rows.push(FolderRow {
-                        count: count(&filter),
-                        filter,
-                        depth,
-                        label: format!(
+                    rows.push(row(
+                        FolderFilter::Path(worktree.path.clone()),
+                        format!(
                             "{}{}{}{}",
                             crate::git::WORKTREE_MARKER,
                             worktree
@@ -931,7 +958,8 @@ impl Browser {
                                 ""
                             }
                         ),
-                    });
+                        depth,
+                    ));
                     if self.tree_expanded(&worktree.path) {
                         for child in all_paths
                             .iter()
@@ -945,22 +973,20 @@ impl Browser {
                             {
                                 continue;
                             }
-                            let filter = FolderFilter::Path(child.clone());
-                            rows.push(FolderRow {
-                                count: count(&filter),
-                                filter,
-                                depth: depth
+                            rows.push(row(
+                                FolderFilter::Path(child.clone()),
+                                child
+                                    .file_name()
+                                    .unwrap_or_default()
+                                    .to_string_lossy()
+                                    .into_owned(),
+                                depth
                                     + child
                                         .strip_prefix(&worktree.path)
                                         .unwrap()
                                         .components()
                                         .count(),
-                                label: child
-                                    .file_name()
-                                    .unwrap_or_default()
-                                    .to_string_lossy()
-                                    .into_owned(),
-                            });
+                            ));
                         }
                     }
                 }

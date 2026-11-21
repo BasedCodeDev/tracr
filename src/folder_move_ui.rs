@@ -434,8 +434,7 @@ fn move_readiness(browser: &Browser, old: &Path, width: u16, checking: bool) -> 
             safe_text(&session.title),
             if session.archived { " [archived]" } else { "" }
         );
-        let style =
-            crate::tui::activity_color(status).map_or(Style::default(), |c| Style::default().fg(c));
+        let style = Style::default().fg(crate::tui::session_status_color(status));
         let label = status.label().unwrap_or("Unknown").to_owned();
         if stacked {
             lines.push(Line::from(title));

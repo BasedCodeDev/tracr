@@ -1272,6 +1272,16 @@ async fn linked_checkout_is_projected_under_repository_and_aggregates_sessions()
     records.truncate(2);
     records[0].cwd = Some("/scratch/feature/src".into());
     records[1].cwd = Some("/projects/app/src".into());
+    let statuses = std::collections::BTreeMap::from([
+        (
+            records[0].key.clone(),
+            RuntimeStatus::Waiting {
+                approval: false,
+                input: true,
+            },
+        ),
+        (records[1].key.clone(), RuntimeStatus::Idle),
+    ]);
     browser.begin_refresh();
     browser.apply(Update::Page {
         generation: browser.generation,
@@ -1282,6 +1292,12 @@ async fn linked_checkout_is_projected_under_repository_and_aggregates_sessions()
     browser.apply(Update::Finished {
         generation: browser.generation,
         source: 0,
+        error: None,
+    });
+    browser.apply(Update::Live {
+        generation: browser.generation,
+        source: 0,
+        statuses,
         error: None,
     });
     let wt = |path: &str| tracr::git::Worktree {
@@ -1332,6 +1348,41 @@ async fn linked_checkout_is_projected_under_repository_and_aggregates_sessions()
     assert!(!rows.iter().any(|r| r.label.starts_with("Worktrees")));
     assert_eq!(rows[feature].depth, rows[group].depth + 1);
     assert_eq!(rows[feature].count, 1);
+    assert_eq!(rows[feature].status_counts.waiting, 1);
+    assert_eq!(rows[feature].status_counts.idle, 0);
+    assert_eq!(rows[group].count, 2);
+    assert_eq!(rows[group].status_counts.waiting, 1);
+    assert_eq!(rows[group].status_counts.idle, 1);
+    {
+        use ratatui::{Terminal, backend::TestBackend};
+        use tracr::tui::{View, draw};
+        let view = View {
+            drawer_open: true,
+            dialog_area: true,
+            focus: 0,
+            ..Default::default()
+        };
+        let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
+        let lines: Vec<String> = terminal
+            .backend()
+            .buffer()
+            .content
+            .chunks(100)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+            .collect();
+        assert!(
+            lines.iter().any(|line| line.contains(" app ")
+                && line.trim_end_matches([' ', '┃', '│', '🮇']).ends_with("1 1")),
+            "{}",
+            lines.join("\n")
+        );
+        assert!(lines.iter().any(|line| {
+            line.split_once("◇ main ").is_some_and(|(_, counts)| {
+                counts.trim_end_matches([' ', '┃', '│', '🮇']).trim_start() == "1"
+            })
+        }));
+    }
     browser.expanded.insert("/scratch/feature".into());
     let expanded_rows = browser.folder_rows();
     let child = expanded_rows
@@ -1339,6 +1390,7 @@ async fn linked_checkout_is_projected_under_repository_and_aggregates_sessions()
         .find(|r| r.filter == FolderFilter::Path("/scratch/feature/src".into()))
         .unwrap();
     assert_eq!(child.depth, rows[feature].depth + 1);
+    assert_eq!(child.status_counts, rows[feature].status_counts);
     browser.expanded.remove(&PathBuf::from("/scratch/feature"));
     assert!(
         !browser
@@ -1819,22 +1871,48 @@ async fn worktree_labels_and_scope_titles_use_repository_identity() {
 }
 
 #[tokio::test]
-async fn folder_pane_scrolls_whole_tree_and_resets_for_short_selection_and_resize() {
+async fn folder_pane_pins_attention_when_selection_and_width_change() {
     use ratatui::{Terminal, backend::TestBackend};
     use tracr::tui::{View, draw};
     let mut browser = loaded().await;
-    let path: PathBuf =
-        "/parent/long-parent/another-parent/deep/feature-with-a-very-long-name-and-extra-overflow-界界".into();
+    let path: PathBuf = format!(
+        "/parent/long-parent/another-parent/deep/feature-with-界界-{}",
+        "a-very-long-name-".repeat(8)
+    )
+    .into();
     browser.open_folder(path.clone());
+    let mut records = browser.all();
+    records[0].cwd = Some(path.clone());
+    records[0].archived = false;
+    let key = records[0].key.clone();
+    browser.begin_refresh();
+    browser.apply(Update::Page {
+        generation: browser.generation,
+        source: 0,
+        sessions: records,
+        warnings: vec![],
+    });
+    browser.apply(Update::Finished {
+        generation: browser.generation,
+        source: 0,
+        error: None,
+    });
+    browser.apply(Update::Live {
+        generation: browser.generation,
+        source: 0,
+        statuses: std::collections::BTreeMap::from([(key, RuntimeStatus::Error)]),
+        error: None,
+    });
     let view = View {
         focus: 0,
         drawer_open: true,
         dialog_area: true,
         ..View::default()
     };
-    for width in [100u16, 140, 160, 240, 80] {
+    let mut terminal = Terminal::new(TestBackend::new(100, 40)).unwrap();
+    for (width, height) in [(100u16, 40), (140, 40), (160, 40), (240, 40), (80, 9)] {
         browser.folder = FolderFilter::Path(path.clone());
-        let mut terminal = Terminal::new(TestBackend::new(width, 40)).unwrap();
+        terminal.backend_mut().resize(width, height);
         terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
         let pane_width = if width >= 120 {
             let divider = (0..width)
@@ -1847,7 +1925,7 @@ async fn folder_pane_scrolls_whole_tree_and_resets_for_short_selection_and_resiz
             width
         };
         let lines = |terminal: &Terminal<TestBackend>| -> Vec<String> {
-            (0..40)
+            (0..height)
                 .map(|y| {
                     (0..pane_width)
                         .map(|x| terminal.backend().buffer()[(x, y)].symbol())
@@ -1867,18 +1945,43 @@ async fn folder_pane_scrolls_whole_tree_and_resets_for_short_selection_and_resiz
             .iter()
             .find(|line| line.starts_with("┃> ") || line.starts_with("│> "))
             .unwrap();
-        assert!(selected.contains("界"), "{selected}");
-        assert!(selected.contains("(0)"), "{selected}");
+        assert!(selected.contains("feature-with-界"), "{selected}");
+        assert!(selected.contains('…'), "{selected}");
+        let (_, counts) = selected.split_once('…').unwrap();
+        assert_eq!(
+            counts.trim_end_matches([' ', '┃', '│', '🮇']).trim_start(),
+            "1",
+            "{selected}"
+        );
         assert!(before[0].contains("Folders"));
-        if width == 160 {
-            // The same offset clips short ancestor rows completely.
-            assert!(!before.iter().any(|line| line.contains("long-parent")));
-        }
+        let end = |line: &str| {
+            let start = line.rfind('1').unwrap();
+            line[..start].chars().count()
+        };
+        let parent = before
+            .iter()
+            .find(|line| line.contains("long-parent"))
+            .unwrap();
+        assert_eq!(end(selected), end(parent));
+        let track = if before.iter().any(|line| line.contains('🮇')) {
+            1
+        } else {
+            0
+        };
+        assert_eq!(track, usize::from(height == 9));
+        assert_eq!(end(selected), usize::from(pane_width) - 2 - track);
         browser.folder = FolderFilter::Unlinked;
         terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
         let after = lines(&terminal);
-        assert!(after.iter().any(|line| line.contains("Unlinked folders")));
-        assert!(after.iter().any(|line| line.contains("long-parent")));
+        let selected_after = after
+            .iter()
+            .find(|line| line.contains("Unlinked folders"))
+            .unwrap();
+        assert!(
+            selected_after
+                .trim_end_matches([' ', '┃', '│', '🮇'])
+                .ends_with("Unlinked folders")
+        );
     }
 }
 

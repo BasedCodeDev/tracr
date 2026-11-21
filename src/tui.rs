@@ -11,7 +11,10 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
+    widgets::{
+        Block, BorderType, Borders, Clear, HighlightSpacing, List, ListItem, ListState, Paragraph,
+        Wrap,
+    },
 };
 use std::{
     io::{self, IsTerminal},
@@ -1418,8 +1421,7 @@ fn git_session_spans(
     ));
     spans.push(Span::styled(
         status.to_owned(),
-        activity_color(annotation.status)
-            .map_or(Style::default(), |color| Style::default().fg(color)),
+        Style::default().fg(session_status_color(annotation.status)),
     ));
     if grouped {
         spans.push(Span::raw(" "));
@@ -3068,11 +3070,22 @@ fn draw_help(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
 }
 
 pub(crate) fn activity_color(status: crate::domain::RuntimeStatus) -> Option<Color> {
+    use crate::domain::RuntimeStatus::*;
     match status {
-        crate::domain::RuntimeStatus::Running => Some(Color::Green),
-        crate::domain::RuntimeStatus::Idle => Some(Color::Rgb(255, 255, 170)),
-        crate::domain::RuntimeStatus::Waiting { .. } => Some(Color::Rgb(255, 165, 0)),
-        _ => None,
+        Running | Idle | Waiting { .. } => Some(session_status_color(status)),
+        Unloaded | Unknown | Error => None,
+    }
+}
+
+pub(crate) fn session_status_color(status: crate::domain::RuntimeStatus) -> Color {
+    use crate::domain::RuntimeStatus::*;
+    match status {
+        Running => Color::Green,
+        Idle => Color::Rgb(255, 255, 170),
+        Waiting { .. } => Color::Rgb(255, 165, 0),
+        Unloaded => Color::Cyan,
+        Unknown => Color::Magenta,
+        Error => Color::Red,
     }
 }
 fn session_title(
@@ -3123,7 +3136,7 @@ fn session_title(
         Span::styled(
             label,
             Style::default()
-                .fg(activity_color(status).unwrap_or(Color::Reset))
+                .fg(session_status_color(status))
                 .add_modifier(Modifier::BOLD),
         ),
     ])
@@ -3369,7 +3382,7 @@ fn graph_viewport(spans: Vec<Span<'static>>, offset: usize, width: usize) -> Lin
 
 /// Draw connectors from the complete displayed hierarchy, including projected
 /// worktrees. Filesystem parents and viewport boundaries are not tree endings.
-fn folder_tree_labels(rows: &[crate::browser::FolderRow]) -> Vec<String> {
+fn folder_tree_prefixes(rows: &[crate::browser::FolderRow]) -> Vec<String> {
     let mut later_sibling = vec![false; rows.len()];
     let mut depths = Vec::new();
     for (index, row) in rows.iter().enumerate().rev() {
@@ -3387,39 +3400,28 @@ fn folder_tree_labels(rows: &[crate::browser::FolderRow]) -> Vec<String> {
         .map(|(index, row)| {
             ancestors.resize(row.depth + 1, false);
             ancestors[row.depth] = later_sibling[index];
-            let mut label = String::new();
+            let mut prefix = String::new();
             if row.depth > 0 {
                 for &continues in ancestors.iter().take(row.depth.min(20)).skip(1) {
-                    label.push_str(if continues { "│  " } else { "   " });
+                    prefix.push_str(if continues { "│  " } else { "   " });
                 }
-                label.push_str(if later_sibling[index] {
+                prefix.push_str(if later_sibling[index] {
                     "├─ "
                 } else {
                     "└─ "
                 });
             }
-            label.push_str(&safe_text(&row.label));
-            label.push_str(&format!(" ({})", row.count));
-            label
+            prefix
         })
         .collect()
 }
 
-fn folder_tree_line(
+fn folder_tree_name(
     row: &crate::browser::FolderRow,
-    label: &str,
-    status: crate::domain::RuntimeStatus,
-    offset: usize,
-    width: usize,
+    prefix: String,
+    text_style: Style,
 ) -> Line<'static> {
-    let text = format!("{} ({})", safe_text(&row.label), row.count);
-    let prefix = &label[..label.len() - text.len()];
-    let text_style =
-        activity_color(status).map_or(Style::default(), |color| Style::default().fg(color));
-    let mut spans = vec![Span::styled(
-        prefix.to_owned(),
-        Style::default().fg(Color::White),
-    )];
+    let mut spans = vec![Span::styled(prefix, Style::default().fg(Color::White))];
     let safe_label = safe_text(&row.label);
     let (name, dirty) = safe_label
         .strip_suffix(" *")
@@ -3440,8 +3442,74 @@ fn folder_tree_line(
             Style::default().fg(crate::git_render::DIRTY_COLOR),
         ));
     }
-    spans.push(Span::styled(format!(" ({})", row.count), text_style));
-    graph_viewport(spans, offset, width)
+    Line::from(spans)
+}
+
+fn folder_attention_line(row: &crate::browser::FolderRow, width: usize) -> Line<'static> {
+    use crate::domain::RuntimeStatus;
+
+    let counts = &row.status_counts;
+    let groups = [
+        (
+            counts.waiting,
+            RuntimeStatus::Waiting {
+                approval: true,
+                input: false,
+            },
+        ),
+        (counts.error, RuntimeStatus::Error),
+        (counts.idle, RuntimeStatus::Idle),
+        (counts.running, RuntimeStatus::Running),
+    ];
+    let mut spans = Vec::new();
+    let mut used = 0;
+    for (count, status) in groups.into_iter().filter(|(count, _)| *count > 0) {
+        let number = count.to_string();
+        let gap = usize::from(used > 0);
+        let next = used + gap + number.len();
+        if next > width {
+            if used < width {
+                spans.push(Span::raw("…"));
+            }
+            break;
+        }
+        if gap > 0 {
+            spans.push(Span::raw(" "));
+        }
+        spans.push(Span::styled(
+            number,
+            Style::default().fg(session_status_color(status)),
+        ));
+        used = next;
+    }
+    Line::from(spans)
+}
+
+fn folder_row_line(
+    mut name: Line<'static>,
+    row: &crate::browser::FolderRow,
+    width: usize,
+    text_style: Style,
+) -> Line<'static> {
+    if width == 0 {
+        return Line::default();
+    }
+    // Allow one name cell and a gap before the cues.
+    let cue = folder_attention_line(row, width.saturating_sub(2));
+    let cue_width = cue.width();
+    let name_width = width.saturating_sub(cue_width + usize::from(cue_width > 0));
+    if name_width == 0 {
+        name = Line::default();
+    } else if name.width() > name_width {
+        name = graph_viewport(name.spans, 0, name_width - 1);
+        name.spans.push(Span::styled("…", text_style));
+    }
+    if cue_width > 0 {
+        let gap = width - name.width() - cue_width;
+        name.spans.push(Span::raw(" ".repeat(gap)));
+        name.spans.extend(cue.spans);
+    }
+    name
 }
 
 fn folder_title(browser: &Browser, width: u16) -> String {
@@ -3466,36 +3534,28 @@ fn draw_pane(frame: &mut Frame<'_>, area: Rect, pane: usize, browser: &Browser, 
         0 => {
             let folders = view.folder_rows(browser);
             let selected = folders.iter().position(|row| row.filter == browser.folder);
-            let labels = folder_tree_labels(&folders);
-            // Reserve an interior scrollbar column when the folder list overflows.
-            let scrolling = folders.len() > usize::from(pane_block("", false).inner(area).height);
-            let width = usize::from(area.width.saturating_sub(4 + u16::from(scrolling)));
-            let offset = selected
-                .map(|index| {
-                    unicode_width::UnicodeWidthStr::width(labels[index].as_str())
-                        .saturating_sub(width)
-                })
-                .unwrap_or(0);
+            let title = folder_title(browser, area.width.saturating_sub(2));
+            let block = pane_block(&title, view.context() == 0);
+            let list_body = block.inner(area);
+            let visible_rows = usize::from(list_body.height);
+            let scrolling = folders.len() > visible_rows;
+            let list_area = Rect {
+                width: list_body.width.saturating_sub(u16::from(scrolling)),
+                ..list_body
+            };
+            let width = usize::from(list_area.width.saturating_sub(2));
             let items: Vec<_> = folders
                 .iter()
-                .zip(&labels)
-                .map(|(row, label)| {
-                    ListItem::new(folder_tree_line(
-                        row,
-                        label,
-                        browser.folder_activity(&row.filter),
-                        offset,
-                        width,
-                    ))
+                .zip(folder_tree_prefixes(&folders))
+                .map(|(row, prefix)| {
+                    let style = activity_color(browser.folder_activity(&row.filter))
+                        .map_or(Style::default(), |color| Style::default().fg(color));
+                    let name = folder_tree_name(row, prefix, style);
+                    ListItem::new(folder_row_line(name, row, width, style))
                 })
                 .collect();
-            // Folder rows occupy one line each. Keep the selection centered,
-            // clamping at the ends so the viewport stays filled.
-            let title = folder_title(browser, area.width.saturating_sub(2));
-            let block = pane_block(&title, view.context() == 0).padding(
-                ratatui::widgets::Padding::new(0, u16::from(scrolling), 1, 0),
-            );
-            let visible_rows = usize::from(block.inner(area).height);
+            frame.render_widget(block, area);
+            // Keep the selection centered in the available tree rows.
             view.folder_page_size.set(visible_rows);
             let top = selected
                 .filter(|_| visible_rows > 0)
@@ -3510,15 +3570,15 @@ fn draw_pane(frame: &mut Frame<'_>, area: Rect, pane: usize, browser: &Browser, 
                 .with_selected(selected);
             frame.render_stateful_widget(
                 List::new(items)
-                    .block(block)
                     .highlight_style(selection_style(view.context() == pane))
+                    .highlight_spacing(HighlightSpacing::Always)
                     .highlight_symbol("> "),
-                area,
+                list_area,
                 &mut state,
             );
             scrollbar::draw(
                 frame,
-                scrollbar::inside_border_track(area, pane_block("", false).inner(area)),
+                scrollbar::inside_border_track(area, list_body),
                 folders.len(),
                 visible_rows,
                 state.offset(),
@@ -3830,7 +3890,7 @@ fn session_information(
             runtime.label().unwrap_or("Unknown")
         },
     );
-    status.color = activity_color(runtime);
+    status.color = Some(session_status_color(runtime));
     status.note = Some(
         match runtime {
             RuntimeStatus::Idle => "Cached by Codex; release is attempted when moving.",
@@ -9106,8 +9166,7 @@ mod cleanup_tests {
         let rows = browser.folder_rows();
         let last = rows.len() - 1;
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(160, 9)).unwrap();
-        // Six interior rows: the lower middle is screen row five. At the end,
-        // moving up reaches the middle before the viewport starts scrolling.
+        // Six tree rows use the interior, with the lower middle on screen row five.
         for (selected, top, cursor) in [
             (0, 0, 2),
             (3, 0, 5),
@@ -9255,11 +9314,20 @@ mod cleanup_tests {
             error: None,
         });
         browser.selected = Some(session.key.clone());
-        for (status, label) in [
-            (RuntimeStatus::Running, "Running"),
-            (RuntimeStatus::Idle, "Idle"),
-            (RuntimeStatus::Unloaded, "Unloaded"),
-            (RuntimeStatus::Unknown, "Status unknown"),
+        for (status, label, color) in [
+            (RuntimeStatus::Running, "Running", Color::Green),
+            (RuntimeStatus::Idle, "Idle", Color::Rgb(255, 255, 170)),
+            (
+                RuntimeStatus::Waiting {
+                    approval: false,
+                    input: true,
+                },
+                "Waiting",
+                Color::Rgb(255, 165, 0),
+            ),
+            (RuntimeStatus::Unloaded, "Unloaded", Color::Cyan),
+            (RuntimeStatus::Unknown, "Status unknown", Color::Magenta),
+            (RuntimeStatus::Error, "Error", Color::Red),
         ] {
             let statuses = if status == RuntimeStatus::Unloaded || status == RuntimeStatus::Unknown
             {
@@ -9278,15 +9346,18 @@ mod cleanup_tests {
                 let line = session_title(&session, status, width);
                 let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
                 assert!(text.contains(label), "{text}");
-                assert_eq!(
-                    line.spans.last().unwrap().style.fg,
-                    Some(activity_color(status).unwrap_or(Color::Reset))
-                );
+                assert_eq!(line.spans.last().unwrap().style.fg, Some(color));
             }
             let reason = relink_unavailable(&browser);
             match status {
                 RuntimeStatus::Idle => assert!(reason.is_none()),
                 RuntimeStatus::Running => assert!(reason.unwrap().contains("running in Codex")),
+                RuntimeStatus::Waiting { .. } => {
+                    assert!(reason.unwrap().contains("waiting in Codex"));
+                }
+                RuntimeStatus::Error => {
+                    assert!(reason.unwrap().contains("reports this session as loaded"))
+                }
                 _ => assert!(reason.is_none(), "{reason:?}"),
             }
             if matches!(status, RuntimeStatus::Idle | RuntimeStatus::Unloaded) {
@@ -9352,15 +9423,23 @@ mod folder_viewport_tests {
     #[test]
     fn folder_connectors_stay_white_while_text_keeps_activity_color() {
         use crate::{
-            browser::{FolderFilter, FolderRow},
+            browser::{FolderFilter, FolderRow, FolderStatusCounts},
             domain::RuntimeStatus,
         };
-        use ratatui::style::Color;
+        use ratatui::style::{Color, Style};
         let row = FolderRow {
             filter: FolderFilter::Path("/project".into()),
             label: "◇ project *".into(),
             depth: 2,
-            count: 1,
+            count: 15,
+            status_counts: FolderStatusCounts {
+                running: 1,
+                idle: 2,
+                waiting: 3,
+                unloaded: 4,
+                unknown: 4,
+                error: 1,
+            },
         };
         for status in [
             RuntimeStatus::Running,
@@ -9369,20 +9448,29 @@ mod folder_viewport_tests {
                 approval: true,
                 input: false,
             },
+            RuntimeStatus::Unknown,
         ] {
-            for offset in [0, 1, 3, 4, 6] {
-                let line =
-                    super::folder_tree_line(&row, "│  └─ ◇ project * (1)", status, offset, 40);
-                for span in line.spans {
-                    if span.content.contains(['│', '└', '─']) {
-                        assert_eq!(span.style.fg, Some(Color::White));
-                    } else if span.content == "*" {
-                        assert_eq!(span.style.fg, Some(crate::git_render::DIRTY_COLOR));
-                    } else if span.content == "◇" {
-                        assert_eq!(span.style.fg, Some(crate::git_render::WORKTREE_COLOR));
-                    } else if span.content.chars().any(char::is_alphabetic) {
-                        assert_eq!(span.style.fg, super::activity_color(status));
-                    }
+            let style = Style::default().fg(super::activity_color(status).unwrap_or(Color::Reset));
+            let name = super::folder_tree_name(&row, "│  └─ ".into(), style);
+            let cue = super::folder_attention_line(&row, 40);
+            assert_eq!(cue.to_string(), "3 1 2 1");
+            assert_eq!(cue.spans[0].style.fg, Some(Color::Rgb(255, 165, 0)));
+            assert_eq!(cue.spans[2].style.fg, Some(Color::Red));
+            assert_eq!(cue.spans[4].style.fg, Some(Color::Rgb(255, 255, 170)));
+            assert_eq!(cue.spans[6].style.fg, Some(Color::Green));
+            let line = super::folder_row_line(name.clone(), &row, 40, style);
+            assert_eq!(line.width(), 40);
+            assert!(line.to_string().contains("◇ project * "));
+            assert!(line.to_string().ends_with("3 1 2 1"));
+            for span in name.spans {
+                if span.content.contains(['│', '└', '─']) {
+                    assert_eq!(span.style.fg, Some(Color::White));
+                } else if span.content == "*" {
+                    assert_eq!(span.style.fg, Some(crate::git_render::DIRTY_COLOR));
+                } else if span.content == "◇" {
+                    assert_eq!(span.style.fg, Some(crate::git_render::WORKTREE_COLOR));
+                } else if span.content.chars().any(char::is_alphabetic) {
+                    assert_eq!(span.style.fg, style.fg);
                 }
             }
         }
@@ -9395,6 +9483,7 @@ mod folder_viewport_tests {
             label: label.into(),
             depth,
             count: 0,
+            status_counts: Default::default(),
             filter: FolderFilter::Path(std::path::PathBuf::from(label)),
         };
         // The linked worktree's filesystem path is irrelevant to this hierarchy.
@@ -9406,25 +9495,112 @@ mod folder_viewport_tests {
             row("other", 1),
             row("child", 2),
         ];
-        let labels = super::folder_tree_labels(&rows);
+        let prefixes = super::folder_tree_prefixes(&rows);
         assert_eq!(
-            labels,
-            [
-                "/ (0)",
-                "├─ project (0)",
-                "│  └─ feature (0)",
-                "│     └─ src (0)",
-                "└─ other (0)",
-                "   └─ child (0)"
-            ]
+            prefixes,
+            ["", "├─ ", "│  └─ ", "│     └─ ", "└─ ", "   └─ "]
         );
         // Clipping before the later sibling must not turn project into a corner.
-        assert_eq!(&labels[1..3], ["├─ project (0)", "│  └─ feature (0)"]);
+        assert_eq!(&prefixes[1..3], ["├─ ", "│  └─ "]);
         rows.drain(2..4);
         assert_eq!(
-            super::folder_tree_labels(&rows),
-            ["/ (0)", "├─ project (0)", "└─ other (0)", "   └─ child (0)"]
+            super::folder_tree_prefixes(&rows),
+            ["", "├─ ", "└─ ", "   └─ "]
         );
+        assert!(super::folder_attention_line(&rows[0], 10).spans.is_empty());
+    }
+
+    #[test]
+    fn narrow_attention_cues_keep_complete_groups_in_priority_order() {
+        use crate::browser::{FolderFilter, FolderRow, FolderStatusCounts};
+        let row = FolderRow {
+            filter: FolderFilter::Unlinked,
+            label: "Unlinked folders".into(),
+            depth: 0,
+            count: 180,
+            status_counts: FolderStatusCounts {
+                waiting: 123,
+                error: 45,
+                idle: 2,
+                running: 10,
+                ..Default::default()
+            },
+        };
+        for (width, expected) in [
+            (0, ""),
+            (1, "…"),
+            (3, "123"),
+            (4, "123…"),
+            (6, "123 45"),
+            (7, "123 45…"),
+            (9, "123 45 2…"),
+            (11, "123 45 2 10"),
+        ] {
+            assert_eq!(
+                super::folder_attention_line(&row, width).to_string(),
+                expected
+            );
+        }
+        use ratatui::{style::Style, text::Line};
+        let style = Style::default();
+        for (width, expected) in [
+            (0, ""),
+            (2, "U…"),
+            (3, "… …"),
+            (5, "… 123"),
+            (9, "… 123 45…"),
+            (10, "… 123 45 2"),
+        ] {
+            assert_eq!(
+                super::folder_row_line(Line::raw("Unlinked folders"), &row, width, style)
+                    .to_string(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn cues_share_the_right_edge_and_clean_names_use_the_available_width() {
+        use crate::browser::{FolderFilter, FolderRow, FolderStatusCounts};
+        use ratatui::{style::Style, text::Line};
+        let style = Style::default();
+        let row = |count, status_counts| FolderRow {
+            filter: FolderFilter::Unknown,
+            label: String::new(),
+            depth: 0,
+            count,
+            status_counts,
+        };
+        let running = row(
+            1,
+            FolderStatusCounts {
+                running: 1,
+                ..Default::default()
+            },
+        );
+        let mixed = row(
+            2,
+            FolderStatusCounts {
+                waiting: 1,
+                error: 1,
+                ..Default::default()
+            },
+        );
+        let short = super::folder_row_line(Line::raw("a"), &running, 15, style);
+        let long = super::folder_row_line(Line::raw("└─ ◇ 界界"), &mixed, 15, style);
+        let clean = super::folder_row_line(
+            Line::raw("└─ ◇ 界界"),
+            &row(0, Default::default()),
+            15,
+            style,
+        );
+        assert_eq!(short.to_string(), "a             1");
+        assert_eq!(
+            short.spans.last().unwrap().style.fg,
+            Some(ratatui::style::Color::Green)
+        );
+        assert_eq!(long.to_string(), "└─ ◇ 界界   1 1");
+        assert_eq!(clean.to_string(), "└─ ◇ 界界");
     }
 
     #[test]
