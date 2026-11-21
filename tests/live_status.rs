@@ -384,7 +384,7 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
     };
     let summary = "3 waiting · 1 error · 1 idle · 1 running · 1 unknown · 1 unloaded";
     let rows = render(&browser, 100, 20);
-    assert!(rows[18].trim_end_matches(['┃', '│']).ends_with(summary));
+    assert!(rows[2].trim_end_matches(['┃', '│']).ends_with(summary));
     assert!(rows.iter().any(|row| has_cue(row, " app ", "3 1 1 1")));
     assert!(rows.iter().any(|row| has_cue(row, " work ", "3 1 1 1")));
     assert!(!rows.iter().any(|row| row.contains(" child ")));
@@ -409,20 +409,20 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
 
     let narrow = render(&browser, 38, 18);
     assert!(
-        narrow[15]
+        narrow[2]
             .trim_end_matches(['┃', '│'])
             .ends_with("3 waiting · 1 error · 1 idle")
     );
     assert!(
-        narrow[16]
+        narrow[3]
             .trim_end_matches(['┃', '│'])
             .ends_with("1 running · 1 unknown · 1 unloaded")
     );
-    assert!(!narrow[15..17].iter().any(|row| row.contains('🮇')));
+    assert!(!narrow[2..4].iter().any(|row| row.contains('🮇')));
     let page_size = view.folder_page_size.get();
     browser.folder = FolderFilter::Unknown;
     let narrow = render(&browser, 38, 18);
-    assert!(narrow[15].trim_end_matches(['┃', '│']).ends_with("1 idle"));
+    assert!(narrow[2].trim_end_matches(['┃', '│']).ends_with("1 idle"));
     assert!(
         narrow
             .iter()
@@ -446,7 +446,7 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
     };
     assert_eq!(counts(&browser, app.clone()), (8, updated.clone()));
     let rows = render(&browser, 100, 20);
-    assert!(rows[18].contains("3 waiting · 1 error · 2 idle · 1 unknown · 1 unloaded"));
+    assert!(rows[2].contains("3 waiting · 1 error · 2 idle · 1 unknown · 1 unloaded"));
     assert!(rows.iter().any(|row| has_cue(row, " app ", "3 1 2")));
     browser.include_archived = true;
     assert_eq!(
@@ -476,7 +476,7 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
     let rows = render(&browser, 100, 20);
     assert!(rows.iter().any(|row| has_cue(row, " app ", "6 1")));
     assert!(rows.iter().any(|row| has_cue(row, " quiet ", "1")));
-    assert!(!rows[18].contains(" waiting") && !rows[18].contains(" error"));
+    assert!(!rows[2].contains(" waiting") && !rows[2].contains(" error"));
 }
 
 #[test]
