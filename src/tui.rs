@@ -3840,7 +3840,14 @@ fn draw_pane(frame: &mut Frame<'_>, area: Rect, pane: usize, browser: &Browser, 
     match pane {
         0 => {
             let folders = view.folder_rows(browser);
-            let selected = view.folder_selection(browser, &folders);
+            let selected = view
+                .folder_terminal_target(browser)
+                .and_then(|terminal| {
+                    folders.iter().position(
+                        |row| matches!(row, FolderPaneRow::Terminal { id, .. } if *id == terminal),
+                    )
+                })
+                .or_else(|| view.folder_selection(browser, &folders));
             let title = folder_title(browser, area.width.saturating_sub(2));
             let block = pane_block(&title, view.context() == 0);
             let list_body = block.inner(area);
@@ -7390,6 +7397,23 @@ mod cleanup_tests {
         press(&mut browser, &mut view, KeyCode::End);
         assert_eq!(browser.folder, parent);
         assert_eq!(view.selected_folder_terminal(&browser), None);
+        for height in [4, 9] {
+            let mut terminal =
+                Terminal::new(ratatui::backend::TestBackend::new(100, height)).unwrap();
+            terminal
+                .draw(|frame| draw_pane(frame, frame.area(), 0, &browser, &view))
+                .unwrap();
+            let highlighted: Vec<_> = terminal
+                .backend()
+                .buffer()
+                .content
+                .chunks(100)
+                .filter(|row| row[1].symbol() == ">")
+                .collect();
+            assert_eq!(highlighted.len(), 1);
+            let text: String = highlighted[0].iter().map(|cell| cell.symbol()).collect();
+            assert!(text.contains("Shared"), "{text}");
+        }
         assert!(
             menu_entries(&browser, &view)
                 .iter()
