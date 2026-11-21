@@ -192,7 +192,7 @@ fn folder_colors_follow_visible_descendants_and_waiting_wins() {
     let buffer = terminal.backend().buffer();
     assert!(buffer.content.chunks(140).any(|row| {
         let text: String = row.iter().map(|cell| cell.symbol()).collect();
-        text.contains("app (R1 W1)")
+        text.contains("app (1 1)")
     }));
     assert!(
         buffer
@@ -351,7 +351,7 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
         focus: 0,
         ..Default::default()
     };
-    let mut terminal = Terminal::new(TestBackend::new(24, 15)).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(18, 15)).unwrap();
     let mut selected_folder_line = |browser: &Browser| {
         terminal
             .draw(|frame| tracr::tui::draw(frame, browser, &view))
@@ -360,14 +360,14 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
             .backend()
             .buffer()
             .content
-            .chunks(24)
+            .chunks(18)
             .find(|row| row[1].symbol() == ">")
             .unwrap()
             .iter()
             .map(|cell| cell.symbol())
             .collect::<String>()
     };
-    assert!(selected_folder_line(&browser).contains("(R1 I1 W3 U1 ?1 E1)"));
+    assert!(selected_folder_line(&browser).contains("(1 1 3 1 1 1)"));
 
     statuses.insert(running_key, Idle);
     browser.apply(Update::Live {
@@ -382,7 +382,7 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
         ..expected
     };
     assert_eq!(counts(&browser, app.clone()), (8, updated.clone()));
-    assert!(selected_folder_line(&browser).contains("(I2 W3 U1 ?1 E1)"));
+    assert!(selected_folder_line(&browser).contains("(2 3 1 1 1)"));
     browser.include_archived = true;
     assert_eq!(
         counts(&browser, app),

@@ -1418,8 +1418,7 @@ fn git_session_spans(
     ));
     spans.push(Span::styled(
         status.to_owned(),
-        activity_color(annotation.status)
-            .map_or(Style::default(), |color| Style::default().fg(color)),
+        Style::default().fg(session_status_color(annotation.status)),
     ));
     if grouped {
         spans.push(Span::raw(" "));
@@ -3068,11 +3067,22 @@ fn draw_help(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
 }
 
 pub(crate) fn activity_color(status: crate::domain::RuntimeStatus) -> Option<Color> {
+    use crate::domain::RuntimeStatus::*;
     match status {
-        crate::domain::RuntimeStatus::Running => Some(Color::Green),
-        crate::domain::RuntimeStatus::Idle => Some(Color::Rgb(255, 255, 170)),
-        crate::domain::RuntimeStatus::Waiting { .. } => Some(Color::Rgb(255, 165, 0)),
-        _ => None,
+        Running | Idle | Waiting { .. } => Some(session_status_color(status)),
+        Unloaded | Unknown | Error => None,
+    }
+}
+
+pub(crate) fn session_status_color(status: crate::domain::RuntimeStatus) -> Color {
+    use crate::domain::RuntimeStatus::*;
+    match status {
+        Running => Color::Green,
+        Idle => Color::Rgb(255, 255, 170),
+        Waiting { .. } => Color::Rgb(255, 165, 0),
+        Unloaded => Color::Cyan,
+        Unknown => Color::Magenta,
+        Error => Color::Red,
     }
 }
 fn session_title(
@@ -3123,7 +3133,7 @@ fn session_title(
         Span::styled(
             label,
             Style::default()
-                .fg(activity_color(status).unwrap_or(Color::Reset))
+                .fg(session_status_color(status))
                 .add_modifier(Modifier::BOLD),
         ),
     ])
@@ -3438,33 +3448,31 @@ fn folder_tree_line(
     } else {
         let counts = &row.status_counts;
         let groups = [
-            ("R", counts.running, RuntimeStatus::Running),
-            ("I", counts.idle, RuntimeStatus::Idle),
+            (counts.running, RuntimeStatus::Running),
+            (counts.idle, RuntimeStatus::Idle),
             (
-                "W",
                 counts.waiting,
                 RuntimeStatus::Waiting {
                     approval: true,
                     input: false,
                 },
             ),
-            ("U", counts.unloaded, RuntimeStatus::Unloaded),
-            ("?", counts.unknown, RuntimeStatus::Unknown),
-            ("E", counts.error, RuntimeStatus::Error),
+            (counts.unloaded, RuntimeStatus::Unloaded),
+            (counts.unknown, RuntimeStatus::Unknown),
+            (counts.error, RuntimeStatus::Error),
         ];
         spans.push(Span::styled(" (", text_style));
-        for (index, (label, count, status)) in groups
+        for (index, (count, status)) in groups
             .into_iter()
-            .filter(|(_, count, _)| *count > 0)
+            .filter(|(count, _)| *count > 0)
             .enumerate()
         {
             if index > 0 {
                 spans.push(Span::styled(" ", text_style));
             }
-            spans.push(Span::styled(label, text_style));
             spans.push(Span::styled(
                 count.to_string(),
-                Style::default().fg(activity_color(status).unwrap_or(Color::Reset)),
+                Style::default().fg(session_status_color(status)),
             ));
         }
         spans.push(Span::styled(")", text_style));
@@ -3852,7 +3860,7 @@ fn session_information(
             runtime.label().unwrap_or("Unknown")
         },
     );
-    status.color = activity_color(runtime);
+    status.color = Some(session_status_color(runtime));
     status.note = Some(
         match runtime {
             RuntimeStatus::Idle => "Cached by Codex; release is attempted when moving.",
@@ -9277,11 +9285,20 @@ mod cleanup_tests {
             error: None,
         });
         browser.selected = Some(session.key.clone());
-        for (status, label) in [
-            (RuntimeStatus::Running, "Running"),
-            (RuntimeStatus::Idle, "Idle"),
-            (RuntimeStatus::Unloaded, "Unloaded"),
-            (RuntimeStatus::Unknown, "Status unknown"),
+        for (status, label, color) in [
+            (RuntimeStatus::Running, "Running", Color::Green),
+            (RuntimeStatus::Idle, "Idle", Color::Rgb(255, 255, 170)),
+            (
+                RuntimeStatus::Waiting {
+                    approval: false,
+                    input: true,
+                },
+                "Waiting",
+                Color::Rgb(255, 165, 0),
+            ),
+            (RuntimeStatus::Unloaded, "Unloaded", Color::Cyan),
+            (RuntimeStatus::Unknown, "Status unknown", Color::Magenta),
+            (RuntimeStatus::Error, "Error", Color::Red),
         ] {
             let statuses = if status == RuntimeStatus::Unloaded || status == RuntimeStatus::Unknown
             {
@@ -9300,15 +9317,18 @@ mod cleanup_tests {
                 let line = session_title(&session, status, width);
                 let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
                 assert!(text.contains(label), "{text}");
-                assert_eq!(
-                    line.spans.last().unwrap().style.fg,
-                    Some(activity_color(status).unwrap_or(Color::Reset))
-                );
+                assert_eq!(line.spans.last().unwrap().style.fg, Some(color));
             }
             let reason = relink_unavailable(&browser);
             match status {
                 RuntimeStatus::Idle => assert!(reason.is_none()),
                 RuntimeStatus::Running => assert!(reason.unwrap().contains("running in Codex")),
+                RuntimeStatus::Waiting { .. } => {
+                    assert!(reason.unwrap().contains("waiting in Codex"));
+                }
+                RuntimeStatus::Error => {
+                    assert!(reason.unwrap().contains("reports this session as loaded"))
+                }
                 _ => assert!(reason.is_none(), "{reason:?}"),
             }
             if matches!(status, RuntimeStatus::Idle | RuntimeStatus::Unloaded) {
@@ -9382,14 +9402,14 @@ mod folder_viewport_tests {
             filter: FolderFilter::Path("/project".into()),
             label: "◇ project *".into(),
             depth: 2,
-            count: 21,
+            count: 15,
             status_counts: FolderStatusCounts {
                 running: 1,
                 idle: 2,
                 waiting: 3,
                 unloaded: 4,
-                unknown: 5,
-                error: 6,
+                unknown: 4,
+                error: 1,
             },
         };
         for status in [
@@ -9399,10 +9419,11 @@ mod folder_viewport_tests {
                 approval: true,
                 input: false,
             },
+            RuntimeStatus::Unknown,
         ] {
             let line = super::folder_tree_line(&row, "│  └─ ".into(), status);
-            assert_eq!(line.to_string(), "│  └─ ◇ project * (R1 I2 W3 U4 ?5 E6)");
-            let tail = " (R1 I2 W3 U4 ?5 E6)";
+            assert_eq!(line.to_string(), "│  └─ ◇ project * (1 2 3 4 4 1)");
+            let tail = " (1 2 3 4 4 1)";
             let offset = line.width() - tail.len();
             let suffix = super::graph_viewport(line.spans, offset, tail.len());
             assert_eq!(suffix.to_string(), tail);
@@ -9418,9 +9439,9 @@ mod folder_viewport_tests {
                     Some(Color::Green),
                     Some(Color::Rgb(255, 255, 170)),
                     Some(Color::Rgb(255, 165, 0)),
-                    Some(Color::Reset),
-                    Some(Color::Reset),
-                    Some(Color::Reset),
+                    Some(Color::Cyan),
+                    Some(Color::Magenta),
+                    Some(Color::Red),
                 ]
             );
             for offset in [0, 1, 3, 4, 6] {
