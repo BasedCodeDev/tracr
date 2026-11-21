@@ -523,6 +523,31 @@ impl Browser {
                 .as_ref()
                 .is_some_and(|root| root != path && self.path_in_subtree(root, path))
     }
+
+    pub(crate) fn expand_selected_folder_with_children(&mut self) -> bool {
+        let FolderFilter::Path(path) = &self.folder else {
+            return false;
+        };
+        if self.tree_expanded(path) {
+            return false;
+        }
+
+        // Use the displayed tree to account for worktree placement and folder scope.
+        self.expanded.insert(path.clone());
+        let rows = self.folder_rows();
+        let reveals_child = rows
+            .iter()
+            .position(|row| row.filter == self.folder)
+            .is_some_and(|index| {
+                rows.get(index + 1)
+                    .is_some_and(|next| next.depth > rows[index].depth)
+            });
+        if !reveals_child {
+            self.expanded.remove(path);
+        }
+        reveals_child
+    }
+
     /// Select an absolute, lexically normalized folder before discovery begins.
     pub fn open_folder(&mut self, path: PathBuf) {
         self.expanded.extend(path.ancestors().map(|p| p.to_owned()));

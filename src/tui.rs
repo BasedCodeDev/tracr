@@ -2268,6 +2268,7 @@ enum Command {
     FolderFocus,
     FolderLeft,
     FolderRight,
+    ExpandFolderOrFocusSessions,
     Resume,
     BackgroundTerminal,
     Info,
@@ -2585,7 +2586,14 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
             ),
         );
     }
-    if view.drawer_open {
+    if view.drawer_open && view.context() == 0 {
+        entries.push((
+            ExpandFolderOrFocusSessions,
+            "Folders",
+            "→",
+            "Expand folder / focus Sessions",
+        ));
+    } else if view.drawer_open {
         entries.push((
             ToggleDrawer,
             "Navigation",
@@ -4581,6 +4589,8 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
         if key.kind == KeyEventKind::Press {
             if view.git_zoomed {
                 view.git_details_focused = true;
+            } else if view.context() == 0 {
+                return execute_command(Command::ExpandFolderOrFocusSessions, browser, view);
             } else {
                 view.toggle_drawer();
             }
@@ -5028,6 +5038,12 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
             }
         }
         Command::FolderFocus => browser.toggle_folder_focus(),
+        Command::ExpandFolderOrFocusSessions => {
+            if !browser.expand_selected_folder_with_children() {
+                view.toggle_drawer();
+            }
+            return Action::Continue;
+        }
         Command::FolderLeft | Command::FolderRight => {
             let FolderFilter::Path(path) = browser.folder.clone() else {
                 return Action::Continue;
@@ -7941,8 +7957,9 @@ mod cleanup_tests {
     }
 
     #[tokio::test]
-    async fn right_closes_either_drawer_panel_without_changing_selection() {
+    async fn right_focuses_sessions_from_aggregate_folder_or_git() {
         let (mut browser, mut view) = navigation_fixture(&["selected-oid"]).await;
+        browser.select_folder(FolderFilter::Unlinked);
         let key = KeyEvent::new(KeyCode::Right, KeyModifiers::NONE);
         for git in [false, true] {
             if !view.drawer_open {
@@ -7967,6 +7984,50 @@ mod cleanup_tests {
             assert_eq!(browser.folder, folder);
             assert_eq!(browser.selected, selected);
             assert_eq!(browser.expanded, expanded);
+        }
+    }
+
+    #[test]
+    fn right_expands_before_focusing_sessions() {
+        for (width, drawer_stays_visible) in [(160, true), (80, false)] {
+            let mut browser = entry_fixture(2, 1);
+            let folder = FolderFilter::Path("/tmp".into());
+            let child = FolderFilter::Path("/tmp/child".into());
+            browser.open_folder("/tmp/child".into());
+            browser.select_folder(folder.clone());
+            browser.move_selection(1);
+            let selected = browser.selected.clone().unwrap();
+            let mut view = folder_view();
+            view.layout_mode.set(LayoutMode::for_size(width, 24));
+            press(&mut browser, &mut view, KeyCode::Left);
+
+            let assert_still_on_folder = |browser: &Browser| {
+                assert_eq!(browser.folder, folder);
+                assert_eq!(browser.selected.as_ref(), Some(&selected));
+            };
+            press(&mut browser, &mut view, KeyCode::Right);
+            assert!(view.drawer_open);
+            assert_still_on_folder(&browser);
+            assert!(browser.expanded.contains(std::path::Path::new("/tmp")));
+
+            for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+                handle_key(
+                    &mut browser,
+                    &mut view,
+                    KeyEvent::new_with_kind(KeyCode::Right, KeyModifiers::NONE, kind),
+                );
+                assert!(view.drawer_open);
+                assert_still_on_folder(&browser);
+            }
+
+            press(&mut browser, &mut view, KeyCode::Down);
+            assert_eq!(browser.folder, child);
+            press(&mut browser, &mut view, KeyCode::Up);
+            assert_still_on_folder(&browser);
+            press(&mut browser, &mut view, KeyCode::Right);
+            assert_eq!(view.context(), 1);
+            assert_eq!(view.drawer_visible(), drawer_stays_visible);
+            assert_still_on_folder(&browser);
         }
     }
 
@@ -8066,6 +8127,17 @@ mod cleanup_tests {
         });
         let mut view = folder_view();
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        press(&mut browser, &mut view, KeyCode::Left);
+        press(&mut browser, &mut view, KeyCode::Char('?'));
+        view.help_selected = menu_entries(&browser, &view)
+            .iter()
+            .position(|entry| {
+                entry.shortcut == "→" && entry.command == Command::ExpandFolderOrFocusSessions
+            })
+            .unwrap();
+        press(&mut browser, &mut view, KeyCode::Enter);
+        assert!(view.drawer_open);
+        assert_eq!(browser.folder, FolderFilter::Path("/project".into()));
         handle_key(&mut browser, &mut view, key(KeyCode::Down));
         assert_eq!(
             browser.folder,
@@ -8508,6 +8580,8 @@ mod cleanup_tests {
                             KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT),
                         ] {
                             let mut browser = entry_fixture(count, 1);
+                            browser.expanded.remove(std::path::Path::new("/tmp"));
+                            let expanded = browser.expanded.clone();
                             let mut view = View::default();
                             if present {
                                 view.history
@@ -8549,6 +8623,7 @@ mod cleanup_tests {
                             press(&mut browser, &mut view, KeyCode::Right);
                             assert_eq!(view.context(), 1);
                             assert!(!view.drawer_open);
+                            assert_eq!(browser.expanded, expanded);
                         }
                     }
                 }
