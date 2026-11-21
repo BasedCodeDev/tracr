@@ -260,6 +260,13 @@ impl Manager {
     pub fn is_empty(&self) -> bool {
         self.sessions.is_empty()
     }
+
+    pub(crate) fn open_terminals(&self) -> impl Iterator<Item = (u64, &std::path::Path, &str)> {
+        self.sessions
+            .iter()
+            .map(|session| (session.id, session.folder.as_path(), session.title.as_str()))
+    }
+
     pub(crate) fn worktree_terminals(&self, root: &std::path::Path) -> Vec<DiscardTerminal> {
         self.discard_terminals(|session| {
             session.folder.starts_with(root)
@@ -391,16 +398,18 @@ impl Manager {
             .find(|s| Some(s.id) == self.active)
             .map(|s| s.folder.clone())
     }
-    fn activate(&mut self, id: u64) {
+    pub(crate) fn activate(&mut self, id: u64) -> bool {
         if let Some(s) = self.sessions.iter().find(|s| s.id == id) {
             self.folder_views.insert(s.folder.clone(), id);
             self.active = Some(id);
+            true
+        } else {
+            false
         }
     }
     pub fn attach(&mut self, key: &SessionKey) -> bool {
         if let Some(s) = self.sessions.iter().find(|s| s.key.as_ref() == Some(key)) {
-            self.activate(s.id);
-            true
+            self.activate(s.id)
         } else {
             false
         }
@@ -721,9 +730,14 @@ impl Manager {
         if let Some(s) =
             key.and_then(|key| self.sessions.iter().find(|s| s.key.as_ref() == Some(key)))
         {
-            self.confirmation = Some(Confirmation::Close(s.id));
+            self.request_close_id(s.id);
         } else {
             self.picker = true;
+        }
+    }
+    pub(crate) fn request_close_id(&mut self, id: u64) {
+        if self.sessions.iter().any(|session| session.id == id) {
+            self.confirmation = Some(Confirmation::Close(id));
         }
     }
     pub fn sync_focus(&mut self, focused: bool) -> io::Result<()> {
@@ -951,7 +965,7 @@ impl Manager {
                             && key.modifiers == KeyModifiers::NONE =>
                     {
                         if let Some(s) = self.sessions.get(self.selected) {
-                            self.confirmation = Some(Confirmation::Close(s.id));
+                            self.request_close_id(s.id);
                         }
                     }
                     _ => (),

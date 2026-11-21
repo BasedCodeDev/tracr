@@ -263,6 +263,7 @@ pub struct Browser {
     pub sources: Vec<SourceState>,
     pub specs: Vec<SourceSpec>,
     pub folders: BTreeMap<PathBuf, FolderStatus>,
+    terminal_folders: BTreeSet<PathBuf>,
     pub folder: FolderFilter,
     pub initial_folder: Option<PathBuf>,
     pub focus_root: Option<PathBuf>,
@@ -294,6 +295,7 @@ impl Browser {
             sources: (0..specs.len()).map(|_| SourceState::default()).collect(),
             specs,
             folders: BTreeMap::new(),
+            terminal_folders: BTreeSet::new(),
             folder: FolderFilter::All,
             initial_folder: None,
             focus_root: None,
@@ -827,6 +829,30 @@ impl Browser {
         self.worktree_order.insert(repository, (revision, ranks));
     }
 
+    pub(crate) fn set_terminal_folders(&mut self, folders: BTreeSet<PathBuf>) -> bool {
+        if folders == self.terminal_folders {
+            return false;
+        }
+        let may_lose_selection = matches!(&self.folder, FolderFilter::Path(path)
+            if self.terminal_folders.difference(&folders).any(|cwd| cwd.starts_with(path)));
+        let ancestors = may_lose_selection.then(|| self.navigation_ancestors());
+        self.terminal_folders = folders;
+        if let Some(ancestors) = ancestors {
+            if !self
+                .folder_rows()
+                .iter()
+                .any(|row| row.filter == self.folder)
+            {
+                self.recover_navigation(&ancestors, self.selected.clone());
+            }
+        }
+        true
+    }
+
+    pub(crate) fn terminal_folders(&self) -> impl Iterator<Item = &PathBuf> {
+        self.terminal_folders.iter()
+    }
+
     pub fn folder_rows(&self) -> Vec<FolderRow> {
         let sessions: Vec<_> = self
             .all()
@@ -864,14 +890,13 @@ impl Browser {
         if let Some(root) = &self.focus_root {
             paths.extend(root.ancestors().map(PathBuf::from));
         }
-        for (session, _) in &sessions {
-            if let Some(path) = session.cwd.as_ref().filter(|p| p.is_absolute()) {
-                paths.extend(
-                    path.ancestors()
-                        .filter(|p| !p.as_os_str().is_empty())
-                        .map(|p| p.to_owned()),
-                );
-            }
+        for path in sessions
+            .iter()
+            .filter_map(|(session, _)| session.cwd.as_ref())
+            .chain(self.terminal_folders())
+            .filter(|path| path.is_absolute())
+        {
+            paths.extend(path.ancestors().map(PathBuf::from));
         }
         for repo in self.repositories.values() {
             if let Some(main) = repo.worktrees.first() {
