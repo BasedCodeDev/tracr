@@ -5894,9 +5894,9 @@ pub async fn run_with_startup_trace(
                         view.message = Some("Wait for the running operation to finish before quitting.".into());
                         continue;
                     },
-                    Ok(crate::inline_terminal::Input::Consumed) => {
+                    Ok(result @ (crate::inline_terminal::Input::Consumed | crate::inline_terminal::Input::Reattached)) => {
                         let active = view.terminals.borrow().active;
-                        if previous_terminal != active || (terminal_overlay && active.is_some() && !view.terminals.borrow().has_overlay() && matches!(&incoming, Event::Key(key) if key.kind == KeyEventKind::Press && key.code == KeyCode::Enter)) {
+                        if previous_terminal != active || matches!(result, crate::inline_terminal::Input::Reattached) {
                             let folder = view.terminals.borrow().active_folder();
                             if let Some(folder) = folder {
                                 browser.open_folder(folder.clone());

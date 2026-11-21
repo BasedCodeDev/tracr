@@ -105,7 +105,7 @@ def return_to_browser(terminal):
     terminal.expect('Open here')
     terminal.send(b'x')
     terminal.expect('Close this terminal?')
-    terminal.send(b'y')
+    terminal.send(b'\r')
     terminal.wait(lambda: 'Close this terminal?' not in terminal.text() and 'Open here' not in terminal.text())
 
 
@@ -289,9 +289,9 @@ def run_new_case(binary, codex, home):
         terminal.expect('Folders')
         terminal.send(b'g')
         terminal.expect('Open terminals')
-        terminal.send(b'x')
+        terminal.send(b'\x1b[3~')
         terminal.expect('Close this terminal?')
-        terminal.send(b'y')
+        terminal.send(b'\r')
         terminal.expect('No open terminals')
         terminal.send(b'\x1b')
         terminal.wait(lambda: 'Open terminals' not in terminal.text())

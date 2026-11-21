@@ -17,13 +17,16 @@ class AcceptanceTests(unittest.TestCase):
             def __init__(self): self.sent = []; self.state = ''
             def send(self, data):
                 self.sent.append(data)
-                self.state = {b'\x02': 'Open here', b'\r': 'Coding session', b'x': 'Close this terminal?', b'y': 'Sessions'}[data]
+                if data == b'\r' and self.state == 'Close this terminal?':
+                    self.state = 'Sessions'
+                else:
+                    self.state = {b'\x02': 'Open here', b'\r': 'Coding session', b'x': 'Close this terminal?'}[data]
             def expect(self, text): assert text in self.state
             def text(self): return self.state
             def wait(self, predicate): assert predicate()
         terminal = ExitTerminal()
         live.return_to_browser(terminal)
-        self.assertEqual(terminal.sent, [b'\x02', b'\r', b'\x02', b'x', b'y'])
+        self.assertEqual(terminal.sent, [b'\x02', b'\r', b'\x02', b'x', b'\r'])
 
     def test_history_uses_fixture_messages_not_turn_completion_marker(self):
         expected = ['Remember the project.', 'The project is here.']
@@ -188,7 +191,9 @@ class SimulatedFlowTests(unittest.TestCase):
                 def text(self):
                     return self.state
                 def send(self, data):
-                    if data == b'\r':
+                    if data == b'\r' and self.state == 'Close this terminal?':
+                        self.state = browser
+                    elif data == b'\r':
                         self.state = 'Coding session'
                         self.output.extend(b'Coding session')
                         message = ('app-server socket: Operation not permitted' if scenario == 'blocked' else 'Synthetic fixture complete.')
@@ -200,7 +205,6 @@ class SimulatedFlowTests(unittest.TestCase):
                         self.output.extend(f' Session: {identity} Directory: {directory}'.encode())
                     elif data == b'\x02': self.state = browser + ' Open here'
                     elif data == b'x': self.state = 'Close this terminal?'
-                    elif data == b'y': self.state = browser
                     elif data == b'r':
                         self.output.extend(b'refreshing')
                         self.state = 'refreshing'
