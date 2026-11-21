@@ -4,6 +4,7 @@ use crate::{
     folder_move::Source,
     inline_terminal::{DiscardTerminal, ExitNotice, Manager},
     modal::{self, Button, CachedBody},
+    session_archive,
     tui::Action,
     worktree_discard::{
         self as discard, Blocker, Journal, Plan, Preview, SessionPlan, SessionTarget,
@@ -65,6 +66,7 @@ enum Target {
         previous: Option<Box<Journal>>,
     },
     Session(Box<SessionTarget>),
+    Archive(Box<SessionTarget>),
 }
 
 enum Review {
@@ -75,6 +77,7 @@ enum Review {
 pub(crate) enum Discarded {
     Worktree(PathBuf),
     Session(SessionKey),
+    Archived(SessionKey),
 }
 
 type ReviewResult = Result<(Result<Review, Vec<Blocker>>, String), String>;
@@ -85,6 +88,8 @@ enum Task {
         releasing: bool,
     },
     Discard(JoinHandle<Result<Discarded, String>>),
+    Archive(JoinHandle<Result<(), session_archive::Feedback>>),
+    ReleaseArchive(JoinHandle<session_archive::Feedback>),
 }
 
 #[derive(Clone, Copy)]
@@ -180,7 +185,7 @@ impl TerminalBlock {
         }
     }
 
-    fn heading(&self) -> (String, &str) {
+    fn heading(&self, archiving: bool) -> (String, &str) {
         let count = self.shown_terminals().count();
         let heading = if count == 1 {
             "1 terminal".to_owned()
@@ -194,7 +199,11 @@ impl TerminalBlock {
             ),
             TerminalPhase::Review => (
                 format!("{heading} in Tracr"),
-                "Close the blocking terminals to continue discard.",
+                if archiving {
+                    "Close the session’s Tracr terminal before archiving."
+                } else {
+                    "Close the blocking terminals to continue discard."
+                },
             ),
             TerminalPhase::Confirm => (
                 format!("Close {heading}?"),
@@ -204,15 +213,27 @@ impl TerminalBlock {
                 unverified: true, ..
             } => (
                 format!("{heading} remaining"),
-                "Tracr could not verify that a terminal exited. Discard is paused.",
+                if archiving {
+                    "Tracr could not verify that a terminal exited. Archiving is paused."
+                } else {
+                    "Tracr could not verify that a terminal exited. Discard is paused."
+                },
             ),
             TerminalPhase::Closing { delayed: true, .. } => (
                 format!("{heading} remaining"),
-                "Still waiting for terminal shutdown. Discard is paused.",
+                if archiving {
+                    "Still waiting for terminal shutdown. Archiving is paused."
+                } else {
+                    "Still waiting for terminal shutdown. Discard is paused."
+                },
             ),
             TerminalPhase::Closing { .. } => (
                 format!("Closing {heading}…"),
-                "Discard checks will resume after the terminals exit.",
+                if archiving {
+                    "Wait for the terminals to exit before retrying archive."
+                } else {
+                    "Discard checks will resume after the terminals exit."
+                },
             ),
         }
     }
@@ -225,6 +246,10 @@ pub struct Modal {
     local: Option<TerminalBlock>,
     review: Option<(Review, CachedBody)>,
     task: Option<Task>,
+    archive_feedback: Option<session_archive::Feedback>,
+    confirm_release: bool,
+    archive_copy: Option<JoinHandle<Result<(), String>>>,
+    copy_status: Option<String>,
     error: Option<String>,
     input: String,
     caret: usize,
@@ -261,6 +286,14 @@ impl Modal {
         Self::open(state, Target::Session(Box::new(target)), local_terminals)
     }
 
+    pub(crate) fn for_archive(
+        state: PathBuf,
+        target: SessionTarget,
+        local_terminals: Vec<DiscardTerminal>,
+    ) -> Self {
+        Self::open(state, Target::Archive(Box::new(target)), local_terminals)
+    }
+
     fn open(state: PathBuf, target: Target, local_terminals: Vec<DiscardTerminal>) -> Self {
         let mut modal = Self {
             state,
@@ -269,6 +302,10 @@ impl Modal {
             local: None,
             review: None,
             task: None,
+            archive_feedback: None,
+            confirm_release: false,
+            archive_copy: None,
+            copy_status: None,
             error: None,
             input: String::new(),
             caret: 0,
@@ -283,14 +320,16 @@ impl Modal {
 
     pub(crate) fn session_key(&self) -> Option<&SessionKey> {
         match &self.target {
-            Target::Session(target) => Some(&target.session.key),
+            Target::Session(target) | Target::Archive(target) => Some(&target.session.key),
             Target::Worktree { .. } => None,
         }
     }
 
     pub(crate) fn terminals(&self, manager: &Manager) -> Vec<DiscardTerminal> {
         match &self.target {
-            Target::Session(target) => manager.session_terminals(&target.session.key),
+            Target::Session(target) | Target::Archive(target) => {
+                manager.session_terminals(&target.session.key)
+            }
             Target::Worktree {
                 selected, previous, ..
             } => previous
@@ -308,7 +347,11 @@ impl Modal {
         }
         if terminals.is_empty() {
             self.local = None;
-            self.check(release);
+            if matches!(self.target, Target::Archive(_)) {
+                self.start_archive(release);
+            } else {
+                self.check(release);
+            }
         } else {
             self.show_local(terminals, false);
         }
@@ -352,7 +395,7 @@ impl Modal {
             return;
         };
         let closing = match &self.target {
-            Target::Session(target) => {
+            Target::Session(target) | Target::Archive(target) => {
                 manager.close_session_terminals(&target.session.key, &local.terminals)
             }
             Target::Worktree {
@@ -438,7 +481,13 @@ impl Modal {
         if remaining.is_empty() {
             self.local = None;
             let current = self.terminals(manager);
-            self.refresh(current, false);
+            if current.is_empty() && matches!(self.target, Target::Archive(_)) {
+                self.show_archive_feedback(session_archive::Feedback::new(
+                    "The Tracr terminal closed. Choose Retry to archive the session.",
+                ));
+            } else {
+                self.refresh(current, false);
+            }
             return true;
         }
         if waiting != delayed || failed != unverified || remaining != local.terminals {
@@ -461,6 +510,46 @@ impl Modal {
         self.input.clear();
         self.caret = 0;
         self.focus = 1;
+        self.archive_feedback = None;
+        self.confirm_release = false;
+        self.copy_status = None;
+        if let Some(task) = self.archive_copy.take() {
+            task.abort();
+        }
+    }
+
+    fn start_archive(&mut self, release: bool) {
+        let Target::Archive(target) = &self.target else {
+            return;
+        };
+        let target = target.clone();
+        let state = self.state.clone();
+        let task = if release {
+            if !self.confirm_release {
+                return;
+            }
+            let Some(candidate) = self
+                .archive_feedback
+                .as_mut()
+                .and_then(|feedback| feedback.release.take())
+            else {
+                return;
+            };
+            Task::ReleaseArchive(tokio::spawn(async move {
+                session_archive::release(&state, &target, &candidate).await
+            }))
+        } else {
+            Task::Archive(tokio::spawn(async move {
+                session_archive::archive(&state, &target).await
+            }))
+        };
+        self.reset_review();
+        self.task = Some(task);
+    }
+
+    fn show_archive_feedback(&mut self, feedback: session_archive::Feedback) {
+        self.reset_review();
+        self.archive_feedback = Some(feedback);
     }
 
     fn check(&mut self, release: bool) {
@@ -528,6 +617,7 @@ impl Modal {
                     };
                     (review, report)
                 }
+                Target::Archive(_) => unreachable!("archive has a separate task"),
             };
             match review {
                 Ok((plan, body)) => Ok((Ok(plan), body)),
@@ -547,11 +637,20 @@ impl Modal {
     }
 
     pub(crate) fn ready(&self) -> bool {
-        match &self.task {
-            Some(Task::Review { task, .. }) => task.is_finished(),
-            Some(Task::Discard(task)) => task.is_finished(),
-            None => false,
-        }
+        self.archive_copy
+            .as_ref()
+            .is_some_and(|task| task.is_finished())
+            || match &self.task {
+                Some(Task::Review { task, .. }) => task.is_finished(),
+                Some(Task::Discard(task)) => task.is_finished(),
+                Some(Task::Archive(task)) => task.is_finished(),
+                Some(Task::ReleaseArchive(task)) => task.is_finished(),
+                None => false,
+            }
+    }
+
+    pub(crate) fn archive_attempt_ready(&self) -> bool {
+        matches!(&self.task, Some(Task::Archive(task)) if task.is_finished())
     }
 
     pub(crate) fn executing(&self) -> bool {
@@ -559,6 +658,8 @@ impl Modal {
             self.task,
             Some(
                 Task::Discard(_)
+                    | Task::Archive(_)
+                    | Task::ReleaseArchive(_)
                     | Task::Review {
                         releasing: true,
                         ..
@@ -595,6 +696,18 @@ impl Modal {
     }
 
     pub(crate) async fn tick(&mut self) -> Option<Result<Discarded, String>> {
+        if self
+            .archive_copy
+            .as_ref()
+            .is_some_and(|task| task.is_finished())
+        {
+            let task = self.archive_copy.take().expect("finished copy");
+            self.copy_status = Some(match task.await {
+                Ok(Ok(())) => "Message copied".into(),
+                Ok(Err(error)) => error,
+                Err(error) => error.to_string(),
+            });
+        }
         if !self.ready() {
             return None;
         }
@@ -610,6 +723,30 @@ impl Modal {
                 None
             }
             Task::Discard(task) => Some(task.await.unwrap_or_else(|e| Err(e.to_string()))),
+            Task::Archive(task) => match task.await {
+                Ok(Ok(())) => Some(Ok(Discarded::Archived(
+                    self.session_key().expect("archive target").clone(),
+                ))),
+                Ok(Err(feedback)) => {
+                    self.show_archive_feedback(feedback);
+                    None
+                }
+                Err(error) => {
+                    self.show_archive_feedback(session_archive::Feedback::new(format!(
+                        "Archive stopped unexpectedly. Choose Retry to check again. {error}"
+                    )));
+                    None
+                }
+            },
+            Task::ReleaseArchive(task) => {
+                let feedback = task.await.unwrap_or_else(|error| {
+                    session_archive::Feedback::new(format!(
+                        "Idle release stopped unexpectedly. Choose Retry to check again. {error}"
+                    ))
+                });
+                self.show_archive_feedback(feedback);
+                None
+            }
         }
     }
 
@@ -675,11 +812,127 @@ impl Modal {
         ]
     }
 
+    fn archive_buttons(&self, compact: bool) -> Vec<Button<Action>> {
+        let button = |action, label, primary| Button {
+            action,
+            label,
+            primary,
+            enabled: true,
+        };
+        if self.confirm_release {
+            return vec![
+                button(Action::CloseDiscard, "Back", false),
+                button(Action::ReleaseDiscardIdle, "Release", true),
+            ];
+        }
+        let mut buttons = vec![
+            button(Action::CloseDiscard, "Close", false),
+            button(Action::RetryDiscard, "Retry", true),
+        ];
+        if self
+            .archive_feedback
+            .as_ref()
+            .is_some_and(|feedback| feedback.release.is_some())
+        {
+            buttons.push(button(
+                Action::ReviewArchiveRelease,
+                if compact {
+                    "Release…"
+                } else {
+                    "Release idle session…"
+                },
+                false,
+            ));
+        }
+        if self
+            .archive_feedback
+            .as_ref()
+            .is_some_and(|feedback| feedback.details.is_some())
+        {
+            buttons.push(Button {
+                enabled: self.archive_copy.is_none(),
+                ..button(
+                    Action::CopyArchiveReport,
+                    if compact { "Copy" } else { "Copy message" },
+                    false,
+                )
+            });
+        }
+        buttons
+    }
+
+    fn archive_target_label(&self) -> String {
+        let Target::Archive(target) = &self.target else {
+            unreachable!("archive dialog has an archive target");
+        };
+        format!(
+            "{}\nSession  {}",
+            safe_text(&target.session.title),
+            safe_text(&target.session.key.native_id),
+        )
+    }
+
+    pub(crate) fn copy_archive_report(&mut self) {
+        if self.archive_copy.is_none()
+            && let Some(feedback) = &self.archive_feedback
+            && let Some(details) = &feedback.details
+        {
+            let report = format!(
+                "Archive session\n\n{}\n\n{}\n\n{details}",
+                self.archive_target_label(),
+                feedback.message
+            );
+            self.copy_status = Some("Copying message…".into());
+            self.archive_copy = Some(tokio::spawn(crate::clipboard::copy(report)));
+        }
+    }
+
+    fn archive_key(&mut self, key: KeyEvent) -> Action {
+        if key.code == KeyCode::Char('c') && !self.confirm_release {
+            return Action::CopyArchiveReport;
+        }
+        if !self.fits.get() {
+            return Action::Continue;
+        }
+        let buttons = self.archive_buttons(false);
+        let mut selected = self.focus - 1;
+        if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
+            let enabled = buttons
+                .iter()
+                .map(|button| button.enabled)
+                .collect::<Vec<_>>();
+            modal::cycle(&mut selected, &enabled, key.code == KeyCode::BackTab);
+        } else {
+            match modal::activate(key, &buttons, selected) {
+                Some(Action::ReviewArchiveRelease) => {
+                    self.confirm_release = true;
+                    selected = 0;
+                    self.scroll = 0;
+                }
+                Some(Action::CloseDiscard) if self.confirm_release => {
+                    self.confirm_release = false;
+                    selected = 0;
+                    self.scroll = 0;
+                }
+                Some(action) => return action,
+                None => (),
+            }
+        }
+        self.focus = selected + 1;
+        Action::Continue
+    }
+
     pub(crate) fn key(&mut self, key: KeyEvent) -> Action {
         if self.executing() || key.kind == KeyEventKind::Release {
             return Action::Continue;
         }
         if key.code == KeyCode::Esc {
+            if self.confirm_release {
+                self.confirm_release = false;
+                self.focus = 1;
+                self.scroll = 0;
+                return Action::Continue;
+            }
             if self
                 .local
                 .as_ref()
@@ -729,6 +982,9 @@ impl Modal {
                 }
             }
             return Action::Continue;
+        }
+        if self.archive_feedback.is_some() {
+            return self.archive_key(key);
         }
         if self.blocked.is_some() {
             if !self.fits.get() {
@@ -787,7 +1043,9 @@ impl Modal {
 
     pub(crate) fn draw(&self, frame: &mut Frame<'_>) {
         let session = self.session_key().is_some();
-        let title = if session {
+        let title = if matches!(self.target, Target::Archive(_)) {
+            "Archive session"
+        } else if session {
             "Delete session"
         } else {
             "Discard worktree"
@@ -805,6 +1063,8 @@ impl Modal {
         };
         if let Some(local) = &self.local {
             self.draw_local(frame, inner, regions, local);
+        } else if matches!(self.target, Target::Archive(_)) {
+            self.draw_archive(frame, inner, regions);
         } else if let Some((_, body)) = &self.review {
             if !fits {
                 frame.render_widget(
@@ -910,6 +1170,68 @@ impl Modal {
             }
         }
     }
+    fn draw_archive(
+        &self,
+        frame: &mut Frame<'_>,
+        inner: ratatui::layout::Rect,
+        regions: modal::Regions,
+    ) {
+        let label = self.archive_target_label();
+        let Some(feedback) = &self.archive_feedback else {
+            let progress = if matches!(self.task, Some(Task::ReleaseArchive(_))) {
+                "Releasing idle session…"
+            } else {
+                "Archiving Codex session…"
+            };
+            frame.render_widget(
+                Paragraph::new(format!("{progress}\n\n{label}")).wrap(Wrap { trim: true }),
+                regions.body,
+            );
+            return;
+        };
+        let min_width = if feedback.release.is_some() && !self.confirm_release {
+            46
+        } else {
+            36
+        };
+        let fits = inner.width >= min_width && inner.height >= 8;
+        self.fits.set(fits);
+        if !fits {
+            frame.render_widget(
+                Paragraph::new("Enlarge terminal for actions. Esc closes.")
+                    .wrap(Wrap { trim: true }),
+                inner,
+            );
+            return;
+        }
+        let message = if self.confirm_release {
+            format!("Release this idle Codex session?\n\n{label}")
+        } else {
+            let mut text = format!("{}\n\n{label}", safe_text(&feedback.message));
+            if let Some(details) = &feedback.details {
+                text.push_str("\n\nCodex details\n");
+                text.push_str(&safe_text(details));
+            }
+            text
+        };
+        self.limit
+            .set(modal::body(frame, regions.body, message, self.scroll));
+        frame.render_widget(
+            Paragraph::new(self.copy_status.as_deref().unwrap_or("")),
+            regions.status,
+        );
+        modal::buttons(
+            frame,
+            regions.actions,
+            &self.archive_buttons(inner.width < 68),
+            self.focus.checked_sub(1),
+        );
+        frame.render_widget(
+            Paragraph::new("↑↓ Scroll  •  Tab Focus  •  Esc Back")
+                .style(Style::default().fg(Color::DarkGray)),
+            regions.hints,
+        );
+    }
     fn draw_local(
         &self,
         frame: &mut Frame<'_>,
@@ -927,7 +1249,7 @@ impl Modal {
             );
             return;
         }
-        let (heading, message) = local.heading();
+        let (heading, message) = local.heading(matches!(self.target, Target::Archive(_)));
         let warning = matches!(
             local.phase,
             TerminalPhase::Confirm
@@ -982,6 +1304,9 @@ impl Drop for Modal {
         if let Some(Task::Review { task, .. }) = self.task.take() {
             task.abort();
         }
+        if let Some(task) = self.archive_copy.take() {
+            task.abort();
+        }
     }
 }
 
@@ -1018,7 +1343,7 @@ mod tests {
                 .local
                 .as_ref()
                 .unwrap()
-                .heading()
+                .heading(false)
                 .1
                 .contains("Still waiting")
         );
@@ -1037,7 +1362,7 @@ mod tests {
                 .local
                 .as_ref()
                 .unwrap()
-                .heading()
+                .heading(false)
                 .1
                 .contains("could not verify")
         );

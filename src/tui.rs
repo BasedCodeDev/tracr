@@ -2234,6 +2234,7 @@ enum Command {
     CloseTerminal,
     CreateWorktree,
     DiscardWorktree,
+    ArchiveSession,
     DeleteSession,
     RecoverDiscard,
     GitToggle,
@@ -2430,6 +2431,7 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
         entries.extend([
             (Info, "Sessions", "i", "Session information"),
             (Relink, "Sessions", "m", "Move session"),
+            (ArchiveSession, "Sessions", "Shift+A", "Archive session"),
             (DeleteSession, "Sessions", "Delete", "Delete session…"),
         ]);
     }
@@ -2843,6 +2845,7 @@ fn unavailable(command: Command, browser: &Browser, view: &View) -> Option<Strin
             Some("Select a session first.".into())
         }
         Command::Relink => relink_unavailable(browser),
+        Command::ArchiveSession => session_archive_target(browser).err(),
         Command::DeleteSession => session_delete_target(browser).err(),
         Command::MoveFolder => crate::folder_move_ui::unavailable(browser),
         Command::Create => {
@@ -3963,11 +3966,14 @@ pub enum Action {
     OpenRelink,
     OpenFolderMove,
     OpenDiscard,
+    ArchiveSession,
     OpenSessionDelete,
     RecoverDiscard,
     ApplyDiscard,
     RetryDiscard,
     ReleaseDiscardIdle,
+    ReviewArchiveRelease,
+    CopyArchiveReport,
     ReviewDiscardTerminals,
     ConfirmDiscardTerminals,
     CloseDiscard,
@@ -3994,7 +4000,7 @@ fn selected_session(browser: &Browser) -> Option<crate::domain::SessionSummary> 
         .find(|s| Some(&s.key) == browser.selected.as_ref())
 }
 
-fn session_delete_target(
+fn codex_session_target(
     browser: &Browser,
 ) -> Result<crate::worktree_discard::SessionTarget, String> {
     let session = selected_session(browser).ok_or("Select a session first.")?;
@@ -4014,10 +4020,30 @@ fn session_delete_target(
             _ => None,
         })
         .ok_or("Fixture data is browse-only.")?;
+    Ok(crate::worktree_discard::SessionTarget { source, session })
+}
+
+fn session_delete_target(
+    browser: &Browser,
+) -> Result<crate::worktree_discard::SessionTarget, String> {
+    let target = codex_session_target(browser)?;
     if browser.state_path.is_none() {
         return Err("Persistent state is required to coordinate session deletion.".into());
     }
-    Ok(crate::worktree_discard::SessionTarget { source, session })
+    Ok(target)
+}
+
+fn session_archive_target(
+    browser: &Browser,
+) -> Result<crate::worktree_discard::SessionTarget, String> {
+    let target = codex_session_target(browser)?;
+    if target.session.archived {
+        return Err("This session is already archived.".into());
+    }
+    if browser.state_path.is_none() {
+        return Err("Persistent state is required to coordinate session archiving.".into());
+    }
+    Ok(target)
 }
 
 fn relink_unavailable(browser: &Browser) -> Option<String> {
@@ -4672,6 +4698,14 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
         KeyCode::Char('b') if view.focus == 0 => Command::FolderToggle,
         KeyCode::Char('m') if view.focus == 0 => Command::MoveFolder,
         KeyCode::Char('w') if view.focus == 0 => Command::CreateWorktree,
+        KeyCode::Char('A' | 'a')
+            if view.focus == 1
+                && key.kind == KeyEventKind::Press
+                && (key.modifiers == KeyModifiers::SHIFT
+                    || (key.code == KeyCode::Char('A') && key.modifiers.is_empty())) =>
+        {
+            Command::ArchiveSession
+        }
         KeyCode::Delete
             if view.focus == 0 && key.kind == KeyEventKind::Press && key.modifiers.is_empty() =>
         {
@@ -4821,6 +4855,8 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
                 return Action::OpenDiscard;
             }
         }
+        Command::ArchiveSession if view.context() == 1 => return Action::ArchiveSession,
+        Command::ArchiveSession => {}
         Command::DeleteSession if view.context() == 1 => return Action::OpenSessionDelete,
         Command::DeleteSession => {}
         Command::RecoverDiscard => return Action::RecoverDiscard,
@@ -5476,11 +5512,16 @@ pub async fn run_with_startup_trace(
             if let Some(modal) = view.discard.as_mut().filter(|modal| modal.ready()) {
                 while input_reader.poll(Duration::ZERO)? { let _ = input_reader.read()?; }
                 let session = modal.session_key().is_some();
+                let refreshing_archive = modal.archive_attempt_ready();
                 if let Some(result) = modal.tick().await {
                     use crate::worktree_discard_ui::Discarded;
 
                     view.discard = None;
                     match result {
+                        Ok(Discarded::Archived(key)) => {
+                            browser.mark_session_archived(&key);
+                            view.message = Some("Codex session archived.".into());
+                        }
                         Ok(Discarded::Session(key)) => {
                             browser.remove_session(&key);
                             view.message = Some("Codex session deleted.".into());
@@ -5521,6 +5562,8 @@ pub async fn run_with_startup_trace(
                         view.history.request_refresh();
                         candidates_dirty = true;
                     }
+                    discovery.refresh(&mut browser);
+                } else if refreshing_archive {
                     discovery.refresh(&mut browser);
                 }
             }
@@ -5831,6 +5874,32 @@ pub async fn run_with_startup_trace(
                         }
                     }
                     match action {
+                        Action::ArchiveSession => {
+                            let target = if pending.iter().any(Option::is_some) {
+                                Err("Wait for resume preparation to finish, then try archiving again.".into())
+                            } else {
+                                session_archive_target(&browser)
+                            };
+                            match target {
+                                Ok(target) => {
+                                    let Some(state) = relocation_state.clone() else { continue };
+                                    let local = view.terminals.borrow().session_terminals(&target.session.key);
+                                    view.message = None;
+                                    view.discard = Some(crate::worktree_discard_ui::Modal::for_archive(state, target, local));
+                                }
+                                Err(reason) => {
+                                    view.error_dialog = Some(crate::error_dialog::ErrorDialog::new(
+                                        "Archive session", "Could not start archiving.", reason,
+                                    ));
+                                }
+                            }
+                        }
+                        Action::ReviewArchiveRelease => {}
+                        Action::CopyArchiveReport => {
+                            if let Some(modal) = &mut view.discard {
+                                modal.copy_archive_report();
+                            }
+                        }
                         Action::OpenSessionDelete => {
                             match session_delete_target(&browser) {
                                 Ok(target) => {

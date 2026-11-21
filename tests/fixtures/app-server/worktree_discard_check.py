@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the discard dialog and recovery against a faultable or real Codex."""
+"""Exercise session management and worktree discard against a faultable or real Codex."""
 import base64
 import hashlib
 import json
@@ -124,12 +124,25 @@ def fake():
             result = {'data': rows[start:start + limit],
                       'nextCursor': str(start + limit) if start + limit < len(rows) else None}
         elif method == 'thread/read':
-            if tid in chats:
-                result = {'thread': chats[tid]}
+            if state.get('writer_on_read') == tid:
+                error = f'thread {tid} already has an active writer'
+            elif tid in chats:
+                chat = chats[tid]
+                result = {'thread': {**chat, 'updatedAt': chat.get('readUpdatedAt', chat['updatedAt'])}}
             elif state.get('unverified') == tid:
                 error = 'injected readback failure'
             else:
                 error = f'thread not loaded: {tid}'
+        elif method == 'thread/archive':
+            state.setdefault('archive_requests', []).append(tid)
+            if state.get('reject_archive') == tid:
+                error = 'injected archive failure'
+            elif (state.get('writer_on_archive') == tid
+                  or tid in state.get('shared', {}).get('loaded', {})):
+                error = f'thread {tid} already has an active writer'
+            elif state.get('unverified_archive') != tid:
+                chats[tid]['archived'] = True
+            save_state(store, state)
         elif method == 'thread/delete':
             if state.get('fail') == tid:
                 error = 'injected delete failure'
@@ -600,7 +613,7 @@ def check_selected_sessions(root, binary):
     selected = chat(8, 'Selected conversation', canAcceptDirectInput=True)
     parent = chat(7, 'Parent conversation')
     child = chat(6, 'Side chat', attachedToThreadId=parent['id'])
-    archived = chat(9, 'Archived conversation', archived=True)
+    archived = chat(9, 'Archived conversation', archived=True, readUpdatedAt=8)
     uncertain = chat(5, 'Uncertain deletion')
     tid = selected['id']
     other = {**selected, 'cwd': str(main), 'name': 'Same ID in another Codex home'}
@@ -650,6 +663,11 @@ def check_selected_sessions(root, binary):
         t.expect('DISPOSABLE CODING TERMINAL')
         t.send(b'\x02')
         t.expect('Open here')
+        t.send(b'A')
+        t.expect('terminal before archiving.')
+        assert not json.loads(store.read_text()).get('archive_requests')
+        t.send(b'\x1b')
+        t.wait(lambda: 'terminal before archiving.' not in t.text())
         t.send(b'\x1b[3~')
         t.expect('1 terminal in Tracr')
 
@@ -713,11 +731,261 @@ def check_selected_sessions(root, binary):
         t.close()
 
 
+def check_archive(root, binary):
+    root.mkdir()
+    home, other_home, folder = (root / name for name in ('codex', 'other-codex', 'project'))
+    for path in (home, other_home, folder):
+        path.mkdir()
+    store, other_store = home / 'threads.json', other_home / 'threads.json'
+
+    def chat(n, title, status='notLoaded'):
+        return dict(id=str(UUID(int=n)), cwd=str(folder), name=title, preview=title,
+                    createdAt=n, updatedAt=n, source='cli', archived=False,
+                    status={'type': status, 'activeFlags': []})
+
+    first = chat(5, 'Archive from actions')
+    second = chat(4, 'Archive from shortcut')
+    busy = chat(3, 'Busy conversation', status='active')
+    rejected = chat(2, 'Rejected archive')
+    unverified = chat(1, 'Unverified archive')
+    state = dict(chats={c['id']: c for c in (first, second, busy, rejected, unverified)},
+                 deleted=[], reject_archive=rejected['id'], unverified_archive=unverified['id'])
+    other_state = dict(chats={first['id']: {**first, 'cwd': str(other_home)}}, deleted=[])
+    save_state(store, state)
+    save_state(other_store, other_state)
+    env = {**os.environ, 'XDG_STATE_HOME': str(root / 'state'), 'TMPDIR': str(root)}
+    env.pop('TRACR_DEV_CONTROL', None)
+    fake_codex = str(Path(__file__).resolve())
+    t = Terminal([binary, '--codex-home', str(home), '--codex-home', str(other_home),
+                  '--codex-bin', fake_codex, str(folder)], env)
+
+    def archive_requests(*chats):
+        saved = json.loads(store.read_text())
+        assert saved.get('archive_requests', []) == [c['id'] for c in chats]
+        assert saved['deleted'] == []
+        assert json.loads(other_store.read_text()) == other_state
+        return saved['chats']
+
+    try:
+        t.inspect('ID: ' + first['id'])
+        t.send(b'?/shift+a')
+        t.expect('Shift+A Archive session')
+        t.send(b'\r')
+        t.expect('Codex session archived.')
+        t.wait(lambda: first['name'] not in t.text())
+        t.inspect('ID: ' + second['id'])
+        assert archive_requests(first)[first['id']]['archived']
+
+        t.send(b'aA')
+        t.wait(lambda: '[archived] ' + second['name'] in t.text())
+        t.inspect('ID: ' + second['id'])
+        t.send(b'A')
+        t.expect('This session is already archived.')
+        assert archive_requests(first, second)[second['id']]['archived']
+        t.send(b'\x1b')
+        t.wait(lambda: 'This session is already archived.' not in t.text())
+
+        t.send(b'a\x1b[H')
+        t.inspect('ID: ' + busy['id'])
+        t.send(b'A')
+        t.expect('Finish the active turn in Codex')
+        archive_requests(first, second)
+        t.send(b'\x1b')
+        t.wait(lambda: 'Finish the active turn in Codex' not in t.text())
+
+        t.send(b'j')
+        t.inspect('ID: ' + rejected['id'])
+        t.send(b'A')
+        t.expect('injected archive failure')
+        t.expect('Copy message')
+        assert not archive_requests(first, second, rejected)[rejected['id']]['archived']
+        t.send(b'\x1b')
+        t.wait(lambda: 'injected archive failure' not in t.text())
+
+        t.send(b'j')
+        t.inspect('ID: ' + unverified['id'])
+        t.send(b'A')
+        t.expect('Codex archive could not be verified.')
+        assert not archive_requests(first, second, rejected, unverified)[unverified['id']]['archived']
+        # The original request may have succeeded despite unverified readback.
+        # Retry checks Codex again before sending another archive RPC.
+        saved = json.loads(store.read_text())
+        saved['chats'][unverified['id']]['archived'] = True
+        save_state(store, saved)
+        t.send(b'\t\r')
+        t.expect('Codex session archived.')
+        archive_requests(first, second, rejected, unverified)
+        t.send(b'ra')
+        t.wait(lambda: '[archived] ' + first['name'] in t.text()
+               and '[archived] ' + second['name'] in t.text())
+        t.finish()
+    finally:
+        t.close()
+
+    fixture = root / 'fixture.json'
+    save_state(fixture, {'sessions': [{
+        'key': {'provider': 'codex', 'source_id': 'fixture', 'native_id': first['id']},
+        'title': 'Read-only conversation', 'cwd': str(folder), 'archived': False,
+        'created_at': 1, 'updated_at': 1,
+    }]})
+    t = Terminal([binary, 'browse', '--fixture', str(fixture), str(folder)], env)
+    try:
+        t.expect('Read-only conversation')
+        t.send(b'A')
+        t.expect('Could not start archiving.')
+        t.expect('Fixture data is browse-only.')
+        archive_requests(first, second, rejected, unverified)
+        t.send(b'\x1b')
+        t.wait(lambda: 'Could not start archiving.' not in t.text())
+        t.finish()
+    finally:
+        t.close()
+
+
+def check_archive_recovery(root, binary):
+    root.mkdir()
+    home, folder = root / 'codex', root / 'project'
+    home.mkdir()
+    folder.mkdir()
+    sessions = home / 'sessions'
+    sessions.mkdir()
+    tid = str(UUID(int=42))
+    rollout = sessions / 'release.jsonl'
+    rollout.write_text(json.dumps({'type': 'session_meta', 'payload': {'id': tid}}) + '\n'
+                       + json.dumps({'type': 'turn_context', 'payload': {
+                           'active_permission_profile': None}}) + '\n')
+    selected = dict(id=tid, cwd=str(folder), name='Session with an active writer',
+                    preview='Session with an active writer', createdAt=42, updatedAt=42,
+                    archived=False, source='cli', status={'type': 'notLoaded'},
+                    canAcceptDirectInput=True, path=str(rollout))
+    other = {**selected, 'id': str(UUID(int=41)), 'name': 'Other session',
+             'createdAt': 41, 'updatedAt': 41}
+    store = home / 'threads.json'
+    save_state(store, dict(chats={tid: selected, other['id']: other}, deleted=[]))
+    env = {**os.environ, 'XDG_STATE_HOME': str(root / 'state'), 'TMPDIR': str(root)}
+    env.pop('TRACR_DEV_CONTROL', None)
+    t = Terminal([binary, '--codex-home', str(home), '--codex-bin',
+                  str(Path(__file__).resolve()), str(folder)], env)
+    release_log = home / 'release.log'
+
+    def update(**fields):
+        save_state(store, {**json.loads(store.read_text()), **fields})
+
+    def counts(requests, releases):
+        saved = json.loads(store.read_text())
+        assert saved.get('archive_requests', []) == [tid] * requests
+        assert not saved['deleted'] and not saved['chats'][other['id']]['archived']
+        calls = release_log.read_text().splitlines() if release_log.exists() else []
+        assert calls == ['thread/resume', 'thread/unsubscribe'] * releases
+
+    def confirm_release():
+        t.expect('Release idle session…')
+        t.send(b'\t\t\r')
+        t.expect('Release this idle Codex session?')
+        t.expect('>[ Back ]')
+
+    try:
+        t.inspect('ID: ' + tid)
+        update(writer_on_read=tid)
+        t.send(b'A')
+        t.expect('A Codex client still has this session open.')
+        t.expect(f'{tid} already has an active writer')
+        assert 'Release idle session…' not in t.text()
+        t.send(b'\x1b')
+        t.wait(lambda: 'A Codex client still has this session open.' not in t.text())
+        counts(0, 0)
+        update(writer_on_read=None, writer_on_archive=tid)
+        t.send(b'A')
+        t.expect('A Codex client still has this session open.')
+        t.send(b'j')
+        t.send(b'\x1b')
+        t.wait(lambda: 'A Codex client still has this session open.' not in t.text())
+        counts(1, 0)
+        assert not json.loads(store.read_text())['chats'][tid]['archived']
+        t.inspect('ID: ' + tid)
+
+        update(writer_on_archive=None)
+        t.send(b'\r')
+        t.expect('DISPOSABLE CODING TERMINAL')
+        t.send(b'\x02')
+        t.expect('Open here')
+        t.send(b'A')
+        t.expect('Close listed terminals…')
+        t.send(b'\x1b[Z\r')
+        t.expect('Close 1 terminal?')
+        assert not (home / 'terminal-closing').exists()
+        t.send(b'\t\r')
+        t.expect('The Tracr terminal closed.')
+        counts(1, 0)
+
+        update(shared={'loaded': {tid: {'type': 'idle'}}, 'attached': True})
+        t.send(b'\t\r')
+        confirm_release()
+        counts(2, 0)
+        update(shared={'loaded': {tid: {'type': 'active', 'activeFlags': []}}})
+        t.send(b'\t\r')
+        t.expect('no longer confirmed idle')
+        counts(2, 0)
+
+        update(shared={'loaded': {tid: {'type': 'idle'}}, 'attached': True})
+        t.send(b'\t\r')
+        confirm_release()
+        t.send(b'\t\r')
+        t.expect('Close the attached Codex client')
+        counts(3, 1)
+
+        update(shared={'loaded': {tid: {'type': 'idle'}}})
+        t.send(b'\t\r')
+        confirm_release()
+        t.send(b'\t\r')
+        t.expect('The idle session was released.')
+        counts(4, 2)
+        t.send(b'\t\r')
+        t.expect('Codex session archived.')
+        counts(5, 2)
+        assert json.loads(store.read_text())['chats'][tid]['archived']
+        t.finish()
+    finally:
+        t.close()
+
+
 def check_native(root, binary, codex):
     sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'scripts'))
     import probe_codex_relocation as probe
 
     probe.ALLOWED_METHODS |= {'thread/fork'}
+
+    fixture_root = root / 'session-archive'
+    fixture = probe.prepare_fixture(codex, fixture_root, 'legacy')
+    session_env = fixture['env']
+    tid = fixture['baseline']['id']
+    folder = Path(fixture['baseline']['cwd'])
+    t = Terminal([binary, '--codex-home', session_env['CODEX_HOME'], '--codex-bin', codex,
+                  str(folder)], session_env)
+    try:
+        t.inspect('ID: ' + tid)
+        t.send(b'A')
+        t.expect('Codex session archived.')
+        t.send(b'a')
+        t.inspect('ID: ' + tid)
+        server = probe.Server(codex, fixture_root, session_env)
+        try:
+            assert any(thread['id'] == tid for thread in server.call('thread/list', {
+                'useStateDbOnly': True, 'archived': True,
+            })['data'])
+        finally:
+            server.close()
+        t.send(b'\x1b[3~')
+        t.expect('Permanently delete this Codex session?')
+        t.expect('Status Archived')
+        t.send(b'\t')
+        t.expect('>[ Delete session ]')
+        t.send(b'\r')
+        t.expect('Codex session deleted.')
+        assert folder.is_dir()
+        t.finish()
+    finally:
+        t.close()
 
     fixture_root = root / 'session-delete'
     fixture = probe.prepare_fixture(codex, fixture_root, 'legacy')
@@ -812,5 +1080,7 @@ if __name__ == '__main__':
             else:
                 check_local_terminals(root / 'local-terminals', binary)
                 check_selected_sessions(root / 'selected-sessions', binary)
+                check_archive(root / 'archive-sessions', binary)
+                check_archive_recovery(root / 'archive-recovery', binary)
                 check_fake(root, binary)
         print('worktree discard: passed')

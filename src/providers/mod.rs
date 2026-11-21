@@ -23,6 +23,11 @@ pub enum ProviderError {
     InvalidData(String),
     #[error("provider unavailable: {0}")]
     Unavailable(String),
+    #[error("Codex RPC error: {packet}{diagnostics}")]
+    CodexRpc {
+        packet: serde_json::Value,
+        diagnostics: String,
+    },
     #[error("invalid or expired pagination cursor")]
     InvalidCursor,
     #[error("provider I/O error: {0}")]

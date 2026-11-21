@@ -591,6 +591,22 @@ impl Browser {
         self.reconcile(old_index);
     }
 
+    pub(crate) fn mark_session_archived(&mut self, key: &SessionKey) {
+        let old_index = self
+            .visible()
+            .iter()
+            .position(|session| Some(&session.key) == self.selected.as_ref())
+            .unwrap_or(0);
+        for source in &mut self.sources {
+            for inventory in [&mut source.committed, &mut source.staging] {
+                if let Some(session) = inventory.get_mut(key) {
+                    session.archived = true;
+                }
+            }
+        }
+        self.reconcile(old_index);
+    }
+
     pub fn resume_provider(&self, key: &SessionKey) -> Result<Arc<Provider>, String> {
         let source = self
             .sources

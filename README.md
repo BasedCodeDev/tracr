@@ -839,6 +839,17 @@ links. This does not update Codex session paths after a move outside tracr. Use
 or relink affected sessions after an external move. Existing absolute-linked
 worktrees are not converted or repaired by creating a new one.
 
+## Archive a Codex session
+
+Select a row in **Sessions** and press **Shift+A**, or choose **Archive
+session** from `?`. Archiving preserves the conversation and hides it from
+the default session list. Press **a** to show archived sessions. To resume an
+archived conversation, unarchive it in Codex first.
+
+If Codex still has the session open, the archive dialog explains how to clear
+the blocker and **Retry**. It can close a listed Tracr terminal after
+confirmation or offer to release an eligible idle Codex session.
+
 ## Delete a Codex session
 
 Select a row in **Sessions** and press **Delete**, or choose **Delete session…**
