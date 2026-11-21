@@ -3369,7 +3369,7 @@ fn graph_viewport(spans: Vec<Span<'static>>, offset: usize, width: usize) -> Lin
 
 /// Draw connectors from the complete displayed hierarchy, including projected
 /// worktrees. Filesystem parents and viewport boundaries are not tree endings.
-fn folder_tree_labels(rows: &[crate::browser::FolderRow]) -> Vec<String> {
+fn folder_tree_prefixes(rows: &[crate::browser::FolderRow]) -> Vec<String> {
     let mut later_sibling = vec![false; rows.len()];
     let mut depths = Vec::new();
     for (index, row) in rows.iter().enumerate().rev() {
@@ -3387,39 +3387,32 @@ fn folder_tree_labels(rows: &[crate::browser::FolderRow]) -> Vec<String> {
         .map(|(index, row)| {
             ancestors.resize(row.depth + 1, false);
             ancestors[row.depth] = later_sibling[index];
-            let mut label = String::new();
+            let mut prefix = String::new();
             if row.depth > 0 {
                 for &continues in ancestors.iter().take(row.depth.min(20)).skip(1) {
-                    label.push_str(if continues { "│  " } else { "   " });
+                    prefix.push_str(if continues { "│  " } else { "   " });
                 }
-                label.push_str(if later_sibling[index] {
+                prefix.push_str(if later_sibling[index] {
                     "├─ "
                 } else {
                     "└─ "
                 });
             }
-            label.push_str(&safe_text(&row.label));
-            label.push_str(&format!(" ({})", row.count));
-            label
+            prefix
         })
         .collect()
 }
 
 fn folder_tree_line(
     row: &crate::browser::FolderRow,
-    label: &str,
+    prefix: String,
     status: crate::domain::RuntimeStatus,
-    offset: usize,
-    width: usize,
 ) -> Line<'static> {
-    let text = format!("{} ({})", safe_text(&row.label), row.count);
-    let prefix = &label[..label.len() - text.len()];
+    use crate::domain::RuntimeStatus;
+
     let text_style =
         activity_color(status).map_or(Style::default(), |color| Style::default().fg(color));
-    let mut spans = vec![Span::styled(
-        prefix.to_owned(),
-        Style::default().fg(Color::White),
-    )];
+    let mut spans = vec![Span::styled(prefix, Style::default().fg(Color::White))];
     let safe_label = safe_text(&row.label);
     let (name, dirty) = safe_label
         .strip_suffix(" *")
@@ -3440,8 +3433,43 @@ fn folder_tree_line(
             Style::default().fg(crate::git_render::DIRTY_COLOR),
         ));
     }
-    spans.push(Span::styled(format!(" ({})", row.count), text_style));
-    graph_viewport(spans, offset, width)
+    if row.count == 0 {
+        spans.push(Span::styled(" (0)", text_style));
+    } else {
+        let counts = &row.status_counts;
+        let groups = [
+            ("R", counts.running, RuntimeStatus::Running),
+            ("I", counts.idle, RuntimeStatus::Idle),
+            (
+                "W",
+                counts.waiting,
+                RuntimeStatus::Waiting {
+                    approval: true,
+                    input: false,
+                },
+            ),
+            ("U", counts.unloaded, RuntimeStatus::Unloaded),
+            ("?", counts.unknown, RuntimeStatus::Unknown),
+            ("E", counts.error, RuntimeStatus::Error),
+        ];
+        spans.push(Span::styled(" (", text_style));
+        for (index, (label, count, status)) in groups
+            .into_iter()
+            .filter(|(_, count, _)| *count > 0)
+            .enumerate()
+        {
+            if index > 0 {
+                spans.push(Span::styled(" ", text_style));
+            }
+            spans.push(Span::styled(label, text_style));
+            spans.push(Span::styled(
+                count.to_string(),
+                Style::default().fg(activity_color(status).unwrap_or(Color::Reset)),
+            ));
+        }
+        spans.push(Span::styled(")", text_style));
+    }
+    Line::from(spans)
 }
 
 fn folder_title(browser: &Browser, width: u16) -> String {
@@ -3466,28 +3494,22 @@ fn draw_pane(frame: &mut Frame<'_>, area: Rect, pane: usize, browser: &Browser, 
         0 => {
             let folders = view.folder_rows(browser);
             let selected = folders.iter().position(|row| row.filter == browser.folder);
-            let labels = folder_tree_labels(&folders);
+            let lines: Vec<_> = folders
+                .iter()
+                .zip(folder_tree_prefixes(&folders))
+                .map(|(row, prefix)| {
+                    folder_tree_line(row, prefix, browser.folder_activity(&row.filter))
+                })
+                .collect();
             // Reserve an interior scrollbar column when the folder list overflows.
             let scrolling = folders.len() > usize::from(pane_block("", false).inner(area).height);
             let width = usize::from(area.width.saturating_sub(4 + u16::from(scrolling)));
             let offset = selected
-                .map(|index| {
-                    unicode_width::UnicodeWidthStr::width(labels[index].as_str())
-                        .saturating_sub(width)
-                })
+                .map(|index| lines[index].width().saturating_sub(width))
                 .unwrap_or(0);
-            let items: Vec<_> = folders
-                .iter()
-                .zip(&labels)
-                .map(|(row, label)| {
-                    ListItem::new(folder_tree_line(
-                        row,
-                        label,
-                        browser.folder_activity(&row.filter),
-                        offset,
-                        width,
-                    ))
-                })
+            let items: Vec<_> = lines
+                .into_iter()
+                .map(|line| ListItem::new(graph_viewport(line.spans, offset, width)))
                 .collect();
             // Folder rows occupy one line each. Keep the selection centered,
             // clamping at the ends so the viewport stays filled.
@@ -9352,7 +9374,7 @@ mod folder_viewport_tests {
     #[test]
     fn folder_connectors_stay_white_while_text_keeps_activity_color() {
         use crate::{
-            browser::{FolderFilter, FolderRow},
+            browser::{FolderFilter, FolderRow, FolderStatusCounts},
             domain::RuntimeStatus,
         };
         use ratatui::style::Color;
@@ -9360,7 +9382,15 @@ mod folder_viewport_tests {
             filter: FolderFilter::Path("/project".into()),
             label: "◇ project *".into(),
             depth: 2,
-            count: 1,
+            count: 21,
+            status_counts: FolderStatusCounts {
+                running: 1,
+                idle: 2,
+                waiting: 3,
+                unloaded: 4,
+                unknown: 5,
+                error: 6,
+            },
         };
         for status in [
             RuntimeStatus::Running,
@@ -9370,9 +9400,32 @@ mod folder_viewport_tests {
                 input: false,
             },
         ] {
+            let line = super::folder_tree_line(&row, "│  └─ ".into(), status);
+            assert_eq!(line.to_string(), "│  └─ ◇ project * (R1 I2 W3 U4 ?5 E6)");
+            let tail = " (R1 I2 W3 U4 ?5 E6)";
+            let offset = line.width() - tail.len();
+            let suffix = super::graph_viewport(line.spans, offset, tail.len());
+            assert_eq!(suffix.to_string(), tail);
+            let digit_colors: Vec<_> = suffix
+                .spans
+                .iter()
+                .filter(|span| span.content.chars().all(|c| c.is_ascii_digit()))
+                .map(|span| span.style.fg)
+                .collect();
+            assert_eq!(
+                digit_colors,
+                [
+                    Some(Color::Green),
+                    Some(Color::Rgb(255, 255, 170)),
+                    Some(Color::Rgb(255, 165, 0)),
+                    Some(Color::Reset),
+                    Some(Color::Reset),
+                    Some(Color::Reset),
+                ]
+            );
             for offset in [0, 1, 3, 4, 6] {
-                let line =
-                    super::folder_tree_line(&row, "│  └─ ◇ project * (1)", status, offset, 40);
+                let line = super::folder_tree_line(&row, "│  └─ ".into(), status);
+                let line = super::graph_viewport(line.spans, offset, 40);
                 for span in line.spans {
                     if span.content.contains(['│', '└', '─']) {
                         assert_eq!(span.style.fg, Some(Color::White));
@@ -9395,6 +9448,7 @@ mod folder_viewport_tests {
             label: label.into(),
             depth,
             count: 0,
+            status_counts: Default::default(),
             filter: FolderFilter::Path(std::path::PathBuf::from(label)),
         };
         // The linked worktree's filesystem path is irrelevant to this hierarchy.
@@ -9406,24 +9460,26 @@ mod folder_viewport_tests {
             row("other", 1),
             row("child", 2),
         ];
-        let labels = super::folder_tree_labels(&rows);
+        let prefixes = super::folder_tree_prefixes(&rows);
         assert_eq!(
-            labels,
-            [
-                "/ (0)",
-                "├─ project (0)",
-                "│  └─ feature (0)",
-                "│     └─ src (0)",
-                "└─ other (0)",
-                "   └─ child (0)"
-            ]
+            prefixes,
+            ["", "├─ ", "│  └─ ", "│     └─ ", "└─ ", "   └─ "]
         );
         // Clipping before the later sibling must not turn project into a corner.
-        assert_eq!(&labels[1..3], ["├─ project (0)", "│  └─ feature (0)"]);
+        assert_eq!(&prefixes[1..3], ["├─ ", "│  └─ "]);
         rows.drain(2..4);
         assert_eq!(
-            super::folder_tree_labels(&rows),
-            ["/ (0)", "├─ project (0)", "└─ other (0)", "   └─ child (0)"]
+            super::folder_tree_prefixes(&rows),
+            ["", "├─ ", "└─ ", "   └─ "]
+        );
+        assert_eq!(
+            super::folder_tree_line(
+                &rows[0],
+                String::new(),
+                crate::domain::RuntimeStatus::Unknown
+            )
+            .to_string(),
+            "/ (0)"
         );
     }
 

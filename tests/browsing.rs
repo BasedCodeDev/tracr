@@ -1272,6 +1272,10 @@ async fn linked_checkout_is_projected_under_repository_and_aggregates_sessions()
     records.truncate(2);
     records[0].cwd = Some("/scratch/feature/src".into());
     records[1].cwd = Some("/projects/app/src".into());
+    let statuses = std::collections::BTreeMap::from([
+        (records[0].key.clone(), RuntimeStatus::Running),
+        (records[1].key.clone(), RuntimeStatus::Idle),
+    ]);
     browser.begin_refresh();
     browser.apply(Update::Page {
         generation: browser.generation,
@@ -1282,6 +1286,12 @@ async fn linked_checkout_is_projected_under_repository_and_aggregates_sessions()
     browser.apply(Update::Finished {
         generation: browser.generation,
         source: 0,
+        error: None,
+    });
+    browser.apply(Update::Live {
+        generation: browser.generation,
+        source: 0,
+        statuses,
         error: None,
     });
     let wt = |path: &str| tracr::git::Worktree {
@@ -1332,6 +1342,11 @@ async fn linked_checkout_is_projected_under_repository_and_aggregates_sessions()
     assert!(!rows.iter().any(|r| r.label.starts_with("Worktrees")));
     assert_eq!(rows[feature].depth, rows[group].depth + 1);
     assert_eq!(rows[feature].count, 1);
+    assert_eq!(rows[feature].status_counts.running, 1);
+    assert_eq!(rows[feature].status_counts.idle, 0);
+    assert_eq!(rows[group].count, 2);
+    assert_eq!(rows[group].status_counts.running, 1);
+    assert_eq!(rows[group].status_counts.idle, 1);
     browser.expanded.insert("/scratch/feature".into());
     let expanded_rows = browser.folder_rows();
     let child = expanded_rows
@@ -1339,6 +1354,7 @@ async fn linked_checkout_is_projected_under_repository_and_aggregates_sessions()
         .find(|r| r.filter == FolderFilter::Path("/scratch/feature/src".into()))
         .unwrap();
     assert_eq!(child.depth, rows[feature].depth + 1);
+    assert_eq!(child.status_counts, rows[feature].status_counts);
     browser.expanded.remove(&PathBuf::from("/scratch/feature"));
     assert!(
         !browser

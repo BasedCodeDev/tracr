@@ -4,9 +4,9 @@ use std::{
     path::{Path, PathBuf},
 };
 use tracr::{
-    browser::{Browser, FolderFilter, SourceSpec, Update},
+    browser::{Browser, FolderFilter, FolderStatusCounts, SourceSpec, Update},
     config::{SourceConfig, source_id},
-    domain::{ProviderId, RuntimeStatus, SessionKey},
+    domain::{FolderStatus, ProviderId, RuntimeStatus, SessionKey, SessionSummary},
     providers::codex_live::LiveClient,
 };
 fn setup(settings: serde_json::Value) -> (tempfile::TempDir, PathBuf, SourceConfig) {
@@ -121,7 +121,6 @@ fn snapshots_are_source_and_generation_scoped() {
 #[test]
 fn folder_colors_follow_visible_descendants_and_waiting_wins() {
     use ratatui::{Terminal, backend::TestBackend, style::Color};
-    use tracr::domain::SessionSummary;
     let mut browser = Browser::new(vec![SourceSpec::Fixture("fixture".into())]);
     browser.open_folder("/work/app".into());
     browser.begin_refresh();
@@ -191,6 +190,10 @@ fn folder_colors_follow_visible_descendants_and_waiting_wins() {
         .draw(|f| tracr::tui::draw(f, &browser, &view))
         .unwrap();
     let buffer = terminal.backend().buffer();
+    assert!(buffer.content.chunks(140).any(|row| {
+        let text: String = row.iter().map(|cell| cell.symbol()).collect();
+        text.contains("app (R1 W1)")
+    }));
     assert!(
         buffer
             .content
@@ -227,6 +230,169 @@ fn folder_colors_follow_visible_descendants_and_waiting_wins() {
     assert_eq!(
         browser.folder_activity(&folder("/work")),
         RuntimeStatus::Unknown
+    );
+}
+
+#[test]
+fn folder_status_counts_roll_up_and_follow_live_updates() {
+    use RuntimeStatus::*;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    let waiting = |approval, input| Waiting { approval, input };
+    let mut browser = Browser::new(vec![SourceSpec::Fixture("fixture".into())]);
+    browser.open_folder("/work/app".into());
+    browser.expanded.remove(Path::new("/work/app"));
+    browser.begin_refresh();
+    let mut sessions = Vec::new();
+    let mut statuses = BTreeMap::new();
+    for (index, (cwd, status, archived)) in [
+        (Some("/work/app"), Some(Running), false),
+        (Some("/work/app/child"), Some(Idle), false),
+        (Some("/work/app/child"), Some(waiting(true, false)), false),
+        (Some("/work/app/child"), Some(waiting(false, true)), false),
+        (Some("/work/app/child"), Some(waiting(true, true)), false),
+        (Some("/work/app/child"), Some(Unloaded), false),
+        (Some("/work/app/child"), None, false),
+        (Some("/work/app/child"), Some(Error), false),
+        (Some("/work/app/child"), Some(Running), true),
+        (Some("/missing"), Some(Error), false),
+        (None, Some(Idle), false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let session: SessionSummary = serde_json::from_value(json!({
+            "key": {"provider":"codex","source_id":"fixture","native_id":index.to_string()},
+            "title":"Session", "cwd":cwd,"created_at":1,"updated_at":2,
+            "archived":archived,"source_kind":null,"git":null
+        }))
+        .unwrap();
+        if let Some(status) = status {
+            statuses.insert(session.key.clone(), status);
+        }
+        sessions.push(session);
+    }
+    let running_key = sessions[0].key.clone();
+    browser.apply(Update::Page {
+        generation: 1,
+        source: 0,
+        sessions,
+        warnings: vec![],
+    });
+    browser.apply(Update::Finished {
+        generation: 1,
+        source: 0,
+        error: None,
+    });
+    browser.apply(Update::Folder {
+        generation: 1,
+        path: "/missing".into(),
+        status: FolderStatus::Unlinked,
+    });
+    browser.apply(Update::Live {
+        generation: 1,
+        source: 0,
+        statuses: statuses.clone(),
+        error: None,
+    });
+
+    let app = FolderFilter::Path("/work/app".into());
+    let counts = |browser: &Browser, filter| {
+        let row = browser
+            .folder_rows()
+            .into_iter()
+            .find(|row| row.filter == filter)
+            .unwrap();
+        (row.count, row.status_counts)
+    };
+    let expected = FolderStatusCounts {
+        running: 1,
+        idle: 1,
+        waiting: 3,
+        unloaded: 1,
+        unknown: 1,
+        error: 1,
+    };
+    assert_eq!(counts(&browser, app.clone()), (8, expected.clone()));
+    assert_eq!(
+        counts(&browser, FolderFilter::Path("/work".into())),
+        (8, expected.clone())
+    );
+    assert!(
+        browser
+            .folder_rows()
+            .iter()
+            .all(|row| row.filter != FolderFilter::Path("/work/app/child".into()))
+    );
+    assert_eq!(
+        counts(&browser, FolderFilter::Unlinked),
+        (
+            1,
+            FolderStatusCounts {
+                error: 1,
+                ..Default::default()
+            }
+        )
+    );
+    assert_eq!(
+        counts(&browser, FolderFilter::Unknown),
+        (
+            1,
+            FolderStatusCounts {
+                idle: 1,
+                ..Default::default()
+            }
+        )
+    );
+
+    let view = tracr::tui::View {
+        drawer_open: true,
+        dialog_area: true,
+        focus: 0,
+        ..Default::default()
+    };
+    let mut terminal = Terminal::new(TestBackend::new(24, 15)).unwrap();
+    let mut selected_folder_line = |browser: &Browser| {
+        terminal
+            .draw(|frame| tracr::tui::draw(frame, browser, &view))
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .chunks(24)
+            .find(|row| row[1].symbol() == ">")
+            .unwrap()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>()
+    };
+    assert!(selected_folder_line(&browser).contains("(R1 I1 W3 U1 ?1 E1)"));
+
+    statuses.insert(running_key, Idle);
+    browser.apply(Update::Live {
+        generation: 1,
+        source: 0,
+        statuses,
+        error: None,
+    });
+    let updated = FolderStatusCounts {
+        running: 0,
+        idle: 2,
+        ..expected
+    };
+    assert_eq!(counts(&browser, app.clone()), (8, updated.clone()));
+    assert!(selected_folder_line(&browser).contains("(I2 W3 U1 ?1 E1)"));
+    browser.include_archived = true;
+    assert_eq!(
+        counts(&browser, app),
+        (
+            9,
+            FolderStatusCounts {
+                running: 1,
+                ..updated
+            }
+        )
     );
 }
 
