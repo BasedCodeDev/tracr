@@ -192,7 +192,7 @@ fn folder_colors_follow_visible_descendants_and_waiting_wins() {
     let buffer = terminal.backend().buffer();
     assert!(buffer.content.chunks(140).any(|row| {
         let text: String = row.iter().map(|cell| cell.symbol()).collect();
-        text.contains(" app ") && text.contains("1 waiting")
+        text.contains(" app (2)") && text.trim_end_matches([' ', '┃', '│']).ends_with("1 1")
     }));
     assert!(
         buffer
@@ -377,41 +377,31 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
             .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
             .collect::<Vec<_>>()
     };
-    let cue = "3 waiting · 1 error";
+    let has_cue = |row: &str, label: &str, cue: &str| {
+        row.contains(label) && row.trim_end_matches([' ', '┃', '│', '🮇']).ends_with(cue)
+    };
     let summary = "3 waiting · 1 error · 1 idle · 1 running · 1 unknown · 1 unloaded";
     let rows = render(&browser, 100, 20);
     assert!(rows[18].contains(summary));
-    assert!(
-        rows.iter()
-            .any(|row| row.contains(" app ") && row.contains(cue))
-    );
-    assert!(
-        rows.iter()
-            .any(|row| row.contains(" work ") && row.contains(cue))
-    );
+    assert!(rows.iter().any(|row| has_cue(row, " app (8)", "3 1 1")));
+    assert!(rows.iter().any(|row| has_cue(row, " work (8)", "3 1 1")));
     assert!(!rows.iter().any(|row| row.contains(" child ")));
     assert!(
         rows.iter()
-            .any(|row| row.contains("Unlinked folders") && row.contains("1 error"))
+            .any(|row| has_cue(row, "Unlinked folders (1)", "1"))
     );
     assert!(
         rows.iter()
-            .any(|row| row.contains("Unknown folders") && !row.contains("idle"))
+            .any(|row| has_cue(row, "Unknown folders (1)", "(1)"))
     );
 
     browser.expanded.insert("/work/app".into());
     let rows = render(&browser, 100, 20);
-    assert!(
-        rows.iter()
-            .any(|row| row.contains(" child ") && row.contains(cue))
-    );
+    assert!(rows.iter().any(|row| has_cue(row, " child (7)", "3 1")));
     assert!(!rows.iter().any(|row| row.contains(" leaf ")));
     browser.expanded.insert("/work/app/child".into());
     let rows = render(&browser, 100, 20);
-    assert!(
-        rows.iter()
-            .any(|row| row.contains(" leaf ") && row.contains(cue))
-    );
+    assert!(rows.iter().any(|row| has_cue(row, " leaf (7)", "3 1")));
 
     let narrow = render(&browser, 38, 18);
     assert!(narrow[15].contains("3 waiting · 1 error · 1 idle"));
@@ -437,10 +427,9 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
         ..expected
     };
     assert_eq!(counts(&browser, app.clone()), (8, updated.clone()));
-    assert!(
-        render(&browser, 100, 20)[18]
-            .contains("3 waiting · 1 error · 2 idle · 1 unknown · 1 unloaded")
-    );
+    let rows = render(&browser, 100, 20);
+    assert!(rows[18].contains("3 waiting · 1 error · 2 idle · 1 unknown · 1 unloaded"));
+    assert!(rows.iter().any(|row| has_cue(row, " app (8)", "3 1")));
     browser.include_archived = true;
     assert_eq!(
         counts(&browser, app),
@@ -453,10 +442,8 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
         )
     );
     let rows = render(&browser, 100, 20);
-    assert!(
-        rows.iter()
-            .any(|row| row.contains(" quiet ") && row.contains("1 waiting"))
-    );
+    assert!(rows.iter().any(|row| has_cue(row, " quiet (1)", "1")));
+    assert!(rows.iter().any(|row| has_cue(row, " app (9)", "3 1 1")));
     for status in statuses.values_mut() {
         if matches!(status, Waiting { .. } | Error) {
             *status = Idle;
@@ -469,12 +456,9 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
         error: None,
     });
     let rows = render(&browser, 100, 20);
-    assert!(rows.iter().any(|row| row.contains(" app ")));
-    assert!(
-        !rows
-            .iter()
-            .any(|row| row.contains(" waiting") || row.contains(" error"))
-    );
+    assert!(rows.iter().any(|row| has_cue(row, " app (9)", "1")));
+    assert!(rows.iter().any(|row| has_cue(row, " quiet (1)", "(1)")));
+    assert!(!rows[18].contains(" waiting") && !rows[18].contains(" error"));
 }
 
 #[test]

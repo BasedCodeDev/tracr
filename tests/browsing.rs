@@ -1372,15 +1372,13 @@ async fn linked_checkout_is_projected_under_repository_and_aggregates_sessions()
             .map(|row| row.iter().map(|cell| cell.symbol()).collect())
             .collect();
         assert!(
-            lines
-                .iter()
-                .any(|line| line.contains(" app ") && line.contains("1 waiting"))
+            lines.iter().any(|line| line.contains(" app (2)")
+                && line.trim_end_matches([' ', '┃', '│', '🮇']).ends_with('1')),
+            "{}",
+            lines.join("\n")
         );
-        assert!(
-            lines
-                .iter()
-                .any(|line| line.contains("◇ main") && line.contains("1 waiting"))
-        );
+        assert!(lines.iter().any(|line| line.contains("◇ main (1)")
+            && line.trim_end_matches([' ', '┃', '│', '🮇']).ends_with('1')));
     }
     browser.expanded.insert("/scratch/feature".into());
     let expanded_rows = browser.folder_rows();
@@ -1946,12 +1944,11 @@ async fn folder_pane_pins_attention_when_selection_and_width_change() {
             .unwrap();
         assert!(selected.contains("feature-with-界"), "{selected}");
         assert!(selected.contains('…'), "{selected}");
-        assert!(selected.contains("1 error"), "{selected}");
+        assert!(selected.contains("… (1)"), "{selected}");
         assert!(before[0].contains("Folders"));
         let end = |line: &str| {
-            let label = "1 error";
-            let start = line.rfind(label).unwrap();
-            line[..start].chars().count() + label.len() - 1
+            let start = line.rfind('1').unwrap();
+            line[..start].chars().count()
         };
         let parent = before
             .iter()
@@ -1972,7 +1969,7 @@ async fn folder_pane_pins_attention_when_selection_and_width_change() {
             .iter()
             .find(|line| line.contains("Unlinked folders"))
             .unwrap();
-        assert!(!selected_after.contains("error"));
+        assert!(selected_after.contains("Unlinked folders (0)"));
     }
 }
 
