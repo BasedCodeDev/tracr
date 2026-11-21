@@ -121,7 +121,7 @@ enum Ownership {
 pub(crate) struct Session {
     ownership: Ownership,
     pub(crate) id: u64,
-    key: Option<SessionKey>,
+    pub(crate) key: Option<SessionKey>,
     pub(crate) title: String,
     pub(crate) folder: std::path::PathBuf,
     master: Box<dyn MasterPty + Send>,
@@ -148,6 +148,10 @@ pub(crate) struct Session {
     output_closed: bool,
 }
 impl Session {
+    pub(crate) fn is_closing(&self) -> bool {
+        self.stopping.is_some()
+    }
+
     pub(crate) fn status_span(&self, browser: &crate::browser::Browser) -> Span<'static> {
         if self.stopping.is_some() {
             return Span::styled("closing", Style::default().fg(Color::DarkGray));
@@ -579,6 +583,14 @@ impl Manager {
             output_closed: false,
         });
         Ok(())
+    }
+
+    pub(crate) fn launch_in_empty_folder(
+        &mut self,
+        command: &LaunchCommand,
+        title: String,
+    ) -> Result<()> {
+        self.launch(command, None, title)
     }
     pub fn poll(&mut self) -> (bool, Vec<ExitNotice>) {
         let mut changed = false;

@@ -740,6 +740,11 @@ impl Browser {
     pub fn visible(&self) -> Vec<SessionSummary> {
         self.matching_sessions(&self.query, !self.query.trim().is_empty(), false)
     }
+    pub(crate) fn folder_has_unarchived_sessions(&self, folder: &FolderFilter) -> bool {
+        self.all()
+            .iter()
+            .any(|session| !session.archived && self.matches_folder(session, folder))
+    }
     pub fn search_results(&self, query: &str) -> Vec<SessionSummary> {
         self.matching_sessions(query, true, self.deep_search)
     }
@@ -799,14 +804,21 @@ impl Browser {
                 .as_ref()
                 .is_some_and(|p| self.folders.get(p) == Some(&FolderStatus::Unlinked)),
             FolderFilter::Unknown => session.cwd.as_ref().is_none_or(|p| !p.is_absolute()),
-            FolderFilter::Path(path) => session.cwd.as_ref().is_some_and(|p| {
-                if self.checkout_root(path) == Some(path.as_path()) {
-                    self.checkout_root(p) == Some(path.as_path())
-                } else {
-                    p == path
-                }
-            }),
+            FolderFilter::Path(path) => session
+                .cwd
+                .as_deref()
+                .is_some_and(|cwd| self.folder_matches_path(path, cwd)),
         }
+    }
+
+    pub(crate) fn folder_matches_path(
+        &self,
+        folder: &std::path::Path,
+        cwd: &std::path::Path,
+    ) -> bool {
+        folder == cwd
+            || (self.checkout_root(folder) == Some(folder)
+                && self.checkout_root(cwd) == Some(folder))
     }
     /// Remember graph order per repository, including while another repository is viewed.
     pub fn order_worktrees<'a>(

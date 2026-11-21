@@ -314,10 +314,11 @@ With fewer than 12 content rows, only the focused drawer panel is shown.
   visible beside the session list on wide screens.
 - Up / Down or `k/j` selects items. In Folders, `l` expands a folder;
   Left / `h` collapses it or selects its displayed parent.
-- Enter opens the only session, or starts creation when a folder has no
-  sessions. With multiple sessions, the main view shows the list. The drawer
-  hides for coding; focus moves to the session or session list. Incomplete discovery
-  does not start a session automatically.
+- Enter opens the only existing session or attaches to the highlighted terminal.
+  With multiple choices, keyboard focus moves to Sessions. An open terminal can
+  appear there before its history is discovered. Enter starts a new session
+  automatically after discovery confirms there are no open terminals or
+  unarchived sessions in the folder. Press **n** to start another session.
 - Drawer selection and scroll positions survive toggles and terminal resizes.
   Dialogs belong to the area that opened them: toggling preserves unfinished
   forms in both areas. Background operations continue and their results return
