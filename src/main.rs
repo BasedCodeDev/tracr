@@ -311,8 +311,29 @@ async fn run(cli: Cli, launched: std::time::Instant) -> Result<u8, Box<dyn std::
         }
     }
 }
+fn main() -> ExitCode {
+    // Keep the detached host on a small dedicated runtime.
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("--terminal-host-internal"))
+    {
+        return match terminal_host_main() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("tracr: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    window_main()
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn terminal_host_main() -> std::io::Result<()> {
+    tracr::terminal_host::run().await
+}
+
 #[tokio::main]
-async fn main() -> ExitCode {
+async fn window_main() -> ExitCode {
     let launched = std::time::Instant::now();
     let cli = Cli::parse();
     // Validate after global arguments have propagated from the parent command.

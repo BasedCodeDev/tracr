@@ -9,7 +9,7 @@ import subprocess
 import sys
 import threading
 import time
-from pty_support import Terminal
+from pty_support import Terminal, stop_terminal_host
 from real_status_check import probe, Owner
 from diagnostics import run_cli, scratch_dir
 
@@ -218,6 +218,7 @@ def check(binary, codex, root, mode):
         if terminal:
             (root / 'terminal.bin').write_bytes(terminal.output)
             terminal.close()
+            stop_terminal_host()
         if owner:
             owner.close()
         daemon.terminate()

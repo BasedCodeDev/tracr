@@ -89,7 +89,8 @@ if len(sys.argv) > 1 and sys.argv[1] in ('resume', '--cd'):
     launch_record = home / f'launch-{os.getpid()}.tmp'
     launch_record.write_text(json.dumps(dict(
         args=sys.argv[1:], cwd=os.getcwd(), home=os.environ['CODEX_HOME'],
-        foreground=os.tcgetpgrp(0) == os.getpgrp(), pid=os.getpid())))
+        foreground=os.tcgetpgrp(0) == os.getpgrp(), pid=os.getpid(),
+        launch_token=os.environ.get('TRACR_FIXTURE_LAUNCH_TOKEN'))))
     launch_record.replace(home / f'launch-{os.getpid()}.json')
     launch_record.write_text((home / f'launch-{os.getpid()}.json').read_text())
     launch_record.replace(home / 'launch.json')
@@ -105,6 +106,8 @@ if len(sys.argv) > 1 and sys.argv[1] in ('resume', '--cd'):
         if settings.get('scroll_fixture'):
             with (home/'terminal-input.bin').open('ab') as inputs:
                 inputs.write(key)
+        if settings.get('shared_update') and key == b'b':
+            os.write(1, b' SHARED-UPDATE')
         if key == b'\x03':
             os.kill(os.getpid(), signal.SIGINT)
         if key == b'x':

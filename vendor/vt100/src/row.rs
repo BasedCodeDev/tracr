@@ -6,6 +6,39 @@ pub struct Row {
     wrapped: bool,
 }
 
+// Most rows are sparse. Keep empty cells out of the IPC payload, including
+// trailing blanks, while retaining the original width and soft-wrap flag.
+impl serde::Serialize for Row {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let blank = crate::cell::Cell::default();
+        let cells: Vec<_> = self.cells.iter().enumerate()
+            .filter(|(_, cell)| **cell != blank)
+            .map(|(index, cell)| (index as u16, cell))
+            .collect();
+        (self.cols(), self.wrapped, cells).serialize(serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Row {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Self, D::Error> {
+        let (cols, wrapped, cells) =
+            <(u16, bool, Vec<(u16, crate::cell::Cell)>)>::deserialize(deserializer)?;
+        let mut row = Self::new(cols);
+        row.wrapped = wrapped;
+        for (col, cell) in cells {
+            *row.get_mut(col).ok_or_else(|| serde::de::Error::custom(
+                "terminal cell is outside the row",
+            ))? = cell;
+        }
+        Ok(row)
+    }
+}
+
 impl Row {
     pub fn new(cols: u16) -> Self {
         Self {

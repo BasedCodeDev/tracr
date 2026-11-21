@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 
-from pty_support import Terminal
+from pty_support import Terminal, stop_terminal_host
 from real_check import history_visible, stop_daemons, submit_status, verify_status
 from real_status_check import Owner, probe
 from diagnostics import run_cli, scratch_dir
@@ -116,9 +116,11 @@ def main():
         result['checks'].append('input from either UI produces one response visible in both')
         second.send(b'\x02')
         second.expect('Open here')
-        second.send(b'q')
-        second.expect('Close all owned terminals and quit?')
+        second.send(b'x')
+        second.expect('Close this terminal?')
         second.send(b'y')
+        second.wait(lambda: 'Close this terminal?' not in second.text())
+        second.send(b'q')
         second.wait(lambda: second.child.poll() is not None)
         assert second.child.returncode == 0
         first.send(b'SHARED_INPUT_3')
@@ -152,6 +154,8 @@ def main():
         for index, client in enumerate(clients):
             (root / f'terminal-{index}.bin').write_bytes(client.output)
             client.close()
+        if clients:
+            stop_terminal_host()
         if owner:
             owner.close()
         if env:

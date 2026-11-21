@@ -1380,6 +1380,7 @@ version = "0.15.2"
 dependencies = [
  "itoa",
  "log",
+ "serde",
  "unicode-width 0.1.14",
  "vte",
 ]

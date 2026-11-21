@@ -3874,14 +3874,22 @@ fn folder_title(browser: &Browser, width: u16) -> String {
     let Some(root) = browser.focus_root.as_ref().filter(|_| available > 0) else {
         return "Folders".into();
     };
-    let path = safe_text(&root.display().to_string());
-    let path_width = path.width();
-    if path_width <= available {
-        return format!("{prefix}{path}");
+    format!("{prefix}{}", path_suffix(root, available))
+}
+
+pub(crate) fn path_suffix(path: &std::path::Path, width: usize) -> String {
+    use unicode_width::UnicodeWidthStr;
+    if width == 0 {
+        return String::new();
     }
-    let remaining = available - 1;
+    let path = safe_text(&path.display().to_string());
+    let path_width = path.width();
+    if path_width <= width {
+        return path;
+    }
+    let remaining = width.saturating_sub(1);
     let suffix = graph_viewport(vec![Span::raw(path)], path_width - remaining, remaining);
-    format!("{prefix}…{suffix}")
+    format!("…{suffix}")
 }
 
 fn draw_session_frame(frame: &mut Frame<'_>, area: Rect, title: &str, focused: bool) -> Rect {
@@ -5590,7 +5598,7 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
         }
         Command::OpenTerminals => {
             view.git_zoomed = false;
-            view.terminals.borrow_mut().picker = true;
+            view.terminals.borrow_mut().open_picker();
         }
         Command::OpenFolderTerminal => {
             if let Some(id) = view.folder_terminal_target(browser) {
@@ -5854,6 +5862,16 @@ pub async fn run_with_startup_trace(
         message: browser.state_warning.take(),
         ..View::default()
     };
+    let host = match crate::terminal_host::Client::connect() {
+        Ok(host) => host,
+        Err(error) => {
+            view.message = Some(format!("Could not connect to the terminal host: {error}"));
+            crate::terminal_host::Client::unavailable()
+        }
+    };
+    *view.terminals.get_mut() = crate::inline_terminal::Manager::connected(host.clone(), false);
+    view.session_preview.get_mut().terminals =
+        crate::inline_terminal::Manager::connected(host, true);
     if let Some(path) = browser.state_path.as_deref() {
         match crate::state::drawer_shortcut_learned(path) {
             Ok(true) => {
@@ -5958,7 +5976,7 @@ pub async fn run_with_startup_trace(
                 }
             }
             if terminal_changed { idle.wake(); }
-            if let Some(error)=view.terminals.borrow_mut().input_error.take() {view.message=Some(error);}
+            if let Some(error)=view.terminals.borrow_mut().input_error.take() {view.message=Some(error); idle.wake();}
             if !terminal_exits.is_empty() {
                 view.select_dialog_area(false);
                 view.message = Some(terminal_exits.iter().map(|notice| notice.message.as_str()).collect::<Vec<_>>().join("; "));
@@ -6134,8 +6152,8 @@ pub async fn run_with_startup_trace(
                 break;
             }
             // Reload is distinct from termination: never interrupt interactive Codex.
-            // Background terminals and mutations must also settle first.
-            if reload_requested && view.terminals.borrow().is_empty() && relink_task.iter().all(Option::is_none) && folder_task.iter().all(Option::is_none)
+            // This window's known terminals and mutations must also settle first.
+            if reload_requested && !view.terminals.borrow().has_known_terminals() && relink_task.iter().all(Option::is_none) && folder_task.iter().all(Option::is_none)
                 && !view.discard.as_ref().is_some_and(|modal| modal.executing())
                 && !view.worktree_create.as_ref().is_some_and(|modal| modal.executing) && !view.hidden_dialogs.worktree_create.as_ref().is_some_and(|modal| modal.executing) {
                 reloading = true;
@@ -6145,7 +6163,12 @@ pub async fn run_with_startup_trace(
                 while input_reader.poll(Duration::ZERO)? { let _ = input_reader.read()?; }
                 let session = modal.session_key().is_some();
                 let refreshing_archive = modal.archive_attempt_ready();
-                if let Some(result) = modal.tick().await {
+                let applying = modal.applying();
+                let result = modal.tick().await;
+                if applying && !modal.applying() {
+                    view.terminals.borrow().release();
+                }
+                if let Some(result) = result {
                     use crate::worktree_discard_ui::Discarded;
 
                     view.discard = None;
@@ -6473,11 +6496,6 @@ pub async fn run_with_startup_trace(
                     view.terminals.borrow_mut().input_rich(&incoming, packet.key.as_ref())
                 } else { Ok(crate::inline_terminal::Input::Pass) };
                 match terminal_input {
-                    Ok(crate::inline_terminal::Input::Quit) => {
-                        if !mutation_running { break; }
-                        view.message = Some("Wait for the running operation to finish before quitting.".into());
-                        continue;
-                    },
                     Ok(result @ (crate::inline_terminal::Input::Consumed | crate::inline_terminal::Input::Reattached)) => {
                         let active = view.terminals.borrow().active;
                         if previous_terminal != active || matches!(result, crate::inline_terminal::Input::Reattached) {
@@ -6594,8 +6612,19 @@ pub async fn run_with_startup_trace(
                         Action::RetryDiscard | Action::ReleaseDiscardIdle | Action::ApplyDiscard => {
                             if let Some(modal) = view.discard.as_mut() {
                                 let local = modal.terminals(&view.terminals.borrow());
-                                if matches!(action, Action::ApplyDiscard) && local.is_empty() {
-                                    modal.start();
+                                let apply = matches!(action, Action::ApplyDiscard);
+                                let resume = matches!(action, Action::RetryDiscard) && modal.resuming_worktree();
+                                if (apply || resume) && local.is_empty() {
+                                    if let Some(target) = modal.terminal_target() {
+                                        let reservation = view.terminals.borrow_mut().reserve(target);
+                                        match reservation {
+                                            Ok(()) => {
+                                                if apply { modal.start(); } else { modal.start_resume(); }
+                                                if !modal.executing() { view.terminals.borrow().release(); }
+                                            }
+                                            Err(error) => modal.terminal_error(error.to_string()),
+                                        }
+                                    }
                                 } else {
                                     modal.refresh(local, matches!(action, Action::ReleaseDiscardIdle));
                                 }
@@ -6725,7 +6754,7 @@ pub async fn run_with_startup_trace(
                         }
                         Action::Quit => {
                             if mutation_running { view.message = Some("Wait for the running operation to finish before quitting.".into()); }
-                            else if view.terminals.borrow_mut().request_quit() { break; }
+                            else { break; }
                         },
                         Action::Refresh => {
                             view.message = None;
@@ -7402,7 +7431,7 @@ mod cleanup_tests {
         assert!(terminals.has_overlay());
         terminals
             .input(&Event::Key(KeyEvent::new(
-                KeyCode::Char('y'),
+                KeyCode::Enter,
                 KeyModifiers::NONE,
             )))
             .unwrap();
@@ -7770,8 +7799,8 @@ mod cleanup_tests {
             input(&view, KeyCode::Home);
             assert_status(&view, &browser, label, color, true);
         }
-        input(&view, KeyCode::Char('x'));
-        input(&view, KeyCode::Char('y'));
+        input(&view, KeyCode::Delete);
+        input(&view, KeyCode::Enter);
         assert_status(&view, &browser, "closing", Color::DarkGray, true);
     }
 
@@ -8075,7 +8104,7 @@ mod cleanup_tests {
         view.terminals
             .borrow_mut()
             .input(&Event::Key(KeyEvent::new(
-                KeyCode::Char('y'),
+                KeyCode::Enter,
                 KeyModifiers::NONE,
             )))
             .unwrap();

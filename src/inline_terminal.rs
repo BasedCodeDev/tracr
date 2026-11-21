@@ -1,5 +1,8 @@
-//! Owned PTYs. Output is parsed, never written to the outer terminal.
-use crate::domain::{LaunchCommand, RuntimeStatus, SessionKey};
+//! Terminal views and PTY management. Output is parsed before rendering.
+use crate::{
+    domain::{LaunchCommand, RuntimeStatus, SessionKey},
+    terminal_host::{self as host, Reply, Request},
+};
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -19,6 +22,9 @@ use std::{
     sync::mpsc,
     time::{Duration, Instant},
 };
+
+mod shared;
+use shared::host_size;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -118,35 +124,60 @@ enum Ownership {
     Preview,
 }
 
+struct Pty {
+    master: Box<dyn MasterPty + Send>,
+    child: Box<dyn portable_pty::Child + Send + Sync>,
+    writer: mpsc::SyncSender<Vec<u8>>,
+    pending_input: std::cell::RefCell<std::collections::VecDeque<Vec<u8>>>,
+    queued_bytes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    writer_status: mpsc::Receiver<String>,
+    output: mpsc::Receiver<Vec<u8>>,
+    io_stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    output_closed: bool,
+    delivery_failed: bool,
+    exit: Option<Instant>,
+}
+
+struct Remote {
+    client: host::Shared,
+    control: Option<u64>,
+    cursor: Option<host::ViewCursor>,
+    backlogged: bool,
+}
+
 pub(crate) struct Session {
     ownership: Ownership,
     pub(crate) id: u64,
     pub(crate) key: Option<SessionKey>,
     pub(crate) title: String,
     pub(crate) folder: std::path::PathBuf,
-    master: Box<dyn MasterPty + Send>,
-    child: Box<dyn portable_pty::Child + Send + Sync>,
-    writer: mpsc::SyncSender<Vec<u8>>,
-    pending_input: std::cell::RefCell<std::collections::VecDeque<Vec<u8>>>,
-    queued_bytes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     modes: crate::terminal_input::Modes,
     focused: Option<bool>,
     selection: Option<crate::terminal_selection::Selection>,
     click: Option<(Instant, crate::terminal_selection::Point, u8)>,
     mouse_down: bool,
-    delivery_failed: bool,
-    writer_status: mpsc::Receiver<String>,
-    output: mpsc::Receiver<Vec<u8>>,
     parser: vt100::Parser,
     queries: vte::Parser,
     alternate_scroll: bool,
     pid: Option<u32>,
     size: (u16, u16),
     stopping: Option<Instant>,
-    exit: Option<Instant>,
-    io_stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    output_closed: bool,
+    pty: Option<Pty>,
+    remote: Option<Remote>,
+    preview_owner: Option<u64>,
+    controller: Option<(u64, u64)>,
+    revision: u64,
+    reset: u64,
 }
+fn signal_process_group(pid: Option<u32>, signal: i32) {
+    if let Some(pid) = pid {
+        // SAFETY: portable-pty starts the owned child in a new process group.
+        unsafe {
+            libc::kill(-(pid as i32), signal);
+        }
+    }
+}
+
 impl Session {
     pub(crate) fn is_closing(&self) -> bool {
         self.stopping.is_some()
@@ -176,12 +207,7 @@ impl Session {
     }
 
     fn signal(&self, signal: i32) {
-        if let Some(pid) = self.pid {
-            // SAFETY: portable-pty starts the owned child in a new session/process group.
-            unsafe {
-                libc::kill(-(pid as i32), signal);
-            }
-        }
+        signal_process_group(self.pid, signal);
     }
     fn stop(&mut self) {
         if self.stopping.is_none() {
@@ -191,11 +217,73 @@ impl Session {
         }
     }
     fn write(&self, bytes: Vec<u8>) -> io::Result<()> {
+        if let Some(remote) = &self.remote {
+            if let Some(control) = remote.control {
+                remote
+                    .client
+                    .borrow_mut()
+                    .ok(Request::Input(self.id, control, bytes))?;
+            }
+            return Ok(());
+        }
+        self.pty.as_ref().expect("local PTY").write(bytes)
+    }
+
+    fn writable(&self) -> bool {
+        self.remote
+            .as_ref()
+            .is_none_or(|remote| remote.control.is_some())
+    }
+
+    fn resize(&mut self, size: (u16, u16)) -> io::Result<()> {
+        if let Some(remote) = &self.remote {
+            if let Some(control) = remote.control {
+                remote
+                    .client
+                    .borrow_mut()
+                    .ok(Request::Resize(self.id, control, size))?;
+            }
+        } else {
+            self.pty
+                .as_ref()
+                .expect("local PTY")
+                .master
+                .resize(PtySize {
+                    rows: size.0,
+                    cols: size.1,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .map_err(io::Error::other)?;
+            self.parser.set_size(size.0, size.1);
+            self.revision += 1;
+        }
+        self.selection = None;
+        self.size = size;
+        Ok(())
+    }
+
+    fn focus_child(&mut self, focus: bool) -> io::Result<()> {
+        if self.modes.focus {
+            if self.focused != Some(focus) {
+                self.write(if focus { b"\x1b[I" } else { b"\x1b[O" }.to_vec())?;
+            }
+            self.focused = Some(focus);
+        } else {
+            self.focused = None;
+        }
+        Ok(())
+    }
+}
+
+impl Pty {
+    fn write(&self, bytes: Vec<u8>) -> io::Result<()> {
         self.queued_bytes
             .fetch_add(bytes.len(), std::sync::atomic::Ordering::Relaxed);
         self.pending_input.borrow_mut().push_back(bytes);
         self.flush_input()
     }
+
     fn flush_input(&self) -> io::Result<()> {
         let mut pending = self.pending_input.borrow_mut();
         while let Some(bytes) = pending.pop_front() {
@@ -212,14 +300,22 @@ impl Session {
         }
         Ok(())
     }
+
+    fn backlogged(&self) -> bool {
+        !self.delivery_failed
+            && self.queued_bytes.load(std::sync::atomic::Ordering::Relaxed) > 4 * 1024 * 1024
+    }
 }
+
 impl Drop for Session {
     fn drop(&mut self) {
-        self.io_stop
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-        self.signal(libc::SIGKILL);
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Some(pty) = &mut self.pty {
+            signal_process_group(self.pid, libc::SIGKILL);
+            pty.io_stop
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = pty.child.kill();
+            let _ = pty.child.wait();
+        }
     }
 }
 
@@ -232,32 +328,36 @@ pub struct Manager {
     pub picker: bool,
     selected: usize,
     picker_page_size: std::cell::Cell<usize>,
-    confirmation: Option<Confirmation>,
+    confirmation: Option<u64>,
     pub area: Rect,
     pub visible: bool,
     pub copy_request: Option<String>,
     pub input_error: Option<String>,
-}
-enum Confirmation {
-    Quit,
-    Close(u64),
+    remote: Option<host::Shared>,
+    known: std::collections::BTreeSet<u64>,
+    preview: bool,
+    last_poll: Option<Instant>,
+    exit_cursor: u64,
 }
 #[derive(Default)]
 pub(crate) struct OverlayState {
     picker: bool,
     selected: usize,
-    confirmation: Option<Confirmation>,
+    confirmation: Option<u64>,
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub(crate) struct DiscardTerminal {
     pub(crate) id: u64,
     pub(crate) title: String,
+    #[serde(with = "host::path_codec")]
     pub(crate) folder: std::path::PathBuf,
     pub(crate) key: Option<SessionKey>,
     pub(crate) owned: bool,
 }
 
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
 pub struct ExitNotice {
+    pub(crate) preview_owner: Option<u64>,
     pub(crate) id: u64,
     pub(crate) exit_verified: bool,
     pub message: String,
@@ -268,8 +368,37 @@ pub enum Input {
     Pass,
     Consumed,
     Reattached,
-    Quit,
 }
+fn tick_selection(s: &mut Session, visible: bool) -> bool {
+    if let Some(selection) = s.selection.as_mut().filter(|selection| {
+        selection.dragging
+            && selection.edge != 0
+            && visible
+            && selection.tick.elapsed() >= Duration::from_millis(60)
+    }) {
+        let offset = s.parser.screen().scrollback();
+        s.parser.set_scrollback(if selection.edge < 0 {
+            offset.saturating_add(1)
+        } else {
+            offset.saturating_sub(1)
+        });
+        let screen = s.parser.screen();
+        let line = screen.viewport_start()
+            + if selection.edge < 0 {
+                0
+            } else {
+                u64::from(s.size.0.saturating_sub(1))
+            };
+        selection.update(
+            screen,
+            crate::terminal_selection::Point(line, selection.head.1),
+        );
+        selection.tick = Instant::now();
+        return true;
+    }
+    false
+}
+
 impl Manager {
     pub(crate) fn swap_overlay(&mut self, other: &mut OverlayState) {
         std::mem::swap(&mut self.picker, &mut other.picker);
@@ -323,6 +452,9 @@ impl Manager {
         root: &std::path::Path,
         reviewed: &[DiscardTerminal],
     ) -> std::result::Result<Vec<DiscardTerminal>, Vec<DiscardTerminal>> {
+        if let Some(result) = self.close_remote(host::Target::worktree(root), reviewed) {
+            return result;
+        }
         self.close_discard_terminals(self.worktree_terminals(root), reviewed)
     }
 
@@ -331,6 +463,9 @@ impl Manager {
         key: &SessionKey,
         reviewed: &[DiscardTerminal],
     ) -> std::result::Result<Vec<DiscardTerminal>, Vec<DiscardTerminal>> {
+        if let Some(result) = self.close_remote(host::Target::Session(key.clone()), reviewed) {
+            return result;
+        }
         self.close_discard_terminals(self.session_terminals(key), reviewed)
     }
 
@@ -356,7 +491,9 @@ impl Manager {
     }
 
     pub fn owns(&self, key: &SessionKey) -> bool {
-        self.sessions.iter().any(|s| s.key.as_ref() == Some(key))
+        self.sessions
+            .iter()
+            .any(|s| self.is_known(s.id) && s.key.as_ref() == Some(key))
     }
     /// Restore a folder's view without moving keyboard focus or restarting its PTY.
     pub fn sync_folder(&mut self, folder: Option<&std::path::Path>) {
@@ -365,7 +502,11 @@ impl Manager {
     /// Temporarily display an owned session without changing any folder's saved view.
     pub fn sync_preview(&mut self, folder: Option<&std::path::Path>, key: Option<&SessionKey>) {
         self.active = key
-            .and_then(|key| self.sessions.iter().find(|s| s.key.as_ref() == Some(key)))
+            .and_then(|key| {
+                self.sessions
+                    .iter()
+                    .find(|s| self.is_known(s.id) && s.key.as_ref() == Some(key))
+            })
             .map(|session| session.id)
             .or_else(|| folder.and_then(|path| self.folder_views.get(path)).copied());
     }
@@ -374,6 +515,10 @@ impl Manager {
         self.active = None;
         self.visible = false;
         self.folder_views.clear();
+        if self.remote.is_some() {
+            self.stop_remote_preview();
+            return;
+        }
         for session in &mut self.sessions {
             if session.ownership == Ownership::Preview {
                 session.stop();
@@ -403,10 +548,22 @@ impl Manager {
         }) else {
             return false;
         };
+        if let Some(client) = &self.remote {
+            let id = self.sessions[index].id;
+            if let Err(error) = client.borrow_mut().ok(Request::Promote(id)) {
+                self.input_error = Some(error.to_string());
+                return false;
+            }
+        }
         let mut session = self.sessions.remove(index);
         session.ownership = Ownership::Owned;
-        owned.next_id += 1;
-        session.id = owned.next_id;
+        if self.remote.is_none() {
+            owned.next_id += 1;
+            session.id = owned.next_id;
+        } else {
+            owned.known.insert(session.id);
+            owned.last_poll = None;
+        }
         owned
             .folder_views
             .insert(session.folder.clone(), session.id);
@@ -425,17 +582,43 @@ impl Manager {
             .map(|s| s.folder.clone())
     }
     pub(crate) fn activate(&mut self, id: u64) -> bool {
-        if let Some(s) = self.sessions.iter().find(|s| s.id == id) {
+        match self.activate_checked(id) {
+            Ok(attached) => attached,
+            Err(error) => {
+                self.input_error = Some(error.to_string());
+                false
+            }
+        }
+    }
+
+    fn activate_checked(&mut self, id: u64) -> io::Result<bool> {
+        if let Some(s) = self.sessions.iter_mut().find(|s| s.id == id) {
+            if let Some(remote) = &mut s.remote {
+                let reply = remote.client.borrow_mut().call(Request::Attach(id))?;
+                let Reply::Attached(control) = reply else {
+                    return Err(io::Error::other("Unexpected terminal attach reply"));
+                };
+                remote.control = Some(control);
+                s.focused = None;
+                s.size = (0, 0);
+                self.known.insert(id);
+            }
+            self.last_poll = None;
             self.folder_views.insert(s.folder.clone(), id);
             self.active = Some(id);
-            true
+            Ok(true)
         } else {
-            false
+            Ok(false)
         }
     }
     pub fn attach(&mut self, key: &SessionKey) -> bool {
-        if let Some(s) = self.sessions.iter().find(|s| s.key.as_ref() == Some(key)) {
-            self.activate(s.id)
+        if let Some(s) = self
+            .sessions
+            .iter()
+            .find(|s| self.is_known(s.id) && s.key.as_ref() == Some(key))
+        {
+            self.activate(s.id);
+            true
         } else {
             false
         }
@@ -446,8 +629,20 @@ impl Manager {
         key: Option<SessionKey>,
         title: String,
     ) -> Result<()> {
-        let rows = self.area.height.max(1);
-        let cols = self.area.width.max(1);
+        if self.remote.is_some() {
+            return self.launch_remote(command, key, title).map_err(Into::into);
+        }
+        self.launch_local(command, key, title, false)
+    }
+
+    fn launch_local(
+        &mut self,
+        command: &LaunchCommand,
+        key: Option<SessionKey>,
+        title: String,
+        clear_env: bool,
+    ) -> Result<()> {
+        let (rows, cols) = (self.area.height.max(1), self.area.width.max(1));
         let pair = portable_pty::native_pty_system().openpty(PtySize {
             rows,
             cols,
@@ -457,6 +652,9 @@ impl Manager {
         let mut cmd = CommandBuilder::new(&command.executable);
         cmd.args(&command.args);
         cmd.cwd(&command.cwd);
+        if clear_env {
+            cmd.env_clear();
+        }
         for (k, v) in &command.env {
             cmd.env(k, v);
         }
@@ -559,28 +757,35 @@ impl Manager {
             key,
             title,
             folder: command.cwd.clone(),
-            master: pair.master,
-            child,
-            writer: input,
-            pending_input: Default::default(),
-            queued_bytes,
+            pty: Some(Pty {
+                master: pair.master,
+                child,
+                writer: input,
+                pending_input: Default::default(),
+                queued_bytes,
+                delivery_failed: false,
+                writer_status,
+                output,
+                exit: None,
+                io_stop,
+                output_closed: false,
+            }),
+            remote: None,
+            preview_owner: None,
+            controller: None,
+            revision: 1,
+            reset: 0,
             modes: Default::default(),
             focused: None,
             selection: None,
             click: None,
             mouse_down: false,
-            delivery_failed: false,
-            writer_status,
-            output,
             parser: vt100::Parser::new(rows, cols, 2000),
             queries: vte::Parser::new(),
             alternate_scroll: true,
             pid,
             size: (rows, cols),
             stopping: None,
-            exit: None,
-            io_stop,
-            output_closed: false,
         });
         Ok(())
     }
@@ -593,54 +798,32 @@ impl Manager {
         self.launch(command, None, title)
     }
     pub fn poll(&mut self) -> (bool, Vec<ExitNotice>) {
+        if self.remote.is_some() {
+            return self.poll_remote();
+        }
         let mut changed = false;
         let mut exited = Vec::new();
         self.sessions.retain_mut(|s| {
-            if let Ok(error) = s.writer_status.try_recv() {
+            changed |= tick_selection(s, self.active == Some(s.id) && self.visible);
+            let pty = s.pty.as_mut().expect("local PTY");
+            if let Ok(error) = pty.writer_status.try_recv() {
                 self.input_error = Some(error);
-                s.delivery_failed = true;
+                pty.delivery_failed = true;
                 changed = true;
             }
-            if let Err(error) = s.flush_input() {
-                if !s.delivery_failed {
+            if let Err(error) = pty.flush_input() {
+                if !pty.delivery_failed {
                     self.input_error = Some(error.to_string());
                     changed = true;
                 }
-                s.delivery_failed = true;
-            }
-            if let Some(selection) = s.selection.as_mut().filter(|selection| {
-                selection.dragging
-                    && selection.edge != 0
-                    && self.active == Some(s.id)
-                    && self.visible
-                    && selection.tick.elapsed() >= Duration::from_millis(60)
-            }) {
-                let offset = s.parser.screen().scrollback();
-                s.parser.set_scrollback(if selection.edge < 0 {
-                    offset.saturating_add(1)
-                } else {
-                    offset.saturating_sub(1)
-                });
-                let screen = s.parser.screen();
-                let line = screen.viewport_start()
-                    + if selection.edge < 0 {
-                        0
-                    } else {
-                        u64::from(s.size.0.saturating_sub(1))
-                    };
-                selection.update(
-                    screen,
-                    crate::terminal_selection::Point(line, selection.head.1),
-                );
-                selection.tick = Instant::now();
-                changed = true;
+                pty.delivery_failed = true;
             }
             let mut received_output = false;
             for _ in 0..32 {
-                let bytes = match s.output.try_recv() {
+                let bytes = match pty.output.try_recv() {
                     Ok(bytes) => bytes,
                     Err(mpsc::TryRecvError::Disconnected) => {
-                        s.output_closed = true;
+                        pty.output_closed = true;
                         break;
                     }
                     Err(mpsc::TryRecvError::Empty) => break,
@@ -659,6 +842,9 @@ impl Manager {
                     s.queries.advance(&mut queries, byte);
                     s.alternate_scroll = queries.alternate_scroll;
                     s.modes = queries.modes;
+                    if queries.reset {
+                        s.reset += 1;
+                    }
                     if queries.reset
                         || s.selection
                             .as_ref()
@@ -667,9 +853,12 @@ impl Manager {
                         s.selection = None;
                     }
                     for reply in queries.replies {
-                        let _ = s.write(reply);
+                        let _ = pty.write(reply);
                     }
                 }
+            }
+            if received_output {
+                s.revision += 1;
             }
             if let Some(selection) = s.selection.as_ref().filter(|_| received_output) {
                 let mut current = selection.clone();
@@ -681,17 +870,18 @@ impl Manager {
             if s.stopping
                 .is_some_and(|at| at.elapsed() >= Duration::from_secs(5))
             {
-                s.signal(libc::SIGKILL);
+                signal_process_group(s.pid, libc::SIGKILL);
             }
-            match s.child.try_wait() {
+            match pty.child.try_wait() {
                 Ok(Some(status)) => {
-                    if s.exit.is_none() {
-                        s.signal(libc::SIGKILL);
+                    if pty.exit.is_none() {
+                        signal_process_group(s.pid, libc::SIGKILL);
                         s.pid = None;
-                        s.exit = Some(Instant::now());
+                        pty.exit = Some(Instant::now());
                     }
-                    if !s.output_closed
-                        && s.exit
+                    if !pty.output_closed
+                        && pty
+                            .exit
                             .is_some_and(|at| at.elapsed() < Duration::from_millis(250))
                     {
                         return true;
@@ -710,6 +900,7 @@ impl Manager {
                         )
                     };
                     exited.push(ExitNotice {
+                        preview_owner: s.preview_owner,
                         id: s.id,
                         exit_verified: true,
                         message: format!("{} exited: {status}{details}", s.title),
@@ -723,6 +914,7 @@ impl Manager {
                 }
                 Err(error) => {
                     exited.push(ExitNotice {
+                        preview_owner: s.preview_owner,
                         id: s.id,
                         exit_verified: false,
                         message: format!("{}: {error}", s.title),
@@ -743,6 +935,11 @@ impl Manager {
         (changed || !exited.is_empty(), exited)
     }
     pub async fn shutdown(&mut self) {
+        if self.remote.is_some() {
+            self.stop_preview();
+            self.sessions.clear();
+            return;
+        }
         for s in &mut self.sessions {
             s.stop();
         }
@@ -751,27 +948,25 @@ impl Manager {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     }
-    pub fn request_quit(&mut self) -> bool {
-        if self.is_empty() {
-            true
-        } else {
-            self.active = None;
-            self.confirmation = Some(Confirmation::Quit);
-            false
-        }
+    pub(crate) fn open_picker(&mut self) {
+        self.picker = true;
+        self.last_poll = None;
     }
+
     pub fn request_close(&mut self, key: Option<&SessionKey>) {
-        if let Some(s) =
-            key.and_then(|key| self.sessions.iter().find(|s| s.key.as_ref() == Some(key)))
-        {
+        if let Some(s) = key.and_then(|key| {
+            self.sessions
+                .iter()
+                .find(|s| self.is_known(s.id) && s.key.as_ref() == Some(key))
+        }) {
             self.request_close_id(s.id);
         } else {
-            self.picker = true;
+            self.open_picker();
         }
     }
     pub(crate) fn request_close_id(&mut self, id: u64) {
         if self.sessions.iter().any(|session| session.id == id) {
-            self.confirmation = Some(Confirmation::Close(id));
+            self.confirmation = Some(id);
         }
     }
     pub fn sync_focus(&mut self, focused: bool) -> io::Result<()> {
@@ -784,21 +979,26 @@ impl Manager {
                     selection.edge = 0;
                 }
             }
-            if s.modes.focus {
-                if s.focused != Some(focus) {
-                    s.write(if focus { b"\x1b[I" } else { b"\x1b[O" }.to_vec())?;
+            if let Some(remote) = &s.remote {
+                if let Some(control) = remote.control.filter(|_| s.focused != Some(focus)) {
+                    remote
+                        .client
+                        .borrow_mut()
+                        .ok(Request::Focus(s.id, control, focus))?;
+                    s.focused = Some(focus);
                 }
-                s.focused = Some(focus);
             } else {
-                s.focused = None;
+                s.focus_child(focus)?;
             }
         }
         Ok(())
     }
     pub fn input_backlogged(&self) -> bool {
         self.sessions.iter().any(|s| {
-            !s.delivery_failed
-                && s.queued_bytes.load(std::sync::atomic::Ordering::Relaxed) > 4 * 1024 * 1024
+            s.pty.as_ref().is_some_and(Pty::backlogged)
+                || s.remote
+                    .as_ref()
+                    .is_some_and(|remote| remote.backlogged && remote.control.is_some())
         })
     }
     pub fn has_overlay(&self) -> bool {
@@ -830,7 +1030,8 @@ impl Manager {
         mouse.column = mouse.column.clamp(self.area.x, self.area.right() - 1);
         mouse.row = mouse.row.clamp(self.area.y, self.area.bottom() - 1);
         let screen = s.parser.screen();
-        let local = selecting
+        let local = !s.writable()
+            || selecting
             || mouse.modifiers.contains(KeyModifiers::SHIFT)
             || screen.mouse_protocol_mode() == vt100::MouseProtocolMode::None;
         let point = Point(
@@ -907,7 +1108,8 @@ impl Manager {
             return Ok(Input::Pass);
         };
         let screen = s.parser.screen();
-        if screen.mouse_protocol_mode() != vt100::MouseProtocolMode::None
+        if s.writable()
+            && screen.mouse_protocol_mode() != vt100::MouseProtocolMode::None
             && !mouse.modifiers.contains(KeyModifiers::SHIFT)
         {
             let bytes = encode_mouse(mouse, self.area, screen.mouse_protocol_encoding());
@@ -915,7 +1117,8 @@ impl Manager {
                 s.write(bytes)?;
             }
         } else if screen.alternate_screen() {
-            if s.alternate_scroll && !mouse.modifiers.contains(KeyModifiers::SHIFT) {
+            if s.writable() && s.alternate_scroll && !mouse.modifiers.contains(KeyModifiers::SHIFT)
+            {
                 let code = if up { KeyCode::Up } else { KeyCode::Down };
                 s.write(
                     encode_key(
@@ -943,22 +1146,25 @@ impl Manager {
         event: &Event,
         rich: Option<&crate::terminal_input::Key>,
     ) -> io::Result<Input> {
-        if let Some(confirmation) = &self.confirmation {
+        if let Some(id) = self.confirmation {
             if let Event::Key(key) = event {
                 if key.kind == KeyEventKind::Release {
                     return Ok(Input::Consumed);
                 }
-                match (confirmation, key.code) {
-                    (_, KeyCode::Esc | KeyCode::Char('n')) => self.confirmation = None,
-                    (Confirmation::Quit, KeyCode::Char('y')) => return Ok(Input::Quit),
-                    (Confirmation::Close(id), KeyCode::Enter)
-                        if key.kind == KeyEventKind::Press
-                            && key.modifiers == KeyModifiers::NONE =>
+                match key.code {
+                    KeyCode::Esc => self.confirmation = None,
+                    KeyCode::Enter
+                        if key.kind == KeyEventKind::Press && key.modifiers == KeyModifiers::NONE =>
                     {
-                        if let Some(s) = self.sessions.iter_mut().find(|s| s.id == *id) {
-                            s.stop();
-                        }
                         self.confirmation = None;
+                        if let Some(s) = self.sessions.iter_mut().find(|s| s.id == id) {
+                            if let Some(remote) = &s.remote {
+                                remote.client.borrow_mut().ok(Request::Stop(s.id))?;
+                                self.last_poll = None;
+                            } else {
+                                s.stop();
+                            }
+                        }
                     }
                     _ => (),
                 }
@@ -989,7 +1195,7 @@ impl Manager {
                     }
                     KeyCode::Enter if key.kind == KeyEventKind::Press => {
                         if let Some(s) = self.sessions.get(self.selected) {
-                            self.activate(s.id);
+                            self.activate_checked(s.id)?;
                             self.picker = false;
                             return Ok(Input::Reattached);
                         }
@@ -1026,6 +1232,9 @@ impl Manager {
                     }
                     return Ok(Input::Consumed);
                 }
+            }
+            if !s.writable() {
+                return Ok(Input::Consumed);
             }
             let bytes = match event {
                 Event::Key(key) => s.modes.encode(
@@ -1097,19 +1306,15 @@ impl Manager {
         if inner.width == 0 || inner.height == 0 {
             return true;
         }
-        if s.size != (inner.height, inner.width)
-            && s.master
-                .resize(PtySize {
-                    rows: inner.height,
-                    cols: inner.width,
-                    pixel_width: 0,
-                    pixel_height: 0,
-                })
-                .is_ok()
-        {
-            s.selection = None;
-            s.parser.set_size(inner.height, inner.width);
-            s.size = (inner.height, inner.width);
+        let size = if s.remote.is_some() {
+            host_size((inner.height, inner.width))
+        } else {
+            (inner.height, inner.width)
+        };
+        if s.writable() && s.size != size {
+            if let Err(error) = s.resize(size) {
+                self.input_error = Some(error.to_string());
+            }
         }
         self.visible = true;
         let screen = s.parser.screen();
@@ -1179,8 +1384,12 @@ impl Manager {
                 ),
             );
         }
-        if screen.scrollback() > 0 {
-            let label = format!(" ↑ {} lines · type to return ", screen.scrollback());
+        if screen.scrollback() > 0 || !s.writable() {
+            let label = match (screen.scrollback(), s.writable()) {
+                (0, false) => " Read-only · reattach to take control ".into(),
+                (lines, false) => format!(" Read-only · ↑ {lines} lines "),
+                (lines, true) => format!(" ↑ {lines} lines · type to return "),
+            };
             let right = top
                 .right()
                 .saturating_sub(label_width + u16::from(label_width > 0));
@@ -1191,6 +1400,7 @@ impl Manager {
             );
         }
         if focused
+            && s.writable()
             && screen.scrollback() == 0
             && !screen.hide_cursor()
             && row < inner.height
@@ -1207,15 +1417,15 @@ impl Manager {
             .saturating_sub(4)
             .min(110)
             .max(screen.width.min(12));
-        let sessions: Vec<_> = self.sessions.iter().filter(|session| {
-            !matches!(self.confirmation, Some(Confirmation::Close(id)) if id != session.id)
-        }).collect();
-        let warning = match self.confirmation {
-            Some(Confirmation::Quit) => {
-                "Close all owned terminals and quit? Running work will stop."
-            }
-            Some(Confirmation::Close(_)) => "Close this terminal? Running work will stop.",
-            None => "",
+        let sessions: Vec<_> = self
+            .sessions
+            .iter()
+            .filter(|session| self.confirmation.is_none_or(|id| id == session.id))
+            .collect();
+        let warning = if self.confirmation.is_some() {
+            "Close this terminal? Running work will stop."
+        } else {
+            ""
         };
         let warning = Paragraph::new(warning)
             .wrap(Wrap { trim: true })
@@ -1261,10 +1471,7 @@ impl Manager {
                 padding_y,
             ))
             .title(match self.confirmation {
-                Some(Confirmation::Quit) => {
-                    format!(" Close terminals and quit ({}) ", sessions.len())
-                }
-                Some(Confirmation::Close(_)) => " Close terminal ".to_owned(),
+                Some(_) => " Close terminal ".to_owned(),
                 None => format!(" Open terminals ({}) ", sessions.len()),
             });
         let inner = block.inner(area);
@@ -1293,10 +1500,16 @@ impl Manager {
             let highlight = "> ";
             let spacing = 2;
             let show_details = rows_area.width >= 45;
+            let show_folder = self.remote.is_some() && rows_area.width >= 76;
+            let folder_width = rows_area.width / 3;
             let mut widths = vec![Constraint::Fill(1)];
             let mut title_width = usize::from(rows_area.width);
             if selected.is_some() {
                 title_width = title_width.saturating_sub(highlight.len());
+            }
+            if show_folder {
+                widths.push(Constraint::Length(folder_width));
+                title_width -= usize::from(folder_width + spacing);
             }
             if show_details {
                 let (provider_width, status_width) = (12, 8);
@@ -1325,15 +1538,17 @@ impl Manager {
                     .key
                     .as_ref()
                     .map_or("terminal", |key| key.provider.0.as_str());
-                let cells = if show_details {
-                    vec![
-                        Cell::from(title),
-                        Cell::from(crate::browser::safe_text(provider)),
-                        Cell::from(s.status_span(browser)),
-                    ]
-                } else {
-                    vec![Cell::from(title)]
-                };
+                let mut cells = vec![Cell::from(title)];
+                if show_folder {
+                    cells.push(Cell::from(crate::tui::path_suffix(
+                        &s.folder,
+                        usize::from(folder_width),
+                    )));
+                }
+                if show_details {
+                    cells.push(Cell::from(crate::browser::safe_text(provider)));
+                    cells.push(Cell::from(s.status_span(browser)));
+                }
                 Row::new(cells)
             });
             let table = Table::new(rows, widths)
@@ -1353,8 +1568,7 @@ impl Manager {
         if inner.height > 0 {
             frame.render_widget(
                 Paragraph::new(match self.confirmation {
-                    Some(Confirmation::Quit) => "y Confirm · Esc/n Cancel",
-                    Some(Confirmation::Close(_)) => "Enter Close · Esc Cancel",
+                    Some(_) => "Enter Close · Esc Cancel",
                     None => "↑/↓ j/k Select · Enter Open · Delete Close · g/Esc Back",
                 })
                 .style(Style::default().fg(Color::DarkGray)),
@@ -1771,7 +1985,16 @@ mod tests {
         preview.stop_preview();
         assert!(preview.active.is_none());
         wait(&mut preview, Manager::is_empty);
-        assert!(owned.sessions[0].child.try_wait().unwrap().is_none());
+        assert!(
+            owned.sessions[0]
+                .pty
+                .as_mut()
+                .unwrap()
+                .child
+                .try_wait()
+                .unwrap()
+                .is_none()
+        );
         owned.shutdown().await;
     }
 
@@ -2117,7 +2340,7 @@ mod tests {
             .unwrap();
         let (writer, receiver) = mpsc::sync_channel(1);
         let session = &mut manager.sessions[0];
-        session.writer = writer;
+        session.pty.as_mut().unwrap().writer = writer;
         for i in 0u32..256 {
             session.write(i.to_le_bytes().to_vec()).unwrap();
         }
@@ -2126,9 +2349,17 @@ mod tests {
                 receiver.recv_timeout(Duration::from_secs(1)).unwrap(),
                 i.to_le_bytes()
             );
-            session.flush_input().unwrap();
+            session.pty.as_ref().unwrap().flush_input().unwrap();
         }
-        assert!(session.pending_input.borrow().is_empty());
+        assert!(
+            session
+                .pty
+                .as_ref()
+                .unwrap()
+                .pending_input
+                .borrow()
+                .is_empty()
+        );
         drop(receiver);
         assert!(session.write(vec![1]).is_err());
     }
@@ -2233,7 +2464,7 @@ time.sleep(60)
             .unwrap();
         assert_eq!(manager.copy_request.take().unwrap(), "alpha");
         let (writer, receiver) = mpsc::sync_channel(16);
-        manager.sessions[0].writer = writer;
+        manager.sessions[0].pty.as_mut().unwrap().writer = writer;
         manager
             .input(&key(KeyCode::Char('c'), KeyModifiers::CONTROL))
             .unwrap();
@@ -2290,7 +2521,7 @@ time.sleep(60)
         manager
             .input(&key(KeyCode::Delete, KeyModifiers::NONE))
             .unwrap();
-        assert!(matches!(manager.confirmation, Some(Confirmation::Close(id)) if id == other));
+        assert_eq!(manager.confirmation, Some(other));
     }
 
     #[test]
@@ -2422,7 +2653,7 @@ time.sleep(60)
         manager.visible = true;
         history(&mut manager.sessions[0].parser, 30);
         let (writer, input) = mpsc::sync_channel(16);
-        manager.sessions[0].writer = writer;
+        manager.sessions[0].pty.as_mut().unwrap().writer = writer;
         let mouse = MouseEvent {
             kind: MouseEventKind::ScrollUp,
             column: 12,
@@ -2665,56 +2896,37 @@ time.sleep(60)
             KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Release),
         ] {
             manager.input(&Event::Key(ignored)).unwrap();
-            assert!(
-                matches!(manager.confirmation, Some(Confirmation::Close(id)) if id == selected)
-            );
+            assert_eq!(manager.confirmation, Some(selected));
             assert!(manager.sessions[1].stopping.is_none());
         }
-        for quit in [false, true] {
-            if quit {
-                assert!(!manager.request_quit());
-                assert!(matches!(
-                    manager
-                        .input(&key(KeyCode::Enter, KeyModifiers::NONE))
-                        .unwrap(),
-                    Input::Consumed
-                ));
-                assert!(matches!(manager.confirmation, Some(Confirmation::Quit)));
-            }
-            for (width, height) in [(100, 12), (35, 12), (12, 5), (1, 1)] {
-                let mut terminal =
-                    ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))
-                        .unwrap();
-                terminal
-                    .draw(|frame| manager.draw_overlay(frame, &browser))
-                    .unwrap();
-                let buffer = terminal.backend().buffer();
-                if width >= 35 {
-                    let text = buffer
+        for (width, height) in [(100, 12), (35, 12), (12, 5), (1, 1)] {
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| manager.draw_overlay(frame, &browser))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            if width >= 35 {
+                let text = buffer
+                    .content
+                    .iter()
+                    .map(|cell| cell.symbol())
+                    .collect::<String>();
+                assert!(text.contains("Second"));
+                assert!(!text.contains("First"));
+                assert!(!text.contains("Last 界"));
+                assert!(text.contains("Enter Close · Esc Cancel"));
+                assert!(
+                    buffer
                         .content
                         .iter()
-                        .map(|cell| cell.symbol())
-                        .collect::<String>();
-                    assert!(text.contains("Second"));
-                    assert_eq!(text.contains("First"), quit);
-                    assert_eq!(text.contains("Last 界"), quit);
-                    assert!(text.contains(if quit {
-                        "y Confirm · Esc/n Cancel"
-                    } else {
-                        "Enter Close · Esc Cancel"
-                    }));
-                    assert!(
-                        buffer
-                            .content
-                            .iter()
-                            .any(|cell| cell.symbol() == "┏" && cell.fg == Color::Cyan)
-                    );
-                    assert!(buffer.content.iter().all(|cell| cell.bg == Color::Reset));
-                    if width == 100 {
-                        assert!(text.contains("Running work will stop."));
-                        assert!(text.contains("terminal"));
-                        assert!(text.contains("open"));
-                    }
+                        .any(|cell| cell.symbol() == "┏" && cell.fg == Color::Cyan)
+                );
+                assert!(buffer.content.iter().all(|cell| cell.bg == Color::Reset));
+                if width == 100 {
+                    assert!(text.contains("Running work will stop."));
+                    assert!(text.contains("terminal"));
+                    assert!(text.contains("open"));
                 }
             }
             manager
@@ -2939,14 +3151,6 @@ time.sleep(60)
         assert_eq!(terminal.backend().buffer()[(10, 2)].symbol(), "┌");
         assert_eq!(terminal.backend().buffer()[(10, 2)].fg, Color::DarkGray);
 
-        assert!(!manager.request_quit());
-        assert!(matches!(
-            manager
-                .input(&key(KeyCode::Esc, KeyModifiers::NONE))
-                .unwrap(),
-            Input::Consumed
-        ));
-        assert!(!manager.is_empty());
         manager.request_close(Some(&session_key));
         manager
             .input(&key(KeyCode::Enter, KeyModifiers::NONE))

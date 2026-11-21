@@ -577,37 +577,43 @@ picker navigates to its folder.
 **Ctrl+B** backgrounds the terminal and remembers the session-list view for that folder; selecting an
 open session reattaches without restarting it. **Ctrl+C** still interrupts Codex. **Alt+backtick** toggles the drawer without backgrounding the terminal; input belongs
 to the drawer while open and returns to the coding area when closed.
-From the browser, press **g** for Open terminals (including newly started sessions).
-The navigator lists open terminals with aligned provider and status columns; use
-↑/↓ or j/k to select, Enter to attach, and g or Escape to return.
-Open terminals also appear directly beneath their folders in the Folders drawer,
-even when those folders are collapsed. Up and Down take one stop per folder
-with zero or one terminal. When the folder has one terminal, its terminal row
-is highlighted. With multiple terminals, Up and Down stop on each terminal row.
-Press **Enter** to attach or **x** to close the highlighted terminal. When a
-folder has multiple terminals, **Left** returns from a terminal row to its folder row.
-You can also use **x** in Sessions or the navigator. Closure requires confirmation.
-New terminals keep their own entries until closed; tracr does not infer their
-Codex session identity from timing or directory names.
+From the browser, press **g** for Open terminals. The picker lists running terminals
+from every Tracr window under the same Linux user, including newly started sessions.
+Use ↑/↓ or j/k to select, Enter to attach, and g or Escape to return.
 
-Each tracr instance owns its terminals. Quitting with open terminals asks before
-closing them. Multiple tracr instances can open the same Codex session, each with
-its own terminal UI and dimensions. Codex provides shared conversation behaviour
-through its built-in shared server; tracr does not synchronise terminal output.
-Local terminal UIs do not persist after their owning tracr exits. Inside tmux with
-its default prefix, press Ctrl+B twice
-to send the background shortcut through to tracr.
+The Folders drawer also shows shared terminals under their folders, including
+collapsed folders. Up and Down take one stop per folder with zero or one
+terminal. A sole terminal is highlighted. With multiple terminals, they stop
+on each terminal row. Press **Enter**
+to attach from a terminal row or a folder with one terminal. Press **Left** from a
+terminal row to return to its folder.
 
-Exiting Codex restores the session list and refreshes metadata.
-Ctrl-C belongs to Codex while its terminal is focused; SIGTERM to tracr terminates
-its owned child process groups, with a five-second grace period. See the relinking section below
-for supported versions and permission configurations.
+Attaching from either view opens the same live terminal and scrollback. The latest
+attachment controls keyboard input, mouse reporting to the child, and terminal size.
+Earlier attachments can still watch, scroll, and select text. Attach again to take
+control back.
+
+Quitting Tracr leaves terminals running in a per-user background process. Open a
+new Tracr window and use the Folders drawer or **g** to return to them. Use **x**
+from a terminal row, a folder with one terminal, Sessions, or the picker to close
+an individual terminal for all viewers after confirmation. Exiting Codex also
+closes that terminal and refreshes session metadata. Terminals last as long as
+the background process runs, up to logout if the system ends user processes,
+a crash, or reboot.
+
+Opening a session from the regular Sessions list reuses the window's known terminal
+or opens an independent Codex UI. Codex provides shared conversation behavior between
+independent UIs through its own shared server. Attach from the Folders drawer or
+**g** to open an exact running terminal. Inside tmux with its default prefix, press
+Ctrl+B twice to send the background shortcut through to Tracr. Ctrl+C belongs to Codex while its terminal is
+focused.
 
 Resume and inline PTY checks (no real sessions or inference):
 
 ```sh
 python tests/fixtures/app-server/resume_check.py target/debug/tracr
 python tests/fixtures/app-server/inline_check.py target/debug/tracr
+python tests/fixtures/app-server/terminal_share_check.py target/debug/tracr
 python tests/fixtures/app-server/drawer_check.py target/debug/tracr
 ```
 

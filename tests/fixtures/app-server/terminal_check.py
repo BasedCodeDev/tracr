@@ -11,6 +11,7 @@ import termios
 import time
 import tempfile
 from pathlib import Path
+from pty_support import terminal_runtime
 
 binary, fixture = sys.argv[1:]
 for action in ('q', 'ctrl-c', 'sigterm', 'reload'):
@@ -23,7 +24,7 @@ for action in ('q', 'ctrl-c', 'sigterm', 'reload'):
         fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
     child = subprocess.Popen([binary, 'browse', '--fixture', fixture],
                              stdin=slave, stdout=slave, stderr=slave,
-                             preexec_fn=child_setup, env={**os.environ, 'TERM':'xterm-256color', **({'TRACR_DEV_CONTROL': control.name} if action == 'reload' else {})})
+                             preexec_fn=child_setup, env={**os.environ, 'TERM':'xterm-256color', 'XDG_RUNTIME_DIR': terminal_runtime(), **({'TRACR_DEV_CONTROL': control.name} if action == 'reload' else {})})
     try:
         output = b''
         deadline = time.monotonic() + 10

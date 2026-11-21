@@ -1,4 +1,4 @@
-"""Inline PTYs, background/reattach, multiple owners and explicit shutdown."""
+"""Inline PTYs, background/reattach, independent launches and explicit shutdown."""
 import json
 import os
 from pathlib import Path
@@ -88,12 +88,8 @@ with tempfile.TemporaryDirectory(prefix='tracr-inline-') as directory:
         other.send(b'\x02')
         other.expect('Open here')
         other.send(b'q')
-        other.expect('Close all owned terminals and quit?')
-        other.send(b'y')
         other.wait(lambda: other.child.poll() is not None)
-        try: os.kill(shared['pid'], 0)
-        except ProcessLookupError: pass
-        else: raise AssertionError('second instance terminal survived quit')
+        os.kill(shared['pid'], 0)
         os.kill(first['pid'], 0)
         terminal.send(b'\r')
         terminal.expect('FAKE CODING SESSION')
@@ -115,9 +111,8 @@ with tempfile.TemporaryDirectory(prefix='tracr-inline-') as directory:
         terminal.send(b'\x02')
         terminal.expect('Open here')
         terminal.send(b'\x1b`g')
-        terminal.expect('Open terminals')
-        terminal.expect('#1 Task')
-        terminal.expect('#2 Task')
+        terminal.expect('Open terminals (3)')
+        terminal.expect('○ Task')
         terminal.send(b'\r')
         terminal.wait(lambda: 'Open terminals' not in terminal.text() and 'FAKE CODING SESSION' in terminal.text())
         terminal.wait(lambda: not terminal.drawer_focused())
@@ -143,18 +138,10 @@ with tempfile.TemporaryDirectory(prefix='tracr-inline-') as directory:
         terminal.send(b'\x1b')
         terminal.wait(lambda: 'Open terminals' not in terminal.text())
         terminal.send(b'q')
-        terminal.expect('Close all owned terminals and quit?')
-        terminal.send(b'\x1b')
-        terminal.wait(lambda: 'Close all owned terminals and quit?' not in terminal.text())
-        os.kill(first['pid'], 0)
-        terminal.send(b'q')
-        terminal.expect('Close all owned terminals and quit?')
-        terminal.send(b'y')
         terminal.wait(lambda: terminal.child.poll() is not None)
         assert terminal.child.returncode == 0
-        try: os.kill(first['pid'], 0)
-        except ProcessLookupError: pass
-        else: raise AssertionError('owned terminal survived quit')
+        for launch in (first, shared, second):
+            os.kill(launch['pid'], 0)
         print('inline terminals: passed')
     finally:
         terminal.close()

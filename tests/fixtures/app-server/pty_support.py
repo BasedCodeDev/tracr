@@ -1,14 +1,53 @@
+import atexit
 import fcntl
 import os
 import pty
 import re
 import select
 import signal
+import socket
 import struct
 import subprocess
 import termios
 import time
 import tempfile
+from pathlib import Path
+
+_runtime = None
+
+
+def terminal_runtime():
+    global _runtime
+    if _runtime is None:
+        _runtime = tempfile.TemporaryDirectory(prefix='tracr-pty-runtime-')
+        atexit.register(stop_terminal_host)
+    return _runtime.name
+
+
+def stop_terminal_host():
+    # The isolated runtime contains only this fixture's host. Identify it
+    # through the kernel credentials on its socket before signaling it.
+    directory = Path(_runtime.name) / 'tracr'
+    if directory.is_dir():
+        fd = os.open(directory, os.O_DIRECTORY)
+        try:
+            with socket.socket(socket.AF_UNIX) as peer:
+                try:
+                    peer.connect(f'/proc/self/fd/{fd}/terminals.sock')
+                except (FileNotFoundError, ConnectionRefusedError):
+                    return
+                credentials = peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+                pid, _, _ = struct.unpack('3i', credentials)
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                return
+            deadline = time.monotonic() + 7
+            while (directory / 'terminals.sock').exists() and time.monotonic() < deadline:
+                time.sleep(.025)
+        finally:
+            os.close(fd)
+
 
 class Terminal:
     def __init__(self, command, env=None, *, start_in_sessions=True):
@@ -20,7 +59,7 @@ class Terminal:
             os.setsid()
             fcntl.ioctl(self.slave, termios.TIOCSCTTY, 0)
         self.child = subprocess.Popen(command, stdin=self.slave, stdout=self.slave, stderr=self.slave,
-                                      preexec_fn=setup, env={**(env if env is not None else os.environ), 'XDG_STATE_HOME': ((env or {}).get('XDG_STATE_HOME') if (env or {}).get('XDG_STATE_HOME') != os.environ.get('XDG_STATE_HOME') else None) or self.state.name, 'TERM':'xterm-256color'})
+                                      preexec_fn=setup, env={**(env if env is not None else os.environ), 'XDG_RUNTIME_DIR': terminal_runtime(), 'XDG_STATE_HOME': ((env or {}).get('XDG_STATE_HOME') if (env or {}).get('XDG_STATE_HOME') != os.environ.get('XDG_STATE_HOME') else None) or self.state.name, 'TERM':'xterm-256color'})
         self.output = bytearray()
         # Most interaction fixtures exercise Sessions first. Startup coverage opts
         # out so it can verify the real initial drawer and its focus explicitly.

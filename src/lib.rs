@@ -63,6 +63,8 @@ pub mod worktree_status;
 
 pub mod inline_terminal;
 
+#[doc(hidden)]
+pub mod terminal_host;
 pub mod terminal_input;
 
 mod terminal_selection;
