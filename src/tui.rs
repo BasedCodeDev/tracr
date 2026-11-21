@@ -3673,7 +3673,7 @@ fn draw_pane(frame: &mut Frame<'_>, area: Rect, pane: usize, browser: &Browser, 
                     usize::from(footer_height),
                 );
                 let footer = Rect::new(body.x, list_body.bottom(), body.width, footer_height);
-                frame.render_widget(Paragraph::new(lines), footer);
+                frame.render_widget(Paragraph::new(lines).right_aligned(), footer);
             }
             // Keep the selection centered in the available tree rows.
             view.folder_page_size.set(visible_rows);
@@ -9316,8 +9316,9 @@ mod cleanup_tests {
             if selected == last {
                 assert_eq!(thumb.last(), Some(&6));
             }
-            assert_eq!(buffer[(158, 7)].symbol(), " ");
-            assert_eq!(buffer[(1, 7)].symbol(), "N");
+            let footer: String = (1..159).map(|x| buffer[(x, 7)].symbol()).collect();
+            assert!(footer.ends_with("No sessions"));
+            assert!(!footer.contains('🮇'));
             assert_eq!(browser.folder, rows[selected].filter);
         }
         // Resize the same selection, including zero/one usable row.

@@ -384,7 +384,7 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
     };
     let summary = "3 waiting · 1 error · 1 idle · 1 running · 1 unknown · 1 unloaded";
     let rows = render(&browser, 100, 20);
-    assert!(rows[18].contains(summary));
+    assert!(rows[18].trim_end_matches(['┃', '│']).ends_with(summary));
     assert!(rows.iter().any(|row| has_cue(row, " app ", "3 1 1 1")));
     assert!(rows.iter().any(|row| has_cue(row, " work ", "3 1 1 1")));
     assert!(!rows.iter().any(|row| row.contains(" child ")));
@@ -408,13 +408,21 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
     assert!(rows.iter().any(|row| has_cue(row, " leaf ", "3 1 1")));
 
     let narrow = render(&browser, 38, 18);
-    assert!(narrow[15].contains("3 waiting · 1 error · 1 idle"));
-    assert!(narrow[16].contains("1 running · 1 unknown · 1 unloaded"));
+    assert!(
+        narrow[15]
+            .trim_end_matches(['┃', '│'])
+            .ends_with("3 waiting · 1 error · 1 idle")
+    );
+    assert!(
+        narrow[16]
+            .trim_end_matches(['┃', '│'])
+            .ends_with("1 running · 1 unknown · 1 unloaded")
+    );
     assert!(!narrow[15..17].iter().any(|row| row.contains('🮇')));
     let page_size = view.folder_page_size.get();
     browser.folder = FolderFilter::Unknown;
     let narrow = render(&browser, 38, 18);
-    assert!(narrow[15].contains("1 idle"));
+    assert!(narrow[15].trim_end_matches(['┃', '│']).ends_with("1 idle"));
     assert!(
         narrow
             .iter()
