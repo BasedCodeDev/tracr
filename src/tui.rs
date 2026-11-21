@@ -1747,9 +1747,9 @@ pub fn draw(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
         .filter(|area| area.width >= 9 && area.height > 0)
     {
         let hint = if area.width >= 21 {
-            " Alt+Z Exit zoom "
+            " z Exit zoom "
         } else {
-            " Alt+Z "
+            " z "
         };
         let width = hint.len() as u16;
         frame.render_widget(
@@ -2511,7 +2511,7 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
         entries.push((
             GitZoom,
             "Git",
-            "Alt+Z",
+            "z",
             if view.git_zoomed {
                 "Restore Git panel"
             } else {
@@ -2658,7 +2658,7 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
             (
                 FolderFocus,
                 "Folders",
-                "Alt+Z",
+                "z",
                 if browser.focus_root.is_some() {
                     "Zoom out of folder"
                 } else {
@@ -4611,7 +4611,7 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
         return execute_command(command, browser, view);
     }
     if key.code == KeyCode::Char('z')
-        && key.modifiers == KeyModifiers::ALT
+        && key.modifiers == KeyModifiers::NONE
         && matches!(view.context(), 0 | 2)
     {
         if key.kind == KeyEventKind::Press {
@@ -7572,11 +7572,7 @@ mod cleanup_tests {
         tokio::task::yield_now().await;
         view.git_details.as_mut().unwrap().tick().await;
         assert_eq!(view.git_details_key.as_ref().unwrap().1, "new-oid");
-        handle_key(
-            &mut browser,
-            &mut view,
-            KeyEvent::new(KeyCode::Char('z'), KeyModifiers::ALT),
-        );
+        press(&mut browser, &mut view, KeyCode::Char('z'));
         assert!(!view.git_zoomed);
         assert!(view.git_details.is_none());
         assert!(!view.git_details_focused);
@@ -8667,7 +8663,13 @@ mod cleanup_tests {
             .await;
         view.toggle_drawer();
         press(&mut browser, &mut view, KeyCode::Tab);
-        let zoom = KeyEvent::new(KeyCode::Char('z'), KeyModifiers::ALT);
+        let zoom = KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE);
+        handle_key(
+            &mut browser,
+            &mut view,
+            KeyEvent::new(KeyCode::Char('z'), KeyModifiers::ALT),
+        );
+        assert!(!view.git_zoomed);
         handle_key(&mut browser, &mut view, zoom);
         assert!(view.git_zoomed);
         assert_eq!(view.context(), 2);
@@ -9750,7 +9752,7 @@ mod action_discovery_tests {
             .iter()
             .position(|entry| entry.command == Command::FolderFocus)
             .unwrap();
-        assert_eq!(reopened[zoom].shortcut, "Alt+Z");
+        assert_eq!(reopened[zoom].shortcut, "z");
         assert_eq!(reopened[zoom].label, "Zoom out of folder");
         let create = reopened
             .iter()

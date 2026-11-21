@@ -53,7 +53,7 @@ os.execv(os.environ['WATCH_GIT'], [os.environ['WATCH_GIT'], *sys.argv[1:]])
         t.send(b'\x1b`')
         t.expect('Watch second'); t.expect('[HEAD]'); settle()
         # Cross-repository search below intentionally uses the global scope.
-        t.send(b'\x1bz')
+        t.send(b'z')
         t.wait(lambda: 'Folders ·' not in t.text())
         commit('Watch external'); t.expect('Watch external'); t.expect('[HEAD]')
         git('tag', 'watch-tag'); t.expect('tag: watch-tag')
