@@ -24,10 +24,10 @@ def picker(window):
     window.expect('Open terminals')
 
 
-def close_selected(window, pid):
-    window.send(b'x')
+def close_selected(window, pid, *, from_picker=True):
+    window.send(b'\x1b[3~' if from_picker else b'x')
     window.expect('Close this terminal?')
-    window.send(b'y')
+    window.send(b'\r')
     window.wait(lambda: exited(pid))
 
 
@@ -168,7 +168,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         observer.send(b'\x1b`')
         observer.expect_focus('Folders')
         observer.expect('◆ New session')
-        close_selected(observer, new_pid)
+        close_selected(observer, new_pid, from_picker=False)
         observer.wait(lambda: '◆ New session' not in observer.text()
                       and '○ New session' not in observer.text())
         reopened.wait(lambda: 'HISTORY-0199' not in reopened.text())

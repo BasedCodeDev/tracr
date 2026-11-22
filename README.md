@@ -595,8 +595,9 @@ control back.
 
 Quitting Tracr leaves terminals running in a per-user background process. Open a
 new Tracr window and use the Folders drawer or **g** to return to them. Use **x**
-from a terminal row, a folder with one terminal, Sessions, or the picker to close
-an individual terminal for all viewers after confirmation. Exiting Codex also
+from a terminal row, a folder with one terminal, or Sessions to close
+an individual terminal for all viewers. In the picker, use **Delete**.
+Press **Enter** to confirm or **Escape** to cancel. Exiting Codex also
 closes that terminal and refreshes session metadata. Terminals last as long as
 the background process runs, up to logout if the system ends user processes,
 a crash, or reboot.
@@ -625,9 +626,10 @@ no account credentials or external model inference):
 python tests/fixtures/app-server/shared_check.py target/debug/tracr /absolute/path/to/codex
 ```
 
-Verified with Codex 0.171.0: both UIs receive updates and accept input, use
-independent terminal sizes, and a newly attached UI can resolve an existing
-approval. Closing one Tracr leaves the other UI usable. The optional
+The native check exercises one shared terminal. The latest attachment controls
+input and terminal size. Quitting a window leaves the terminal running, and
+confirming closure closes it for all viewers. A newly attached window can answer
+an existing Codex approval. The optional
 `./scripts/check.sh --codex /absolute/path/to/codex` run includes this check.
 
 ## Checks

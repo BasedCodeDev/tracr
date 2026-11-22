@@ -54,7 +54,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-reminder-') as directory:
             t.expect('Open here')
             t.send(b'x')
             t.expect('Close this terminal?')
-            t.send(b'y')
+            t.send(b'\r')
             t.wait(lambda: 'Close this terminal?' not in t.text())
             t.send(b'q')
             t.wait(lambda: t.child.poll() is not None)

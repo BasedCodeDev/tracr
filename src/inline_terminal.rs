@@ -1161,7 +1161,8 @@ impl Manager {
                 match key.code {
                     KeyCode::Esc => self.confirmation = None,
                     KeyCode::Enter
-                        if key.kind == KeyEventKind::Press && key.modifiers == KeyModifiers::NONE =>
+                        if key.kind == KeyEventKind::Press
+                            && key.modifiers == KeyModifiers::NONE =>
                     {
                         self.confirmation = None;
                         if let Some(s) = self.sessions.iter_mut().find(|s| s.id == id) {
@@ -2936,13 +2937,13 @@ time.sleep(60)
                     assert!(text.contains("open"));
                 }
             }
-            manager
-                .input(&key(KeyCode::Esc, KeyModifiers::NONE))
-                .unwrap();
-            assert!(manager.confirmation.is_none() && manager.picker);
-            assert_eq!(manager.selected, 1);
-            assert!(manager.sessions[1].stopping.is_none());
         }
+        manager
+            .input(&key(KeyCode::Esc, KeyModifiers::NONE))
+            .unwrap();
+        assert!(manager.confirmation.is_none() && manager.picker);
+        assert_eq!(manager.selected, 1);
+        assert!(manager.sessions[1].stopping.is_none());
         manager
             .input(&key(KeyCode::Char('g'), KeyModifiers::NONE))
             .unwrap();

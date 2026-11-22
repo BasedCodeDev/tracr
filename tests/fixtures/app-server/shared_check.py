@@ -102,6 +102,8 @@ def main():
         first.resize(60, 180)
         first.expect('Read-only')
         result['checks'].append('the latest attachment controls the terminal')
+        # Give the passive viewer enough rows to see the active PTY's composer.
+        second.resize(60, 180)
         # Connect using a relative path to stay below AF_UNIX's pathname limit.
         previous = Path.cwd()
         try:
@@ -142,6 +144,7 @@ def main():
         first.expect('Allow the disposable shared-session approval check?')
         joining = Terminal(command, env)
         clients.append(joining)
+        joining.resize(60, 180)
         joining.inspect('ID: ' + tid)
         joining.send(b'\r')
         joining.expect('Allow the disposable shared-session approval check?')
@@ -151,6 +154,15 @@ def main():
         turns = owner.call('thread/read', {'threadId': tid, 'includeTurns': True})['thread']['turns']
         assert len(turns) == 5
         result['checks'].append('newly attached UI resolves an existing approval for both views')
+        joining.send(b'\x02g')
+        joining.expect('Open terminals (1)')
+        joining.send(b'\x1b[3~')
+        joining.expect('Close this terminal?')
+        joining.send(b'\r')
+        joining.expect('No open terminals')
+        first.wait(lambda: 'Read-only' not in first.text()
+                   and 'SHARED_APPROVAL_DONE' not in first.text())
+        result['checks'].append('confirmed closure reaches both windows')
         result['status'] = 'passed'
     except Exception as error:
         result['error'] = str(error)
