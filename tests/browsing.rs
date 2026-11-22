@@ -1131,7 +1131,7 @@ async fn border_hint_and_searchable_menu_follow_focus() {
 }
 
 #[tokio::test]
-async fn idle_color_is_shared_by_sessions_search_info_and_folder_ancestors() {
+async fn idle_color_is_shared_by_sessions_search_and_info() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::{Terminal, backend::TestBackend, style::Color};
     use tracr::tui::{View, draw, handle_key};
@@ -1209,18 +1209,6 @@ async fn idle_color_is_shared_by_sessions_search_info_and_folder_ancestors() {
                 .any(|cell| cell.symbol() == "I" && cell.fg == pale),
             "surface {surface}"
         );
-        if surface == 0 {
-            view.drawer_open = true;
-            view.focus = 0;
-            terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
-            let buffer = terminal.backend().buffer();
-            assert!(
-                buffer
-                    .content
-                    .iter()
-                    .any(|cell| cell.symbol() == "p" && cell.fg == pale)
-            );
-        }
     }
     browser.sources[0]
         .live
@@ -1381,15 +1369,15 @@ async fn linked_checkout_is_projected_under_repository_and_aggregates_sessions()
             .map(|row| row.iter().map(|cell| cell.symbol()).collect())
             .collect();
         assert!(
-            lines.iter().any(|line| line.contains(" app ")
-                && line.trim_end_matches([' ', '┃', '│', '🮇']).ends_with("1 1")),
+            lines.iter().any(|line| line
+                .trim_end_matches([' ', '┃', '│', '🮇'])
+                .ends_with(" app")),
             "{}",
             lines.join("\n")
         );
         assert!(lines.iter().any(|line| {
-            line.split_once("◇ main ").is_some_and(|(_, counts)| {
-                counts.trim_end_matches([' ', '┃', '│', '🮇']).trim_start() == "1"
-            })
+            line.trim_end_matches([' ', '┃', '│', '🮇'])
+                .ends_with("◇ main")
         }));
     }
     browser.expanded.insert("/scratch/feature".into());
@@ -1880,7 +1868,7 @@ async fn worktree_labels_and_scope_titles_use_repository_identity() {
 }
 
 #[tokio::test]
-async fn folder_pane_pins_attention_when_selection_and_width_change() {
+async fn folder_names_use_the_available_width() {
     use ratatui::{Terminal, backend::TestBackend};
     use tracr::tui::{View, draw};
     let mut browser = loaded().await;
@@ -1951,35 +1939,21 @@ async fn folder_pane_pins_attention_when_selection_and_width_change() {
             assert_eq!(terminal.backend().buffer()[(pane_width, 0)].symbol(), "┌");
         }
         let before = lines(&terminal);
-        let selected = before
+        let (selected_y, selected) = before
             .iter()
-            .find(|line| line.starts_with("┃> ") || line.starts_with("│> "))
+            .enumerate()
+            .find(|(_, line)| line.starts_with("┃> ") || line.starts_with("│> "))
             .unwrap();
         assert!(selected.contains("feature-with-界"), "{selected}");
-        assert!(selected.contains('…'), "{selected}");
-        let (_, counts) = selected.split_once('…').unwrap();
+        assert!(before[0].contains("Folders"));
+        let track = before.iter().any(|line| line.contains('🮇'));
+        assert_eq!(track, height == 9);
         assert_eq!(
-            counts.trim_end_matches([' ', '┃', '│', '🮇']).trim_start(),
-            "1",
+            terminal.backend().buffer()[(pane_width - 2 - u16::from(track), selected_y as u16)]
+                .symbol(),
+            "…",
             "{selected}"
         );
-        assert!(before[0].contains("Folders"));
-        let end = |line: &str| {
-            let start = line.rfind('1').unwrap();
-            line[..start].chars().count()
-        };
-        let parent = before
-            .iter()
-            .find(|line| line.contains("long-parent"))
-            .unwrap();
-        assert_eq!(end(selected), end(parent));
-        let track = if before.iter().any(|line| line.contains('🮇')) {
-            1
-        } else {
-            0
-        };
-        assert_eq!(track, usize::from(height == 9));
-        assert_eq!(end(selected), usize::from(pane_width) - 2 - track);
         browser.folder = FolderFilter::Unlinked;
         terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
         let after = lines(&terminal);
@@ -2220,10 +2194,17 @@ async fn focused_folder_ui_shows_scope_and_blocks_navigation_above_root() {
             .collect::<String>()
     };
     assert!(text(&terminal).contains("Folders · /focused/project"));
+    let folder_row = |terminal: &Terminal<TestBackend>| -> String {
+        (1..10)
+            .map(|x| terminal.backend().buffer()[(x, 1)].symbol())
+            .collect()
+    };
+    assert_eq!(folder_row(&terminal), "> project");
     assert!(!text(&terminal).contains("z Exit zoom"));
     let mut narrow = Terminal::new(TestBackend::new(20, 12)).unwrap();
     narrow.draw(|frame| draw(frame, &browser, &view)).unwrap();
     assert!(text(&narrow).contains("Folders · …project"));
+    assert_eq!(folder_row(&narrow), "> project");
     handle_key(
         &mut browser,
         &mut view,
