@@ -101,7 +101,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-git-sessions-') as tmp:
             t.expect_focus('Git Worktrees')
         t.expect_action('Restore Git panel')
         t.send(b'\x1b[B')  # First session beneath the commit.
-        t.expect_action('Resume session')
+        t.expect_action('Open session')
         t.expect('No extended commit message.')
         assert 'Select a commit to view details' not in t.text()
         settled = time.monotonic() + 1
@@ -109,7 +109,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-git-sessions-') as tmp:
         count = (home/'git-reads').read_text()
         settings({'type': 'active', 'activeFlags': ['waitingOnUserInput']})
         t.expect('Input Task first')
-        t.expect_action('Resume session')
+        t.expect_action('Open session')
         assert (home/'git-reads').read_text() == count, (count, (home/'git-reads').read_text())
         t.send(b'\r')
         t.wait(lambda: (home/'launch.json').exists())
@@ -136,7 +136,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-git-sessions-') as tmp:
         t.send(b'\x1b[H')
         t.expect_action('Select worktree folder')
         t.send(b'\x1b[B')
-        t.expect_action('Resume session')
+        t.expect_action('Open session')
         settings({'type': 'notLoaded'})
         # This fixture has one annotated session; wait for its connector regardless of status.
         t.wait(lambda: '└─ ' not in t.text())

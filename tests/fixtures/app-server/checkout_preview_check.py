@@ -384,7 +384,7 @@ while True:
         switched = preview_moment(terminal, 'live')
         terminal.expect('Preview running')
         terminal.send(b'\x1b`g')
-        terminal.expect('Open terminals (2)')
+        terminal.expect('Open sessions (2)')
         assert running(switched['leader'])
         terminal.send(b'\x1b[F\r')
         stopped(terminal, switched)

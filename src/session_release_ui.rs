@@ -35,7 +35,7 @@ const REVIEW_BUTTONS: [Button<Action>; 2] = [
     },
     Button {
         action: Action::ApplySessionRelease,
-        label: "Release",
+        label: "Stop",
         enabled: true,
         primary: true,
     },
@@ -48,7 +48,7 @@ const CLOSE_BUTTONS: [Button<Action>; 2] = [
     },
     Button {
         action: Action::ConfirmReleaseFollowUp,
-        label: "Close terminals and retry",
+        label: "Stop sessions and recheck",
         ..REVIEW_BUTTONS[1]
     },
 ];
@@ -76,13 +76,11 @@ impl Next {
             Self::Cleanup {
                 commands,
                 terminals,
-            } if commands.is_empty() && !terminals.is_empty() => {
-                "Close listed terminals and retry…"
-            }
+            } if commands.is_empty() && !terminals.is_empty() => "Stop listed sessions…",
             Self::Cleanup { terminals, .. } if terminals.is_empty() => {
                 "Stop listed commands and retry…"
             }
-            Self::Cleanup { .. } => "Stop commands, close terminals, and retry…",
+            Self::Cleanup { .. } => "Stop commands and sessions…",
             Self::Expand(_) => "Review parent and affected chats…",
         }
     }
@@ -96,13 +94,13 @@ impl Next {
                 commands,
                 terminals,
             } if commands.is_empty() && !terminals.is_empty() => {
-                "Close the listed Tracr terminals and retry release? Saved conversations remain available."
+                "Stop the listed sessions? You can reopen their saved conversations."
             }
             Self::Cleanup { .. } => {
-                "Stop the listed commands and close any listed Tracr terminals? Saved conversations remain available."
+                "Stop the listed commands and sessions? You can reopen their saved conversations."
             }
             Self::Expand(_) => {
-                "Include the parent session and these affected chats in the release? Tracr will review their work before stopping it."
+                "Include the parent session and these affected chats? Tracr will review their work before stopping it."
             }
         }
     }
@@ -113,9 +111,9 @@ impl Next {
             Self::Cleanup {
                 commands,
                 terminals,
-            } if commands.is_empty() && !terminals.is_empty() => "Close terminals and retry",
+            } if commands.is_empty() && !terminals.is_empty() => "Stop sessions and recheck",
             Self::Cleanup { terminals, .. } if terminals.is_empty() => "Stop commands and retry",
-            Self::Cleanup { .. } => "Stop commands and close terminals",
+            Self::Cleanup { .. } => "Stop commands and sessions",
             Self::Expand(_) => "Include listed chats",
         }
     }
@@ -171,7 +169,8 @@ pub struct Modal {
 
 impl Modal {
     pub(crate) fn new(state: PathBuf, targets: Vec<SessionTarget>, folder: bool) -> Self {
-        let mut body = String::from("Release these Codex sessions? You can reopen them later.\n");
+        let mut body =
+            String::from("Stop the selected Codex sessions? You can reopen them later.\n");
         for target in &targets {
             let _ = write!(body, "\n{}\n", describe(target));
         }
@@ -240,9 +239,9 @@ impl Modal {
             (Page::Report(report), None) => return report.dialog.draw(frame),
             (Page::Review(body), None) => (
                 if self.folder {
-                    "Release sessions"
+                    "Stop sessions"
                 } else {
-                    "Release session"
+                    "Stop session"
                 },
                 body,
                 REVIEW_BUTTONS,
@@ -272,14 +271,14 @@ impl Modal {
         let managed = managed_sessions(manager);
         let (progress, receiver) = mpsc::unbounded_channel();
         self.progress = receiver;
-        self.status = format!("Releasing sessions… 1/{}", targets.len());
+        self.status = format!("Checking session activity… 1/{}", targets.len());
         self.task = Some(tokio::spawn(async move {
             let _lock = crate::folder_move::lock(&state)?;
             let mut attempts = Vec::new();
             let mut inventories = HashMap::new();
             let total = targets.len();
             for (index, target) in targets.into_iter().enumerate() {
-                let _ = progress.send(format!("Releasing sessions… {}/{total}", index + 1));
+                let _ = progress.send(format!("Checking session activity… {}/{total}", index + 1));
                 let inventory = match inventories.entry(target.source.id.clone()) {
                     Entry::Occupied(entry) => entry.into_mut(),
                     Entry::Vacant(entry) => entry.insert(
@@ -294,7 +293,21 @@ impl Modal {
                     Ok(ids) if ids.contains(&target.session.key.native_id) => {
                         inspect(target, &managed, true).await
                     }
-                    Ok(_) => Attempt::new(target, Ok(ReleaseOutcome::AlreadyUnloaded)),
+                    Ok(_) => {
+                        let source = target.source.config();
+                        let key = target.session.key.clone();
+                        let tracked = managed.contains(&key);
+                        let writer = tokio::task::spawn_blocking(move || {
+                            crate::providers::codex_standalone::snapshot(&source).contains_key(&key)
+                        })
+                        .await;
+                        let result = match writer {
+                            Ok(true) if !tracked => Ok(ReleaseOutcome::StillLoaded),
+                            Ok(false) if !tracked => Ok(ReleaseOutcome::AlreadyUnloaded),
+                            _ => Err("Codex could not verify the work in this open session. Exit from the session to stop it.".into()),
+                        };
+                        Attempt::new(target, result)
+                    }
                     Err(error) => Attempt::new(target, Err(error.clone())),
                 };
                 attempts.push(attempt);
@@ -343,12 +356,7 @@ impl Modal {
                         describe_key(&report.attempts, &candidate.key)
                     );
                     for terminal in &candidate.terminals {
-                        let _ = writeln!(
-                            body,
-                            "  Close terminal {} · {}",
-                            terminal.id,
-                            safe_text(&terminal.title)
-                        );
+                        let _ = writeln!(body, "  Stop {}", safe_text(&terminal.title));
                     }
                 }
             }
@@ -495,9 +503,9 @@ impl Modal {
             if closing.reply.is_closed() || unverified || closing.remaining.is_empty() {
                 let closing = self.closing.take().expect("closing terminals");
                 let result = if unverified {
-                    Err("Tracr could not verify terminal exit. Release was skipped.".into())
+                    Err("Tracr could not verify that the session stopped.".into())
                 } else if !manager.session_terminals(&closing.key).is_empty() {
-                    Err("A terminal opened during closure. Review the session again.".into())
+                    Err("Another client opened during the stop operation. Review the session again.".into())
                 } else {
                     Ok(())
                 };
@@ -521,9 +529,7 @@ impl Modal {
         if current.len() != terminals.len()
             || !current.iter().all(|terminal| terminals.contains(terminal))
         {
-            let _ = reply.send(Err(
-                "The terminal list changed. Review the session again.".into()
-            ));
+            let _ = reply.send(Err("The open session changed. Review it again.".into()));
             return;
         }
         match manager.close_session_terminals(&key, &terminals) {
@@ -538,7 +544,10 @@ impl Modal {
                 });
             }
             _ => {
-                let _ = reply.send(Err("The terminal list changed or Tracr could not request closure. Review the session again.".into()));
+                let _ = reply.send(Err(
+                    "The open session changed or Tracr could not request a stop. Review it again."
+                        .into(),
+                ));
             }
         }
     }
@@ -573,10 +582,14 @@ impl Modal {
                 next = next_action(&attempts, &manager.borrow());
                 results_dialog(&attempts, next.as_ref())
             }
-            Ok(Err(error)) => ErrorDialog::new("Release failed", "Could not start release.", error),
+            Ok(Err(error)) => ErrorDialog::new(
+                "Could not stop session",
+                "Could not start the stop operation.",
+                error,
+            ),
             Err(error) => ErrorDialog::new(
-                "Release failed",
-                "The release task stopped early.",
+                "Could not stop session",
+                "The stop operation ended early.",
                 error.to_string(),
             ),
         };
@@ -603,7 +616,7 @@ fn confirm_buttons(label: &'static str) -> [Button<Action>; 2] {
 fn managed_sessions(manager: &Manager) -> HashSet<SessionKey> {
     manager
         .open_terminals()
-        .filter_map(|terminal| terminal.key.clone())
+        .filter_map(|terminal| manager.conversation_key(terminal).cloned())
         .collect()
 }
 
@@ -676,7 +689,13 @@ async fn inspect(
         Ok(LiveWork::Idle(commands)) if !commands.is_empty() => {
             Ok(ReleaseOutcome::Terminals(Blocker::Commands(commands)))
         }
-        Ok(LiveWork::Idle(_)) if try_release && !target.session.archived => release(&target).await,
+        Ok(LiveWork::Idle(_))
+            if try_release
+                && !target.session.archived
+                && !managed.contains(&target.session.key) =>
+        {
+            release(&target).await
+        }
         Ok(LiveWork::Idle(_)) => Ok(ReleaseOutcome::StillLoaded),
         Err(error) => Err(error),
     };
@@ -698,7 +717,7 @@ async fn inspect(
                 .collect(),
             Err(error) => {
                 follow_up = Some(format!(
-                    "Could not verify which chats a terminal close would affect. {error}"
+                    "Could not verify which chats would be affected. {error}"
                 ));
                 Vec::new()
             }
@@ -843,7 +862,7 @@ fn results_dialog(attempts: &[Attempt], next: Option<&Next>) -> ErrorDialog {
         }
         body.push('\n');
     }
-    let mut dialog = ErrorDialog::information("Release results", body);
+    let mut dialog = ErrorDialog::information("Stop results", body);
     if let Some(next) = next {
         dialog.set_follow_up(next.label());
     }
@@ -867,7 +886,7 @@ async fn retry_after_close(
         .filter(|attempt| !attempt.blocked && attempt.result.is_ok())
         .map(|attempt| attempt.target.session.clone())
         .collect();
-    let _ = progress.send("Checking the reviewed terminal and related chats…".into());
+    let _ = progress.send("Checking the reviewed session and related chats…".into());
     let parent = &mut attempts[parent_index];
     if parent.blocked
         || matches!(
@@ -884,7 +903,7 @@ async fn retry_after_close(
     }
     managed.remove(&key);
     parent.refresh(inspect(parent.target.clone(), managed, true).await);
-    parent.note("Tracr terminal closed.");
+    parent.note("Tracr stopped its Codex client.");
     let scoped: HashSet<_> = attempts
         .iter()
         .filter(|attempt| {
@@ -922,16 +941,16 @@ async fn close_parent(
         approved,
     )
     .await
-    .map_err(|error| format!("Terminal left open. {error}"))?;
+    .map_err(|error| format!("Session left open. {error}"))?;
     let (reply, result) = oneshot::channel();
-    let _ = progress.send("Waiting for verified terminal exit…".into());
+    let _ = progress.send("Waiting for the session to stop…".into());
     requests
         .send(CloseRequest { candidate, reply })
-        .map_err(|_| "Tracr could not request terminal closure.".to_owned())?;
+        .map_err(|_| "Tracr could not request a stop.".to_owned())?;
     tokio::time::timeout(Duration::from_secs(8), result)
         .await
-        .map_err(|_| "Tracr did not verify terminal exit in time. Release was skipped.".to_owned())?
-        .map_err(|_| "Tracr lost the terminal close result. Release was skipped.".to_owned())?
+        .map_err(|_| "Tracr did not verify that the session stopped in time.".to_owned())?
+        .map_err(|_| "Tracr did not receive the stop result.".to_owned())?
 }
 
 async fn check_side_chat(target: &SessionTarget, parent: &str) -> String {
@@ -943,13 +962,23 @@ async fn check_side_chat(target: &SessionTarget, parent: &str) -> String {
     )
     .await
     {
-        Ok(false) => "Side chat unloaded after closing the parent terminal.".into(),
+        Ok(false) => "Side chat stopped with the parent session.".into(),
         Ok(true) => "Side chat is still loaded. Close it in its parent Codex session.".into(),
         Err(error) => format!("Could not verify side chat status. {error}"),
     }
 }
 
 async fn passive_release_result(target: &SessionTarget) -> Result<ReleaseOutcome, String> {
+    let source = target.source.config();
+    let key = target.session.key.clone();
+    let writer = tokio::task::spawn_blocking(move || {
+        crate::providers::codex_standalone::snapshot(&source).contains_key(&key)
+    })
+    .await
+    .map_err(|error| error.to_string())?;
+    if writer {
+        return Ok(ReleaseOutcome::StillLoaded);
+    }
     match codex_release::inspect_live_work(
         &target.source.binary,
         &target.source.config(),
@@ -988,10 +1017,10 @@ async fn release(target: &SessionTarget) -> Result<ReleaseOutcome, String> {
 
 fn result_text(result: &Result<ReleaseOutcome, String>) -> String {
     match result {
-        Ok(ReleaseOutcome::Released) => "Released.".into(),
-        Ok(ReleaseOutcome::AlreadyUnloaded) => "Already unloaded.".into(),
+        Ok(ReleaseOutcome::Released) => "Stopped.".into(),
+        Ok(ReleaseOutcome::AlreadyUnloaded) => "Already stopped.".into(),
         Ok(ReleaseOutcome::StillLoaded) => {
-            "Still loaded in Codex. Close the session in its Codex client and retry.".into()
+            "Another Codex client still has this session open. Stop it from that client.".into()
         }
         Ok(ReleaseOutcome::SideChat(_)) => {
             "This session is a side chat. Close it in its parent Codex session.".into()
@@ -1008,7 +1037,7 @@ fn result_text(result: &Result<ReleaseOutcome, String>) -> String {
             format!("Could not verify background commands. {error}")
         }
         Ok(ReleaseOutcome::Unavailable) => "Could not connect to the shared Codex server.".into(),
-        Err(error) => format!("Release failed. {error}"),
+        Err(error) => format!("Could not stop the session. {error}"),
     }
 }
 
@@ -1063,7 +1092,7 @@ mod tests {
                 .try_recv()
                 .unwrap()
                 .unwrap_err()
-                .contains("terminal list changed")
+                .contains("open session changed")
         );
         assert!(modal.closing.is_none());
         assert_eq!(manager.open_terminals().count(), 2);
@@ -1112,7 +1141,7 @@ mod tests {
                 .try_recv()
                 .unwrap()
                 .unwrap_err()
-                .contains("could not verify terminal exit")
+                .contains("could not verify that the session stopped")
         );
         assert!(modal.closing.is_none());
     }

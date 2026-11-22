@@ -1,5 +1,4 @@
 //! Terminal views and PTY management. Output is parsed before rendering.
-use crate::activity_animation::ActivityAnimation;
 use crate::{
     domain::{LaunchCommand, RuntimeStatus, SessionKey},
     terminal_host::{self as host, Reply, Request},
@@ -10,10 +9,10 @@ use crossterm::event::{
 use portable_pty::{CommandBuilder, MasterPty, PtySize};
 use ratatui::{
     Frame,
-    layout::{Constraint, Layout, Rect},
+    layout::Rect,
     style::{Color, Modifier, Style},
     text::Span,
-    widgets::{Block, BorderType, Borders, Cell, Padding, Paragraph, Row, Table, TableState, Wrap},
+    widgets::{Block, BorderType, Borders, Paragraph},
 };
 use std::{
     io::{self, Read, Write},
@@ -195,6 +194,13 @@ impl Session {
         self.key.as_ref().filter(|_| !self.switched_conversation)
     }
 
+    fn matches_conversation(&self, key: &SessionKey) -> bool {
+        self.title_thread.as_ref().map_or_else(
+            || self.resume_key() == Some(key),
+            |thread| thread.matches_key(key),
+        )
+    }
+
     fn status_span(&self, runtime: RuntimeStatus) -> Span<'static> {
         if self.stopping.is_some() {
             return Span::styled("closing", Style::default().fg(Color::DarkGray));
@@ -372,10 +378,6 @@ pub struct Manager {
     folder_views: std::collections::BTreeMap<std::path::PathBuf, u64>,
     next_id: u64,
     pub active: Option<u64>,
-    pub picker: bool,
-    selected: usize,
-    picker_page_size: std::cell::Cell<usize>,
-    confirmation: Option<u64>,
     pub area: Rect,
     pub visible: bool,
     pub copy_request: Option<String>,
@@ -386,12 +388,6 @@ pub struct Manager {
     last_poll: Option<Instant>,
     exit_cursor: u64,
     titles: titles::Controller,
-}
-#[derive(Default)]
-pub(crate) struct OverlayState {
-    picker: bool,
-    selected: usize,
-    confirmation: Option<u64>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub(crate) struct DiscardTerminal {
@@ -445,9 +441,47 @@ fn tick_selection(s: &mut Session, visible: bool, height: u16) -> bool {
 impl Manager {
     pub(crate) fn conversation_key<'a>(&'a self, session: &'a Session) -> Option<&'a SessionKey> {
         match &session.title_thread {
-            Some(thread) => self.titles.context(thread).map(|context| &context.key),
+            Some(thread) => thread
+                .exact_key()
+                .or_else(|| self.titles.context(thread).map(|context| &context.key))
+                .or_else(|| session.resume_key().filter(|key| thread.matches_key(key))),
             None => session.resume_key(),
         }
+    }
+
+    pub(crate) fn hosted_sessions(
+        &self,
+        browser: &crate::browser::Browser,
+    ) -> std::collections::BTreeMap<SessionKey, crate::browser::HostedSession> {
+        self.sessions
+            .iter()
+            .filter(|session| session.ownership == Ownership::Owned)
+            .filter_map(|session| {
+                Some((
+                    self.conversation_key(session)?.clone(),
+                    crate::browser::HostedSession {
+                        folder: session.folder.clone(),
+                        title: self.display_title(session, browser),
+                        status: session.codex_activity,
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    pub(crate) fn hosted_session_id(&self, key: &SessionKey) -> Option<u64> {
+        self.sessions
+            .iter()
+            .filter(|session| session.ownership == Ownership::Owned)
+            .filter(|session| self.conversation_key(session) == Some(key))
+            .min_by_key(|session| {
+                (
+                    session.is_closing(),
+                    self.active != Some(session.id),
+                    session.id,
+                )
+            })
+            .map(|session| session.id)
     }
 
     pub(crate) fn display_status(
@@ -492,8 +526,8 @@ impl Manager {
                         .and_then(|thread| self.titles.context(thread))
                         .and_then(|context| context.title.as_deref())
                 })
-                .or_else(|| (Some(key) == session.key.as_ref()).then_some(session.title.as_str()))
-                .or_else(|| browser.inventory_context_title(key));
+                .or_else(|| browser.inventory_context_title(key))
+                .or_else(|| (Some(key) == session.key.as_ref()).then_some(session.title.as_str()));
             if let Some(title) = title {
                 return safe_text(title);
             }
@@ -532,12 +566,6 @@ impl Manager {
         self.titles.tick(browser, threads).await
     }
 
-    pub(crate) fn swap_overlay(&mut self, other: &mut OverlayState) {
-        std::mem::swap(&mut self.picker, &mut other.picker);
-        std::mem::swap(&mut self.selected, &mut other.selected);
-        std::mem::swap(&mut self.confirmation, &mut other.confirmation);
-    }
-
     /// Return the displayed folder to its session list without stopping its process.
     pub fn background(&mut self) {
         if let Some(folder) = self.active_folder() {
@@ -562,7 +590,7 @@ impl Manager {
     }
 
     pub(crate) fn session_terminals(&self, key: &SessionKey) -> Vec<DiscardTerminal> {
-        self.discard_terminals(|session| session.key.as_ref() == Some(key))
+        self.discard_terminals(|session| self.conversation_key(session) == Some(key))
     }
 
     fn discard_terminals(&self, matches: impl Fn(&Session) -> bool) -> Vec<DiscardTerminal> {
@@ -623,9 +651,12 @@ impl Manager {
     }
 
     pub fn owns(&self, key: &SessionKey) -> bool {
-        self.sessions
-            .iter()
-            .any(|s| self.is_known(s.id) && s.resume_key() == Some(key))
+        self.hosted_session_id(key).is_some()
+            || self.sessions.iter().any(|session| {
+                session.ownership == Ownership::Preview
+                    && self.is_known(session.id)
+                    && session.resume_key() == Some(key)
+            })
     }
     /// Restore a folder's view without moving keyboard focus or restarting its PTY.
     pub fn sync_folder(&mut self, folder: Option<&std::path::Path>) {
@@ -634,12 +665,7 @@ impl Manager {
     /// Temporarily display an owned session without changing any folder's saved view.
     pub fn sync_preview(&mut self, folder: Option<&std::path::Path>, key: Option<&SessionKey>) {
         self.active = key
-            .and_then(|key| {
-                self.sessions
-                    .iter()
-                    .find(|s| self.is_known(s.id) && s.resume_key() == Some(key))
-            })
-            .map(|session| session.id)
+            .and_then(|key| self.hosted_session_id(key))
             .or_else(|| folder.and_then(|path| self.folder_views.get(path)).copied());
     }
     /// Hide and stop disposable clients without touching a daemon or another manager.
@@ -745,16 +771,13 @@ impl Manager {
         }
     }
     pub fn attach(&mut self, key: &SessionKey) -> bool {
-        if let Some(s) = self
-            .sessions
+        let Some(id) = self.hosted_session_id(key) else {
+            return false;
+        };
+        self.sessions
             .iter()
-            .find(|s| self.is_known(s.id) && s.resume_key() == Some(key))
-        {
-            self.activate(s.id);
-            true
-        } else {
-            false
-        }
+            .any(|session| session.id == id && !session.is_closing())
+            && self.activate(id)
     }
     pub fn launch(
         &mut self,
@@ -1108,7 +1131,6 @@ impl Manager {
         });
         self.folder_views
             .retain(|_, id| self.sessions.iter().any(|s| s.id == *id));
-        self.selected = self.selected.min(self.sessions.len().saturating_sub(1));
         (changed || !exited.is_empty(), exited)
     }
     pub async fn shutdown(&mut self) {
@@ -1125,31 +1147,9 @@ impl Manager {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     }
-    pub(crate) fn open_picker(&mut self) {
-        self.picker = true;
-        self.last_poll = None;
-    }
-
-    pub fn request_close(&mut self, key: Option<&SessionKey>) {
-        if let Some(s) = key.and_then(|key| {
-            self.sessions
-                .iter()
-                .find(|s| self.is_known(s.id) && s.resume_key() == Some(key))
-        }) {
-            self.request_close_id(s.id);
-        } else {
-            self.open_picker();
-        }
-    }
-    pub(crate) fn request_close_id(&mut self, id: u64) {
-        if self.sessions.iter().any(|session| session.id == id) {
-            self.confirmation = Some(id);
-        }
-    }
     pub fn sync_focus(&mut self, focused: bool) -> io::Result<()> {
-        let overlay = self.has_overlay();
         for s in &mut self.sessions {
-            let focus = focused && !overlay && self.visible && self.active == Some(s.id);
+            let focus = focused && self.visible && self.active == Some(s.id);
             if !focus {
                 if let Some(selection) = s.selection.as_mut() {
                     selection.dragging = false;
@@ -1178,12 +1178,9 @@ impl Manager {
                     .is_some_and(|remote| remote.backlogged && remote.control.is_some())
         })
     }
-    pub fn has_overlay(&self) -> bool {
-        self.picker || self.confirmation.is_some()
-    }
     pub fn mouse(&mut self, mut mouse: MouseEvent) -> io::Result<Input> {
         use crate::terminal_selection::Selection;
-        if !self.visible || self.has_overlay() || self.area.is_empty() {
+        if !self.visible || self.area.is_empty() {
             return Ok(Input::Pass);
         }
         let inside = self.area.contains((mouse.column, mouse.row).into());
@@ -1271,10 +1268,7 @@ impl Manager {
         Ok(Input::Consumed)
     }
     pub fn wheel(&mut self, mouse: MouseEvent) -> io::Result<Input> {
-        if !self.visible
-            || self.has_overlay()
-            || !self.area.contains((mouse.column, mouse.row).into())
-        {
+        if !self.visible || !self.area.contains((mouse.column, mouse.row).into()) {
             return Ok(Input::Pass);
         }
         let up = match mouse.kind {
@@ -1318,74 +1312,6 @@ impl Manager {
         event: &Event,
         rich: Option<&crate::terminal_input::Key>,
     ) -> io::Result<Input> {
-        if let Some(id) = self.confirmation {
-            if let Event::Key(key) = event {
-                if key.kind == KeyEventKind::Release {
-                    return Ok(Input::Consumed);
-                }
-                match key.code {
-                    KeyCode::Esc => self.confirmation = None,
-                    KeyCode::Enter
-                        if key.kind == KeyEventKind::Press
-                            && key.modifiers == KeyModifiers::NONE =>
-                    {
-                        self.confirmation = None;
-                        if let Some(s) = self.sessions.iter_mut().find(|s| s.id == id) {
-                            if let Some(remote) = &s.remote {
-                                remote.client.borrow_mut().ok(Request::Stop(s.id))?;
-                                self.last_poll = None;
-                            } else {
-                                s.stop();
-                            }
-                        }
-                    }
-                    _ => (),
-                }
-            }
-            return Ok(Input::Consumed);
-        }
-        if self.picker {
-            if let Event::Key(key) = event {
-                if key.kind == KeyEventKind::Release {
-                    return Ok(Input::Consumed);
-                }
-                match key.code {
-                    KeyCode::Esc | KeyCode::Char('g' | 'o' | 'O') => self.picker = false,
-                    KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End => {
-                        self.selected = crate::tui::list_index(
-                            key.code,
-                            self.selected,
-                            self.sessions.len(),
-                            self.picker_page_size.get(),
-                        );
-                    }
-                    KeyCode::Up | KeyCode::Char('k') => {
-                        self.selected = self.selected.saturating_sub(1)
-                    }
-                    KeyCode::Down | KeyCode::Char('j') => {
-                        self.selected =
-                            (self.selected + 1).min(self.sessions.len().saturating_sub(1))
-                    }
-                    KeyCode::Enter if key.kind == KeyEventKind::Press => {
-                        if let Some(s) = self.sessions.get(self.selected) {
-                            self.activate_checked(s.id)?;
-                            self.picker = false;
-                            return Ok(Input::Reattached);
-                        }
-                    }
-                    KeyCode::Delete
-                        if key.kind == KeyEventKind::Press
-                            && key.modifiers == KeyModifiers::NONE =>
-                    {
-                        if let Some(s) = self.sessions.get(self.selected) {
-                            self.request_close_id(s.id);
-                        }
-                    }
-                    _ => (),
-                }
-            }
-            return Ok(Input::Consumed);
-        }
         let Some(id) = self.active else {
             return Ok(Input::Pass);
         };
@@ -1631,232 +1557,6 @@ impl Manager {
             frame.set_cursor_position((inner.x + col, inner.y + row));
         }
         true
-    }
-    fn draw_terminal_dialog(
-        &self,
-        frame: &mut Frame<'_>,
-        browser: &crate::browser::Browser,
-        animation: Option<&ActivityAnimation>,
-    ) {
-        let screen = frame.area();
-        let width = screen
-            .width
-            .saturating_sub(4)
-            .min(110)
-            .max(screen.width.min(12));
-        let sessions: Vec<_> = self
-            .sessions
-            .iter()
-            .filter(|session| self.confirmation.is_none_or(|id| id == session.id))
-            .collect();
-        let warning = if self.confirmation.is_some() {
-            "Close this terminal? Running work will stop."
-        } else {
-            ""
-        };
-        let warning = Paragraph::new(warning)
-            .wrap(Wrap { trim: true })
-            .style(Style::default().add_modifier(Modifier::BOLD));
-        let padding_x = if width >= 30 {
-            2
-        } else if width >= 24 {
-            1
-        } else {
-            0
-        };
-        let warning_height = if self.confirmation.is_some() {
-            warning
-                .line_count(width.saturating_sub(2 + padding_x * 2).max(1))
-                .min(u16::MAX as usize) as u16
-        } else {
-            0
-        };
-        let max_height = screen.height.saturating_sub(2).max(screen.height.min(3));
-        let content_height = (sessions
-            .len()
-            .saturating_add(4)
-            .saturating_add(usize::from(warning_height))
-            .min(u16::MAX as usize) as u16)
-            .max(5);
-        let padding_y = u16::from(max_height >= content_height.saturating_add(2));
-        let height = content_height.saturating_add(padding_y * 2).min(max_height);
-        let area = Rect::new(
-            screen.x + (screen.width - width) / 2,
-            screen.y + (screen.height - height) / 2,
-            width,
-            height,
-        );
-        crate::modal::clear_popup(frame, area);
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Thick)
-            .border_style(Style::default().fg(Color::Cyan))
-            .padding(Padding::new(
-                padding_x,
-                padding_x.max(1),
-                padding_y,
-                padding_y,
-            ))
-            .title(match self.confirmation {
-                Some(_) => " Close terminal ".to_owned(),
-                None => format!(" Open terminals ({}) ", sessions.len()),
-            });
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
-        let warning_height = warning_height.min(inner.height.saturating_sub(1));
-        if warning_height > 0 {
-            frame.render_widget(
-                warning,
-                Rect::new(inner.x, inner.y, inner.width, warning_height),
-            );
-        }
-        let rows_area = Rect::new(
-            inner.x,
-            inner.y + warning_height,
-            inner.width,
-            inner.height.saturating_sub(1 + warning_height),
-        );
-        self.picker_page_size.set(usize::from(rows_area.height));
-        if sessions.is_empty() {
-            frame.render_widget(
-                Paragraph::new("No open terminals").style(Style::default().fg(Color::DarkGray)),
-                rows_area,
-            );
-        } else {
-            let selected = self.confirmation.is_none().then_some(self.selected);
-            let highlight = "> ";
-            let spacing = 2;
-            let show_details = rows_area.width >= 45;
-            let show_folder = self.remote.is_some() && rows_area.width >= 76;
-            let folder_width = rows_area.width / 3;
-            let mut widths = vec![Constraint::Fill(1)];
-            let mut title_width = usize::from(rows_area.width);
-            if selected.is_some() {
-                title_width = title_width.saturating_sub(highlight.len());
-            }
-            if show_folder {
-                widths.push(Constraint::Length(folder_width));
-                title_width -= usize::from(folder_width + spacing);
-            }
-            if show_details {
-                let (provider_width, status_width) = (12, 8);
-                widths.extend([
-                    Constraint::Length(provider_width),
-                    Constraint::Length(status_width),
-                ]);
-                title_width -= usize::from(provider_width + status_width + 2 * spacing);
-            }
-            let rows = sessions.iter().enumerate().map(|(index, s)| {
-                let branch = if index + 1 == sessions.len() {
-                    "└─"
-                } else {
-                    "├─"
-                };
-                let marker = if self.active == Some(s.id) {
-                    "◆"
-                } else {
-                    "○"
-                };
-                let title = crate::tui::ellipsize(
-                    format!("{branch} {marker} {}", self.display_title(s, browser)),
-                    title_width,
-                );
-                let provider = self.conversation_key(s).map_or_else(
-                    || {
-                        if s.codex_activity.is_some() {
-                            "codex"
-                        } else {
-                            "terminal"
-                        }
-                    },
-                    |key| key.provider.0.as_str(),
-                );
-                let status = self.display_status(s, browser);
-                let title = if show_details {
-                    Span::raw(title)
-                } else {
-                    Span::styled(title, status.style)
-                };
-                let mut cells = vec![Cell::from(title)];
-                if show_folder {
-                    cells.push(Cell::from(crate::tui::path_suffix(
-                        &s.folder,
-                        usize::from(folder_width),
-                    )));
-                }
-                if show_details {
-                    cells.push(Cell::from(crate::browser::safe_text(provider)));
-                    cells.push(Cell::from(status));
-                }
-                Row::new(cells)
-            });
-            let table = Table::new(rows, widths.iter().copied())
-                .column_spacing(spacing)
-                .highlight_symbol(highlight)
-                .row_highlight_style(Style::default().add_modifier(Modifier::BOLD));
-            let mut state = TableState::default().with_selected(selected);
-            frame.render_stateful_widget(table, rows_area, &mut state);
-            if let Some(animation) =
-                animation.filter(|a| a.enabled() && show_details && selected.is_some())
-            {
-                let columns_area = Layout::horizontal([
-                    Constraint::Length(highlight.len() as u16),
-                    Constraint::Fill(0),
-                ])
-                .split(rows_area)[1];
-                let columns = Layout::horizontal(widths)
-                    .spacing(spacing)
-                    .split(columns_area);
-                let status_area = columns[columns.len() - 1];
-                for (y, session) in sessions
-                    .iter()
-                    .skip(state.offset())
-                    .take(usize::from(rows_area.height))
-                    .enumerate()
-                {
-                    let label = ratatui::text::Line::from(self.display_status(session, browser));
-                    animation.mark(
-                        &label,
-                        Rect::new(status_area.x, rows_area.y + y as u16, status_area.width, 1),
-                        0,
-                        state.offset() + y,
-                    );
-                }
-            }
-            crate::scrollbar::draw(
-                frame,
-                crate::scrollbar::inside_border_track(area, rows_area),
-                sessions.len(),
-                usize::from(rows_area.height),
-                state.offset(),
-            );
-        }
-        if inner.height > 0 {
-            frame.render_widget(
-                Paragraph::new(match self.confirmation {
-                    Some(_) => "Enter Close · Esc Cancel",
-                    None => "↑/↓ j/k Select · Enter Open · Delete Close · O/Esc Back",
-                })
-                .style(Style::default().fg(Color::DarkGray)),
-                Rect::new(inner.x, inner.bottom() - 1, inner.width, 1),
-            );
-        }
-    }
-
-    pub fn draw_overlay(&self, frame: &mut Frame<'_>, browser: &crate::browser::Browser) {
-        self.draw_activity_overlay(frame, browser, None);
-    }
-
-    pub(crate) fn draw_activity_overlay(
-        &self,
-        frame: &mut Frame<'_>,
-        browser: &crate::browser::Browser,
-        animation: Option<&ActivityAnimation>,
-    ) {
-        if !self.picker && self.confirmation.is_none() {
-            return;
-        }
-        self.draw_terminal_dialog(frame, browser, animation);
     }
 }
 fn color(c: vt100::Color) -> Color {
@@ -2170,70 +1870,6 @@ mod tests {
         manager.tick_titles(&browser).await;
         assert_row(&manager, &browser, &titles::untitled(&launch.cwd), "open");
         manager.shutdown().await;
-    }
-
-    #[test]
-    fn navigator_animates_only_running_visible_status_cells() {
-        use crate::{
-            browser::{Browser, SourceSpec},
-            config::SourceConfig,
-            domain::{ProviderId, SourceId},
-        };
-        let source = SourceId("test".into());
-        let key = SessionKey {
-            provider: ProviderId("codex".into()),
-            source_id: source.clone(),
-            native_id: "one".into(),
-        };
-        let mut browser = Browser::new(vec![SourceSpec::Codex {
-            binary: "codex".into(),
-            source: SourceConfig {
-                id: source,
-                home: "/tmp".into(),
-            },
-        }]);
-        browser.sources[0]
-            .live
-            .insert(key.clone(), RuntimeStatus::Running);
-        let mut manager = Manager {
-            picker: true,
-            ..Manager::default()
-        };
-        manager
-            .launch(
-                &command("import time; time.sleep(30)"),
-                Some(key),
-                "Agent".into(),
-            )
-            .unwrap();
-        let animation = ActivityAnimation::default();
-        animation.set_palette(Some(crate::activity_animation::Palette {
-            green: Some([20, 200, 40]),
-        }));
-        let render = |manager: &Manager, width| {
-            let mut terminal =
-                ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 12)).unwrap();
-            let mut deadline = None;
-            terminal
-                .draw(|frame| {
-                    manager.draw_activity_overlay(frame, &browser, Some(&animation));
-                    deadline = animation.finish(frame, Instant::now());
-                })
-                .unwrap();
-            let animated = terminal
-                .backend()
-                .buffer()
-                .content
-                .iter()
-                .filter(|c| c.fg == Color::Rgb(20, 200, 40))
-                .map(|c| c.symbol())
-                .collect::<String>();
-            (animated, deadline)
-        };
-        assert_eq!(render(&manager, 100).0, "working");
-        assert_eq!(render(&manager, 35), (String::new(), None));
-        manager.sessions[0].stop();
-        assert_eq!(render(&manager, 100), (String::new(), None));
     }
 
     #[test]
@@ -2990,58 +2626,6 @@ time.sleep(60)
     }
 
     #[test]
-    fn picker_enter_reattaches_without_restarting() {
-        let mut manager = Manager::default();
-        for _ in 0..2 {
-            manager
-                .launch(
-                    &command("import time; time.sleep(60)"),
-                    None,
-                    "picker".into(),
-                )
-                .unwrap();
-        }
-        let id = manager.sessions[0].id;
-        let pid = manager.sessions[0].pid;
-        let other = manager.sessions[1].id;
-        manager.background();
-        manager.picker = true;
-        manager
-            .input(&key(KeyCode::Char('f'), KeyModifiers::ALT))
-            .unwrap();
-        assert!(manager.picker);
-        assert!(manager.active.is_none());
-        for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
-            manager
-                .input(&Event::Key(KeyEvent::new_with_kind(
-                    KeyCode::Enter,
-                    KeyModifiers::NONE,
-                    kind,
-                )))
-                .unwrap();
-            assert!(manager.picker);
-        }
-        assert!(matches!(
-            manager
-                .input(&key(KeyCode::Enter, KeyModifiers::NONE))
-                .unwrap(),
-            Input::Reattached
-        ));
-        assert!(!manager.picker);
-        assert_eq!(manager.active, Some(id));
-        assert_eq!(manager.sessions[0].pid, pid);
-
-        manager.picker = true;
-        manager
-            .input(&key(KeyCode::Down, KeyModifiers::NONE))
-            .unwrap();
-        manager
-            .input(&key(KeyCode::Delete, KeyModifiers::NONE))
-            .unwrap();
-        assert_eq!(manager.confirmation, Some(other));
-    }
-
-    #[test]
     fn folder_views_keep_processes_and_explicit_background_choices() {
         let temp = tempfile::tempdir().unwrap();
         let a = temp.path().join("a");
@@ -3097,12 +2681,7 @@ time.sleep(60)
         manager.sync_folder(Some(&a));
         manager.sync_folder(Some(&b));
         assert_eq!(manager.active, None); // Do not pick another terminal after exit.
-        // The running-terminal picker explicitly restores its owner's view.
-        manager.picker = true;
-        manager.selected = 0;
-        manager
-            .input(&key(KeyCode::Enter, KeyModifiers::NONE))
-            .unwrap();
+        assert!(manager.activate(first));
         assert_eq!(manager.active_folder(), Some(a));
     }
 
@@ -3184,10 +2763,6 @@ time.sleep(60)
         assert_eq!(manager.sessions[0].parser.screen().scrollback(), 3);
         manager.wheel(MouseEvent { column: 1, ..mouse }).unwrap();
         assert_eq!(manager.sessions[0].parser.screen().scrollback(), 3);
-        manager.picker = true;
-        manager.wheel(mouse).unwrap();
-        assert_eq!(manager.sessions[0].parser.screen().scrollback(), 3);
-        manager.picker = false;
         manager
             .wheel(MouseEvent {
                 kind: MouseEventKind::ScrollDown,
@@ -3353,160 +2928,6 @@ time.sleep(60)
         }
     }
     #[test]
-    fn navigator_highlights_scrolls_and_keeps_close_confirmation() {
-        let browser = crate::browser::Browser::new(vec![]);
-        let mut manager = Manager {
-            picker: true,
-            ..Manager::default()
-        };
-        manager
-            .input(&key(KeyCode::Delete, KeyModifiers::NONE))
-            .unwrap();
-        assert!(manager.picker && manager.confirmation.is_none());
-        for title in [
-            "First",
-            "Second 界👩‍💻 with a title that is far longer than the visible picker column",
-            "Last 界",
-        ] {
-            manager
-                .launch(&command("import time; time.sleep(30)"), None, title.into())
-                .unwrap();
-        }
-        manager
-            .input(&key(KeyCode::Char('j'), KeyModifiers::NONE))
-            .unwrap();
-        manager
-            .input(&key(KeyCode::Char('j'), KeyModifiers::NONE))
-            .unwrap();
-        assert_eq!(manager.selected, 2);
-        for (width, height) in [(100, 12), (35, 7), (12, 5), (1, 1)] {
-            let mut terminal =
-                ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
-            terminal
-                .draw(|frame| manager.draw_overlay(frame, &browser))
-                .unwrap();
-            let buffer = terminal.backend().buffer();
-            if width >= 35 {
-                let text = buffer
-                    .content
-                    .iter()
-                    .map(|cell| cell.symbol())
-                    .collect::<String>();
-                assert!(text.contains("Last 界"));
-                assert!(text.contains("○ Second"));
-                assert!(text.contains('…'));
-                assert!(!text.contains("#1"));
-                assert!(!text.contains("#2"));
-                assert!(!text.contains("#3"));
-                let highlighted: Vec<_> = buffer
-                    .content
-                    .iter()
-                    .filter(|cell| cell.modifier.contains(Modifier::BOLD))
-                    .collect();
-                assert!(!highlighted.is_empty());
-                assert!(highlighted.iter().all(|cell| cell.fg == Color::Reset));
-                assert!(highlighted.iter().any(|cell| cell.symbol() == ">"));
-                assert!(buffer.content.iter().all(|cell| cell.bg == Color::Reset));
-                assert!(buffer.content.iter().all(|cell| if cell.symbol() == "🮇" {
-                    matches!(cell.fg, Color::Rgb(56, 56, 56) | Color::Rgb(112, 112, 112))
-                } else {
-                    matches!(cell.fg, Color::Reset | Color::Cyan | Color::DarkGray)
-                }));
-                assert!(
-                    buffer
-                        .content
-                        .iter()
-                        .any(|cell| cell.symbol() == "┏" && cell.fg == Color::Cyan)
-                );
-                assert!(
-                    buffer
-                        .content
-                        .iter()
-                        .any(|cell| cell.symbol() == "┓" && cell.fg == Color::Cyan)
-                );
-                if width >= 100 {
-                    assert!(text.contains("terminal"));
-                    assert!(text.contains("open"));
-                    assert!(text.contains("Enter Open · Delete Close"));
-                }
-            }
-        }
-        manager
-            .input(&key(KeyCode::Char('k'), KeyModifiers::NONE))
-            .unwrap();
-        assert_eq!(manager.selected, 1);
-        for ignored in [
-            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
-            KeyEvent::new_with_kind(KeyCode::Delete, KeyModifiers::NONE, KeyEventKind::Repeat),
-            KeyEvent::new_with_kind(KeyCode::Delete, KeyModifiers::NONE, KeyEventKind::Release),
-        ] {
-            manager.input(&Event::Key(ignored)).unwrap();
-            assert!(manager.confirmation.is_none());
-        }
-        manager
-            .input(&key(KeyCode::Delete, KeyModifiers::NONE))
-            .unwrap();
-        let selected = manager.sessions[1].id;
-        for ignored in [
-            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
-            KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT),
-            KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Repeat),
-            KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Release),
-        ] {
-            manager.input(&Event::Key(ignored)).unwrap();
-            assert_eq!(manager.confirmation, Some(selected));
-            assert!(manager.sessions[1].stopping.is_none());
-        }
-        for (width, height) in [(100, 12), (35, 12), (12, 5), (1, 1)] {
-            let mut terminal =
-                ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
-            terminal
-                .draw(|frame| manager.draw_overlay(frame, &browser))
-                .unwrap();
-            let buffer = terminal.backend().buffer();
-            if width >= 35 {
-                let text = buffer
-                    .content
-                    .iter()
-                    .map(|cell| cell.symbol())
-                    .collect::<String>();
-                assert!(text.contains("Second"));
-                assert!(!text.contains("First"));
-                assert!(!text.contains("Last 界"));
-                assert!(text.contains("Enter Close · Esc Cancel"));
-                assert!(
-                    buffer
-                        .content
-                        .iter()
-                        .any(|cell| cell.symbol() == "┏" && cell.fg == Color::Cyan)
-                );
-                assert!(buffer.content.iter().all(|cell| cell.bg == Color::Reset));
-                if width == 100 {
-                    assert!(text.contains("Running work will stop."));
-                    assert!(text.contains("terminal"));
-                    assert!(text.contains("open"));
-                }
-            }
-        }
-        manager
-            .input(&key(KeyCode::Esc, KeyModifiers::NONE))
-            .unwrap();
-        assert!(manager.confirmation.is_none() && manager.picker);
-        assert_eq!(manager.selected, 1);
-        assert!(manager.sessions[1].stopping.is_none());
-        manager
-            .input(&key(KeyCode::Char('g'), KeyModifiers::NONE))
-            .unwrap();
-        assert!(!manager.picker);
-        manager.picker = true;
-        manager
-            .input(&key(KeyCode::Enter, KeyModifiers::NONE))
-            .unwrap();
-        assert_eq!(manager.active, Some(manager.sessions[1].id));
-        assert!(!manager.picker);
-    }
-
-    #[test]
     fn tabs_left_arrow_and_alt_f_reach_child() {
         let mut manager = Manager {
             area: Rect::new(0, 0, 80, 24),
@@ -3579,14 +3000,6 @@ time.sleep(60)
                 Input::Consumed
             ));
         }
-        manager.picker = true;
-        assert!(matches!(
-            manager
-                .input(&key(KeyCode::Tab, KeyModifiers::NONE))
-                .unwrap(),
-            Input::Consumed
-        ));
-        assert!(manager.picker);
     }
 
     #[test]
@@ -3709,9 +3122,9 @@ time.sleep(60)
         assert_eq!(terminal.backend().buffer()[(10, 2)].symbol(), "┌");
         assert_eq!(terminal.backend().buffer()[(10, 2)].fg, Color::DarkGray);
 
-        manager.request_close(Some(&session_key));
+        let reviewed = manager.session_terminals(&session_key);
         manager
-            .input(&key(KeyCode::Enter, KeyModifiers::NONE))
+            .close_session_terminals(&session_key, &reviewed)
             .unwrap();
         wait(&mut manager, |m| m.is_empty());
     }

@@ -25,16 +25,6 @@ pub struct Annotation {
     branch: Option<String>,
 }
 
-fn priority(status: RuntimeStatus) -> u8 {
-    match status {
-        RuntimeStatus::Waiting { .. } => 0,
-        RuntimeStatus::Error => 1,
-        RuntimeStatus::Running => 2,
-        RuntimeStatus::Idle => 3,
-        _ => 4,
-    }
-}
-
 pub(crate) struct WorktreeConversation {
     pub session: SessionSummary,
     pub status: RuntimeStatus,
@@ -46,16 +36,9 @@ pub(crate) fn worktree_conversations(
     browser: &Browser,
 ) -> impl Iterator<Item = WorktreeConversation> + '_ {
     browser
-        .all()
+        .open_sessions()
         .into_iter()
-        .chain(browser.unsaved_live_sessions().cloned())
-        .filter_map(|session| {
-            let status = browser.runtime_status(&session.key);
-            if (priority(status) == 4 && !browser.is_unsaved_live_session(&session.key))
-                || (session.archived && !browser.include_archived)
-            {
-                return None;
-            }
+        .filter_map(|(session, status)| {
             let owner = browser.ownership.get(session.cwd.as_ref()?)?;
             if owner.generation != browser.git_generation {
                 return None;
@@ -136,7 +119,7 @@ pub fn annotations(browser: &Browser, history: &History) -> Vec<Annotation> {
     result.sort_by(|a, b| {
         a.oid
             .cmp(&b.oid)
-            .then(priority(a.status).cmp(&priority(b.status)))
+            .then(a.status.open_priority().cmp(&b.status.open_priority()))
             .then(b.session.created_at.cmp(&a.session.created_at))
             .then(a.session.key.cmp(&b.session.key))
     });
@@ -354,7 +337,7 @@ impl Presentation {
                     annotation.branch.as_deref(),
                     crate::tui::activity_color(annotation.status),
                 ) {
-                    let rank = priority(annotation.status);
+                    let rank = annotation.status.open_priority();
                     let entry = branch_colors.entry(branch).or_insert((rank, color));
                     if rank < entry.0 {
                         *entry = (rank, color);

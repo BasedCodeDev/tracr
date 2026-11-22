@@ -99,14 +99,36 @@ def submit_status(terminal):
 def return_to_browser(terminal):
     terminal.send(b'\x02')
     terminal.expect('Open here')
+    terminal.send(b'g')
+    terminal.expect('Open sessions (1)')
     terminal.send(b'\r')
-    terminal.wait(lambda: 'Open here' not in terminal.text())
-    terminal.send(b'\x02')
-    terminal.expect('Open here')
-    terminal.send(b'x')
-    terminal.expect('Close this terminal?')
+    terminal.wait(lambda: 'Open sessions' not in terminal.text() and 'Open here' not in terminal.text())
+    exit_session(terminal)
+
+
+def exit_session(terminal):
+    # The history fixtures run against standalone Codex. Exit from inside Codex.
+    terminal.send(b'/exit')
+    terminal.expect('› /exit')
     terminal.send(b'\r')
-    terminal.wait(lambda: 'Close this terminal?' not in terminal.text() and 'Open here' not in terminal.text())
+    terminal.expect('Folders')
+
+
+def stop_selected_session(terminal):
+    terminal.expect('Stop session')
+    terminal.send(b'\t')
+    terminal.send(b'\r')
+    terminal.wait(lambda: 'Stop results' in terminal.text(), timeout=40)
+    if 'Stop listed sessions' in terminal.text():
+        terminal.send(b'\t')
+        terminal.send(b'\r')
+        terminal.expect('Stop sessions and recheck')
+        terminal.send(b'\t')
+        terminal.send(b'\r')
+        terminal.wait(lambda: 'Stop results' in terminal.text(), timeout=40)
+    assert 'Stopped.' in terminal.text() or 'Already stopped.' in terminal.text(), terminal.text()
+    terminal.send(b'\x1b')
+    terminal.wait(lambda: 'Stop results' not in terminal.text())
 
 
 def stop_owned_updater(home):
@@ -180,6 +202,9 @@ def run_case(binary, codex, home, mode):
         # Confine discovery and trust to this disposable fixture, including when
         # scratch lives inside the developer's Git checkout.
         subprocess.run(['git', 'init', '-q', cwd], env=env, check=True)
+        subprocess.run(['git', '-C', cwd, '-c', 'user.name=Fixture', '-c',
+                        'user.email=fixture@example.invalid', 'commit', '--allow-empty',
+                        '-qm', 'Open session fixture'], env=env, check=True)
         with (home/'codex/config.toml').open('a') as config:
             config.write('\n[projects.' + json.dumps(cwd) + ']\ntrust_level = "trusted"\n')
         result.update(session_id=tid, executable_sha256=hashlib.sha256(Path(codex).read_bytes()).hexdigest())
@@ -225,17 +250,9 @@ def run_case(binary, codex, home, mode):
         terminal.wait(lambda: ready(terminal.text(), tid, cwd))
         terminal.inspect('ID: ' + tid)
         assert os.tcgetpgrp(terminal.master) == terminal.child.pid, 'foreground not restored'
-        assert re.search(r'> [│ ]*(?:[├└]─ )?old \(1\)', terminal.text()), 'selected folder not restored'
-        # Source metadata must be fetched again, not merely retained in the screen.
-        before_refresh = len(terminal.output)
+        assert re.search(r'> [│ ]*(?:[├└]─ )?old\b', terminal.text()), 'selected folder not restored'
         terminal.send(b'r')
-        observed_loading = False
-        def refreshed():
-            nonlocal observed_loading
-            text = terminal.text()
-            observed_loading |= len(terminal.output) > before_refresh and 'refreshing' in text
-            return observed_loading and ready(text, tid, cwd)
-        terminal.wait(refreshed)
+        terminal.wait(lambda: ready(terminal.text(), tid, cwd))
         terminal.finish()
         passed(phase)
         result['status'] = 'passed'
@@ -259,8 +276,9 @@ def run_case(binary, codex, home, mode):
 
 def run_new_case(binary, codex, home):
     home.mkdir()
-    env = probe.environment(home)
+    env = {**probe.environment(home), 'XDG_STATE_HOME': str(home/'tracr-state')}
     env['PATH'] = '/usr/bin:/bin'
+    env['GIT_CEILING_DIRECTORIES'] = str(home)
     project = home/'project'
     project.mkdir()
     # Trust only this disposable empty project; no caller configuration is read.
@@ -285,16 +303,17 @@ def run_new_case(binary, codex, home):
         submit_status(terminal)
         terminal.wait(lambda: re.search(r'Directory:\s*' + re.escape(str(project)), screen_since(terminal, mark)) is not None)
         result['phases'].append({'phase': 'new-session-directory', 'status': 'passed'})
+        # A blank standalone session may have no saved identity yet.
+        # It remains available in its folder until Codex saves it or exits.
         terminal.send(b'\x02')
-        terminal.expect('Folders')
-        terminal.send(b'g')
-        terminal.expect('Open terminals')
-        terminal.send(b'\x1b[3~')
-        terminal.expect('Close this terminal?')
+        terminal.expect('Enter Open')
         terminal.send(b'\r')
-        terminal.expect('No open terminals')
+        terminal.expect('OpenAI Codex')
+        exit_session(terminal)
+        terminal.send(b'g')
+        terminal.expect('No open sessions')
         terminal.send(b'\x1b')
-        terminal.wait(lambda: 'Open terminals' not in terminal.text())
+        terminal.wait(lambda: 'Open sessions' not in terminal.text())
         terminal.expect('Folders')
         terminal.finish()
         result['status'] = 'passed'

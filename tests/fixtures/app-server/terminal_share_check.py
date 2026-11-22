@@ -21,14 +21,16 @@ def exited(pid):
 
 def picker(window):
     window.send(b'g')
-    window.expect('Open terminals')
+    window.expect('Open sessions')
 
 
-def close_selected(window, pid, *, from_picker=True):
-    window.send(b'\x1b[3~' if from_picker else b'x')
-    window.expect('Close this terminal?')
+def exit_selected(window, pid, title):
+    window.select_open_session(title)
     window.send(b'\r')
+    window.expect('COMPOSER')
+    window.send(b'x')
     window.wait(lambda: exited(pid))
+    window.expect('Folders')
 
 
 binary = str(Path(sys.argv[1]).resolve())
@@ -44,7 +46,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
     other_project.mkdir(parents=True)
     for home, folder in ((root, project), (other_home, other_project)):
         (home / 'fake.json').write_text(json.dumps({
-            'report_size': True, 'scroll_fixture': True, 'shared_update': True, 'read_cwd': str(folder),
+            'report_size': True, 'scroll_fixture': True, 'shared_update': True, 'report_new_session_id': True, 'read_cwd': str(folder),
         }))
     command = [binary, '--codex-home', directory, '--codex-bin', str(fake), str(project)]
     other_command = [binary, '--codex-home', str(other_home), '--codex-bin', str(fake), str(other_project)]
@@ -103,10 +105,11 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         second.send(b'\x02')
         picker(second)
         second.expect('Untitled · listed')
-        second.expect('○ Task')
+        second.expect('Open · Task')
         second.expect('other/listed')
         second.resize(80, 145)
-        second.send(b'\x1b[H\r')
+        second.select_open_session('Untitled · listed')
+        second.send(b'\r')
         second.expect('HISTORY-0199')
         first.expect('Read-only')
 
@@ -179,18 +182,30 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         observer = Terminal([*command[:-1], str(root)], start_in_sessions=False)
         windows.extend([reopened, observer])
         picker(reopened)
-        reopened.expect('Open terminals (2)')
-        reopened.expect('○ Untitled · listed')
-        reopened.send(b'\x1b[H\r')
+        reopened.expect('Open sessions (2)')
+        reopened.expect('Open · Untitled · listed')
+        reopened.select_open_session('Untitled · listed')
+        reopened.send(b'\r')
         reopened.expect('HISTORY-0199')
         reopened.send(b't')
         reopened.wait(lambda: inputs.read_bytes().endswith(b'ust'))
 
         observer.expect_focus('Folders')
-        observer.expect('○ Untitled · listed')
-        observer.send(b'\x1b[B')
-        observer.wait(lambda: any('>' in line and '○ Untitled · listed' in line
-                                  for line in observer.text().splitlines()))
+        observer.expect('Open · Untitled · listed')
+        observer.send(b'\x1b[H')
+        def folder_selection():
+            observer.text()
+            selected = next((row for row in range(observer.dimensions[0])
+                             if observer.cells.get((row, 1)) == '>'), None)
+            return ''.join(observer.cells.get((selected, col), ' ') for col in range(60))
+        observer.wait(lambda: 'tracr-share-' in folder_selection())
+        for _ in range(3):
+            selected = folder_selection()
+            if 'Open · Untitled · listed' in selected:
+                break
+            observer.send(b'\x1b[B')
+            observer.wait(lambda: folder_selection() != selected)
+        assert 'Open · Untitled · listed' in folder_selection()
         observer.send(b'\r')
         observer.expect('HISTORY-0199')
         reopened.expect('Read-only')
@@ -200,18 +215,18 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
 
         observer.send(b'\x1b`')
         observer.expect_focus('Folders')
-        observer.expect('◆ Untitled · listed')
-        close_selected(observer, new_pid, from_picker=False)
-        observer.wait(lambda: '◆ Untitled · listed' not in observer.text()
-                      and '○ Untitled · listed' not in observer.text())
+        observer.expect('Open · Untitled · listed')
+        picker(observer)
+        exit_selected(observer, new_pid, 'Untitled · listed')
+        observer.wait(lambda: 'Open · Untitled · listed' not in observer.text())
         reopened.wait(lambda: 'HISTORY-0199' not in reopened.text())
         picker(reopened)
-        reopened.expect('Open terminals (1)')
-        reopened.expect('○ Task')
-        close_selected(reopened, independent_pid)
-        reopened.expect('No open terminals')
+        reopened.expect('Open sessions (1)')
+        exit_selected(reopened, independent_pid, 'Open · Task')
+        picker(reopened)
+        reopened.expect('No open sessions')
         reopened.send(b'g')
-        reopened.wait(lambda: 'Open terminals' not in reopened.text())
+        reopened.wait(lambda: 'Open sessions' not in reopened.text())
         reopened.finish()
         observer.finish()
 
@@ -219,7 +234,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         # terminals share a folder and another window uses a different home.
         config = root / 'fake.json'
         settings = json.loads(config.read_text())
-        settings.update(session_title_fixture=True, session_titles={})
+        settings.update(session_title_fixture=True, session_titles={}, report_new_session_id=False)
 
         def save_titles():
             pending = config.with_suffix('.tmp')
@@ -230,6 +245,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
             return f'{index:08d}-0000-4000-8000-abcdef000000'
 
         save_titles()
+        (root / 'created.json').unlink(missing_ok=True)
         owner = Terminal(command)
         witness = Terminal([*other_command[:-1], str(root)], start_in_sessions=False)
         windows.extend([owner, witness])
@@ -244,7 +260,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         settings['session_titles'][thread_id(1)] = {'preview': 'Explain the parser'}
         save_titles()
         owner.expect('Explain the parser')
-        witness.expect('○ Explain the parser')
+        witness.expect('Open · Explain the parser')
 
         owner.send(b'n')
         owner.expect('COMPOSER')
@@ -256,12 +272,12 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         owner.send(b'2\x02')
         owner.expect('Parser notes')
         owner.expect(r'Documentation\u{1b}')
-        witness.expect('○ Parser notes')
-        witness.expect(r'○ Documentation\u{1b}')
+        witness.expect('Open · Parser notes')
+        witness.expect(r'Open · Documentation\u{1b}')
         picker(owner)
-        owner.expect('Open terminals (2)')
-        owner.expect('○ Parser notes')
-        owner.expect(r'○ Documentation\u{1b}')
+        owner.expect('Open sessions (2)')
+        owner.expect('Open · Parser notes')
+        owner.expect(r'Open · Documentation\u{1b}')
 
         # Switch the second terminal away while a reply for its old thread is
         # pending. The stale reply must never become the new thread's title.
@@ -270,35 +286,39 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         save_titles()
         offset = requests.stat().st_size
         owner.wait(lambda: thread_id(2) in requests.read_text()[offset:])
-        owner.send(b'\x1b[F\r')
+        owner.select_open_session(r'Documentation\u{1b}')
+        owner.send(b'\r')
         owner.expect('COMPOSER')
         owner.send(b'3\x02')
         owner.expect('Untitled · listed')
         settings['session_titles'][thread_id(3)] = {'preview': 'Check the release'}
         save_titles()
         owner.expect('Check the release')
-        witness.expect('○ Check the release')
+        witness.expect('Open · Check the release')
         assert 'Stale documentation' not in owner.text()
         assert 'Stale documentation' not in witness.text()
 
         picker(owner)
         for title in ('Parser notes', 'Check the release'):
-            owner.expect(f'○ {title}')
+            owner.expect(f'Open · {title}')
         title_pids = [record['pid'] for path in root.glob('launch-*.json')
                       if (record := json.loads(path.read_text()))['cwd'] == str(project)
                       and not exited(record['pid'])]
         assert len(title_pids) == 2
-        for pid in sorted(title_pids):
-            owner.send(b'\x1b[H')
-            close_selected(owner, pid)
-        owner.expect('No open terminals')
+        # Both switched sessions can be opened and exited by title.
+        for title, pid in zip(('Parser notes', 'Check the release'), sorted(title_pids)):
+            exit_selected(owner, pid, title)
+            picker(owner)
+        owner.expect('No open sessions')
         owner.send(b'g')
-        owner.wait(lambda: 'Open terminals' not in owner.text())
+        owner.wait(lambda: 'Open sessions' not in owner.text())
         owner.finish()
         witness.finish()
 
         # Both windows see an empty folder and press Enter before either can
         # depend on the next shared-terminal inventory poll.
+        settings['report_new_session_id'] = True
+        save_titles()
         empty = root / 'empty'
         empty.mkdir()
         race_command = [*command[:-1], str(empty)]
@@ -316,11 +336,12 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         assert len(created) == 1, created
         race[1].send(b'\x02')
         picker(race[1])
-        race[1].expect('Open terminals (1)')
-        close_selected(race[1], created[0]['pid'])
-        race[1].expect('No open terminals')
+        race[1].expect('Open sessions (1)')
+        exit_selected(race[1], created[0]['pid'], 'Untitled · empty')
+        picker(race[1])
+        race[1].expect('No open sessions')
         race[1].send(b'g')
-        race[1].wait(lambda: 'Open terminals' not in race[1].text())
+        race[1].wait(lambda: 'Open sessions' not in race[1].text())
         race[0].wait(lambda: 'COMPOSER' not in race[0].text())
         for window in race:
             window.finish()

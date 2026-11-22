@@ -175,6 +175,16 @@ pub enum RuntimeStatus {
     Error,
 }
 impl RuntimeStatus {
+    pub(crate) fn open_priority(self) -> u8 {
+        match self {
+            Self::Waiting { .. } => 0,
+            Self::Error => 1,
+            Self::Running => 2,
+            Self::Idle => 3,
+            _ => 4,
+        }
+    }
+
     pub(crate) fn compact_label(self) -> &'static str {
         match self {
             Self::Waiting {

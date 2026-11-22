@@ -526,13 +526,19 @@ pub(crate) async fn terminal_close_scope(
         ids.insert(0, root);
         let mut found = Vec::new();
         for id in ids {
-            let saved = r::read(&mut rpc, id).await?;
-            let path = saved["path"]
-                .as_str()
-                .ok_or("A related conversation has no verified saved history.")?;
-            let archived = Path::new(path).starts_with(source.home.join("archived_sessions"));
+            let live = &family.threads[id];
+            let (thread, archived) = if live.get("path").is_some_and(Value::is_null) {
+                (live.clone(), false)
+            } else {
+                let saved = r::read(&mut rpc, id).await?;
+                let path = saved["path"]
+                    .as_str()
+                    .ok_or("A related conversation has no verified history location.")?;
+                let archived = Path::new(path).starts_with(source.home.join("archived_sessions"));
+                (saved, archived)
+            };
             let session =
-                CodexProvider::summary(source, saved, archived).map_err(|e| e.to_string())?;
+                CodexProvider::summary(source, thread, archived).map_err(|e| e.to_string())?;
             if session.key.native_id != id {
                 return Err("Related session identity changed.".into());
             }

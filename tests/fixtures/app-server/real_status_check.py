@@ -16,6 +16,7 @@ import subprocess
 import sys
 import threading
 import time
+from real_check import stop_selected_session
 from pty_support import Terminal
 
 ROOT=Path(__file__).resolve().parents[3]
@@ -171,9 +172,9 @@ def main():
         release.set()
         terminal.expect('Waiting for input');results.append('waiting for input')
         owner.call('turn/interrupt',{'threadId':thread['id'],'turnId':turn['id']})
-        terminal.wait(lambda:'Waiting for input' not in terminal.text() and 'Running' not in terminal.text());results.append('idle')
+        terminal.wait(lambda:'Waiting for input' not in terminal.text() and 'Running' not in terminal.text());results.append('Idle')
         terminal.finish();assert daemon.poll() is None;
-        assert owner.call('thread/read', {'threadId':thread['id'],'includeTurns':False})['thread']['status']['type'] == 'idle';results.append('shared daemon survives browser exit')
+        assert owner.call('thread/read', {'threadId':thread['id'],'includeTurns':False})['thread']['status']['type'] == 'Idle';results.append('shared daemon survives browser exit')
         terminal.close()
         terminal = None
 
@@ -229,8 +230,8 @@ def main():
         for window in (terminal, observer):
             window.expect('Running')
             window.send(b'O')
-            window.expect('Open terminals')
-            window.expect('working')
+            window.expect('Open sessions')
+            window.expect('Running ·')
         ids = owner.call('thread/loaded/list', {'limit': 100})['data']
         loaded = [
             owner.call('thread/read', {'threadId': thread_id, 'includeTurns': False})['thread']
@@ -257,41 +258,40 @@ def main():
         def expect_row(window, title, status):
             def matches():
                 for line in rendered_rows(window):
-                    _, match, after = line.rpartition(title)
-                    if match and (status is None or status in after.split('┃', 1)[0].split()):
+                    before, match, _ = line.rpartition(title)
+                    if match and (status is None or status + ' ·' in before):
                         return True
                 return False
             window.wait(matches)
 
-        expect_row(terminal, '○ Synthetic Tracr launch status test.', 'working')
-        expect_row(observer, '○ Synthetic Tracr launch status test.', 'working')
+        expect_row(terminal, 'Synthetic Tracr launch status test.', 'Running')
+        expect_row(observer, 'Synthetic Tracr launch status test.', 'Running')
         observer.send(b'O')
-        observer.wait(lambda: 'Open terminals' not in observer.text())
+        observer.wait(lambda: 'Open sessions' not in observer.text())
         observer.send(b'\x1b`')
         observer.expect_focus('Folders')
-        expect_row(observer, '○ Synthetic Tracr launch status test.', None)
+        expect_row(observer, 'Synthetic Tracr launch status test.', None)
         expect_row(observer, 'Synthetic Tracr launch status test.', 'Running')
 
         name = 'Renamed live session'
         owner.call('thread/name/set', {'threadId': launched['id'], 'name': name})
-        expect_row(terminal, f'○ {name}', 'working')
-        expect_row(observer, f'○ {name}', None)
+        expect_row(terminal, f'{name}', 'Running')
+        expect_row(observer, f'{name}', None)
         expect_row(observer, name, 'Running')
         results.append('first-prompt title, rename and activity match across windows')
 
         release.set()
-        expect_row(terminal, f'○ {name}', 'idle')
+        expect_row(terminal, f'{name}', 'Idle')
         terminal.send(b'\x1b[3~')
-        terminal.expect('Close this terminal?')
-        terminal.send(b'\r')
-        terminal.expect('No open terminals')
+        stop_selected_session(terminal)
+        terminal.expect('No open sessions')
         terminal.send(b'g')
-        terminal.wait(lambda: 'Open terminals' not in terminal.text())
+        terminal.wait(lambda: 'Open sessions' not in terminal.text())
         terminal.inspect(f"ID: {launched['id']}")
         terminal.send(b'\r')
         terminal.expect('OpenAI Codex')
         terminal.expect('Finished.')
-        expect_row(observer, f'○ {name}', None)
+        expect_row(observer, f'{name}', None)
 
         # The same resumed PTY switches to a different Codex thread. Its
         # previous conversation is now an inventory row and can resume anew.
@@ -308,22 +308,22 @@ def main():
             terminal.send(b'\r')
             terminal.wait(lambda: location_prompt not in terminal.text()
                           and 'Finished.' not in terminal.text())
-        expect_row(observer, '○ Untitled · new-session-project', None)
+        expect_row(observer, 'Untitled · new-session-project', None)
         received.clear()
         release.clear()
         terminal.send(b'Switched Codex conversation.')
         terminal.expect('› Switched Codex conversation.')
         terminal.send(b'\r')
         terminal.wait(received.is_set)
-        expect_row(observer, '○ Switched Codex conversation.', None)
+        expect_row(observer, 'Switched Codex conversation.', None)
         expect_row(observer, 'Switched Codex conversation.', 'Running')
         terminal.send(b'\x02')
-        terminal.expect('working · Enter Open · x Close terminal')
+        terminal.expect('Enter Open')
         assert 'Open here · Enter Open' not in terminal.text()
         terminal.send(b'g')
-        terminal.expect('Open terminals (1)')
-        expect_row(terminal, '○ Switched Codex conversation.', 'working')
-        assert f'○ {name}' not in terminal.text()
+        terminal.expect('Open sessions (1)')
+        expect_row(terminal, 'Switched Codex conversation.', 'Running')
+        assert f'Running · {name}' not in terminal.text()
         results.append('resumed terminal title and activity follow an in-terminal switch')
         result={'status':'passed','checks':results,'evidence':str(home)}
         (home/'results.json').write_text(json.dumps(result,indent=2)+'\n')
