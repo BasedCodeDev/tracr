@@ -86,6 +86,7 @@ fn snapshots_are_source_and_generation_scoped() {
     let mut browser = Browser::new(vec![SourceSpec::Codex { binary, source }]);
     browser.begin_refresh();
     browser.apply(Update::Live {
+        unsaved: Default::default(),
         titles: BTreeMap::new(),
         generation: 0,
         source: 0,
@@ -96,6 +97,7 @@ fn snapshots_are_source_and_generation_scoped() {
     assert_eq!(browser.runtime_status(&key), RuntimeStatus::Unknown);
     assert!(browser.all().is_empty());
     browser.apply(Update::Live {
+        unsaved: Default::default(),
         titles: BTreeMap::new(),
         generation: 1,
         source: 0,
@@ -110,6 +112,7 @@ fn snapshots_are_source_and_generation_scoped() {
         RuntimeStatus::Running
     );
     browser.apply(Update::Live {
+        unsaved: Default::default(),
         titles: BTreeMap::new(),
         generation: 1,
         source: 0,
@@ -119,6 +122,7 @@ fn snapshots_are_source_and_generation_scoped() {
     });
     assert_eq!(browser.runtime_status(&key), RuntimeStatus::Idle);
     browser.apply(Update::Live {
+        unsaved: Default::default(),
         titles: BTreeMap::new(),
         generation: 1,
         source: 0,
@@ -132,6 +136,7 @@ fn snapshots_are_source_and_generation_scoped() {
     other.source_id = tracr::domain::SourceId("other-home".into());
     assert_eq!(browser.runtime_status(&other), RuntimeStatus::Unknown);
     browser.apply(Update::Live {
+        unsaved: Default::default(),
         titles: BTreeMap::new(),
         generation: 1,
         source: 0,
@@ -178,6 +183,7 @@ fn standalone_status_survives_daemon_failure_and_yields_to_loaded_threads() {
     });
     assert_eq!(browser.runtime_status(&key), waiting);
     let update_daemon = |statuses, error| Update::Live {
+        unsaved: Default::default(),
         titles: BTreeMap::new(),
         generation: 1,
         source: 0,
@@ -229,6 +235,7 @@ fn live_titles_override_inventory_and_survive_status_disconnect() {
         warnings: vec![],
     });
     let live = |title: &str, status, error| Update::Live {
+        unsaved: Default::default(),
         generation: 1,
         source: 0,
         titles: BTreeMap::from([(key.clone(), title.into())]),
@@ -275,6 +282,7 @@ fn folder_activity_rolls_up_while_status_appears_in_sessions() {
         error: None,
     });
     browser.apply(Update::Live {
+        unsaved: Default::default(),
         titles: BTreeMap::new(),
         generation: 1,
         source: 0,
@@ -359,6 +367,7 @@ fn folder_activity_rolls_up_while_status_appears_in_sessions() {
             .any(|cell| cell.symbol() == "W" && cell.fg == Color::Rgb(255, 165, 0))
     );
     browser.apply(Update::Live {
+        unsaved: Default::default(),
         titles: BTreeMap::new(),
         generation: 1,
         source: 0,
@@ -375,7 +384,7 @@ fn folder_activity_rolls_up_while_status_appears_in_sessions() {
 #[test]
 fn folder_status_counts_roll_up_and_follow_live_updates() {
     use RuntimeStatus::*;
-    use ratatui::{Terminal, backend::TestBackend};
+    use ratatui::{Terminal, backend::TestBackend, style::Color};
 
     let waiting = |approval, input| Waiting { approval, input };
     let mut browser = Browser::new(vec![SourceSpec::Fixture("fixture".into())]);
@@ -442,6 +451,7 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
         status: FolderStatus::Unlinked,
     });
     browser.apply(Update::Live {
+        unsaved: Default::default(),
         titles: BTreeMap::new(),
         generation: 1,
         source: 0,
@@ -505,25 +515,45 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
         focus: 0,
         ..Default::default()
     };
-    let render = |browser: &Browser, width, height| {
+    let render_buffer = |browser: &Browser, width, height| {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
             .draw(|frame| tracr::tui::draw(frame, browser, &view))
             .unwrap();
-        terminal
-            .backend()
-            .buffer()
+        terminal.backend().buffer().clone()
+    };
+    let render = |browser: &Browser, width, height| {
+        render_buffer(browser, width, height)
             .content
             .chunks(usize::from(width))
             .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
             .collect::<Vec<_>>()
     };
+    let has_color = |browser: &Browser, label: &str, color| {
+        render_buffer(browser, 100, 20)
+            .content
+            .chunks_exact(100)
+            .any(|row| {
+                row.windows(label.len()).any(|cells| {
+                    cells
+                        .iter()
+                        .zip(label.bytes())
+                        .all(|(cell, byte)| cell.symbol().as_bytes() == [byte] && cell.fg == color)
+                })
+            })
+    };
+    let orange = Color::Rgb(255, 165, 0);
+    let pale_yellow = Color::Rgb(255, 255, 170);
     let has_folder_label =
         |row: &str, label: &str| row.trim_end_matches([' ', '┃', '│', '🮇']).ends_with(label);
     let rows = render(&browser, 100, 20);
     assert!(rows[1].contains("Unlinked folders"));
     assert!(rows.iter().any(|row| has_folder_label(row, " app")));
     assert!(rows.iter().any(|row| has_folder_label(row, " work")));
+    assert!(has_color(&browser, "app", orange));
+    assert!(has_color(&browser, "work", orange));
+    assert!(has_color(&browser, "Unlinked folders", Color::Reset));
+    assert!(!has_color(&browser, "quiet", orange));
     assert!(!rows.iter().any(|row| row.contains(" child ")));
     assert!(
         rows.iter()
@@ -563,6 +593,7 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
 
     statuses.insert(running_key, Idle);
     browser.apply(Update::Live {
+        unsaved: Default::default(),
         titles: BTreeMap::new(),
         generation: 1,
         source: 0,
@@ -592,12 +623,14 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
     let rows = render(&browser, 100, 20);
     assert!(rows.iter().any(|row| has_folder_label(row, " quiet")));
     assert!(rows.iter().any(|row| has_folder_label(row, " app")));
+    assert!(has_color(&browser, "quiet", orange));
     for status in statuses.values_mut() {
         if matches!(status, Waiting { .. } | Error) {
             *status = Idle;
         }
     }
     browser.apply(Update::Live {
+        unsaved: Default::default(),
         titles: BTreeMap::new(),
         generation: 1,
         source: 0,
@@ -608,6 +641,19 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
     let rows = render(&browser, 100, 20);
     assert!(rows.iter().any(|row| has_folder_label(row, " app")));
     assert!(rows.iter().any(|row| has_folder_label(row, " quiet")));
+    assert!(has_color(&browser, "app", Color::Green));
+    browser.include_archived = false;
+    assert!(has_color(&browser, "app", pale_yellow));
+    browser.apply(Update::Live {
+        unsaved: Default::default(),
+        titles: BTreeMap::new(),
+        generation: 1,
+        source: 0,
+        statuses: BTreeMap::new(),
+        sessions: Default::default(),
+        error: None,
+    });
+    assert!(has_color(&browser, "app", Color::Reset));
 }
 
 #[test]
@@ -623,6 +669,7 @@ fn identical_native_ids_in_different_homes_keep_independent_status() {
         native_id: "same".into(),
     };
     browser.apply(Update::Live {
+        unsaved: Default::default(),
         titles: BTreeMap::new(),
         generation: 1,
         source: 0,
@@ -631,6 +678,7 @@ fn identical_native_ids_in_different_homes_keep_independent_status() {
         error: None,
     });
     browser.apply(Update::Live {
+        unsaved: Default::default(),
         titles: BTreeMap::new(),
         generation: 1,
         source: 1,
@@ -645,6 +693,7 @@ fn identical_native_ids_in_different_homes_keep_independent_status() {
         error: None,
     });
     browser.apply(Update::Live {
+        unsaved: Default::default(),
         titles: BTreeMap::new(),
         generation: 1,
         source: 0,

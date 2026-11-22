@@ -180,6 +180,7 @@ pub async fn collect(path: &Path, binary: &Path, sources: Vec<SourceConfig>) -> 
             Err(error) => diagnostic.errors.push(error),
             Ok(sessions) => {
                 for (key, session) in sessions {
+                    let title = session.display_title(None).to_owned();
                     let Some(cwd) = session.cwd else {
                         diagnostic
                             .errors
@@ -194,7 +195,7 @@ pub async fn collect(path: &Path, binary: &Path, sources: Vec<SourceConfig>) -> 
                             if let Some(&index) = roots.get(root) {
                                 report.worktrees[index].agents.push(Agent {
                                     key,
-                                    title: session.title,
+                                    title,
                                     cwd,
                                     status: session.status,
                                 });

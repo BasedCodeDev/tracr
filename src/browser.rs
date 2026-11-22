@@ -117,6 +117,7 @@ pub enum Update {
         source: usize,
         statuses: BTreeMap<SessionKey, RuntimeStatus>,
         sessions: BTreeMap<SessionKey, SessionSummary>,
+        unsaved: BTreeMap<SessionKey, SessionSummary>,
         titles: BTreeMap<SessionKey, String>,
         error: Option<String>,
     },
@@ -193,6 +194,7 @@ pub struct SourceState {
     pub live_error: Option<String>,
     pub live_checked: bool,
     live_sessions: BTreeMap<SessionKey, SessionSummary>,
+    unsaved_live_sessions: BTreeMap<SessionKey, SessionSummary>,
     standalone: BTreeMap<SessionKey, (RuntimeStatus, Option<SessionSummary>)>,
     live_titles: BTreeMap<SessionKey, String>,
     committed: BTreeMap<SessionKey, SessionSummary>,
@@ -623,6 +625,7 @@ impl Browser {
             source.committed.append(&mut source.staging);
             source.live.clear();
             source.live_sessions.clear();
+            source.unsaved_live_sessions.clear();
             source.standalone.clear();
             source.live_checked = false;
             source.live_error = None;
@@ -748,6 +751,7 @@ impl Browser {
         for session in self
             .all()
             .into_iter()
+            .chain(self.unsaved_live_sessions().cloned())
             .filter(|s| self.include_archived || !s.archived)
         {
             let matches = self.subtree_matches(&session, filter);
@@ -784,6 +788,21 @@ impl Browser {
             }
         }
         records.into_values().collect()
+    }
+
+    pub(crate) fn unsaved_live_sessions(&self) -> impl Iterator<Item = &SessionSummary> {
+        self.sources.iter().flat_map(|source| {
+            source
+                .unsaved_live_sessions
+                .values()
+                .filter(|session| !source.contains(&session.key))
+        })
+    }
+
+    pub(crate) fn is_unsaved_live_session(&self, key: &SessionKey) -> bool {
+        self.sources
+            .iter()
+            .any(|source| source.unsaved_live_sessions.contains_key(key) && !source.contains(key))
     }
 
     pub(crate) fn live_context_title(&self, key: &SessionKey) -> Option<&str> {
@@ -997,6 +1016,7 @@ impl Browser {
         let sessions: Vec<_> = self
             .all()
             .into_iter()
+            .chain(self.unsaved_live_sessions().cloned())
             .filter(|s| self.include_archived || !s.archived)
             .map(|session| {
                 let status = self.runtime_status(&session.key);
@@ -1235,6 +1255,7 @@ impl Browser {
                 source,
                 statuses,
                 sessions,
+                unsaved,
                 titles,
                 error,
                 ..
@@ -1243,10 +1264,13 @@ impl Browser {
                 state.live_checked != error.is_none()
                     || state.live_error != *error
                     || if error.is_some() {
-                        !state.live.is_empty() || !state.live_sessions.is_empty()
+                        !state.live.is_empty()
+                            || !state.live_sessions.is_empty()
+                            || !state.unsaved_live_sessions.is_empty()
                     } else {
                         state.live != *statuses
                             || state.live_sessions != *sessions
+                            || state.unsaved_live_sessions != *unsaved
                             || state.live_titles != *titles
                     }
             }
@@ -1297,6 +1321,7 @@ impl Browser {
                 source,
                 statuses,
                 sessions,
+                unsaved,
                 titles,
                 error,
                 ..
@@ -1309,6 +1334,11 @@ impl Browser {
                 };
                 self.sources[source].live_sessions = if error.is_none() {
                     sessions
+                } else {
+                    BTreeMap::new()
+                };
+                self.sources[source].unsaved_live_sessions = if error.is_none() {
+                    unsaved
                 } else {
                     BTreeMap::new()
                 };
@@ -1433,13 +1463,17 @@ impl Discovery {
                                         Ok(snapshot) => {
                                             let mut statuses = BTreeMap::new();
                                             let mut sessions = BTreeMap::new();
+                                            let mut unsaved = BTreeMap::new();
                                             let mut titles = BTreeMap::new();
                                             for (key, thread) in snapshot {
-                                                if thread.title != key.native_id {
-                                                    titles.insert(key.clone(), thread.title);
+                                                if let Some(title) = thread.title {
+                                                    titles.insert(key.clone(), title);
                                                 }
                                                 if let Some(summary) = thread.summary {
                                                     sessions.insert(key.clone(), summary);
+                                                }
+                                                if let Some(session) = thread.unsaved {
+                                                    unsaved.insert(key.clone(), session);
                                                 }
                                                 statuses.insert(key, thread.status);
                                             }
@@ -1449,6 +1483,7 @@ impl Discovery {
                                                     source,
                                                     statuses,
                                                     sessions,
+                                                    unsaved,
                                                     titles,
                                                     error: None,
                                                 })
@@ -1470,6 +1505,7 @@ impl Discovery {
                                     source,
                                     statuses: BTreeMap::new(),
                                     sessions: BTreeMap::new(),
+                                    unsaved: BTreeMap::new(),
                                     titles: BTreeMap::new(),
                                     error: Some(error),
                                 })
@@ -1558,6 +1594,11 @@ impl Discovery {
             .all()
             .into_iter()
             .filter_map(|s| s.cwd)
+            .chain(
+                browser
+                    .unsaved_live_sessions()
+                    .filter_map(|s| s.cwd.clone()),
+            )
             .filter(|p| p.is_absolute())
         {
             if !self.checked.insert(path.clone()) {

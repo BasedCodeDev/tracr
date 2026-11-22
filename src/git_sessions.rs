@@ -35,6 +35,49 @@ fn priority(status: RuntimeStatus) -> u8 {
     }
 }
 
+pub(crate) struct WorktreeConversation {
+    pub session: SessionSummary,
+    pub status: RuntimeStatus,
+    pub root: PathBuf,
+    repository: PathBuf,
+}
+
+pub(crate) fn worktree_conversations(
+    browser: &Browser,
+) -> impl Iterator<Item = WorktreeConversation> + '_ {
+    browser
+        .all()
+        .into_iter()
+        .chain(browser.unsaved_live_sessions().cloned())
+        .filter_map(|session| {
+            let status = browser.runtime_status(&session.key);
+            if (priority(status) == 4 && !browser.is_unsaved_live_session(&session.key))
+                || (session.archived && !browser.include_archived)
+            {
+                return None;
+            }
+            let owner = browser.ownership.get(session.cwd.as_ref()?)?;
+            if owner.generation != browser.git_generation {
+                return None;
+            }
+            let Outcome::Repository {
+                repository,
+                root: Some(root),
+            } = owner.effective()?
+            else {
+                return None;
+            };
+            let repo = browser.repositories.get(&repository.common_dir)?;
+            repo.worktrees.iter().find(|w| !w.bare && &w.path == root)?;
+            Some(WorktreeConversation {
+                session,
+                status,
+                root: root.clone(),
+                repository: repo.common_dir.clone(),
+            })
+        })
+}
+
 pub fn annotations(browser: &Browser, history: &History) -> Vec<Annotation> {
     let Some(id) = history.repository() else {
         return vec![];
@@ -43,31 +86,14 @@ pub fn annotations(browser: &Browser, history: &History) -> Vec<Annotation> {
         return vec![];
     };
     let mut result = Vec::new();
-    for session in browser.all() {
-        let status = browser.runtime_status(&session.key);
-        if priority(status) == 4 || (session.archived && !browser.include_archived) {
-            continue;
-        }
-        let Some(cwd) = &session.cwd else {
-            continue;
-        };
-        let Some(owner) = browser.ownership.get(cwd) else {
-            continue;
-        };
-        if owner.generation != browser.git_generation {
-            continue;
-        }
-        let Some(Outcome::Repository {
-            repository,
-            root: Some(root),
-        }) = owner.effective()
-        else {
-            continue;
-        };
-        if repository.common_dir != id {
-            continue;
-        }
-        let Some(worktree) = repo.worktrees.iter().find(|w| !w.bare && &w.path == root) else {
+    for WorktreeConversation {
+        session,
+        status,
+        root,
+        ..
+    } in worktree_conversations(browser).filter(|row| row.repository == id)
+    {
+        let Some(worktree) = repo.worktrees.iter().find(|w| w.path == root) else {
             continue;
         };
         let Some(oid) = &worktree.head else {
@@ -98,7 +124,7 @@ pub fn annotations(browser: &Browser, history: &History) -> Vec<Annotation> {
             session,
             status,
             oid: oid.clone(),
-            root: root.clone(),
+            root,
             label,
             branch: worktree
                 .branch

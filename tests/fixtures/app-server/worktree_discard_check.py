@@ -63,7 +63,8 @@ def fake_proxy(store):
         elif method == 'thread/loaded/list':
             result = {'data': list(shared.get('loaded', {})), 'nextCursor': None}
         elif method == 'thread/read':
-            result = {'thread': dict(state['chats'][tid], status=shared['loaded'][tid])}
+            threads = {**state['chats'], **shared.get('unsaved', {})}
+            result = {'thread': dict(threads[tid], status=shared['loaded'][tid])}
         elif method == 'thread/backgroundTerminals/list':
             result = {'data': shared.get('terminals', []), 'nextCursor': None}
         elif method in ('thread/resume', 'thread/unsubscribe'):
@@ -589,12 +590,31 @@ def check_fake(root, binary):
             t.expect('>[ Release idle conversations ]')
             t.send(b'\r')
 
+        blank_id = '01a00000-0000-7000-8000-000000000099'
+        blank = dict(state['chats'][parent[0]], id=blank_id, name=None, preview='', path=None)
+        shared({blank_id: idle}, unsaved={blank_id: blank})
+        t.expect('Idle · Unsaved Codex conversation')
+        t.send(b'\x1b[3~')
+        t.expect('Unsaved Codex conversation · Idle')
+        t.expect('This unsaved conversation must unload before discard can continue.')
+        assert 'Finish active turns' not in t.text()
+        assert '[ Release idle conversations ]' not in t.text()
+        shared({blank_id: running}, unsaved={blank_id: blank})
+        retry()
+        t.expect('Unsaved Codex conversation · Running')
+        t.expect('Finish active turns')
+        shared({})
+        retry()
+        t.expect('Type the branch name')
+        t.send(b'\x1b')
+        t.wait(lambda: 'Unsaved Codex conversation' not in t.text())
+
         shared({parent[0]: running, side[0]: waiting, spawned[0]: idle})
         t.send(b'\x1b[3~')
         t.expect('Feature conversation · Running')
         assert '[ Release idle conversations ]' not in t.text()
         t.send(b'\x1b[6~')
-        t.expect('Saved side chat · Waiting for input')
+        t.expect('Saved side chat · Input')
         t.send(b'\x1b[6~')
         t.expect('Archived child · Idle · Archived')
         t.expect('Tracr can release only unarchived conversations.')
