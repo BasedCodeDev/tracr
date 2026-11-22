@@ -25,7 +25,7 @@ pub(crate) const IDLE_COLOR: Color = Color::Rgb(IDLE_YELLOW[0], IDLE_YELLOW[1], 
 const DELAY: Duration = Duration::from_millis(600);
 const SWEEP: Duration = Duration::from_secs(1);
 const PERIOD: Duration = Duration::from_millis(1100);
-const PULSE_PERIOD: Duration = Duration::from_secs(2);
+const PULSE_PERIOD: Duration = Duration::from_millis(1500);
 const FRAME: Duration = Duration::from_millis(32);
 
 #[derive(Default)]
@@ -181,7 +181,7 @@ fn pulse_color(elapsed: Duration) -> Color {
     let intensity =
         (1.0 - (std::f64::consts::TAU * phase / PULSE_PERIOD.as_secs_f64()).cos()) / 2.0;
     let [r, g, b] = IDLE_YELLOW;
-    Color::Rgb(r, g, interpolate_channel(b, 64, intensity))
+    Color::Rgb(r, g, interpolate_channel(b, 194, intensity))
 }
 
 fn phase(elapsed: Duration) -> Duration {
@@ -267,10 +267,10 @@ mod tests {
         assert_eq!(draw(0, false), (IDLE_COLOR, None));
         animation.set_palette(Some(Palette { green: None }));
         assert_eq!(draw(0, false), (IDLE_COLOR, Some(FRAME)));
-        assert_eq!(draw(500, false), (Color::Rgb(255, 255, 117), Some(FRAME)));
-        assert_eq!(draw(1000, false), (Color::Rgb(255, 255, 64), Some(FRAME)));
-        assert_eq!(draw(1500, false), (Color::Rgb(255, 255, 117), Some(FRAME)));
-        assert_eq!(draw(2000, false), (IDLE_COLOR, Some(FRAME)));
+        assert_eq!(draw(375, false), (Color::Rgb(255, 255, 182), Some(FRAME)));
+        assert_eq!(draw(750, false), (Color::Rgb(255, 255, 194), Some(FRAME)));
+        assert_eq!(draw(1125, false), (Color::Rgb(255, 255, 182), Some(FRAME)));
+        assert_eq!(draw(1500, false), (IDLE_COLOR, Some(FRAME)));
         assert_eq!(draw(4500, true), (IDLE_COLOR, None));
         assert_eq!(draw(4501, false), (IDLE_COLOR, Some(FRAME)));
     }
