@@ -26,6 +26,7 @@ impl Session {
                 control: terminal.control,
                 cursor: None,
                 backlogged: terminal.backlogged,
+                viewport_top: None,
             }),
             preview_owner: None,
             controller: None,
@@ -66,6 +67,10 @@ impl Session {
         let changed =
             remote.control != terminal.control || self.stopping.is_some() != terminal.closing;
         if remote.control != terminal.control {
+            remote.viewport_top = (terminal.control.is_none()
+                && self.parser.screen().scrollback() > 0)
+                .then(|| self.parser.screen().viewport_start());
+            self.parser.set_scrollback(0);
             remote.control = terminal.control;
             self.focused = None;
             self.mouse_down = false;
@@ -96,6 +101,9 @@ impl Session {
             history: screen.history_cursor(),
             ..display.cursor
         });
+        if reset || was_alternate != screen.alternate_screen() {
+            remote.viewport_top = None;
+        }
         if reset || old_size != screen.size() || was_alternate != screen.alternate_screen() {
             self.selection = None;
         } else if let Some(selection) = &self.selection {
@@ -241,10 +249,13 @@ impl Manager {
         if !client.borrow().online() {
             return (self.clear_remote(), Vec::new());
         }
-        let mut changed = self
-            .sessions
-            .iter_mut()
-            .any(|s| tick_selection(s, self.visible && self.active == Some(s.id)));
+        let mut changed = self.sessions.iter_mut().any(|s| {
+            tick_selection(
+                s,
+                self.visible && self.active == Some(s.id),
+                self.area.height,
+            )
+        });
         let displaying = self.active.is_some();
         let period = Duration::from_millis(if displaying || self.picker { 30 } else { 180 });
         if (self.preview && self.sessions.is_empty())

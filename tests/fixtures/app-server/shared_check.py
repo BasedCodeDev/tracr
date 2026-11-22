@@ -98,12 +98,10 @@ def main():
         result['checks'].append('two ordinary resumes share one terminal')
         first, second = clients
         first.expect('Read-only')
-        second.resize(40, 120)
+        second.resize(40, 180)
         first.resize(60, 180)
         first.expect('Read-only')
         result['checks'].append('the latest attachment controls the terminal')
-        # Give the passive viewer enough rows to see the active PTY's composer.
-        second.resize(60, 180)
         # Connect using a relative path to stay below AF_UNIX's pathname limit.
         previous = Path.cwd()
         try:
@@ -144,7 +142,7 @@ def main():
         first.expect('Allow the disposable shared-session approval check?')
         joining = Terminal(command, env)
         clients.append(joining)
-        joining.resize(60, 180)
+        joining.resize(45, 180)
         joining.inspect('ID: ' + tid)
         joining.send(b'\r')
         joining.expect('Allow the disposable shared-session approval check?')

@@ -48,6 +48,10 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         }))
     command = [binary, '--codex-home', directory, '--codex-bin', str(fake), str(project)]
     other_command = [binary, '--codex-home', str(other_home), '--codex-bin', str(fake), str(other_project)]
+    clipboard = root / 'clipboard.txt'
+    copy = root / 'wl-copy'
+    copy.write_text('#!/bin/sh\ncat > "$TRACR_FIXTURE_CLIPBOARD"\n')
+    copy.chmod(0o755)
 
     # Recover a socket left by a previous host, including in a long runtime path.
     host_dir = Path(terminal_runtime()) / 'tracr'
@@ -62,7 +66,10 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
     windows = []
     try:
         # Both clients start while neither has waited for the host to come up.
-        first = Terminal(command, {**os.environ, 'TRACR_FIXTURE_LAUNCH_TOKEN': 'first'},
+        first = Terminal(command, {**os.environ, 'TRACR_FIXTURE_LAUNCH_TOKEN': 'first',
+                                   'PATH': str(root) + os.pathsep + os.environ['PATH'],
+                                   'WAYLAND_DISPLAY': 'test-clipboard',
+                                   'TRACR_FIXTURE_CLIPBOARD': str(clipboard)},
                          start_in_sessions=False)
         windows.append(first)
         second = Terminal(other_command, {**os.environ, 'TRACR_FIXTURE_LAUNCH_TOKEN': 'second'},
@@ -101,9 +108,6 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         second.send(b'\x1b[H\r')
         second.expect('HISTORY-0199')
         first.expect('Read-only')
-        second.send(b'b')
-        first.expect('SHARED-UPDATE')
-        second.expect('SHARED-UPDATE')
 
         def size():
             return json.loads((root / f'terminal-size-{new_pid}.json').read_text())
@@ -112,16 +116,39 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         assert not exited(new_pid)
         assert len(list(root.rglob('launch-*.json'))) == 2
 
-        first.resize(55, 180)
-        first.send(b'\x1b[<64;20;10M' * 20)
+        first.resize(40, 180)
+        second.send(b'b')
+        second.expect('SHARED-UPDATE-1')
+        marker = 'SHARED-UPDATE-1'
+        first.expect(marker)
+        row = next(row for row in range(first.dimensions[0]) if marker in first.line(row))
+        start = first.line(row).index(marker) + 1
+        end = start + len(marker) - 1
+        first.send(f'\x1b[<0;{start};{row+1}M\x1b[<32;{end};{row+1}M'
+                   f'\x1b[<0;{end};{row+1}m\x1bc'.encode())
+        first.wait(lambda: clipboard.exists() and clipboard.read_text() == marker)
+        first.send(b'\x1b[<64;20;10M' * 3)
+        first.expect('↑ 9 lines')
+        first.wait(lambda: 'SHARED-UPDATE-1' not in first.text())
+        top = first.line(1)
+        assert 'HISTORY-' in top
+        second.send(b'b')
+        second.expect('SHARED-UPDATE-2')
+        first.expect('↑ 10 lines')
+        assert first.line(1) == top
+        assert 'SHARED-UPDATE-2' not in first.text()
+        first.send(b'\x1b[<64;20;10M' * 25)
         first.expect('HISTORY-0100')
         assert 'HISTORY-0100' not in second.text()
+        first.send(b'\x1b[<65;20;10M' * 50)
+        first.expect('SHARED-UPDATE-2')
+        first.expect('Read-only · reattach to take control')
         first.send(b'u')
         second.send(b'r')
         inputs = root / 'terminal-input.bin'
         second.wait(lambda: inputs.exists() and inputs.read_bytes().endswith(b'r'))
         assert b'u' not in inputs.read_bytes()
-        assert size()['columns'] == 145
+        assert (size()['rows'], size()['columns']) == (80, 145)
 
         # Explicit attachment takes control back from another still-connected viewer.
         first.resize(80, 180)

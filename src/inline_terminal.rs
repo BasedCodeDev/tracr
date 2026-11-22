@@ -143,6 +143,8 @@ struct Remote {
     control: Option<u64>,
     cursor: Option<host::ViewCursor>,
     backlogged: bool,
+    // A reader's absolute top row. None follows the live edge.
+    viewport_top: Option<u64>,
 }
 
 pub(crate) struct Session {
@@ -233,6 +235,45 @@ impl Session {
         self.remote
             .as_ref()
             .is_none_or(|remote| remote.control.is_some())
+    }
+
+    fn reader_view(&self, height: u16) -> Option<(u64, u64)> {
+        let remote = self
+            .remote
+            .as_ref()
+            .filter(|remote| remote.control.is_none())?;
+        let screen = self.parser.screen();
+        let live_top = screen
+            .history_end()
+            .saturating_sub(u64::from(height))
+            .max(screen.history_cursor());
+        let top = remote.viewport_top.unwrap_or(live_top);
+        Some((top.clamp(screen.history_start(), live_top), live_top))
+    }
+
+    fn scroll_view(&mut self, height: u16, rows: i16) {
+        if let Some((top, live_top)) = self.reader_view(height) {
+            let top = top
+                .saturating_add_signed(i64::from(rows))
+                .clamp(self.parser.screen().history_start(), live_top);
+            self.remote.as_mut().unwrap().viewport_top = (top < live_top).then_some(top);
+        } else {
+            let offset = self.parser.screen().scrollback();
+            self.parser
+                .set_scrollback(offset.saturating_add_signed(-isize::from(rows)));
+        }
+    }
+
+    fn view_point(&self, height: u16, row: u16, col: u16) -> crate::terminal_selection::Point {
+        let screen = self.parser.screen();
+        if let Some((top, _)) = self.reader_view(height) {
+            crate::terminal_selection::Point(
+                (top + u64::from(row)).min(screen.history_end().saturating_sub(1)),
+                col.min(screen.size().1.saturating_sub(1)),
+            )
+        } else {
+            crate::terminal_selection::Point(screen.viewport_start() + u64::from(row), col)
+        }
     }
 
     fn resize(&mut self, size: (u16, u16)) -> io::Result<()> {
@@ -369,30 +410,25 @@ pub enum Input {
     Consumed,
     Reattached,
 }
-fn tick_selection(s: &mut Session, visible: bool) -> bool {
-    if let Some(selection) = s.selection.as_mut().filter(|selection| {
+fn tick_selection(s: &mut Session, visible: bool, height: u16) -> bool {
+    if let Some(selection) = s.selection.as_ref().filter(|selection| {
         selection.dragging
             && selection.edge != 0
             && visible
             && selection.tick.elapsed() >= Duration::from_millis(60)
     }) {
-        let offset = s.parser.screen().scrollback();
-        s.parser.set_scrollback(if selection.edge < 0 {
-            offset.saturating_add(1)
+        let edge = selection.edge;
+        let col = selection.head.1;
+        s.scroll_view(height, i16::from(edge));
+        let bottom = if s.writable() { s.size.0 } else { height };
+        let row = if edge < 0 {
+            0
         } else {
-            offset.saturating_sub(1)
-        });
-        let screen = s.parser.screen();
-        let line = screen.viewport_start()
-            + if selection.edge < 0 {
-                0
-            } else {
-                u64::from(s.size.0.saturating_sub(1))
-            };
-        selection.update(
-            screen,
-            crate::terminal_selection::Point(line, selection.head.1),
-        );
+            bottom.saturating_sub(1)
+        };
+        let point = s.view_point(height, row, col);
+        let selection = s.selection.as_mut().unwrap();
+        selection.update(s.parser.screen(), point);
         selection.tick = Instant::now();
         return true;
     }
@@ -599,6 +635,7 @@ impl Manager {
                     return Err(io::Error::other("Unexpected terminal attach reply"));
                 };
                 remote.control = Some(control);
+                remote.viewport_top = None;
                 s.focused = None;
                 s.size = (0, 0);
                 self.known.insert(id);
@@ -811,7 +848,11 @@ impl Manager {
         let mut changed = false;
         let mut exited = Vec::new();
         self.sessions.retain_mut(|s| {
-            changed |= tick_selection(s, self.active == Some(s.id) && self.visible);
+            changed |= tick_selection(
+                s,
+                self.active == Some(s.id) && self.visible,
+                self.area.height,
+            );
             let pty = s.pty.as_mut().expect("local PTY");
             if let Ok(error) = pty.writer_status.try_recv() {
                 self.input_error = Some(error);
@@ -1012,7 +1053,7 @@ impl Manager {
         self.picker || self.confirmation.is_some()
     }
     pub fn mouse(&mut self, mut mouse: MouseEvent) -> io::Result<Input> {
-        use crate::terminal_selection::{Point, Selection};
+        use crate::terminal_selection::Selection;
         if !self.visible || self.has_overlay() || self.area.is_empty() {
             return Ok(Input::Pass);
         }
@@ -1041,8 +1082,9 @@ impl Manager {
             || selecting
             || mouse.modifiers.contains(KeyModifiers::SHIFT)
             || screen.mouse_protocol_mode() == vt100::MouseProtocolMode::None;
-        let point = Point(
-            screen.viewport_start() + u64::from(mouse.row - self.area.y),
+        let point = s.view_point(
+            self.area.height,
+            mouse.row - self.area.y,
             mouse.column - self.area.x,
         );
         if local {
@@ -1123,9 +1165,8 @@ impl Manager {
             if !bytes.is_empty() {
                 s.write(bytes)?;
             }
-        } else if screen.alternate_screen() {
-            if s.writable() && s.alternate_scroll && !mouse.modifiers.contains(KeyModifiers::SHIFT)
-            {
+        } else if screen.alternate_screen() && s.writable() {
+            if s.alternate_scroll && !mouse.modifiers.contains(KeyModifiers::SHIFT) {
                 let code = if up { KeyCode::Up } else { KeyCode::Down };
                 s.write(
                     encode_key(
@@ -1136,12 +1177,7 @@ impl Manager {
                 )?;
             }
         } else {
-            let offset = screen.scrollback();
-            s.parser.set_scrollback(if up {
-                offset.saturating_add(3)
-            } else {
-                offset.saturating_sub(3)
-            });
+            s.scroll_view(self.area.height, if up { -3 } else { 3 });
         }
         Ok(Input::Consumed)
     }
@@ -1325,14 +1361,25 @@ impl Manager {
             }
         }
         self.visible = true;
+        let reader_view = s.reader_view(inner.height);
+        if let Some((top, live_top)) = reader_view {
+            s.remote.as_mut().unwrap().viewport_top = (top < live_top).then_some(top);
+        }
         let screen = s.parser.screen();
+        let top_row = reader_view.map_or_else(|| screen.viewport_start(), |(top, _)| top);
         let selected_bounds = s
             .selection
             .as_ref()
             .map(|selection| selection.bounds(screen));
         for y in 0..inner.height {
+            let line = top_row + u64::from(y);
             for x in 0..inner.width {
-                if let Some(cell) = screen.cell(y, x) {
+                let cell = if reader_view.is_some() {
+                    screen.history_cell(line, x)
+                } else {
+                    screen.cell(y, x)
+                };
+                if let Some(cell) = cell {
                     if cell.is_wide_continuation() {
                         continue;
                     }
@@ -1350,8 +1397,7 @@ impl Manager {
                             style = style.add_modifier(modifier);
                         }
                     }
-                    let point =
-                        crate::terminal_selection::Point(screen.viewport_start() + u64::from(y), x);
+                    let point = crate::terminal_selection::Point(line, x);
                     if selected_bounds.is_some_and(|(start, end)| point >= start && point < end) {
                         style = style.bg(Color::Blue).fg(Color::White);
                     }
@@ -1392,8 +1438,12 @@ impl Manager {
                 ),
             );
         }
-        if screen.scrollback() > 0 || !s.writable() {
-            let label = match (screen.scrollback(), s.writable()) {
+        let lines_back = reader_view.map_or_else(
+            || screen.scrollback() as u64,
+            |(top, live_top)| live_top - top,
+        );
+        if lines_back > 0 || !s.writable() {
+            let label = match (lines_back, s.writable()) {
                 (0, false) => " Read-only · reattach to take control ".into(),
                 (lines, false) => format!(" Read-only · ↑ {lines} lines "),
                 (lines, true) => format!(" ↑ {lines} lines · type to return "),

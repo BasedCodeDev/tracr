@@ -2724,7 +2724,10 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
     if view.context() == 0 {
         entries.push((CreateWorktree, "Folders", "w", "Create worktree"));
         if let Some(selected) = crate::worktree_discard_ui::selected(browser)
-            && view.discard_recovery_root.as_deref().is_none_or(|root| root == selected)
+            && view
+                .discard_recovery_root
+                .as_deref()
+                .is_none_or(|root| root == selected)
             && crate::worktree_discard_ui::unavailable(browser).is_none()
         {
             entries.push((DiscardWorktree, "Folders", "Delete", "Discard worktree…"));

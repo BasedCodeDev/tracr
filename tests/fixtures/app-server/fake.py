@@ -101,13 +101,18 @@ if len(sys.argv) > 1 and sys.argv[1] in ('resume', '--cd'):
         for index in range(200):
             os.write(1, f'\r\n\x1b[31mHISTORY-{index:04}\x1b[0m'.encode())
         os.write(1, f'\x1b[r\x1b[{height-1};9H'.encode())
+    updates = 0
     while True:
         key = os.read(0, 1)
         if settings.get('scroll_fixture'):
             with (home/'terminal-input.bin').open('ab') as inputs:
                 inputs.write(key)
         if settings.get('shared_update') and key == b'b':
-            os.write(1, b' SHARED-UPDATE')
+            updates += 1
+            height = os.get_terminal_size(0).lines
+            if updates == 2:
+                os.write(1, f'\x1b[{height};1H\r\n'.encode())
+            os.write(1, f'\x1b[{height-1};9H\x1b[K SHARED-UPDATE-{updates}'.encode())
         if key == b'\x03':
             os.kill(os.getpid(), signal.SIGINT)
         if key == b'x':
