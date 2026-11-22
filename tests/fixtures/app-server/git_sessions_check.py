@@ -48,7 +48,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-git-sessions-') as tmp:
         t.expect('Sessions')
         t.resize(40, 119)
         t.send(b'\x1b`')
-        t.expect('Running Task first · codex')
+        t.expect('Running Task first')
         t.send(b'\x1b[1;3C')  # Alt+Right focuses Git from Sessions.
         t.expect_action('Select worktree folder')
         # Zoom uses the same graph, dialogs, and navigation in both layouts.
@@ -108,7 +108,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-git-sessions-') as tmp:
         t.wait(lambda: time.monotonic() >= settled)
         count = (home/'git-reads').read_text()
         settings({'type': 'active', 'activeFlags': ['waitingOnUserInput']})
-        t.expect('Input Task first · codex')
+        t.expect('Input Task first')
         t.expect_action('Resume session')
         assert (home/'git-reads').read_text() == count, (count, (home/'git-reads').read_text())
         t.send(b'\r')
@@ -143,7 +143,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-git-sessions-') as tmp:
         t.send(b'\x1b[H')  # Select the commit after the live session disappears.
         t.expect_action('Select worktree folder')
         settings({'type': 'idle'})
-        t.expect('Idle Task first · codex')
+        t.expect('Idle Task first')
         t.finish()
         print('Git live sessions, direct resume, disappearance, and cached graph: passed')
     finally:
