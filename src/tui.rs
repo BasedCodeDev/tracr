@@ -2582,7 +2582,7 @@ enum Command {
     DiscardWorktree,
     ArchiveSession,
     DeleteSession,
-    ReleaseIdle,
+    ReleaseSession,
     RecoverDiscard,
     GitToggle,
     GitZoom,
@@ -2790,7 +2790,7 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
             (Relink, "Sessions", "m", "Move session"),
             (ArchiveSession, "Sessions", "Shift+A", "Archive session"),
             (DeleteSession, "Sessions", "Delete", "Delete session…"),
-            (ReleaseIdle, "Sessions", "Shift+U", "Release idle session…"),
+            (ReleaseSession, "Sessions", "Shift+U", "Release session…"),
         ]);
     }
     if view.context() == 0 && selected_checkout(browser).is_some() {
@@ -2800,10 +2800,10 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
         if matches!(browser.folder, FolderFilter::Path(_)) {
             match view.selected_folder_terminal(browser) {
                 Some(id) if view.folder_terminal_session_key(id).is_some() => {
-                    entries.push((ReleaseIdle, "Folders", "Shift+U", "Release idle session…"));
+                    entries.push((ReleaseSession, "Folders", "Shift+U", "Release session…"));
                 }
                 None => {
-                    entries.push((ReleaseIdle, "Folders", "Shift+U", "Release idle sessions…"));
+                    entries.push((ReleaseSession, "Folders", "Shift+U", "Release sessions…"));
                 }
                 _ => {}
             }
@@ -2872,7 +2872,7 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
                 "Create worktree from selected commit",
             ));
             if !view.git_details_focused && selected_git_session(browser, view).is_some() {
-                entries.push((ReleaseIdle, "Git", "Shift+U", "Release idle session…"));
+                entries.push((ReleaseSession, "Git", "Shift+U", "Release session…"));
             }
             entries.extend([
                 (GitUp, "Git", "↑ / k", "Previous commit/session"),
@@ -3235,7 +3235,7 @@ fn unavailable(command: Command, browser: &Browser, view: &View) -> Option<Strin
         Command::Relink => relink_unavailable(browser),
         Command::ArchiveSession => session_archive_target(browser).err(),
         Command::DeleteSession => session_delete_target(browser).err(),
-        Command::ReleaseIdle => idle_release_targets(browser, view).err(),
+        Command::ReleaseSession => release_targets(browser, view).err(),
         Command::MoveFolder => crate::folder_move_ui::unavailable(browser),
         Command::Create => {
             if browser.loading() {
@@ -4594,12 +4594,12 @@ pub enum Action {
     OpenDiscard,
     ArchiveSession,
     OpenSessionDelete,
-    OpenIdleRelease,
-    ApplyIdleRelease,
-    ReviewIdleReleaseClose,
-    BackToIdleReleaseResults,
-    ConfirmIdleReleaseClose,
-    CloseIdleRelease,
+    OpenSessionRelease,
+    ApplySessionRelease,
+    ReviewReleaseFollowUp,
+    BackToReleaseResults,
+    ConfirmReleaseFollowUp,
+    CloseSessionRelease,
     RecoverDiscard,
     ApplyDiscard,
     RetryDiscard,
@@ -4658,20 +4658,13 @@ fn codex_target(
     Some(crate::worktree_discard::SessionTarget { source, session })
 }
 
-fn idle_release_targets(
+fn release_targets(
     browser: &Browser,
     view: &View,
 ) -> Result<Vec<crate::worktree_discard::SessionTarget>, String> {
-    use crate::domain::RuntimeStatus;
-
     if browser.state_path.is_none() {
-        return Err("Persistent state is required to coordinate idle release.".into());
+        return Err("Persistent state is required to coordinate release.".into());
     }
-    let is_idle = |session: &crate::domain::SessionSummary| {
-        !session.archived
-            && session.cwd.is_some()
-            && browser.runtime_status(&session.key) == RuntimeStatus::Idle
-    };
     let folder_terminal = if view.context() == 0 {
         view.selected_folder_terminal(browser)
     } else {
@@ -4689,12 +4682,12 @@ fn idle_release_targets(
                     .cwd
                     .as_ref()
                     .is_some_and(|cwd| browser.path_in_subtree(cwd, root))
-                    && is_idle(session)
+                    && (browser.include_archived || !session.archived)
             })
             .filter_map(|session| codex_target(browser, session))
             .collect();
         if targets.is_empty() {
-            return Err("This folder has no eligible idle Codex sessions.".into());
+            return Err("This folder has no Codex sessions.".into());
         }
         return Ok(targets);
     }
@@ -4705,7 +4698,16 @@ fn idle_release_targets(
                 .ok_or("This terminal has no saved session to release.")?;
             browser.all().into_iter().find(|session| session.key == key)
         }
-        1 if view.selected_session_terminal(browser).is_none() => selected_session(browser),
+        1 => {
+            if let Some(id) = view.selected_session_terminal(browser) {
+                let key = view.folder_terminal_session_key(id).ok_or(
+                    "This terminal has no verified Codex session. Use Close terminal to close it.",
+                )?;
+                browser.all().into_iter().find(|session| session.key == key)
+            } else {
+                selected_session(browser)
+            }
+        }
         2 if !view.git_details_focused && !view.git_hidden && !view.git_size_limited => {
             selected_git_session(browser, view).map(|row| row.session)
         }
@@ -4714,15 +4716,6 @@ fn idle_release_targets(
     .ok_or("Select a session first.")?;
     let target =
         codex_target(browser, session).ok_or("Release requires a configured Codex session.")?;
-    if target.session.archived {
-        return Err("Release is unavailable for archived sessions.".into());
-    }
-    if target.session.cwd.is_none() {
-        return Err("The session directory is unknown.".into());
-    }
-    if !is_idle(&target.session) {
-        return Err("The session must have a verified Idle status.".into());
-    }
     Ok(vec![target])
 }
 
@@ -5468,7 +5461,7 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
         && (key.modifiers == KeyModifiers::SHIFT
             || (key.code == KeyCode::Char('U') && key.modifiers.is_empty()))
     {
-        return execute_command(Command::ReleaseIdle, browser, view);
+        return execute_command(Command::ReleaseSession, browser, view);
     }
     if view.git_focus {
         let command = match key.code {
@@ -5690,7 +5683,7 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
         Command::ArchiveSession => {}
         Command::DeleteSession if view.context() == 1 => return Action::OpenSessionDelete,
         Command::DeleteSession => {}
-        Command::ReleaseIdle => return Action::OpenIdleRelease,
+        Command::ReleaseSession => return Action::OpenSessionRelease,
         Command::RecoverDiscard => return Action::RecoverDiscard,
         Command::CreateWorktree => {
             if worktree_unavailable(browser, view).is_some() {
@@ -6757,8 +6750,8 @@ pub async fn run_with_startup_trace(
                         }
                     }
                     match action {
-                        Action::OpenIdleRelease => {
-                            match idle_release_targets(&browser, &view) {
+                        Action::OpenSessionRelease => {
+                            match release_targets(&browser, &view) {
                                 Ok(targets) => {
                                     let Some(state) = relocation_state.clone() else { continue };
                                     let folder = view.context() == 0 && view.selected_folder_terminal(&browser).is_none();
@@ -6769,35 +6762,35 @@ pub async fn run_with_startup_trace(
                                 Err(reason) => view.message = Some(reason),
                             }
                         }
-                        Action::ApplyIdleRelease => {
+                        Action::ApplySessionRelease => {
                             if mutation_running || pending.iter().any(Option::is_some) {
                                 if let Some(modal) = view.session_release.as_mut() {
                                     modal.wait_for_operation();
                                 }
                             } else if let Some(modal) = view.session_release.as_mut() {
-                                modal.start();
+                                modal.start(&view.terminals.borrow());
                             }
                         }
-                        Action::ReviewIdleReleaseClose => {
+                        Action::ReviewReleaseFollowUp => {
                             if let Some(modal) = view.session_release.as_mut() {
-                                modal.review_close();
+                                modal.review_follow_up();
                             }
                         }
-                        Action::BackToIdleReleaseResults => {
+                        Action::BackToReleaseResults => {
                             if let Some(modal) = view.session_release.as_mut() {
                                 modal.back_to_results();
                             }
                         }
-                        Action::ConfirmIdleReleaseClose => {
+                        Action::ConfirmReleaseFollowUp => {
                             if let Some(modal) = view.session_release.as_mut() {
                                 if mutation_running || pending.iter().any(Option::is_some) {
                                     modal.wait_for_operation();
                                 } else {
-                                    modal.start_close();
+                                    modal.start_follow_up(&view.terminals.borrow());
                                 }
                             }
                         }
-                        Action::CloseIdleRelease => view.session_release = None,
+                        Action::CloseSessionRelease => view.session_release = None,
                         Action::ArchiveSession => {
                             let target = if pending.iter().any(Option::is_some) {
                                 Err("Wait for resume preparation to finish, then try archiving again.".into())
@@ -8015,34 +8008,32 @@ mod cleanup_tests {
         press(&mut browser, &mut view, KeyCode::End);
         browser.selected = Some(sessions[0].key.clone());
         assert_eq!(
-            idle_release_targets(&browser, &view).unwrap()[0]
-                .session
-                .key,
+            release_targets(&browser, &view).unwrap()[0].session.key,
             sessions[1].key,
         );
 
         open_help(&browser, &mut view);
-        view.help_query = "release idle".into();
+        view.help_query = "release session".into();
         let entries = filtered_menu_entries(&browser, &view);
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].label, "Release idle session…");
+        assert_eq!(entries[0].label, "Release session…");
         view.help_selected = 0;
-        assert_eq!(enter(&mut browser, &mut view), Action::OpenIdleRelease);
+        assert_eq!(enter(&mut browser, &mut view), Action::OpenSessionRelease);
         assert_eq!(
             handle_key(
                 &mut browser,
                 &mut view,
                 KeyEvent::new(KeyCode::Char('U'), KeyModifiers::SHIFT)
             ),
-            Action::OpenIdleRelease,
+            Action::OpenSessionRelease,
         );
         press(&mut browser, &mut view, KeyCode::Left);
         assert_eq!(view.selected_folder_terminal(&browser), None);
-        assert_eq!(idle_release_targets(&browser, &view).unwrap().len(), 2);
+        assert_eq!(release_targets(&browser, &view).unwrap().len(), 2);
         assert!(
             menu_entries(&browser, &view)
                 .iter()
-                .any(|entry| entry.label == "Release idle sessions…")
+                .any(|entry| entry.label == "Release sessions…")
         );
         assert_eq!(view.terminals.borrow().open_terminals().count(), 2);
     }

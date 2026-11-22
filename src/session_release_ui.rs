@@ -1,10 +1,14 @@
 use crate::{
     browser::safe_text,
-    domain::SessionKey,
+    domain::{SessionKey, SessionSummary},
     error_dialog::{ErrorDialog, Event},
     inline_terminal::{DiscardTerminal, ExitNotice, Manager},
     modal::{self, Button, CachedBody},
-    providers::{codex_release, codex_release::ReleaseOutcome, codex_terminals::Blocker},
+    providers::{
+        codex_release,
+        codex_release::{ActiveTurn, LiveWork, ReleaseOutcome},
+        codex_terminals::{Blocker, Terminal},
+    },
     tui::Action,
     worktree_discard::SessionTarget,
 };
@@ -12,6 +16,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 use ratatui::{Frame, widgets::Paragraph};
 use std::{
     cell::{Cell, RefCell},
+    collections::{HashMap, HashSet, hash_map::Entry},
     fmt::Write,
     path::PathBuf,
     time::Duration,
@@ -23,13 +28,13 @@ use tokio::{
 
 const REVIEW_BUTTONS: [Button<Action>; 2] = [
     Button {
-        action: Action::CloseIdleRelease,
+        action: Action::CloseSessionRelease,
         label: "Cancel",
         enabled: true,
         primary: false,
     },
     Button {
-        action: Action::ApplyIdleRelease,
+        action: Action::ApplySessionRelease,
         label: "Release",
         enabled: true,
         primary: true,
@@ -38,11 +43,11 @@ const REVIEW_BUTTONS: [Button<Action>; 2] = [
 
 const CLOSE_BUTTONS: [Button<Action>; 2] = [
     Button {
-        action: Action::BackToIdleReleaseResults,
+        action: Action::BackToReleaseResults,
         ..REVIEW_BUTTONS[0]
     },
     Button {
-        action: Action::ConfirmIdleReleaseClose,
+        action: Action::ConfirmReleaseFollowUp,
         label: "Close terminals and retry",
         ..REVIEW_BUTTONS[1]
     },
@@ -51,7 +56,69 @@ const CLOSE_BUTTONS: [Button<Action>; 2] = [
 struct Report {
     dialog: ErrorDialog,
     attempts: Vec<Attempt>,
-    candidates: Vec<CloseCandidate>,
+    next: Option<Next>,
+}
+
+#[derive(Clone)]
+enum Next {
+    Interrupt(Vec<(SessionKey, ActiveTurn)>),
+    Cleanup {
+        commands: Vec<(SessionKey, Vec<Terminal>)>,
+        terminals: Vec<CloseCandidate>,
+    },
+    Expand(Vec<SessionTarget>),
+}
+
+impl Next {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Interrupt(_) => "Interrupt listed turns and retry…",
+            Self::Cleanup {
+                commands,
+                terminals,
+            } if commands.is_empty() && !terminals.is_empty() => {
+                "Close listed terminals and retry…"
+            }
+            Self::Cleanup { terminals, .. } if terminals.is_empty() => {
+                "Stop listed commands and retry…"
+            }
+            Self::Cleanup { .. } => "Stop commands, close terminals, and retry…",
+            Self::Expand(_) => "Review parent and affected chats…",
+        }
+    }
+
+    fn confirmation(&self) -> &'static str {
+        match self {
+            Self::Interrupt(_) => {
+                "Interrupt the listed Codex turns? This stops the running or waiting work."
+            }
+            Self::Cleanup {
+                commands,
+                terminals,
+            } if commands.is_empty() && !terminals.is_empty() => {
+                "Close the listed Tracr terminals and retry release? Saved conversations remain available."
+            }
+            Self::Cleanup { .. } => {
+                "Stop the listed commands and close any listed Tracr terminals? Saved conversations remain available."
+            }
+            Self::Expand(_) => {
+                "Include the parent session and these affected chats in the release? Tracr will review their work before stopping it."
+            }
+        }
+    }
+
+    fn button(&self) -> &'static str {
+        match self {
+            Self::Interrupt(_) => "Interrupt listed turns",
+            Self::Cleanup {
+                commands,
+                terminals,
+            } if commands.is_empty() && !terminals.is_empty() => "Close terminals and retry",
+            Self::Cleanup { terminals, .. } if terminals.is_empty() => "Stop commands and retry",
+            Self::Cleanup { .. } => "Stop commands and close terminals",
+            Self::Expand(_) => "Include listed chats",
+        }
+    }
 }
 
 enum Page {
@@ -64,6 +131,9 @@ struct Attempt {
     target: SessionTarget,
     result: Result<ReleaseOutcome, String>,
     follow_up: Option<String>,
+    turn: Option<ActiveTurn>,
+    family: Vec<SessionTarget>,
+    blocked: bool,
 }
 
 #[derive(Clone)]
@@ -88,7 +158,7 @@ pub struct Modal {
     targets: Vec<SessionTarget>,
     folder: bool,
     page: Page,
-    close_review: Option<CachedBody>,
+    close_review: Option<(CachedBody, &'static str)>,
     focus: usize,
     scroll: u16,
     scroll_limit: Cell<u16>,
@@ -101,8 +171,7 @@ pub struct Modal {
 
 impl Modal {
     pub(crate) fn new(state: PathBuf, targets: Vec<SessionTarget>, folder: bool) -> Self {
-        let mut body =
-            String::from("Release these idle Codex sessions? You can reopen them later.\n");
+        let mut body = String::from("Release these Codex sessions? You can reopen them later.\n");
         for target in &targets {
             let _ = write!(body, "\n{}\n", describe(target));
         }
@@ -134,8 +203,8 @@ impl Modal {
                     report.dialog.start_copy();
                     Action::Continue
                 }
-                Event::Close => Action::CloseIdleRelease,
-                Event::FollowUp => Action::ReviewIdleReleaseClose,
+                Event::Close => Action::CloseSessionRelease,
+                Event::FollowUp => Action::ReviewReleaseFollowUp,
                 Event::None => Action::Continue,
             };
         }
@@ -149,18 +218,17 @@ impl Modal {
             KeyCode::Home => self.scroll = 0,
             KeyCode::End => self.scroll = limit,
             _ if self.executing() => {}
-            KeyCode::Esc if confirm => return Action::BackToIdleReleaseResults,
-            KeyCode::Esc => return Action::CloseIdleRelease,
+            KeyCode::Esc if confirm => return Action::BackToReleaseResults,
+            KeyCode::Esc => return Action::CloseSessionRelease,
             KeyCode::Tab | KeyCode::BackTab => {
                 modal::cycle(&mut self.focus, &[true, true], key.code == KeyCode::BackTab);
             }
             _ => {
-                let buttons = if confirm {
-                    &CLOSE_BUTTONS
-                } else {
-                    &REVIEW_BUTTONS
-                };
-                return modal::activate(key, buttons, self.focus).unwrap_or(Action::Continue);
+                let buttons = self
+                    .close_review
+                    .as_ref()
+                    .map_or(REVIEW_BUTTONS, |(_, label)| confirm_buttons(label));
+                return modal::activate(key, &buttons, self.focus).unwrap_or(Action::Continue);
             }
         }
         Action::Continue
@@ -168,16 +236,16 @@ impl Modal {
 
     pub(crate) fn draw(&self, frame: &mut Frame<'_>) {
         let (title, body, buttons) = match (&self.page, &self.close_review) {
-            (_, Some(body)) => ("Close terminals and retry", body, &CLOSE_BUTTONS),
+            (_, Some((body, label))) => (*label, body, confirm_buttons(label)),
             (Page::Report(report), None) => return report.dialog.draw(frame),
             (Page::Review(body), None) => (
                 if self.folder {
-                    "Release idle sessions"
+                    "Release sessions"
                 } else {
-                    "Release idle session"
+                    "Release session"
                 },
                 body,
-                &REVIEW_BUTTONS,
+                REVIEW_BUTTONS,
             ),
         };
         let inner = modal::shell(frame, title, 78, 24);
@@ -186,7 +254,7 @@ impl Modal {
             .set(body.draw(frame, regions.body, self.scroll));
         modal::static_body(frame, regions.status, &self.status);
         if !self.executing() {
-            modal::buttons(frame, regions.actions, buttons, Some(self.focus));
+            modal::buttons(frame, regions.actions, &buttons, Some(self.focus));
             frame.render_widget(
                 Paragraph::new("Tab selects · Enter activates · Esc cancels"),
                 regions.hints,
@@ -198,57 +266,99 @@ impl Modal {
         self.status = "Wait for the current operation to finish, then try again.".into();
     }
 
-    pub(crate) fn start(&mut self) {
+    pub(crate) fn start(&mut self, manager: &Manager) {
         let state = self.state.clone();
         let targets = self.targets.clone();
+        let managed = managed_sessions(manager);
         let (progress, receiver) = mpsc::unbounded_channel();
         self.progress = receiver;
-        self.status = format!("Releasing idle sessions… 1/{}", targets.len());
+        self.status = format!("Releasing sessions… 1/{}", targets.len());
         self.task = Some(tokio::spawn(async move {
             let _lock = crate::folder_move::lock(&state)?;
             let mut attempts = Vec::new();
+            let mut inventories = HashMap::new();
             let total = targets.len();
             for (index, target) in targets.into_iter().enumerate() {
-                let _ = progress.send(format!("Releasing idle sessions… {}/{total}", index + 1));
-                let result = release(&target).await;
-                attempts.push(Attempt {
-                    target,
-                    result,
-                    follow_up: None,
-                });
+                let _ = progress.send(format!("Releasing sessions… {}/{total}", index + 1));
+                let inventory = match inventories.entry(target.source.id.clone()) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => entry.insert(
+                        codex_release::release_inventory(
+                            &target.source.binary,
+                            &target.source.config(),
+                        )
+                        .await,
+                    ),
+                };
+                let attempt = match inventory {
+                    Ok(ids) if ids.contains(&target.session.key.native_id) => {
+                        inspect(target, &managed, true).await
+                    }
+                    Ok(_) => Attempt::new(target, Ok(ReleaseOutcome::AlreadyUnloaded)),
+                    Err(error) => Attempt::new(target, Err(error.clone())),
+                };
+                attempts.push(attempt);
             }
             Ok(attempts)
         }));
     }
 
-    pub(crate) fn review_close(&mut self) {
+    pub(crate) fn review_follow_up(&mut self) {
         let Page::Report(report) = &mut self.page else {
             return;
         };
-        if report.candidates.is_empty() {
-            return;
-        }
-        let mut body = String::from(
-            "Close the listed Tracr terminals and retry release? Saved conversations remain available.\n",
-        );
-        for candidate in &report.candidates {
-            let attempt = report
-                .attempts
-                .iter()
-                .find(|attempt| attempt.target.session.key == candidate.key);
-            if let Some(attempt) = attempt {
-                let _ = write!(body, "\n{}\n", describe(&attempt.target));
+        let Some(next) = &report.next else { return };
+        let mut body = format!("{}\n", next.confirmation());
+        match next {
+            Next::Interrupt(turns) => {
+                for (key, turn) in turns {
+                    let _ = write!(
+                        body,
+                        "\n{}\n  {} · turn {}\n",
+                        describe_key(&report.attempts, key),
+                        turn.status.label().unwrap_or("Active"),
+                        safe_text(&turn.id)
+                    );
+                }
             }
-            for terminal in &candidate.terminals {
-                let _ = writeln!(
-                    body,
-                    "  Terminal {} · {}",
-                    terminal.id,
-                    safe_text(&terminal.title)
-                );
+            Next::Cleanup {
+                commands,
+                terminals,
+            } => {
+                for (key, commands) in commands {
+                    let _ = write!(body, "\n{}\n", describe_key(&report.attempts, key));
+                    for command in commands {
+                        let _ = writeln!(
+                            body,
+                            "  Stop {}\n    {}",
+                            safe_text(&command.command),
+                            safe_text(&command.cwd)
+                        );
+                    }
+                }
+                for candidate in terminals {
+                    let _ = write!(
+                        body,
+                        "\n{}\n",
+                        describe_key(&report.attempts, &candidate.key)
+                    );
+                    for terminal in &candidate.terminals {
+                        let _ = writeln!(
+                            body,
+                            "  Close terminal {} · {}",
+                            terminal.id,
+                            safe_text(&terminal.title)
+                        );
+                    }
+                }
+            }
+            Next::Expand(targets) => {
+                for target in targets {
+                    let _ = write!(body, "\n{}\n", describe(target));
+                }
             }
         }
-        self.close_review = Some(CachedBody::new(body));
+        self.close_review = Some((CachedBody::new(body), next.button()));
         self.focus = 0;
         self.scroll = 0;
         self.status.clear();
@@ -261,51 +371,104 @@ impl Modal {
         }
     }
 
-    pub(crate) fn start_close(&mut self) {
+    pub(crate) fn start_follow_up(&mut self, manager: &Manager) {
         let Page::Report(report) = &self.page else {
             return;
         };
         if self.close_review.is_none() {
             return;
         }
-        let candidates = report.candidates.clone();
+        let Some(next) = report.next.clone() else {
+            return;
+        };
         let mut attempts = report.attempts.clone();
+        let mut managed = managed_sessions(manager);
         let state = self.state.clone();
         let (progress, receiver) = mpsc::unbounded_channel();
         self.progress = receiver;
         let (requests, receiver) = mpsc::unbounded_channel();
         self.close_requests = receiver;
-        self.status = "Checking the listed terminals…".into();
+        self.status = "Checking the reviewed work…".into();
         self.task = Some(tokio::spawn(async move {
             let _lock = crate::folder_move::lock(&state)?;
-            for candidate in candidates {
-                let key = candidate.key.clone();
-                let Some(parent) = attempts
-                    .iter_mut()
-                    .find(|attempt| attempt.target.session.key == key)
-                else {
-                    continue;
-                };
-                let _ = progress
-                    .send("Checking for active conversations and background commands…".into());
-                if let Err(error) =
-                    close_parent(&parent.target, candidate, &requests, &progress).await
-                {
-                    parent.follow_up = Some(error);
-                    continue;
+            match next {
+                Next::Interrupt(turns) => {
+                    for (key, turn) in turns {
+                        let attempt = find_attempt(&mut attempts, &key);
+                        let target = &attempt.target;
+                        let _ = progress.send("Interrupting a reviewed turn…".into());
+                        match codex_release::interrupt_reviewed(
+                            &target.source.binary,
+                            &target.source.config(),
+                            &target.session,
+                            &turn,
+                        )
+                        .await
+                        {
+                            Ok(interrupted) => {
+                                let mut target = target.clone();
+                                if interrupted {
+                                    let refresh = codex_release::refresh_reviewed_session(
+                                        &target.source.binary,
+                                        &target.source.config(),
+                                        &mut target.session,
+                                    )
+                                    .await;
+                                    if let Err(error) = refresh {
+                                        attempt.fail(format!("Turn interrupted. {error}"));
+                                        continue;
+                                    }
+                                }
+                                attempt.refresh(inspect(target, &managed, true).await);
+                                let message = if interrupted {
+                                    "Turn interrupted."
+                                } else {
+                                    "The turn already ended."
+                                };
+                                attempt.note(message);
+                            }
+                            Err(error) => attempt.fail(error),
+                        }
+                    }
                 }
-                let _ = progress.send("Retrying release after terminal exit…".into());
-                parent.result = release(&parent.target).await;
-                parent.follow_up = Some(format!(
-                    "Tracr terminal closed. {}",
-                    result_text(&parent.result)
-                ));
-                for attempt in &mut attempts {
-                    if attempt.target.session.key.source_id == key.source_id
-                        && let Ok(ReleaseOutcome::SideChat(parent_id)) = &attempt.result
-                        && *parent_id == key.native_id
-                    {
-                        attempt.follow_up = Some(check_side_chat(&attempt.target, parent_id).await);
+                Next::Cleanup {
+                    commands,
+                    terminals,
+                } => {
+                    for (key, commands) in commands {
+                        let attempt = find_attempt(&mut attempts, &key);
+                        let target = &attempt.target;
+                        let _ = progress.send("Stopping reviewed background commands…".into());
+                        match codex_release::stop_reviewed_commands(&target.source.binary, &target.source.config(), &target.session, &commands).await {
+                            Ok(()) => {
+                                attempt.refresh(inspect(target.clone(), &managed, true).await);
+                                attempt.note("Reviewed background commands cleared.");
+                                if matches!(attempt.result, Ok(ReleaseOutcome::Terminals(_))) {
+                                    attempt.fail("Background commands changed. Review them again.".into());
+                                }
+                            }
+                            Err(error) => attempt.fail(format!("Command stop could not be verified or completed. {error} Some commands may already have stopped.")),
+                        }
+                    }
+                    for candidate in terminals {
+                        retry_after_close(
+                            &mut attempts,
+                            candidate,
+                            &mut managed,
+                            &requests,
+                            &progress,
+                        )
+                        .await;
+                    }
+                }
+                Next::Expand(targets) => {
+                    for target in targets {
+                        if !attempts
+                            .iter()
+                            .any(|attempt| attempt.target.session.key == target.session.key)
+                        {
+                            attempts.push(inspect(target, &managed, false).await);
+                        }
                     }
                 }
             }
@@ -402,21 +565,17 @@ impl Modal {
         }
         let task = self.task.take().expect("finished release task");
         let result = task.await;
-        let mut candidates = Vec::new();
+        let mut next = None;
         let mut attempts = Vec::new();
         let dialog = match result {
             Ok(Ok(completed)) => {
                 attempts = completed;
-                if self.folder && matches!(self.page, Page::Review(_)) {
-                    candidates = close_candidates(&attempts, &manager.borrow());
-                }
-                results_dialog(&attempts, &candidates)
+                next = next_action(&attempts, &manager.borrow());
+                results_dialog(&attempts, next.as_ref())
             }
-            Ok(Err(error)) => {
-                ErrorDialog::new("Idle release failed", "Could not start release.", error)
-            }
+            Ok(Err(error)) => ErrorDialog::new("Release failed", "Could not start release.", error),
             Err(error) => ErrorDialog::new(
-                "Idle release failed",
+                "Release failed",
                 "The release task stopped early.",
                 error.to_string(),
             ),
@@ -425,80 +584,334 @@ impl Modal {
         self.page = Page::Report(Box::new(Report {
             dialog,
             attempts,
-            candidates,
+            next,
         }));
         true
     }
 }
 
-fn close_candidates(attempts: &[Attempt], manager: &Manager) -> Vec<CloseCandidate> {
-    attempts
-        .iter()
-        .filter_map(|attempt| {
-            if !matches!(attempt.result, Ok(ReleaseOutcome::StillLoaded)) {
-                return None;
-            }
-            let key = &attempt.target.session.key;
-            let terminals = manager.session_terminals(key);
-            (!terminals.is_empty() && terminals.iter().all(|terminal| terminal.owned)).then(|| {
-                CloseCandidate {
-                    key: key.clone(),
-                    terminals,
-                }
-            })
-        })
+fn confirm_buttons(label: &'static str) -> [Button<Action>; 2] {
+    [
+        CLOSE_BUTTONS[0],
+        Button {
+            label,
+            ..CLOSE_BUTTONS[1]
+        },
+    ]
+}
+
+fn managed_sessions(manager: &Manager) -> HashSet<SessionKey> {
+    manager
+        .open_terminals()
+        .filter_map(|terminal| terminal.key.clone())
         .collect()
 }
 
-fn results_dialog(attempts: &[Attempt], candidates: &[CloseCandidate]) -> ErrorDialog {
+impl Attempt {
+    fn new(target: SessionTarget, result: Result<ReleaseOutcome, String>) -> Self {
+        Self {
+            target,
+            result,
+            follow_up: None,
+            turn: None,
+            family: Vec::new(),
+            blocked: false,
+        }
+    }
+
+    fn note(&mut self, message: &str) {
+        self.follow_up = Some(match self.follow_up.take() {
+            Some(previous) => format!("{previous} {message}"),
+            None => message.into(),
+        });
+    }
+
+    fn refresh(&mut self, mut current: Self) {
+        if let Some(previous) = self.follow_up.take() {
+            let latest = current.follow_up.replace(previous);
+            if let Some(latest) = latest {
+                current.note(&latest);
+            }
+        }
+        *self = current;
+    }
+
+    fn fail(&mut self, error: String) {
+        self.note(&error);
+        self.blocked = true;
+    }
+}
+
+fn find_attempt<'a>(attempts: &'a mut [Attempt], key: &SessionKey) -> &'a mut Attempt {
+    attempts
+        .iter_mut()
+        .find(|attempt| attempt.target.session.key == *key)
+        .expect("reviewed session")
+}
+
+fn describe_key(attempts: &[Attempt], key: &SessionKey) -> String {
+    describe(
+        &attempts
+            .iter()
+            .find(|attempt| attempt.target.session.key == *key)
+            .expect("reviewed session")
+            .target,
+    )
+}
+
+async fn inspect(
+    target: SessionTarget,
+    managed: &HashSet<SessionKey>,
+    try_release: bool,
+) -> Attempt {
+    let binary = &target.source.binary;
+    let source = target.source.config();
+    let mut turn = None;
+    let result = match codex_release::inspect_live_work(binary, &source, &target.session).await {
+        Ok(LiveWork::Unloaded) => Ok(ReleaseOutcome::AlreadyUnloaded),
+        Ok(LiveWork::Active(active)) => {
+            turn = Some(active);
+            Ok(ReleaseOutcome::Busy)
+        }
+        Ok(LiveWork::Idle(commands)) if !commands.is_empty() => {
+            Ok(ReleaseOutcome::Terminals(Blocker::Commands(commands)))
+        }
+        Ok(LiveWork::Idle(_)) if try_release && !target.session.archived => release(&target).await,
+        Ok(LiveWork::Idle(_)) => Ok(ReleaseOutcome::StillLoaded),
+        Err(error) => Err(error),
+    };
+    let mut follow_up = None;
+    let family = if matches!(
+        result,
+        Ok(ReleaseOutcome::Released | ReleaseOutcome::AlreadyUnloaded)
+    ) || result.is_err()
+    {
+        Vec::new()
+    } else {
+        match codex_release::terminal_close_scope(binary, &source, &target.session, managed).await {
+            Ok(sessions) => sessions
+                .into_iter()
+                .map(|session| SessionTarget {
+                    source: target.source.clone(),
+                    session,
+                })
+                .collect(),
+            Err(error) => {
+                follow_up = Some(format!(
+                    "Could not verify which chats a terminal close would affect. {error}"
+                ));
+                Vec::new()
+            }
+        }
+    };
+    Attempt {
+        target,
+        result,
+        follow_up,
+        turn,
+        family,
+        blocked: false,
+    }
+}
+
+fn next_action(attempts: &[Attempt], manager: &Manager) -> Option<Next> {
+    let eligible: Vec<_> = attempts.iter().filter(|attempt| !attempt.blocked).collect();
+    let turns: Vec<_> = eligible
+        .iter()
+        .filter_map(|attempt| Some((attempt.target.session.key.clone(), attempt.turn.clone()?)))
+        .collect();
+    if !turns.is_empty() {
+        return Some(Next::Interrupt(turns));
+    }
+
+    let found = |key: &SessionKey| {
+        attempts
+            .iter()
+            .find(|attempt| &attempt.target.session.key == key)
+    };
+    let mut terminals = Vec::new();
+    let mut roots = HashSet::new();
+    let mut expansion = Vec::new();
+    let mut extra = HashSet::new();
+    for attempt in &eligible {
+        let Some(root) = attempt.family.first() else {
+            continue;
+        };
+        let key = &root.session.key;
+        if !roots.insert(key.clone())
+            || found(key).is_some_and(|parent| {
+                matches!(
+                    parent.result,
+                    Ok(ReleaseOutcome::Released | ReleaseOutcome::AlreadyUnloaded)
+                )
+            })
+        {
+            continue;
+        }
+        if attempt.family.iter().any(|target| {
+            found(&target.session.key).is_some_and(|other| other.blocked || other.result.is_err())
+        }) {
+            continue;
+        }
+        let listed = manager.session_terminals(key);
+        if listed.is_empty() || listed.iter().any(|terminal| !terminal.owned) {
+            continue;
+        }
+        let mut complete = true;
+        for related in &attempt.family {
+            let related_key = &related.session.key;
+            if found(related_key).is_none() {
+                if extra.insert(related_key.clone()) {
+                    expansion.push(related.clone());
+                }
+                complete = false;
+            }
+        }
+        if complete {
+            terminals.push(CloseCandidate {
+                key: key.clone(),
+                terminals: listed,
+            });
+        }
+    }
+    let commands: Vec<_> = eligible
+        .iter()
+        .filter_map(|attempt| match &attempt.result {
+            Ok(ReleaseOutcome::Terminals(Blocker::Commands(commands))) => {
+                Some((attempt.target.session.key.clone(), commands.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    if !commands.is_empty() || !terminals.is_empty() {
+        Some(Next::Cleanup {
+            commands,
+            terminals,
+        })
+    } else if !expansion.is_empty() {
+        Some(Next::Expand(expansion))
+    } else {
+        None
+    }
+}
+
+fn results_dialog(attempts: &[Attempt], next: Option<&Next>) -> ErrorDialog {
     let mut body = String::new();
     for attempt in attempts {
-        let message = if let Some(message) = &attempt.follow_up {
-            message.clone()
-        } else {
-            match &attempt.result {
-                Ok(ReleaseOutcome::StillLoaded)
-                    if candidates
-                        .iter()
-                        .any(|candidate| candidate.key == attempt.target.session.key) =>
-                {
-                    "Still loaded in Codex. Tracr can review the terminals for this session.".into()
-                }
-                Ok(ReleaseOutcome::SideChat(parent)) => {
-                    let mut parent_key = attempt.target.session.key.clone();
-                    parent_key.native_id.clone_from(parent);
-                    if let Some(parent) = attempts
-                        .iter()
-                        .find(|other| other.target.session.key == parent_key)
-                    {
-                        format!(
-                            "This session is a side chat. Parent: {}. Close it in the parent session.",
-                            parent.target.session.title
-                        )
-                    } else {
-                        result_text(&attempt.result)
-                    }
+        let message = if let Some(turn) = &attempt.turn {
+            format!(
+                "{} · turn {}",
+                turn.status.label().unwrap_or("Active"),
+                turn.id
+            )
+        } else if let Some(root) = attempt
+            .family
+            .first()
+            .filter(|root| root.session.key != attempt.target.session.key)
+        {
+            match attempt.result {
+                Ok(ReleaseOutcome::SideChat(_)) => format!(
+                    "This session is a side chat. Parent: {}.",
+                    root.session.title
+                ),
+                Ok(ReleaseOutcome::Spawned) => {
+                    format!("This session was spawned by {}.", root.session.title)
                 }
                 _ => result_text(&attempt.result),
             }
+        } else {
+            result_text(&attempt.result)
         };
         let _ = writeln!(
             body,
-            "{}\n{}\n",
+            "{}\n{}",
             describe(&attempt.target),
             safe_text(&message)
         );
+        if let Some(follow_up) = &attempt.follow_up {
+            let _ = writeln!(body, "{}", safe_text(follow_up));
+        }
+        if let Ok(ReleaseOutcome::Terminals(Blocker::Commands(commands))) = &attempt.result {
+            for command in commands {
+                let _ = writeln!(
+                    body,
+                    "  {} · {}",
+                    safe_text(&command.command),
+                    safe_text(&command.cwd)
+                );
+            }
+        }
+        body.push('\n');
     }
-    let mut dialog = ErrorDialog::information("Idle release results", body);
-    if !candidates.is_empty() {
-        dialog.set_follow_up("Close listed terminals and retry…");
+    let mut dialog = ErrorDialog::information("Release results", body);
+    if let Some(next) = next {
+        dialog.set_follow_up(next.label());
     }
     dialog
+}
+
+async fn retry_after_close(
+    attempts: &mut [Attempt],
+    candidate: CloseCandidate,
+    managed: &mut HashSet<SessionKey>,
+    requests: &mpsc::UnboundedSender<CloseRequest>,
+    progress: &mpsc::UnboundedSender<String>,
+) {
+    let key = candidate.key.clone();
+    let parent_index = attempts
+        .iter()
+        .position(|attempt| attempt.target.session.key == key)
+        .expect("reviewed parent");
+    let approved: Vec<_> = attempts
+        .iter()
+        .filter(|attempt| !attempt.blocked && attempt.result.is_ok())
+        .map(|attempt| attempt.target.session.clone())
+        .collect();
+    let _ = progress.send("Checking the reviewed terminal and related chats…".into());
+    let parent = &mut attempts[parent_index];
+    if parent.blocked
+        || matches!(
+            parent.result,
+            Ok(ReleaseOutcome::Released | ReleaseOutcome::AlreadyUnloaded)
+        )
+    {
+        return;
+    }
+    if let Err(error) = close_parent(&parent.target, candidate, &approved, requests, progress).await
+    {
+        parent.fail(error);
+        return;
+    }
+    managed.remove(&key);
+    parent.refresh(inspect(parent.target.clone(), managed, true).await);
+    parent.note("Tracr terminal closed.");
+    let scoped: HashSet<_> = attempts
+        .iter()
+        .filter(|attempt| {
+            attempt
+                .family
+                .first()
+                .is_some_and(|root| root.session.key == key && attempt.target.session.key != key)
+        })
+        .map(|attempt| attempt.target.session.key.clone())
+        .collect();
+    for attempt in attempts
+        .iter_mut()
+        .filter(|attempt| scoped.contains(&attempt.target.session.key))
+    {
+        attempt.family.clear();
+        if let Ok(ReleaseOutcome::SideChat(parent_id)) = &attempt.result {
+            attempt.note(&check_side_chat(&attempt.target, parent_id).await);
+        } else {
+            attempt.result = passive_release_result(&attempt.target).await;
+        }
+    }
 }
 
 async fn close_parent(
     parent: &SessionTarget,
     candidate: CloseCandidate,
+    approved: &[SessionSummary],
     requests: &mpsc::UnboundedSender<CloseRequest>,
     progress: &mpsc::UnboundedSender<String>,
 ) -> Result<(), String> {
@@ -506,6 +919,7 @@ async fn close_parent(
         &parent.source.binary,
         &parent.source.config(),
         &parent.session,
+        approved,
     )
     .await
     .map_err(|error| format!("Terminal left open. {error}"))?;
@@ -535,22 +949,36 @@ async fn check_side_chat(target: &SessionTarget, parent: &str) -> String {
     }
 }
 
+async fn passive_release_result(target: &SessionTarget) -> Result<ReleaseOutcome, String> {
+    match codex_release::inspect_live_work(
+        &target.source.binary,
+        &target.source.config(),
+        &target.session,
+    )
+    .await?
+    {
+        LiveWork::Unloaded => Ok(ReleaseOutcome::AlreadyUnloaded),
+        _ => Ok(ReleaseOutcome::StillLoaded),
+    }
+}
+
 fn describe(target: &SessionTarget) -> String {
     let directory = target
         .session
         .cwd
         .as_deref()
-        .expect("reviewed session directory");
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| "Folder unknown".into());
     format!(
         "{}\n  {} · Codex home {}",
         safe_text(&target.session.title),
-        safe_text(&directory.display().to_string()),
+        safe_text(&directory),
         safe_text(&target.source.home.display().to_string()),
     )
 }
 
 async fn release(target: &SessionTarget) -> Result<ReleaseOutcome, String> {
-    codex_release::release_reviewed_idle(
+    codex_release::release_standalone_idle(
         &target.source.binary,
         &target.source.config(),
         &target.session,
@@ -574,7 +1002,7 @@ fn result_text(result: &Result<ReleaseOutcome, String>) -> String {
         }
         Ok(ReleaseOutcome::Busy) => "Active or live status could not be verified.".into(),
         Ok(ReleaseOutcome::Terminals(Blocker::Commands(_))) => {
-            "Background commands are running. Close them in Codex before retrying.".into()
+            "Background commands are running. Review them before retrying.".into()
         }
         Ok(ReleaseOutcome::Terminals(Blocker::Unavailable(error))) => {
             format!("Could not verify background commands. {error}")

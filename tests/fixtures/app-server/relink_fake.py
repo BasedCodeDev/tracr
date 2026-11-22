@@ -11,6 +11,11 @@ if sys.argv[1:]==['--version']:
 home=Path(os.environ['CODEX_HOME'])
 if sys.argv[1:]==['app-server','proxy']:raise SystemExit(1)
 assert sys.argv[1:]==['app-server','--stdio'],sys.argv
+def write_metadata(path, text):
+    staged = path.with_name(f'.{path.name}.{os.getpid()}')
+    staged.write_text(text)
+    staged.replace(path)
+
 lock=None
 for line in sys.stdin:
     request=json.loads(line)
@@ -21,12 +26,12 @@ for line in sys.stdin:
     metadata.parent.mkdir(exist_ok=True)
     recorded=state.get('recorded_profile', state.get('profile'))
     if isinstance(recorded,str):recorded={'id':recorded}
-    metadata.write_text(json.dumps({'type':'session_meta','payload':{'id':'session'}})+'\n'+json.dumps({'type':'turn_context','payload':{'active_permission_profile':recorded}})+'\n')
+    write_metadata(metadata, json.dumps({'type':'session_meta','payload':{'id':'session'}})+'\n'+json.dumps({'type':'turn_context','payload':{'active_permission_profile':recorded}})+'\n')
     thread=dict(path=str(metadata),id='session',name=state.get('title', 'Relink fixture'),preview='',cwd=state['cwd'],createdAt=100,updatedAt=state.get('updated_at', 200),source='cli',historyMode='legacy',model='probe',modelProvider='probe',canAcceptDirectInput=True)
     if 'attached_to' in state:thread['attachedToThreadId']=state['attached_to']
     side = metadata.with_name('side-fixture.jsonl')
     if state.get('managed'):
-        side.write_text(json.dumps({'type':'session_meta','payload':{'id':'side-fixture'}})+'\n')
+        write_metadata(side, json.dumps({'type':'session_meta','payload':{'id':'side-fixture'}})+'\n')
     method=request['method'];params=request.get('params',{})
     try:
         if method=='initialize':result={}

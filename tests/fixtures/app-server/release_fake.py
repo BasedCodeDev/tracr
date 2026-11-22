@@ -6,6 +6,12 @@ if sys.argv[1:]==['--version']:
     print('codex-cli 0.169.0');raise SystemExit
 home=Path(os.environ['CODEX_HOME'])
 settings=json.loads((home/'native.json').read_text())
+
+def save_settings(state):
+    staging = home / f'.native-{os.getpid()}.tmp'
+    staging.write_text(json.dumps(state))
+    staging.replace(home / 'native.json')
+
 if sys.argv[1:2] == ['resume']:
     import signal
 
@@ -17,9 +23,7 @@ if sys.argv[1:2] == ['resume']:
         state['attached'] = False
         if not state.get('keep_side_loaded'):
             state['side_loaded'] = False
-        staging = home / 'terminal-state.tmp'
-        staging.write_text(json.dumps(state))
-        staging.replace(native)
+        save_settings(state)
         (home / 'terminal-closed').touch()
         raise SystemExit
 
@@ -86,8 +90,18 @@ if sys.argv[1:]==['app-server','proxy']:
                         path=str(home/'sessions/side-fixture.jsonl'), name='Managed side chat',
                         attachedToThreadId='session', status=settings.get('side_status', {'type':'idle'}),
                     )}
+            elif method == 'thread/turns/list':
+                turn = settings.get('active_turn')
+                result = {'data': [{'id': turn, 'status': 'inProgress'}] if turn else []}
+            elif method == 'turn/interrupt':
+                assert params == {'threadId': 'session', 'turnId': settings['active_turn']}, params
+                settings.pop('active_turn')
+                settings['status'] = {'type': 'idle'}
+                save_settings(settings)
+                result = {}
             elif method == 'thread/backgroundTerminals/list':
-                entries=settings.get('terminals', [])
+                field = 'side_terminals' if params['threadId'] == 'side-fixture' else 'terminals'
+                entries=settings.get(field, [])
                 if entries is True: entries=[dict(processId='p1',itemId='i1',command='sleep 300',cwd=settings['cwd'])]
                 if entries is False: entries=[]
                 start=int(params.get('cursor') or 0);size=settings.get('terminal_page_size',100)
@@ -95,14 +109,15 @@ if sys.argv[1:]==['app-server','proxy']:
                 if settings.get('malformed_terminals'): result={'data':None}
                 if settings.get('repeated_cursor'): result={'data':[], 'nextCursor':'1'}
             elif method == 'thread/backgroundTerminals/terminate':
-                entries=settings.get('terminals', [])
+                field = 'side_terminals' if params['threadId'] == 'side-fixture' else 'terminals'
+                entries=settings.get(field, [])
                 if entries is True: entries=[dict(processId='p1',itemId='i1',command='sleep 300',cwd=settings['cwd'])]
                 mode=settings.get('terminate_mode','success')
                 if mode != 'remains': entries=[e for e in entries if e['processId']!=params['processId']]
                 if settings.get('new_terminal'): entries.append(settings.pop('new_terminal'))
                 if settings.get('active_after_stop'): settings['status']={'type':'active','activeFlags':[]}
-                settings['terminals']=entries
-                (home/'native.json').write_text(json.dumps(settings))
+                settings[field]=entries
+                save_settings(settings)
                 result={} if mode=='malformed' else {'terminated':mode!='false_removed'}
             elif method == 'thread/resume':
                 assert params == {'threadId':'session','excludeTurns':True,'config':{'thread_unload_delay_secs':0}},params
@@ -112,7 +127,7 @@ if sys.argv[1:]==['app-server','proxy']:
             elif method == 'thread/unsubscribe':
                 if not settings.get('attached'):
                     settings['loaded']=False
-                    (home/'native.json').write_text(json.dumps(settings))
+                    save_settings(settings)
                 result = {}
             else: raise AssertionError(method)
             response = json.dumps({'id':request['id'], 'result':result}).encode()

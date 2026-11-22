@@ -1,8 +1,12 @@
 //! Bounded release for explicit operations. Never used by passive monitoring.
-use super::{codex::Rpc, codex_live::OperationalClient};
+use super::{
+    codex::{CodexProvider, Rpc},
+    codex_live::OperationalClient,
+    codex_terminals::{self, Terminal},
+};
 use crate::{
     config::SourceConfig,
-    domain::{RuntimeStatus, SessionSummary},
+    domain::{RuntimeStatus, SessionKey, SessionSummary},
     relocation as r,
 };
 use serde_json::{Value, json};
@@ -18,6 +22,7 @@ struct ReleaseContext {
     key: crate::domain::SessionKey,
     old: std::path::PathBuf,
     recovery_target: Option<std::path::PathBuf>,
+    side_parent: Option<String>,
     archived: bool,
     created_at: i64,
     fingerprint: Value,
@@ -45,6 +50,81 @@ pub(crate) async fn release_reviewed_idle(
     session: &crate::domain::SessionSummary,
 ) -> Result<ReleaseOutcome, String> {
     release_idle_checked(binary, source, session, true).await
+}
+
+pub(crate) async fn release_standalone_idle(
+    binary: &Path,
+    source: &SourceConfig,
+    session: &SessionSummary,
+) -> Result<ReleaseOutcome, String> {
+    if session.archived {
+        return Err("Codex must unload archived sessions when their client closes. Close the session in Codex.".into());
+    }
+    let result = release_reviewed_idle(binary, source, session).await?;
+    let ReleaseOutcome::SideChat(parent) = result else {
+        return Ok(result);
+    };
+    timeout(Duration::from_secs(30), async {
+        let id = &session.key.native_id;
+        let mut rpc = Rpc::start(binary, &source.home)
+            .await
+            .map_err(|e| e.to_string())?;
+        let detail = r::read(&mut rpc, id).await?;
+        verify_identity(&detail, session)?;
+        if parent_id(&detail, "attachedToThreadId")? != Some(parent.as_str()) {
+            return Err("Side chat parent changed before release.".into());
+        }
+        let profile = match r::recorded_profile(source, &detail).await {
+            Ok(profile) if profile != crate::relocation_profile::Profile::Unknown => profile,
+            _ => return Ok(ReleaseOutcome::SideChat(parent)),
+        };
+        let (thread, archived) = r::listed_with_parent(&mut rpc, id, Some(&parent)).await?;
+        verify_identity(&thread, session)?;
+        if archived
+            || thread["updatedAt"].as_i64() != Some(session.updated_at)
+            || parent_id(&thread, "attachedToThreadId")? != Some(parent.as_str())
+        {
+            return Err("Saved side chat changed before release.".into());
+        }
+        rpc.close().await;
+        let context = ReleaseContext {
+            key: session.key.clone(),
+            old: session.cwd.clone().ok_or("Missing session directory")?,
+            recovery_target: None,
+            side_parent: Some(parent.clone()),
+            archived,
+            created_at: session.created_at,
+            fingerprint: r::fingerprint(&thread),
+            profile,
+        };
+        match release_inner(binary, source, &context, true).await? {
+            ReleaseOutcome::StillLoaded => Ok(ReleaseOutcome::SideChat(parent)),
+            outcome => Ok(outcome),
+        }
+    })
+    .await
+    .map_err(|_| "Side chat release check timed out.".to_owned())?
+}
+
+pub(crate) async fn refresh_reviewed_session(
+    binary: &Path,
+    source: &SourceConfig,
+    session: &mut SessionSummary,
+) -> Result<(), String> {
+    timeout(Duration::from_secs(15), async {
+        let mut rpc = Rpc::start(binary, &source.home)
+            .await
+            .map_err(|e| e.to_string())?;
+        let thread = r::read(&mut rpc, &session.key.native_id).await?;
+        verify_identity(&thread, session)?;
+        session.updated_at = thread["updatedAt"]
+            .as_i64()
+            .ok_or("Missing saved session timestamp.")?;
+        rpc.close().await;
+        Ok(())
+    })
+    .await
+    .map_err(|_| "Timed out refreshing the interrupted session.".to_owned())?
 }
 
 async fn release_idle_checked(
@@ -81,6 +161,7 @@ async fn release_idle_checked(
             key: session.key.clone(),
             old,
             recovery_target: None,
+            side_parent: None,
             archived,
             created_at: session.created_at,
             fingerprint: r::fingerprint(&thread),
@@ -162,6 +243,7 @@ pub async fn release(
                 key: preview.key.clone(),
                 old: preview.old.clone(),
                 recovery_target: recovery.then(|| preview.target.clone()),
+                side_parent: None,
                 archived: preview.archived,
                 created_at: preview.created_at,
                 fingerprint: preview.fingerprint.clone(),
@@ -241,7 +323,11 @@ async fn release_inner(
     if !p.matches(thread) {
         return Err("Release session identity changed".into());
     }
-    if verify_home && let Some(outcome) = dependent(thread)? {
+    if let Some(parent) = p.side_parent.as_deref() {
+        if parent_id(thread, "attachedToThreadId")? != Some(parent) {
+            return Err("Side chat parent changed before release.".into());
+        }
+    } else if verify_home && let Some(outcome) = dependent(thread)? {
         return Ok(outcome);
     }
     match RuntimeStatus::from_codex(thread.get("status")) {
@@ -261,8 +347,13 @@ async fn release_inner(
     let mut metadata = Rpc::start(binary, &source.home)
         .await
         .map_err(|e| e.to_string())?;
-    let (before, archived) = r::listed(&mut metadata, id).await?;
-    if verify_home && let Some(outcome) = dependent(&before)? {
+    let (before, archived) =
+        r::listed_with_parent(&mut metadata, id, p.side_parent.as_deref()).await?;
+    if let Some(parent) = p.side_parent.as_deref() {
+        if parent_id(&before, "attachedToThreadId")? != Some(parent) {
+            return Err("Saved side chat parent changed before release.".into());
+        }
+    } else if verify_home && let Some(outcome) = dependent(&before)? {
         return Ok(outcome);
     }
     if archived || p.archived {
@@ -323,11 +414,15 @@ async fn release_inner(
         Ok(result) => result?,
         Err(_) => return Ok(ReleaseOutcome::StillLoaded),
     }
-    let (after, after_archived) = r::listed(&mut metadata, id).await?;
+    let (after, after_archived) =
+        r::listed_with_parent(&mut metadata, id, p.side_parent.as_deref()).await?;
     let detail = r::read(&mut metadata, id).await?;
     if after_archived != archived
         || r::fingerprint(&before) != r::fingerprint(&after)
         || after["cwd"] != before["cwd"]
+        || (p.side_parent.is_some()
+            && (after["attachedToThreadId"] != before["attachedToThreadId"]
+                || detail["attachedToThreadId"] != before["attachedToThreadId"]))
         || r::recorded_profile(source, &detail).await? != p.profile
     {
         return Err("Session metadata changed during release; refresh and review again.".into());
@@ -336,53 +431,148 @@ async fn release_inner(
     Ok(ReleaseOutcome::Released)
 }
 
-/// Verify live work before allowing Tracr to close a reviewed Codex terminal.
-pub(crate) async fn verify_terminal_close(
-    binary: &Path,
-    source: &SourceConfig,
-    session: &SessionSummary,
-) -> Result<(), String> {
-    timeout(Duration::from_secs(20), async {
-        let mut client = OperationalClient::connect(binary, source.clone()).await?;
-        client.validate_server_home(&source.home)?;
-        let id = session.key.native_id.as_str();
-        let ids = loaded_ids(&mut client, None).await?;
-        if !ids.contains(id) {
-            return Err("Codex no longer reports the parent session loaded.".into());
-        }
+struct LiveFamily {
+    threads: BTreeMap<String, Value>,
+    children: BTreeMap<String, Vec<String>>,
+}
+
+impl LiveFamily {
+    async fn read(client: &mut OperationalClient) -> Result<Self, String> {
         let mut threads = BTreeMap::new();
         let mut children = BTreeMap::<String, Vec<String>>::new();
-        for child in ids {
-            let thread = live_thread(&mut client, &child).await?;
+        for id in loaded_ids(client, None).await? {
+            let thread = live_thread(client, &id).await?;
             for field in ["attachedToThreadId", "parentThreadId"] {
                 if let Some(parent) = parent_id(&thread, field)? {
                     children
                         .entry(parent.to_owned())
                         .or_default()
-                        .push(child.clone());
+                        .push(id.clone());
                 }
             }
-            threads.insert(child, thread);
+            threads.insert(id, thread);
         }
+        Ok(Self { threads, children })
+    }
 
-        let root = &threads[id];
-        if root["createdAt"].as_i64() != Some(session.created_at)
-            || root["cwd"].as_str() != session.cwd.as_deref().and_then(Path::to_str)
-            || dependent(root)?.is_some()
-        {
-            return Err("The parent session changed. Review it again.".into());
-        }
-
-        let mut pending = vec![id];
-        let mut checked = HashSet::new();
-        while let Some(child) = pending.pop() {
-            if !checked.insert(child) {
-                continue;
-            }
-            if let Some(children) = children.get(child) {
+    fn descendants<'a>(&'a self, root: &'a str) -> HashSet<&'a str> {
+        let mut pending = vec![root];
+        let mut seen = HashSet::new();
+        while let Some(id) = pending.pop() {
+            if seen.insert(id)
+                && let Some(children) = self.children.get(id)
+            {
                 pending.extend(children.iter().map(String::as_str));
             }
-            verify_idle_without_commands(&mut client, child, &threads[child], child == id).await?;
+        }
+        seen
+    }
+
+    fn managed_ancestor<'a>(
+        &'a self,
+        selected: &'a SessionKey,
+        managed: &HashSet<SessionKey>,
+    ) -> Result<Option<&'a str>, String> {
+        let mut id = selected.native_id.as_str();
+        let mut seen = HashSet::new();
+        while seen.insert(id) {
+            let Some(thread) = self.threads.get(id) else {
+                return Ok(None);
+            };
+            let mut key = selected.clone();
+            key.native_id = id.into();
+            if managed.contains(&key) {
+                return Ok(Some(id));
+            }
+            match parent_id(thread, "attachedToThreadId")?.or(parent_id(thread, "parentThreadId")?)
+            {
+                Some(parent) => id = parent,
+                None => return Ok(None),
+            }
+        }
+        Err("Codex reports a cycle in the conversation family.".into())
+    }
+}
+
+pub(crate) async fn terminal_close_scope(
+    binary: &Path,
+    source: &SourceConfig,
+    selected: &SessionSummary,
+    managed: &HashSet<SessionKey>,
+) -> Result<Vec<SessionSummary>, String> {
+    if !managed.iter().any(|key| key.source_id == source.id) {
+        return Ok(Vec::new());
+    }
+    timeout(Duration::from_secs(20), async {
+        let mut client = checked_client(binary, source, selected).await?;
+        let family = LiveFamily::read(&mut client).await?;
+        let selected_id = selected.key.native_id.as_str();
+        let Some(thread) = family.threads.get(selected_id) else {
+            return Ok(Vec::new());
+        };
+        verify_identity(thread, selected)?;
+        let Some(root) = family.managed_ancestor(&selected.key, managed)? else {
+            return Ok(Vec::new());
+        };
+        let mut rpc = Rpc::start(binary, &source.home)
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut ids: Vec<_> = family
+            .descendants(root)
+            .into_iter()
+            .filter(|id| *id != root)
+            .collect();
+        ids.sort_unstable();
+        ids.insert(0, root);
+        let mut found = Vec::new();
+        for id in ids {
+            let saved = r::read(&mut rpc, id).await?;
+            let path = saved["path"]
+                .as_str()
+                .ok_or("A related conversation has no verified saved history.")?;
+            let archived = Path::new(path).starts_with(source.home.join("archived_sessions"));
+            let session =
+                CodexProvider::summary(source, saved, archived).map_err(|e| e.to_string())?;
+            if session.key.native_id != id {
+                return Err("Related session identity changed.".into());
+            }
+            verify_identity(&family.threads[id], &session)?;
+            found.push(session);
+        }
+        rpc.close().await;
+        Ok(found)
+    })
+    .await
+    .map_err(|_| "Timed out checking related Codex sessions.".to_owned())?
+}
+
+/// Verify live work before allowing Tracr to close a reviewed Codex terminal.
+pub(crate) async fn verify_terminal_close(
+    binary: &Path,
+    source: &SourceConfig,
+    session: &SessionSummary,
+    approved: &[SessionSummary],
+) -> Result<(), String> {
+    timeout(Duration::from_secs(20), async {
+        let mut client = checked_client(binary, source, session).await?;
+        let id = session.key.native_id.as_str();
+        let family = LiveFamily::read(&mut client).await?;
+        let root = family
+            .threads
+            .get(id)
+            .ok_or("Codex no longer reports the parent session loaded.")?;
+        verify_identity(root, session)?;
+        let checked = family.descendants(id);
+        for child in &checked {
+            let mut key = session.key.clone();
+            key.native_id = (*child).into();
+            let reviewed = approved
+                .iter()
+                .find(|session| session.key == key)
+                .ok_or("A related conversation appeared. Review the affected sessions again.")?;
+            verify_identity(&family.threads[*child], reviewed)?;
+            verify_idle_without_commands(&mut client, child, &family.threads[*child], *child == id)
+                .await?;
         }
         // Recheck activity after the background-terminal queries.
         for child in checked.into_iter().filter(|child| *child != id) {
@@ -399,7 +589,8 @@ pub(crate) async fn verify_terminal_close(
         let current = live_thread(&mut client, id).await?;
         if current["createdAt"] != root["createdAt"]
             || current["cwd"] != root["cwd"]
-            || dependent(&current)?.is_some()
+            || current["attachedToThreadId"] != root["attachedToThreadId"]
+            || current["parentThreadId"] != root["parentThreadId"]
             || RuntimeStatus::from_codex(current.get("status")) != RuntimeStatus::Idle
         {
             return Err("The parent session changed or is no longer idle.".into());
@@ -473,4 +664,225 @@ pub(crate) async fn side_chat_loaded(
     })
     .await
     .map_err(|_| "Side chat status check timed out.".to_owned())?
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ActiveTurn {
+    pub id: String,
+    pub status: RuntimeStatus,
+}
+
+#[derive(Clone)]
+pub(crate) enum LiveWork {
+    Unloaded,
+    Idle(Vec<Terminal>),
+    Active(ActiveTurn),
+}
+
+async fn checked_client(
+    binary: &Path,
+    source: &SourceConfig,
+    session: &SessionSummary,
+) -> Result<OperationalClient, String> {
+    if session.key.source_id != source.id || session.key.provider.0 != "codex" {
+        return Err("Release source does not match the session.".into());
+    }
+    let client = OperationalClient::connect(binary, source.clone()).await?;
+    client.validate_server_home(&source.home)?;
+    Ok(client)
+}
+
+pub(crate) async fn release_inventory(
+    binary: &Path,
+    source: &SourceConfig,
+) -> Result<HashSet<String>, String> {
+    timeout(Duration::from_secs(20), async {
+        let mut client = OperationalClient::connect(binary, source.clone()).await?;
+        client.validate_server_home(&source.home)?;
+        loaded_ids(&mut client, None).await
+    })
+    .await
+    .map_err(|_| "Timed out checking which sessions Codex has loaded.".to_owned())?
+}
+
+fn verify_identity(thread: &Value, session: &SessionSummary) -> Result<(), String> {
+    if thread["id"].as_str() != Some(&session.key.native_id)
+        || thread["createdAt"].as_i64() != Some(session.created_at)
+        || session.cwd.as_deref().and_then(Path::to_str) != thread["cwd"].as_str()
+    {
+        return Err("Session changed before release".into());
+    }
+    Ok(())
+}
+
+async fn active_turn(
+    client: &mut OperationalClient,
+    id: &str,
+    status: RuntimeStatus,
+) -> Result<ActiveTurn, String> {
+    let response = client
+        .call(
+            "thread/turns/list",
+            json!({
+                "threadId":id, "limit":1, "sortDirection":"desc", "itemsView":"notLoaded"
+            }),
+        )
+        .await;
+    let turns = match response {
+        Ok(response) => response["data"].as_array().cloned(),
+        Err(error) if error.contains("-32601") || error.contains("-32602") => {
+            let response = client
+                .call("thread/read", json!({"threadId":id, "includeTurns":true}))
+                .await?;
+            if response["thread"]["id"].as_str() != Some(id) {
+                return Err("Codex returned a different live session.".into());
+            }
+            response["thread"]["turns"].as_array().cloned()
+        }
+        Err(error) => return Err(error),
+    };
+    let mut current = turns
+        .iter()
+        .flatten()
+        .filter(|turn| turn["status"] == "inProgress");
+    let id = current
+        .next()
+        .and_then(|turn| turn["id"].as_str())
+        .filter(|id| !id.is_empty());
+    match id {
+        Some(id) if current.next().is_none() => Ok(ActiveTurn {
+            id: id.into(),
+            status,
+        }),
+        _ => Err(
+            "Active or live status could not be verified. Codex did not identify one active turn."
+                .into(),
+        ),
+    }
+}
+
+pub(crate) async fn inspect_live_work(
+    binary: &Path,
+    source: &SourceConfig,
+    session: &SessionSummary,
+) -> Result<LiveWork, String> {
+    timeout(Duration::from_secs(20), async {
+        let mut client = checked_client(binary, source, session).await?;
+        let id = &session.key.native_id;
+        if !loaded(&mut client, id).await? {
+            return Ok(LiveWork::Unloaded);
+        }
+        let thread = live_thread(&mut client, id).await?;
+        verify_identity(&thread, session)?;
+        match RuntimeStatus::from_codex(thread.get("status")) {
+            RuntimeStatus::Unloaded => Ok(LiveWork::Unloaded),
+            RuntimeStatus::Idle => Ok(LiveWork::Idle(
+                codex_terminals::list(&mut client, id)
+                    .await
+                    .map_err(|error| format!("Could not verify background commands. {error}"))?,
+            )),
+            status @ (RuntimeStatus::Running | RuntimeStatus::Waiting { .. }) => Ok(
+                LiveWork::Active(active_turn(&mut client, id, status).await?),
+            ),
+            _ => Err("Active or live status could not be verified.".into()),
+        }
+    })
+    .await
+    .map_err(|_| "Live release check timed out.".to_owned())?
+}
+
+pub(crate) async fn interrupt_reviewed(
+    binary: &Path,
+    source: &SourceConfig,
+    session: &SessionSummary,
+    reviewed: &ActiveTurn,
+) -> Result<bool, String> {
+    timeout(Duration::from_secs(20), async {
+        let mut client = checked_client(binary, source, session).await?;
+        let id = &session.key.native_id;
+        if !loaded(&mut client, id).await? {
+            return Ok(false);
+        }
+        let thread = live_thread(&mut client, id).await?;
+        verify_identity(&thread, session)?;
+        let status = RuntimeStatus::from_codex(thread.get("status"));
+        match status {
+            RuntimeStatus::Idle | RuntimeStatus::Unloaded => return Ok(false),
+            RuntimeStatus::Running | RuntimeStatus::Waiting { .. } => {}
+            _ => return Err("The turn's status could not be verified.".into()),
+        }
+        if active_turn(&mut client, id, status).await?.id != reviewed.id {
+            return Err("The active turn changed. Review it again.".into());
+        }
+        client
+            .call(
+                "turn/interrupt",
+                json!({"threadId":id,"turnId":reviewed.id}),
+            )
+            .await?;
+        loop {
+            if !loaded(&mut client, id).await? {
+                return Ok(true);
+            }
+            let thread = live_thread(&mut client, id).await?;
+            verify_identity(&thread, session)?;
+            let status = RuntimeStatus::from_codex(thread.get("status"));
+            match status {
+                RuntimeStatus::Idle | RuntimeStatus::Unloaded => return Ok(true),
+                RuntimeStatus::Running | RuntimeStatus::Waiting { .. }
+                    if active_turn(&mut client, id, status).await?.id == reviewed.id => {}
+                _ => {
+                    return Err(
+                        "The turn changed or its interruption could not be verified.".into(),
+                    );
+                }
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .map_err(|_| "Could not verify that the reviewed turn stopped in time.".to_owned())?
+}
+
+pub(crate) async fn stop_reviewed_commands(
+    binary: &Path,
+    source: &SourceConfig,
+    session: &SessionSummary,
+    reviewed: &[Terminal],
+) -> Result<(), String> {
+    timeout(Duration::from_secs(30), async {
+        let mut client = checked_client(binary, source, session).await?;
+        let id = &session.key.native_id;
+        for command in reviewed {
+            if !loaded(&mut client, id).await? {
+                return Ok(());
+            }
+            let thread = live_thread(&mut client, id).await?;
+            verify_identity(&thread, session)?;
+            if RuntimeStatus::from_codex(thread.get("status")) != RuntimeStatus::Idle {
+                return Err("The session is no longer verified idle.".into());
+            }
+            codex_terminals::stop_one_reviewed(&mut client, id, command, reviewed)
+                .await
+                .map_err(|blocker| match blocker {
+                    codex_terminals::Blocker::Commands(remaining)
+                        if remaining.contains(command) =>
+                    {
+                        "Could not verify that the command stopped.".to_owned()
+                    }
+                    codex_terminals::Blocker::Commands(_) => {
+                        "The background command list changed. Review it again.".to_owned()
+                    }
+                    codex_terminals::Blocker::Unavailable(error) => error,
+                })?;
+        }
+        if loaded(&mut client, id).await?
+            && !codex_terminals::list(&mut client, id).await?.is_empty()
+        {
+            return Err("Background commands remain. Review them again.".into());
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| "Stopping commands timed out.".to_owned())?
 }
