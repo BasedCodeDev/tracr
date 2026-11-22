@@ -25,7 +25,7 @@ pub(crate) const IDLE_COLOR: Color = Color::Rgb(IDLE_YELLOW[0], IDLE_YELLOW[1], 
 const DELAY: Duration = Duration::from_millis(600);
 const SWEEP: Duration = Duration::from_secs(1);
 const PERIOD: Duration = Duration::from_millis(1100);
-const PULSE_PERIOD: Duration = Duration::from_millis(2500);
+const PULSE_PERIOD: Duration = Duration::from_secs(2);
 const FRAME: Duration = Duration::from_millis(32);
 
 #[derive(Default)]
@@ -180,7 +180,8 @@ fn pulse_color(elapsed: Duration) -> Color {
     let phase = elapsed.as_secs_f64() % PULSE_PERIOD.as_secs_f64();
     let intensity =
         (1.0 - (std::f64::consts::TAU * phase / PULSE_PERIOD.as_secs_f64()).cos()) / 2.0;
-    lighten(IDLE_YELLOW, 0.5 * intensity)
+    let [r, g, b] = IDLE_YELLOW;
+    Color::Rgb(r, g, interpolate_channel(b, 64, intensity))
 }
 
 fn phase(elapsed: Duration) -> Duration {
@@ -194,13 +195,13 @@ fn sweep_color(green: Rgb, center: f64, width: f64, phase: Duration) -> Color {
     let position = progress * (width + 2.0 * half_width) - half_width;
     let distance = ((center - position).abs() / half_width).min(1.0);
     let intensity = (1.0 + (std::f64::consts::PI * distance).cos()) / 2.0;
-    lighten(green, 0.25 * intensity)
+    let [r, g, b] = green;
+    Color::Rgb(r, interpolate_channel(g, u8::MAX, intensity), b)
 }
 
-fn lighten(base: Rgb, amount: f64) -> Color {
-    let [r, g, b] = base
-        .map(|channel| (f64::from(channel) + f64::from(u8::MAX - channel) * amount).round() as u8);
-    Color::Rgb(r, g, b)
+fn interpolate_channel(base: u8, peak: u8, amount: f64) -> u8 {
+    let base = f64::from(base);
+    (base + (f64::from(peak) - base) * amount).round() as u8
 }
 
 fn bidi_sensitive(text: &str) -> bool {
@@ -220,14 +221,14 @@ mod tests {
 
     #[test]
     fn sweep_has_a_soft_peak_and_repeats_after_the_pause() {
-        let green = [0, 200, 0];
+        let green = [20, 200, 40];
         let color = |center, elapsed| sweep_color(green, center, 7.0, phase(elapsed));
         let at = Duration::from_millis;
         for elapsed in [0, 599, 1600, 1699] {
-            assert_eq!(color(0.5, at(elapsed)), Color::Rgb(0, 200, 0));
+            assert_eq!(color(0.5, at(elapsed)), Color::Rgb(20, 200, 40));
         }
-        assert_eq!(color(3.5, at(1100)), Color::Rgb(64, 214, 64));
-        assert_eq!(color(5.0, at(1100)), Color::Rgb(32, 207, 32));
+        assert_eq!(color(3.5, at(1100)), Color::Rgb(20, 255, 40));
+        assert_eq!(color(5.0, at(1100)), Color::Rgb(20, 228, 40));
         assert_ne!(color(0.5, at(850)), color(6.5, at(850)));
         assert_eq!(color(0.5, at(850)), color(6.5, at(1350)));
         assert_eq!(color(0.5, at(850)), color(0.5, at(1950)));
@@ -266,8 +267,10 @@ mod tests {
         assert_eq!(draw(0, false), (IDLE_COLOR, None));
         animation.set_palette(Some(Palette { green: None }));
         assert_eq!(draw(0, false), (IDLE_COLOR, Some(FRAME)));
-        assert_eq!(draw(1250, false), (Color::Rgb(255, 255, 213), Some(FRAME)));
-        assert_eq!(draw(2500, false), (IDLE_COLOR, Some(FRAME)));
+        assert_eq!(draw(500, false), (Color::Rgb(255, 255, 117), Some(FRAME)));
+        assert_eq!(draw(1000, false), (Color::Rgb(255, 255, 64), Some(FRAME)));
+        assert_eq!(draw(1500, false), (Color::Rgb(255, 255, 117), Some(FRAME)));
+        assert_eq!(draw(2000, false), (IDLE_COLOR, Some(FRAME)));
         assert_eq!(draw(4500, true), (IDLE_COLOR, None));
         assert_eq!(draw(4501, false), (IDLE_COLOR, Some(FRAME)));
     }
@@ -314,7 +317,7 @@ mod tests {
                 IDLE_COLOR
             )
         );
-        assert_eq!(draw(1100, true, true).1, Color::Rgb(64, 214, 64));
+        assert_eq!(draw(1100, true, true).1, Color::Rgb(0, 255, 0));
         assert_eq!(draw(1600, true, true).0, Some(FRAME));
         assert_eq!(draw(1600, true, false).0, Some(Duration::from_millis(100)));
         assert_eq!(draw(1600, true, true).2, IDLE_COLOR);

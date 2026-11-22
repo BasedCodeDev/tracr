@@ -8010,7 +8010,7 @@ mod cleanup_tests {
     #[test]
     fn running_and_idle_activity_animate_in_lists_search_and_session_information() {
         assert_browser_activity_animation(RuntimeStatus::Running, Color::Rgb(20, 200, 40));
-        assert_browser_activity_animation(RuntimeStatus::Idle, Color::Rgb(255, 255, 213));
+        assert_browser_activity_animation(RuntimeStatus::Idle, Color::Rgb(255, 255, 64));
     }
 
     fn assert_browser_activity_animation(status: RuntimeStatus, color: Color) {
@@ -8055,7 +8055,7 @@ mod cleanup_tests {
             (animated, deadline)
         };
         let elapsed = if status == RuntimeStatus::Idle {
-            1250
+            1000
         } else {
             0
         };
@@ -8090,7 +8090,7 @@ mod cleanup_tests {
     #[tokio::test]
     async fn git_running_and_idle_annotations_and_branches_animate() {
         assert_git_activity_animation(RuntimeStatus::Running, Color::Rgb(20, 200, 40)).await;
-        assert_git_activity_animation(RuntimeStatus::Idle, Color::Rgb(255, 255, 213)).await;
+        assert_git_activity_animation(RuntimeStatus::Idle, Color::Rgb(255, 255, 64)).await;
     }
 
     async fn assert_git_activity_animation(status: RuntimeStatus, color: Color) {
@@ -8133,7 +8133,7 @@ mod cleanup_tests {
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 26)).unwrap();
         let now = std::time::Instant::now();
         let elapsed = if status == RuntimeStatus::Idle {
-            1250
+            1000
         } else {
             0
         };
