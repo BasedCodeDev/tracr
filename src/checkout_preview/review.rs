@@ -150,6 +150,8 @@ impl Review {
         let title = title.trim();
         let title_rows = u16::from(!title.is_empty() && max_height >= 5);
         let bordered = compact_width >= 19 && max_height >= 5 + title_rows;
+        let vertical_pad = u16::from(bordered && max_height >= 12);
+        let panel_rows = 2 * (u16::from(bordered) + vertical_pad);
         let notes = match &self.summary {
             Summary::Pending | Summary::Loading(_) => "Loading review notes…",
             Summary::Ready(Some(reply)) => reply,
@@ -164,7 +166,7 @@ impl Review {
             } else {
                 content_width
             };
-            let fixed_rows = 3 + title_rows + 2 * u16::from(bordered) + pad.top + pad.bottom;
+            let fixed_rows = 3 + title_rows + panel_rows + pad.top + pad.bottom;
             paragraph
                 .line_count(notes_width)
                 .max(1)
@@ -198,7 +200,12 @@ impl Review {
                     " What to review ",
                     Style::default().fg(Color::Gray),
                 ))
-                .padding(Padding::new(panel_padding(reply.width), 1, 0, 0));
+                .padding(Padding::new(
+                    panel_padding(reply.width),
+                    1,
+                    vertical_pad,
+                    vertical_pad,
+                ));
             let body = panel.inner(reply);
             frame.render_widget(panel, reply);
             body
@@ -354,7 +361,7 @@ mod tests {
 
     #[test]
     fn short_notes_use_only_the_rows_they_need() {
-        for (width, height) in [(120, 40), (80, 24), (40, 16)] {
+        for (width, height, popup_rows) in [(120, 40, 9), (80, 24, 9), (40, 16, 9), (40, 12, 7)] {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             let mut review = Review::default();
             for (summary, text) in [
@@ -372,8 +379,15 @@ mod tests {
                     .iter()
                     .position(|line| line.contains("Preview running"))
                     .unwrap();
-                assert_eq!(usize::from(review.stop_area.get().y) + 2 - title, 7);
-                assert!(lines.iter().any(|line| line.contains(text)));
+                assert_eq!(
+                    usize::from(review.stop_area.get().y) + 2 - title,
+                    popup_rows
+                );
+                let note = lines.iter().position(|line| line.contains(text)).unwrap();
+                if popup_rows == 9 {
+                    assert!(lines[note - 1].trim_matches([' ', '│']).is_empty());
+                    assert!(lines[note + 1].trim_matches([' ', '│']).is_empty());
+                }
                 assert_eq!(review.scroll_limit.get(), 0);
             }
 
