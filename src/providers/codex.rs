@@ -63,6 +63,81 @@ pub(crate) fn is_thread_id_prefix(id: &str) -> bool {
         })
 }
 
+const REVIEW_DEADLINE: Duration = Duration::from_secs(3);
+const REVIEW_TURNS: usize = 5;
+const REVIEW_CHARACTERS: usize = 2_000;
+
+pub(crate) async fn review_reply(
+    binary: &Path,
+    source: &SourceConfig,
+    thread: &str,
+) -> Option<String> {
+    // This client owns its app server so aborting review cannot interrupt the
+    // browser's shared metadata connection or leave an unread reply on it.
+    timeout(REVIEW_DEADLINE, async {
+        let mut rpc = Rpc::start(binary, &source.home).await.ok()?;
+        let result = rpc.call(
+            "thread/turns/list",
+            json!({"threadId":thread, "itemsView":"full", "limit":REVIEW_TURNS, "sortDirection":"desc"}),
+        ).await.ok()?;
+        review_excerpt(&result["data"])
+    }).await.ok().flatten()
+}
+
+fn review_excerpt(turns: &Value) -> Option<String> {
+    let reply = turns
+        .as_array()?
+        .iter()
+        .take(REVIEW_TURNS)
+        .filter(|turn| turn["status"] == "completed")
+        .find_map(|turn| {
+            crate::search::extract_turns(&json!([turn]))
+                .ok()?
+                .into_iter()
+                .rev()
+                .find(|item| item.kind == crate::search::ContentKind::Final)
+        })?;
+    let mut chars = reply.text.trim().chars();
+    let mut excerpt: String = chars.by_ref().take(REVIEW_CHARACTERS).collect();
+    if chars.next().is_some() {
+        excerpt.pop();
+        excerpt.push('…');
+    }
+    Some(excerpt)
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+
+    #[test]
+    fn review_uses_the_newest_completed_final_reply_in_the_bounded_page() {
+        let turn = |status: &str, phase: Option<&str>, text: &str| json!({"status":status,"items":[{"type":"agentMessage","phase":phase,"text":text}]});
+        let long = "雪".repeat(REVIEW_CHARACTERS + 1);
+        let turns = json!([
+            turn("inProgress", Some("final_answer"), "unfinished"),
+            turn("completed", Some("commentary"), "progress only"),
+            turn("completed", None, &long),
+            turn("completed", Some("final_answer"), "older"),
+        ]);
+        let excerpt = review_excerpt(&turns).unwrap();
+        assert_eq!(excerpt.chars().count(), REVIEW_CHARACTERS);
+        assert_eq!(excerpt.chars().last(), Some('…'));
+        assert!(excerpt.starts_with('雪'));
+        assert_eq!(
+            review_excerpt(&json!([turn("failed", None, "failed")])),
+            None
+        );
+        let mut turns = vec![turn("inProgress", None, "pending"); REVIEW_TURNS];
+        turns.push(turn(
+            "completed",
+            Some("final_answer"),
+            "outside the lookup",
+        ));
+        assert_eq!(review_excerpt(&json!(turns)), None);
+    }
+}
+
 pub(crate) struct Rpc {
     child: Child,
     input: Option<ChildStdin>,

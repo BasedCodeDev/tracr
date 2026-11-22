@@ -953,6 +953,14 @@ impl View {
         !self.drawer_open && self.context() == 1 && !self.modal_open()
     }
 
+    fn review_visible(&self) -> bool {
+        self.terminal_focused()
+            && !self.terminals.borrow().has_overlay()
+            && self
+                .checkout_preview
+                .owns_review(self.terminals.borrow().active)
+    }
+
     fn checkout_preview_owner(&self) -> Option<crate::checkout_preview::Owner> {
         let terminals = self.terminals.borrow();
         let id = terminals.active?;
@@ -1817,17 +1825,27 @@ pub fn draw(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
                 crate::inline_terminal::WorktreeLabel::for_folder(browser, &folder)
             });
         let mut terminals = view.terminals.borrow_mut();
-        let preview_hint = (!preview_dialog && !terminals.has_overlay())
+        let review =
+            !terminals.has_overlay() && view.checkout_preview.owns_review(terminals.active);
+        let preview_hint = (!review && !preview_dialog && !terminals.has_overlay())
             .then(|| terminals.active.map(|id| view.checkout_preview.label(id)))
             .flatten();
         terminals.draw_with_worktree(
             frame,
             area,
-            !preview_dialog,
+            !review && !preview_dialog,
             false,
             label.as_ref(),
             preview_hint,
         );
+        if review {
+            let title = terminals
+                .open_terminals()
+                .find(|terminal| Some(terminal.id) == terminals.active)
+                .map_or("Agent terminal", |terminal| terminal.title.as_str());
+            view.checkout_preview.draw_review(frame, title);
+            return;
+        }
         let overlay = terminals.has_overlay();
         drop(terminals);
         if preview_dialog {
@@ -6272,6 +6290,7 @@ pub async fn run_with_preview_config(
                 if browser.set_terminal_activity(activity) || context_changed { idle.wake(); }
             }
             if view.checkout_preview.needs_poll() {
+                let review_visible = view.review_visible();
                 let owner = view.checkout_preview_owner();
                 let interactive = view.terminal_focused() && !view.terminals.borrow().has_overlay();
                 if view.checkout_preview.update(
@@ -6283,6 +6302,20 @@ pub async fn run_with_preview_config(
                         .map(|folder| folder.starts_with(root)),
                 ).await {
                     idle.wake();
+                }
+                if view.checkout_preview.poll_review(&browser).await {
+                    idle.wake();
+                }
+                // Drop input queued under the overlay before exposing the agent
+                // terminal again, but keep focus reports for the completion hint.
+                if review_visible && !view.review_visible() {
+                    while input_reader.poll(Duration::ZERO)? {
+                        match input_reader.read()?.event {
+                            Event::FocusGained => outer_focused = true,
+                            Event::FocusLost => outer_focused = false,
+                            _ => {}
+                        }
+                    }
                 }
             }
             let search_active = view.editing && browser.deep_search && !view.search_query.trim().is_empty();
@@ -6734,9 +6767,10 @@ pub async fn run_with_preview_config(
                 }
             }
             guard.enhanced(input_reader.enhanced())?;
-            let terminal_focus = outer_focused && view.terminal_focused() && !view.checkout_preview.has_dialog();
+            let review_visible = view.review_visible();
+            let terminal_focus = outer_focused && view.terminal_focused() && !view.checkout_preview.has_dialog() && !review_visible;
             if let Err(error) = view.terminals.borrow_mut().sync_focus(terminal_focus) { view.message = Some(error.to_string()); }
-            if view.terminals.borrow().input_backlogged() {tokio::time::sleep(wait).await;}
+            if !review_visible && view.terminals.borrow().input_backlogged() {tokio::time::sleep(wait).await;}
             else if input_reader.poll(wait)? {
                 idle.wake();
                 let packet=if view.coalesce_navigation() { input_reader.read_navigation()? } else { input_reader.read()? };
@@ -6748,6 +6782,12 @@ pub async fn run_with_preview_config(
                 }
                 if view.checkout_preview.has_dialog() {
                     view.checkout_preview.input(incoming, |owner| preview_runtime(&browser, owner));
+                    continue;
+                }
+                if review_visible
+                    && !matches!(&incoming, Event::Key(key) if drawer_shortcut(*key))
+                {
+                    view.checkout_preview.review_input(incoming);
                     continue;
                 }
                 if let Event::Key(key) = &incoming

@@ -1,9 +1,11 @@
 //! A review command belongs to the active terminal and this Tracr process.
 mod dialogs;
+mod review;
 mod settings;
 
 use self::{
     dialogs::{Action, Confirmation, Dialog, Editor, Failure},
+    review::Review,
     settings::{Change, Checkout, Settings},
 };
 use crate::domain::{RuntimeStatus, SessionKey};
@@ -110,6 +112,7 @@ enum State {
         task: JoinHandle<Result<Outcome, String>>,
         status: RuntimeStatus,
         catalog_in_checkout: bool,
+        review: Review,
     },
 }
 
@@ -124,10 +127,12 @@ impl Controller {
             Some(State::Running {
                 owner: previous,
                 stop,
+                review,
                 ..
             }) if !edit => {
                 // Closing the sender wakes the worker. It retains the slot through cleanup.
                 stop.take();
+                review.stop_loading();
                 if *previous != owner {
                     self.next = Some(owner);
                 }
@@ -158,6 +163,41 @@ impl Controller {
         matches!(self.state, Some(State::Dialog(..) | State::Saving(..)))
     }
 
+    pub(crate) fn owns_review(&self, terminal: Option<u64>) -> bool {
+        matches!(&self.state, Some(State::Running { owner, .. }) if terminal == Some(owner.id))
+    }
+
+    pub(crate) fn draw_review(&self, frame: &mut Frame<'_>, title: &str) {
+        if let Some(State::Running {
+            root, stop, review, ..
+        }) = &self.state
+        {
+            review.draw(frame, title, root, stop.is_none());
+        }
+    }
+
+    pub(crate) fn review_input(&mut self, event: Event) {
+        if let Some(State::Running { stop, review, .. }) = &mut self.state
+            && stop.is_some()
+            && review.input(event)
+        {
+            stop.take();
+            review.stop_loading();
+        }
+    }
+
+    pub(crate) async fn poll_review(&mut self, browser: &crate::browser::Browser) -> bool {
+        match &mut self.state {
+            Some(State::Running {
+                owner,
+                stop: Some(_),
+                review,
+                ..
+            }) => review.poll(browser, owner.key.as_ref()).await,
+            _ => false,
+        }
+    }
+
     pub(crate) fn draw_dialog(&self, frame: &mut Frame<'_>) {
         match &self.state {
             Some(State::Dialog(_, dialog)) => dialog.draw(frame),
@@ -169,12 +209,6 @@ impl Controller {
     pub fn label(&self, terminal: u64) -> &'static str {
         match &self.state {
             Some(State::Resolving(owner, ..)) if owner.id == terminal => "Preparing preview…",
-            Some(State::Running {
-                owner,
-                stop: Some(_),
-                ..
-            }) if owner.id == terminal => "F5 Stop preview",
-            Some(State::Running { stop: None, .. }) => "Stopping preview…",
             None if self.completion.as_ref().is_some_and(|completion| {
                 completion.owner.id == terminal && completion.expires.is_some()
             }) =>
@@ -236,6 +270,7 @@ impl Controller {
             task,
             status,
             catalog_in_checkout: false,
+            review: Review::default(),
         });
     }
 
@@ -353,6 +388,7 @@ impl Controller {
                 status,
                 stop,
                 catalog_in_checkout: previous_catalog_match,
+                review,
                 ..
             }) if stop.is_some() => {
                 let next = status_for(owner);
@@ -368,6 +404,7 @@ impl Controller {
                     return completion_changed;
                 }
                 stop.take();
+                review.stop_loading();
             }
             _ => {
                 if interactive

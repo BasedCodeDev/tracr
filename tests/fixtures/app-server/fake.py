@@ -101,6 +101,8 @@ if len(sys.argv) > 1 and sys.argv[1] in ('resume', '--cd'):
         for index in range(200):
             os.write(1, f'\r\n\x1b[31mHISTORY-{index:04}\x1b[0m'.encode())
         os.write(1, f'\x1b[r\x1b[{height-1};9H'.encode())
+    if settings.get('review_mouse'):
+        os.write(1, b'\x1b[?1000h\x1b[?1006h')
     updates = 0
     report_key_events = False
     while True:
@@ -190,6 +192,13 @@ with (home / 'requests.jsonl').open('a', buffering=1) as log:
             if params.get('useStateDbOnly') and settings.get('db_cwd'):
                 for row in result['data']: row['cwd']=settings['db_cwd']
             print(json.dumps({'method':'thread/status/changed','params':{}}), flush=True)
+        elif method == 'thread/turns/list' and 'review_turns' in settings:
+            assert request['params'] == dict(threadId='first', itemsView='full', limit=5, sortDirection='desc')
+            if gate := settings.get('review_gate'):
+                (home / f'review-{gate}.waiting').write_text(str(os.getpid()))
+                while not (home / f'review-{gate}.release').exists():
+                    time.sleep(.01)
+            result = {'data': settings['review_turns'], 'nextCursor': None}
         elif method == 'thread/read':
             assert request['params']['includeTurns'] is False
             thread_id = request['params']['threadId']

@@ -70,11 +70,12 @@ while True:
     shutil.copyfile(Path(__file__).with_name('fake.py'), fake)
     fake.chmod(0o755)
 
-    def settings(status='idle'):
+    def settings(status='idle', **options):
         path = home / 'fake.next.json'
         path.write_text(json.dumps(dict(
-            db_cwd=str(nested), read_cwd=str(nested), scroll_fixture=True,
+            db_cwd=str(nested), read_cwd=str(nested), scroll_fixture=True, review_mouse=True,
             live_threads=dict(first=dict(type=status, activeFlags=[])),
+            **options,
         )))
         path.replace(home / 'fake.json')
 
@@ -113,6 +114,26 @@ while True:
         terminal.send(b'\r')
         terminal.expect('>[ Save & launch ]')
         terminal.send(b'\r')
+
+    def turn(turn_id, status, text):
+        return dict(id=turn_id, status=status, items=[
+            dict(id=turn_id, type='agentMessage', text=text, phase='final_answer')
+        ])
+
+    def click(terminal, column, row):
+        terminal.send(f'\x1b[<0;{column + 1};{row + 1}M\x1b[<0;{column + 1};{row + 1}m'.encode())
+
+    def click_stop(terminal):
+        for row in range(terminal.dimensions[0]):
+            column = terminal.line(row).find('[ Stop preview ]')
+            if column >= 0:
+                click(terminal, column, row)
+                return
+        raise AssertionError('Stop preview button was not rendered')
+
+    def received():
+        path = home / 'terminal-input.bin'
+        return path.read_bytes() if path.exists() else b''
 
     terminal = open_terminal()
     try:
@@ -184,29 +205,76 @@ while True:
         assert not record.exists()
         terminal.send(F5)
         terminal.expect('Launch checkout preview?')
+        settings(review_gate='first', review_turns=[
+            turn('working', 'inProgress', 'INCOMPLETE-REPLY'),
+            turn('done', 'completed', 'CHECK REVIEW FILTER\n' + 'Review line.\n' * 32 + 'REVIEW END'),
+        ])
         approve(terminal)
         first = preview_moment(terminal, 'live')
 
         terminal.send(F5_REPEAT + F5_RELEASE + b'\x1b[O\x1b[I')
-        terminal.expect('F5 Stop preview')
+        terminal.expect('Preview running')
+        terminal.expect('Loading latest completed reply')
+        assert running(first['leader'])
+        terminal.wait(lambda: (home / 'review-first.waiting').exists())
+        (home / 'review-first.release').touch()
+        terminal.expect('Latest completed reply')
+        terminal.expect('CHECK REVIEW FILTER')
+        assert 'INCOMPLETE-REPLY' not in terminal.text()
+        terminal.send(b'\x1b[6~' * 8)
+        terminal.expect('REVIEW END')
+        terminal.resize(16, 40)
+        terminal.expect('[ Stop preview ]')
+        terminal.expect('Checkout …/checkout')
+        terminal.resize(24, 80)
+
+        before = received()
+        terminal.send(b'blocked-keys\r')
+        paste(terminal, 'blocked-paste')
+        click(terminal, 0, 0)
         terminal.send(b'\x1b`')
         terminal.expect_focus('Folders · ')
         assert running(first['leader'])
+        terminal.send(b'\x1b[B')
+        assert running(first['leader'])
         terminal.send(b'\x1b`')
-        terminal.expect('F5 Stop preview')
+        terminal.expect('Preview running')
+        assert received() == before
         assert (checkout / 'launches').read_text().splitlines() == ['live']
-        assert not (home / 'terminal-input.bin').exists() or b'15~' not in (home / 'terminal-input.bin').read_bytes()
 
-        terminal.send(F5)
+        terminal.send(b'\t')
+        terminal.expect('>[ Stop preview ]')
+        terminal.send(b'\r')
+        terminal.expect('Stopping preview')
+        terminal.send(b'during-cleanup')
         stopped(terminal, first)
         terminal.expect('F5 Preview')
+        assert received() == before
         assert 'Preview complete' not in terminal.text()
 
+        settings(review_gate='retired', review_turns=[turn('old', 'completed', 'RETIRED REPLY')])
+        record.unlink()
+        terminal.send(F5)
+        retired = preview_moment(terminal, 'live')
+        waiting = home / 'review-retired.waiting'
+        terminal.wait(waiting.exists)
+        terminal.expect('[ Stop preview ]')
+        click_stop(terminal)
+        stopped(terminal, retired)
+        terminal.expect('F5 Preview')
+        assert not running(int(waiting.read_text()))
+        (home / 'review-retired.release').touch()
+
         command_path.write_text('command = ["python3", "./preview.py", "complete"]\n')
+        settings(review_gate='timeout', review_turns=[])
         terminal.send(F5)
         terminal.expect('Launch checkout preview?')
         approve(terminal)
         completed = preview_moment(terminal, 'complete')
+        terminal.expect('Loading latest completed reply')
+        terminal.expect('No review summary available')
+        assert 'RETIRED REPLY' not in terminal.text()
+        settings()
         terminal.send(b'\x1b[O')
         (checkout / 'finish-preview').touch()
         stopped(terminal, completed)
@@ -250,8 +318,32 @@ while True:
         record.unlink()
         terminal.send(F5)
         backgrounded = preview_moment(terminal, 'live')
+        terminal.send(b'\x1b`')
+        terminal.expect_focus('Folders · ')
         terminal.send(b'\x02')
         stopped(terminal, backgrounded)
+
+        # Open another terminal and use the drawer's picker to switch to it
+        # directly from the reviewing terminal.
+        terminal.send(b'\x1b`/second\r')
+        terminal.expect('> Task second')
+        terminal.send(b'\r')
+        terminal.wait(lambda: 'second' in json.loads((home / 'launch.json').read_text())['args'])
+        terminal.expect('F5 Preview')
+        terminal.send(b'\x02/first\r')
+        terminal.expect('> Task first')
+        terminal.send(b'\r')
+        terminal.expect('F5 Preview')
+        record.unlink()
+        terminal.send(F5)
+        switched = preview_moment(terminal, 'live')
+        terminal.expect('Preview running')
+        terminal.send(b'\x1b`g')
+        terminal.expect('Open terminals (2)')
+        assert running(switched['leader'])
+        terminal.send(b'\x1b[F\r')
+        stopped(terminal, switched)
+        terminal.expect('F5 Preview')
     finally:
         terminal.close()
 
