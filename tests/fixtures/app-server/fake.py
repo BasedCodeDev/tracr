@@ -105,6 +105,14 @@ if len(sys.argv) > 1 and sys.argv[1] in ('resume', '--cd'):
     report_key_events = False
     while True:
         key = os.read(0, 1)
+        if settings.get('session_title_fixture'):
+            if key in (b'1', b'2', b'3'):
+                thread_id = f'{int(key):08d}-0000-4000-8000-abcdef000000'
+                if key != b'1':
+                    thread_id = thread_id[:29] + '...'
+                os.write(1, f'\x1b]0;{thread_id}\x07'.encode())
+            if key == b'?':
+                os.write(1, b'\x1b]0;invalid-title\x1b\\')
         if settings.get('scroll_fixture'):
             with (home/'terminal-input.bin').open('ab') as inputs:
                 inputs.write(key)
@@ -160,6 +168,9 @@ with (home / 'requests.jsonl').open('a', buffering=1) as log:
             item = dict(id=suffix, name='Task '+suffix, preview='', cwd=str(home / 'listed'),
                         createdAt=100, updatedAt=200, source='exec', gitInfo={'branch':'main'})
             result = {'data':[item], 'nextCursor':None if archived or cursor else 'page-2'}
+            if settings.get('session_title_fixture') and params['useStateDbOnly'] and not archived and not cursor:
+                result['data'].extend(dict(item, id=thread_id)
+                                      for thread_id in settings.get('session_titles', {}))
             if settings.get('startup_gates') and not params['useStateDbOnly'] and not archived and not cursor:
                 result['data'].append(dict(item, id='reconciled-only'))
             if (home / 'created.json').exists() and not archived and not cursor:
@@ -181,6 +192,18 @@ with (home / 'requests.jsonl').open('a', buffering=1) as log:
             print(json.dumps({'method':'thread/status/changed','params':{}}), flush=True)
         elif method == 'thread/read':
             assert request['params']['includeTurns'] is False
+            thread_id = request['params']['threadId']
+            if settings.get('session_title_fixture') and '-0000-4000-8000-' in thread_id:
+                metadata = settings.get('session_titles', {}).get(thread_id)
+                if metadata is None:
+                    print(json.dumps({'id': request['id'], 'error': {
+                        'code': -32600, 'message': f'thread not loaded: {thread_id}'}}), flush=True)
+                    continue
+                if metadata.get('delay'):
+                    time.sleep(metadata['delay'])
+                result = {'thread': {'id': thread_id, **metadata}}
+                print(json.dumps({'id': request['id'], 'result': result}), flush=True)
+                continue
             if settings.get('read_wait'):
                 while not (home / 'release').exists():
                     time.sleep(.02)

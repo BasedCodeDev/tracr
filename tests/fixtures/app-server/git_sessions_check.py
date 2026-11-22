@@ -114,7 +114,8 @@ with tempfile.TemporaryDirectory(prefix='tracr-git-sessions-') as tmp:
         t.send(b'\r')
         t.wait(lambda: (home/'launch.json').exists())
         launch = json.loads((home/'launch.json').read_text())
-        assert launch['args'] == ['resume', '--cd', str(linked), '--', 'first'], launch
+        assert launch['args'] == ['resume', '--cd', str(linked), '-c',
+                                  'tui.terminal_title=["session-id"]', '--', 'first'], launch
         assert launch['cwd'] == str(linked) and launch['foreground'], launch
         t.expect('FAKE CODING SESSION')
         assert json.loads((home/'launch.json').read_text())['pid'] == launch['pid']

@@ -823,21 +823,10 @@ async fn page_threads(
     Ok(rows)
 }
 
-fn uuid(id: &str) -> bool {
-    id.len() == 36
-        && id.bytes().enumerate().all(|(i, byte)| {
-            if matches!(i, 8 | 13 | 18 | 23) {
-                byte == b'-'
-            } else {
-                byte.is_ascii_hexdigit()
-            }
-        })
-}
-
 fn parse_chat(thread: &Value, archived: bool) -> Result<Chat> {
     let id = thread["id"]
         .as_str()
-        .filter(|id| uuid(id))
+        .filter(|id| crate::providers::codex::is_thread_id(id))
         .ok_or("Invalid Codex thread ID.")?;
     let cwd = thread["cwd"]
         .as_str()
@@ -936,7 +925,7 @@ fn rollout_ids(home: &Path) -> Result<BTreeMap<String, bool>> {
                 })?;
                 let id = row["payload"]["id"]
                     .as_str()
-                    .filter(|id| uuid(id))
+                    .filter(|id| crate::providers::codex::is_thread_id(id))
                     .ok_or("Codex rollout metadata has an invalid thread ID.")?;
                 if row["type"].as_str() != Some("session_meta")
                     || !name
@@ -1498,7 +1487,10 @@ async fn inspect_session(
     session_operations_clear(state)?;
     let SessionTarget { source, session } = target;
     let id = &session.key.native_id;
-    if session.key.provider.0 != "codex" || session.key.source_id != source.id || !uuid(id) {
+    if session.key.provider.0 != "codex"
+        || session.key.source_id != source.id
+        || !crate::providers::codex::is_thread_id(id)
+    {
         return Err("The selected session has an invalid Codex identity.".into());
     }
 

@@ -593,6 +593,12 @@ open session reattaches without restarting it. **Ctrl+C** still interrupts Codex
 to the drawer while open and returns to the coding area when closed.
 From the browser, press **g** for Open terminals. The picker lists running terminals
 from every Tracr window under the same Linux user, including newly started sessions.
+For new and resumed Codex terminals, the title and activity follow the current
+conversation, including after a rename or a switch inside Codex. Tracr uses the
+conversation name or first prompt when available. Until then, the label shows
+`Untitled` and the folder name. For an older terminal without a session ID, Tracr
+uses the live conversation title when exactly one terminal and one live
+conversation share the same folder.
 Use ↑/↓ or j/k to select, Enter to attach, and g or Escape to return.
 
 The Folders drawer also shows shared terminals under their folders, including

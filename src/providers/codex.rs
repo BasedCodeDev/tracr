@@ -40,6 +40,28 @@ pub(crate) fn is_guardian(thread: &Value) -> bool {
 }
 
 const DEADLINE: Duration = Duration::from_secs(20);
+pub(crate) const SESSION_ID_TITLE: &str = r#"tui.terminal_title=["session-id"]"#;
+
+pub(super) fn context_title(thread: &Value) -> Option<&str> {
+    ["name", "preview"]
+        .into_iter()
+        .find_map(|field| thread[field].as_str().filter(|s| !s.trim().is_empty()))
+}
+
+pub(crate) fn is_thread_id(id: &str) -> bool {
+    id.len() == 36 && is_thread_id_prefix(id)
+}
+
+pub(crate) fn is_thread_id_prefix(id: &str) -> bool {
+    id.len() <= 36
+        && id.bytes().enumerate().all(|(i, byte)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        })
+}
 
 pub(crate) struct Rpc {
     child: Child,
@@ -208,6 +230,54 @@ impl Rpc {
         }
         result
     }
+    /// An unsaved thread can legitimately be absent. Keep that reply off the
+    /// discovery connection, where a rejected request retires the connection.
+    pub(crate) async fn thread_title(&mut self, id: &str) -> Result<Option<String>, ProviderError> {
+        let response = timeout(
+            Duration::from_secs(2),
+            self.exchange("thread/read", json!({"threadId":id,"includeTurns":false})),
+        )
+        .await
+        .map_err(|_| ProviderError::Unavailable("Session title read timed out".into()))?;
+        let thread = match response {
+            Ok(value) => value,
+            Err(ProviderError::CodexRpc { .. }) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let thread = &thread["thread"];
+        if thread["id"].as_str() != Some(id) {
+            return Err(ProviderError::InvalidData(
+                "Session identity mismatch".into(),
+            ));
+        }
+        Ok(context_title(thread).map(str::to_owned))
+    }
+
+    pub(crate) async fn recent_thread_ids(&mut self) -> Result<Vec<String>, ProviderError> {
+        let response = timeout(
+            Duration::from_secs(2),
+            self.exchange(
+                "thread/list",
+                json!({
+                    "limit": 100, "archived": false, "modelProviders": [],
+                    "sourceKinds": SOURCE_KINDS, "sortKey": "updated_at",
+                    "sortDirection": "desc", "useStateDbOnly": true
+                }),
+            ),
+        )
+        .await
+        .map_err(|_| ProviderError::Unavailable("Recent session lookup timed out".into()))??;
+        Ok(response["data"]
+            .as_array()
+            .ok_or_else(|| ProviderError::InvalidData("thread/list missing data array".into()))?
+            .iter()
+            .filter(|thread| !is_guardian(thread))
+            .filter_map(|thread| thread["id"].as_str())
+            .filter(|id| is_thread_id(id))
+            .map(str::to_owned)
+            .collect())
+    }
+
     /// An exact native not-found response is positive readback after hard deletion.
     pub(crate) async fn thread_is_absent(&mut self, id: &str) -> Result<bool, ProviderError> {
         let result = timeout(
@@ -444,16 +514,19 @@ impl SessionProvider for CodexProvider {
                 ));
             }
         }
+        let mut args = vec![
+            "resume".into(),
+            "--cd".into(),
+            cwd.clone().into_os_string(),
+            "-c".into(),
+            SESSION_ID_TITLE.into(),
+        ];
+        attach_shared_daemon(&mut args, &self.source);
+        args.extend(["--".into(), fresh.key.native_id.clone().into()]);
         Ok(ResumeCommand {
             launch: LaunchCommand {
                 executable: self.binary.clone(),
-                args: vec![
-                    "resume".into(),
-                    "--cd".into(),
-                    cwd.clone().into_os_string(),
-                    "--".into(),
-                    fresh.key.native_id.clone().into(),
-                ],
+                args,
                 cwd,
                 env: vec![(
                     "CODEX_HOME".into(),
@@ -646,19 +719,25 @@ pub fn prepare_new(
         "--cd".into(),
         cwd.as_os_str().to_owned(),
         "--approve-for-me".into(),
+        "-c".into(),
+        SESSION_ID_TITLE.into(),
     ];
-    let control_socket = source
-        .home
-        .join("app-server-control/app-server-control.sock");
-    // Codex treats --approve-for-me as a config override and skips implicit
-    // daemon attachment. Resolve the socket alias before probing long home paths.
-    if std::fs::canonicalize(control_socket).is_ok_and(|path| UnixStream::connect(path).is_ok()) {
-        args.extend(["--remote".into(), "unix://".into()]);
-    }
+    attach_shared_daemon(&mut args, source);
     Ok(LaunchCommand {
         executable: binary.to_owned(),
         args,
         cwd: cwd.to_owned(),
         env: vec![("CODEX_HOME".into(), source.home.as_os_str().to_owned())],
     })
+}
+
+fn attach_shared_daemon(args: &mut Vec<std::ffi::OsString>, source: &SourceConfig) {
+    let control_socket = source
+        .home
+        .join("app-server-control/app-server-control.sock");
+    // Codex skips implicit daemon attachment with config overrides.
+    // Resolve the socket alias before probing long home paths.
+    if std::fs::canonicalize(control_socket).is_ok_and(|path| UnixStream::connect(path).is_ok()) {
+        args.extend(["--remote".into(), "unix://".into()]);
+    }
 }

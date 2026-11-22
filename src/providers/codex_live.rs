@@ -203,16 +203,7 @@ impl LiveClient {
                     native_id: id.clone(),
                 },
                 LiveSession {
-                    title: thread
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.trim().is_empty())
-                        .or_else(|| {
-                            thread
-                                .get("preview")
-                                .and_then(Value::as_str)
-                                .filter(|s| !s.trim().is_empty())
-                        })
+                    title: super::codex::context_title(thread)
                         .unwrap_or(&id)
                         .to_owned(),
                     cwd: thread.get("cwd").and_then(Value::as_str).map(PathBuf::from),
