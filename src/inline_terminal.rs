@@ -153,6 +153,7 @@ pub(crate) struct Session {
     ownership: Ownership,
     pub(crate) id: u64,
     pub(crate) key: Option<SessionKey>,
+    pub(crate) codex_activity: Option<RuntimeStatus>,
     pub(crate) title: String,
     pub(crate) folder: std::path::PathBuf,
     modes: crate::terminal_input::Modes,
@@ -194,7 +195,9 @@ impl Session {
         let runtime = self
             .key
             .as_ref()
-            .map_or(RuntimeStatus::Unknown, |key| browser.runtime_status(key));
+            .map_or(self.codex_activity.unwrap_or_default(), |key| {
+                browser.runtime_status(key)
+            });
         let label = match runtime {
             RuntimeStatus::Idle => "idle",
             RuntimeStatus::Running => "working",
@@ -796,6 +799,7 @@ impl Manager {
             ownership: Ownership::Owned,
             id: self.next_id,
             key,
+            codex_activity: None,
             title,
             folder: command.cwd.clone(),
             pty: Some(Pty {
@@ -888,10 +892,12 @@ impl Manager {
                         alternate_scroll: s.alternate_scroll,
                         modes: std::mem::take(&mut s.modes),
                         reset: false,
+                        codex_activity: s.codex_activity,
                     };
                     s.queries.advance(&mut queries, byte);
                     s.alternate_scroll = queries.alternate_scroll;
                     s.modes = queries.modes;
+                    s.codex_activity = queries.codex_activity;
                     if queries.reset {
                         s.reset += 1;
                     }
@@ -1223,7 +1229,7 @@ impl Manager {
                     return Ok(Input::Consumed);
                 }
                 match key.code {
-                    KeyCode::Esc | KeyCode::Char('g') => self.picker = false,
+                    KeyCode::Esc | KeyCode::Char('g' | 'o' | 'O') => self.picker = false,
                     KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End => {
                         self.selected = crate::tui::list_index(
                             key.code,
@@ -1624,10 +1630,22 @@ impl Manager {
                     format!("{branch} {marker} {}", crate::browser::safe_text(&s.title)),
                     title_width,
                 );
-                let provider = s
-                    .key
-                    .as_ref()
-                    .map_or("terminal", |key| key.provider.0.as_str());
+                let provider = s.key.as_ref().map_or_else(
+                    || {
+                        if s.codex_activity.is_some() {
+                            "codex"
+                        } else {
+                            "terminal"
+                        }
+                    },
+                    |key| key.provider.0.as_str(),
+                );
+                let status = s.status_span(browser);
+                let title = if show_details {
+                    Span::raw(title)
+                } else {
+                    Span::styled(title, status.style)
+                };
                 let mut cells = vec![Cell::from(title)];
                 if show_folder {
                     cells.push(Cell::from(crate::tui::path_suffix(
@@ -1637,7 +1655,7 @@ impl Manager {
                 }
                 if show_details {
                     cells.push(Cell::from(crate::browser::safe_text(provider)));
-                    cells.push(Cell::from(s.status_span(browser)));
+                    cells.push(Cell::from(status));
                 }
                 Row::new(cells)
             });
@@ -1686,7 +1704,7 @@ impl Manager {
             frame.render_widget(
                 Paragraph::new(match self.confirmation {
                     Some(_) => "Enter Close · Esc Cancel",
-                    None => "↑/↓ j/k Select · Enter Open · Delete Close · g/Esc Back",
+                    None => "↑/↓ j/k Select · Enter Open · Delete Close · O/Esc Back",
                 })
                 .style(Style::default().fg(Color::DarkGray)),
                 Rect::new(inner.x, inner.bottom() - 1, inner.width, 1),
@@ -1806,6 +1824,7 @@ struct Queries {
     alternate_scroll: bool,
     cursor: (u16, u16),
     replies: Vec<Vec<u8>>,
+    codex_activity: Option<RuntimeStatus>,
 }
 impl vte::Perform for Queries {
     fn esc_dispatch(&mut self, _: &[u8], _: bool, byte: u8) {
@@ -1813,6 +1832,7 @@ impl vte::Perform for Queries {
             self.modes = Default::default();
             self.reset = true;
             self.alternate_scroll = true;
+            self.codex_activity = None;
         }
     }
     fn csi_dispatch(&mut self, params: &vte::Params, intermediates: &[u8], _: bool, action: char) {
@@ -1845,6 +1865,30 @@ impl vte::Perform for Queries {
         self.replies.push(reply.into_bytes());
     }
     fn osc_dispatch(&mut self, params: &[&[u8]], _: bool) {
+        if let [b"7501", report] = params {
+            // Codex's program-status reports are independent of its rendered text.
+            self.codex_activity = match *report {
+                b"state=idle:app=codex" | b"state=done:app=codex" => Some(RuntimeStatus::Idle),
+                b"state=working:app=codex" => Some(RuntimeStatus::Running),
+                b"state=blocked:app=codex" | b"state=blocked:app=codex:kind=auth" => {
+                    Some(RuntimeStatus::Waiting {
+                        approval: false,
+                        input: false,
+                    })
+                }
+                b"state=blocked:app=codex:kind=permission" => Some(RuntimeStatus::Waiting {
+                    approval: true,
+                    input: false,
+                }),
+                b"state=blocked:app=codex:kind=question" => Some(RuntimeStatus::Waiting {
+                    approval: false,
+                    input: true,
+                }),
+                b"state=error:app=codex" => Some(RuntimeStatus::Error),
+                b"state=clear" => None,
+                _ => self.codex_activity,
+            };
+        }
         if params.len() == 2 && params[1] == b"?" {
             let reply = match params[0] {
                 b"10" => "\x1b]10;rgb:dddd/dddd/dddd\x1b\\",
@@ -2935,6 +2979,7 @@ time.sleep(60)
             alternate_scroll: true,
             cursor: (0, 0),
             replies: vec![],
+            codex_activity: None,
         };
         for byte in b"\x1b[?1007l" {
             parser.advance(&mut queries, *byte);
@@ -2977,6 +3022,7 @@ time.sleep(60)
             alternate_scroll: true,
             cursor: (3, 7),
             replies: vec![],
+            codex_activity: None,
         };
         for byte in b"\x1b[6n\x1b]11;?\x07\x1b[?u" {
             parser.advance(&mut queries, *byte);
@@ -2984,6 +3030,45 @@ time.sleep(60)
         assert_eq!(queries.replies[0], b"\x1b[4;8R");
         assert_eq!(queries.replies[1], b"\x1b]11;rgb:0000/0000/0000\x1b\\");
         assert_eq!(queries.replies[2], b"\x1b[?0u");
+    }
+
+    #[test]
+    fn codex_program_reports_distinguish_runtime_states() {
+        let mut parser = vte::Parser::new();
+        let mut queries = Queries {
+            modes: Default::default(),
+            reset: false,
+            alternate_scroll: true,
+            cursor: (0, 0),
+            replies: vec![],
+            codex_activity: None,
+        };
+        for (report, expected) in [
+            ("idle:app=codex", Some(RuntimeStatus::Idle)),
+            ("working:app=codex", Some(RuntimeStatus::Running)),
+            (
+                "blocked:app=codex:kind=question",
+                Some(RuntimeStatus::Waiting {
+                    approval: false,
+                    input: true,
+                }),
+            ),
+            (
+                "blocked:app=codex:kind=permission",
+                Some(RuntimeStatus::Waiting {
+                    approval: true,
+                    input: false,
+                }),
+            ),
+            ("error:app=codex", Some(RuntimeStatus::Error)),
+            ("done:app=codex", Some(RuntimeStatus::Idle)),
+            ("clear", None),
+        ] {
+            for byte in format!("\x1b]7501;state={report}\x1b\\").bytes() {
+                parser.advance(&mut queries, byte);
+            }
+            assert_eq!(queries.codex_activity, expected);
+        }
     }
     #[test]
     fn navigator_highlights_scrolls_and_keeps_close_confirmation() {

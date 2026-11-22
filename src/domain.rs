@@ -151,7 +151,7 @@ pub fn resume_blocker(session: &SessionSummary) -> Option<&'static str> {
 }
 
 /// Ephemeral provider runtime state, deliberately separate from session history.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum RuntimeStatus {
     #[default]
@@ -209,7 +209,7 @@ impl RuntimeStatus {
             } => Some("Waiting for approval/input"),
             Self::Waiting { approval: true, .. } => Some("Waiting for approval"),
             Self::Waiting { input: true, .. } => Some("Waiting for input"),
-            _ => None,
+            Self::Waiting { .. } => Some("Waiting"),
         }
     }
 }

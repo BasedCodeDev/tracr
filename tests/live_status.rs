@@ -142,6 +142,60 @@ fn snapshots_are_source_and_generation_scoped() {
 }
 
 #[test]
+fn standalone_status_survives_daemon_failure_and_yields_to_loaded_threads() {
+    let (_, binary, source) = setup(json!({}));
+    let key = SessionKey {
+        provider: ProviderId("codex".into()),
+        source_id: source.id.clone(),
+        native_id: "one".into(),
+    };
+    let thread = SessionSummary {
+        key: key.clone(),
+        title: "Standalone thread".into(),
+        cwd: Some("/work".into()),
+        created_at: 1,
+        updated_at: 1,
+        archived: false,
+        can_accept_direct_input: None,
+        source_kind: Some("cli".into()),
+        git: None,
+    };
+    let waiting = RuntimeStatus::Waiting {
+        approval: false,
+        input: true,
+    };
+    let mut browser = Browser::new(vec![SourceSpec::Codex { binary, source }]);
+    browser.begin_refresh();
+    browser.apply(Update::StandaloneLive {
+        generation: 1,
+        source: 0,
+        threads: BTreeMap::from([(key.clone(), (waiting, Some(thread)))]),
+    });
+    assert_eq!(browser.runtime_status(&key), waiting);
+    let update_daemon = |statuses, error| Update::Live {
+        generation: 1,
+        source: 0,
+        statuses,
+        sessions: BTreeMap::new(),
+        error,
+    };
+    browser.apply(update_daemon(
+        BTreeMap::from([(key.clone(), RuntimeStatus::Idle)]),
+        None,
+    ));
+    assert_eq!(browser.runtime_status(&key), RuntimeStatus::Idle);
+    browser.apply(update_daemon(BTreeMap::new(), Some("offline".into())));
+    assert_eq!(browser.runtime_status(&key), waiting);
+    assert_eq!(browser.folder_activity(&FolderFilter::All), waiting);
+    browser.apply(Update::StandaloneLive {
+        generation: 1,
+        source: 0,
+        threads: BTreeMap::new(),
+    });
+    assert_eq!(browser.runtime_status(&key), RuntimeStatus::Unknown);
+}
+
+#[test]
 fn folder_activity_rolls_up_while_status_appears_in_sessions() {
     use ratatui::{Terminal, backend::TestBackend, style::Color};
     let mut browser = Browser::new(vec![SourceSpec::Fixture("fixture".into())]);

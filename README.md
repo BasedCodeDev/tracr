@@ -446,10 +446,12 @@ Live activity appears to the right of session titles. **Running** is green and
 the status color. Selection markers and focus borders remain visible
 independently of those colors.
 
-Status is polled every two seconds from each configured Codex home's existing
-daemon, without resuming sessions or answering approvals. **Idle** means Codex
-still has the session loaded. **Unloaded** means the latest successful check found
-it released.
+Tracr checks each configured Codex home for live activity every two seconds.
+It reads the shared daemon's status and checks active local writers for standalone
+turns and unanswered input requests. Codex terminals hosted by Tracr also report
+activity directly to both the folder view and the Open terminals picker (`O`).
+**Idle** means Codex still has the session open and is shown in pale yellow.
+**Unloaded** means the latest successful check found it released.
 Closing a Codex window may leave a session idle briefly before Codex releases it;
 tracr tries to release detached idle sessions while the folder-move dialog is
 open and after you confirm an individual relink. Sessions still attached to another client remain protected;
@@ -468,11 +470,11 @@ When releasing a side chat requires closing its parent terminal, Tracr asks
 to include the parent and affected chats first. Tracr checks live status
 again after cleanup and reports sessions still held open by a Codex client.
 
-Before the first successful check, or if monitoring fails, sessions show **Status
-unknown**. On failure, activity highlights are cleared and the footer reports that
-live status is unavailable; retries occur after five seconds.
-Independently hosted sessions and older Codex versions without the daemon
-interface may have unknown status. Metadata browsing and `tracr list` still work.
+The footer reports when the shared daemon is unavailable and retries every five
+seconds. Sessions with no verifiable runtime state may show **Status unknown**.
+Approval waits and runtime errors require a report from Codex's daemon or a
+terminal hosted by Tracr.
+Metadata browsing and `tracr list` still work.
 
 Missing directories appear under Unlinked folders. Permission errors remain
 inaccessible rather than unlinked. Folder matching uses exact paths; select a child

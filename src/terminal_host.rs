@@ -1,6 +1,6 @@
 //! Same-user IPC for the PTYs that outlive a Tracr window.
 use crate::{
-    domain::{LaunchCommand, SessionKey},
+    domain::{LaunchCommand, RuntimeStatus, SessionKey},
     inline_terminal::{DiscardTerminal, ExitNotice, Manager},
     terminal_input::Modes,
 };
@@ -127,6 +127,8 @@ pub(crate) struct Terminal {
     pub closing: bool,
     pub control: Option<u64>,
     pub backlogged: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_activity: Option<RuntimeStatus>,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]

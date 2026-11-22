@@ -1670,10 +1670,13 @@ fn git_session_status(status: crate::domain::RuntimeStatus) -> &'static str {
         RuntimeStatus::Error => "Error",
         RuntimeStatus::Waiting {
             approval: true,
+            input: false,
+        } => "Approval",
+        RuntimeStatus::Waiting {
+            approval: false,
             input: true,
-        } => "Waiting",
-        RuntimeStatus::Waiting { approval: true, .. } => "Approval",
-        RuntimeStatus::Waiting { input: true, .. } => "Input",
+        } => "Input",
+        RuntimeStatus::Waiting { .. } => "Waiting",
         _ => "",
     }
 }
@@ -3023,7 +3026,7 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
     let has_terminal_picker =
         has_codex && (view.context() == 1 || !view.terminals.borrow().is_empty());
     if has_terminal_picker {
-        entries.push((OpenTerminals, "Terminals", "g", "Open terminals"));
+        entries.push((OpenTerminals, "Terminals", "O", "Open terminals"));
     }
     let can_close_terminal = if view.context() == 0 {
         has_folder_terminal
@@ -5467,7 +5470,7 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
         let command = match key.code {
             KeyCode::Char('b') => Command::GitToggle,
             KeyCode::Esc => Command::GitReturn,
-            KeyCode::Char('g') => Command::OpenTerminals,
+            KeyCode::Char('g' | 'o' | 'O') => Command::OpenTerminals,
             KeyCode::Char('x') if view.focus == 1 => Command::CloseTerminal,
             KeyCode::Char('q') => Command::Quit,
             KeyCode::Char('r') => Command::Refresh,
@@ -5496,7 +5499,7 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
             open_help(browser, view);
             return Action::Continue;
         }
-        KeyCode::Char('g') => Command::OpenTerminals,
+        KeyCode::Char('g' | 'o' | 'O') => Command::OpenTerminals,
         KeyCode::Char('x') => Command::CloseTerminal,
         KeyCode::Char('q') => Command::Quit,
         KeyCode::Char('/') => Command::Search,
@@ -6157,6 +6160,14 @@ pub async fn run_with_startup_trace(
             if tick_session_preview(&browser, &view) { idle.wake(); }
             let (terminal_changed, terminal_exits) = view.terminals.borrow_mut().poll();
             candidates_dirty |= view.sync_terminal_folders(&mut browser);
+            if terminal_changed {
+                let terminals = view.terminals.borrow();
+                let activity = terminals.open_terminals().filter_map(|terminal| {
+                    if terminal.is_closing() { return None; }
+                    Some((terminal.key.clone()?, terminal.codex_activity?))
+                }).collect();
+                if browser.set_terminal_activity(activity) { idle.wake(); }
+            }
             let unexpected_terminal_failure = terminal_exits.iter().find(|notice| {
                 notice.failed && notice.was_active
                     && !view.discard.as_ref().is_some_and(|modal| modal.tracks_terminal(notice.id))
@@ -6194,7 +6205,7 @@ pub async fn run_with_startup_trace(
                             (span, count)
                         });
                         if browser.update_changes(&update) {
-                            let paths_changed = matches!(&update, crate::browser::Update::Page { .. } | crate::browser::Update::Finished { .. } | crate::browser::Update::Live { .. });
+                            let paths_changed = matches!(&update, crate::browser::Update::Page { .. } | crate::browser::Update::Finished { .. } | crate::browser::Update::Live { .. } | crate::browser::Update::StandaloneLive { .. });
                             candidates_dirty |= paths_changed; folder_checks_dirty |= paths_changed;
                             browser.apply(update); idle.wake();
                             if let Some((span, count)) = timing { span.finish("ok", count); }
@@ -8128,6 +8139,14 @@ mod cleanup_tests {
                 RuntimeStatus::Waiting {
                     approval: true,
                     input: false,
+                },
+                "waiting",
+                Color::Rgb(255, 165, 0),
+            ),
+            (
+                RuntimeStatus::Waiting {
+                    approval: false,
+                    input: true,
                 },
                 "waiting",
                 Color::Rgb(255, 165, 0),
