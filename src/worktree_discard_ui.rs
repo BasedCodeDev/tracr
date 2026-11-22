@@ -88,6 +88,7 @@ enum Task {
         releasing: bool,
     },
     Discard(JoinHandle<Result<Discarded, String>>),
+    Worktree(JoinHandle<Result<discard::Execution, String>>),
     Archive(JoinHandle<Result<(), session_archive::Feedback>>),
     ReleaseArchive(JoinHandle<session_archive::Feedback>),
 }
@@ -245,10 +246,11 @@ pub struct Modal {
     blocked: Option<(Vec<Blocker>, CachedBody)>,
     local: Option<TerminalBlock>,
     review: Option<(Review, CachedBody)>,
+    resume: Option<Box<Plan>>,
     task: Option<Task>,
     archive_feedback: Option<session_archive::Feedback>,
     confirm_release: bool,
-    archive_copy: Option<JoinHandle<Result<(), String>>>,
+    report_copy: Option<JoinHandle<Result<(), String>>>,
     copy_status: Option<String>,
     error: Option<String>,
     input: String,
@@ -301,10 +303,11 @@ impl Modal {
             blocked: None,
             local: None,
             review: None,
+            resume: None,
             task: None,
             archive_feedback: None,
             confirm_release: false,
-            archive_copy: None,
+            report_copy: None,
             copy_status: None,
             error: None,
             input: String::new(),
@@ -322,6 +325,16 @@ impl Modal {
         match &self.target {
             Target::Session(target) | Target::Archive(target) => Some(&target.session.key),
             Target::Worktree { .. } => None,
+        }
+    }
+
+    pub(crate) fn recovery_root(&self) -> Option<&Path> {
+        match &self.target {
+            Target::Worktree {
+                previous: Some(journal),
+                ..
+            } => Some(journal.root()),
+            _ => None,
         }
     }
 
@@ -513,7 +526,7 @@ impl Modal {
         self.archive_feedback = None;
         self.confirm_release = false;
         self.copy_status = None;
-        if let Some(task) = self.archive_copy.take() {
+        if let Some(task) = self.report_copy.take() {
             task.abort();
         }
     }
@@ -559,6 +572,10 @@ impl Modal {
         if release && !self.can_release() {
             return;
         }
+        if !release && let Some(approved) = self.resume.take() {
+            self.start_worktree(approved, true);
+            return;
+        }
         let approved = self
             .blocked
             .take()
@@ -592,7 +609,10 @@ impl Modal {
                     };
                     let review = match preview {
                         Preview::Ready(plan) => {
-                            let body = plan.review();
+                            let notice = previous
+                                .as_ref()
+                                .and_then(|journal| journal.tip_change(&plan));
+                            let body = plan.review(notice.as_deref());
                             Ok((Review::Worktree(plan), body))
                         }
                         Preview::Blocked(blockers) => Err(blockers),
@@ -637,12 +657,13 @@ impl Modal {
     }
 
     pub(crate) fn ready(&self) -> bool {
-        self.archive_copy
+        self.report_copy
             .as_ref()
             .is_some_and(|task| task.is_finished())
             || match &self.task {
                 Some(Task::Review { task, .. }) => task.is_finished(),
                 Some(Task::Discard(task)) => task.is_finished(),
+                Some(Task::Worktree(task)) => task.is_finished(),
                 Some(Task::Archive(task)) => task.is_finished(),
                 Some(Task::ReleaseArchive(task)) => task.is_finished(),
                 None => false,
@@ -658,6 +679,7 @@ impl Modal {
             self.task,
             Some(
                 Task::Discard(_)
+                    | Task::Worktree(_)
                     | Task::Archive(_)
                     | Task::ReleaseArchive(_)
                     | Task::Review {
@@ -673,35 +695,57 @@ impl Modal {
             return;
         }
         let (plan, _) = self.review.take().expect("confirmed plan");
-        let state = self.state.clone();
-        let target = self.target.clone();
-        self.task = Some(Task::Discard(tokio::spawn(async move {
-            match (target, plan) {
-                (
-                    Target::Worktree {
-                        sources, previous, ..
-                    },
-                    Review::Worktree(plan),
-                ) => discard::execute(&state, &sources, *plan, previous.map(|journal| *journal))
-                    .await
-                    .map(Discarded::Worktree),
-                (Target::Session(target), Review::Session(plan)) => {
+        match plan {
+            Review::Worktree(plan) => self.start_worktree(plan, false),
+            Review::Session(plan) => {
+                let Target::Session(target) = self.target.clone() else {
+                    unreachable!("session review requires a session target");
+                };
+                let state = self.state.clone();
+                self.task = Some(Task::Discard(tokio::spawn(async move {
                     discard::execute_session(&state, &target, *plan)
                         .await
                         .map(|()| Discarded::Session(target.session.key))
-                }
-                _ => unreachable!("review and discard target must match"),
+                })));
             }
+        }
+    }
+
+    fn start_worktree(&mut self, approved: Box<Plan>, retry: bool) {
+        let Target::Worktree {
+            sources, previous, ..
+        } = self.target.clone()
+        else {
+            unreachable!("worktree execution requires a worktree target");
+        };
+        self.blocked = None;
+        self.reset_review();
+        let state = self.state.clone();
+        self.task = Some(Task::Worktree(tokio::spawn(async move {
+            discard::execute(&state, &sources, approved, previous, retry).await
         })));
+    }
+
+    fn show_blocked(&mut self, blockers: Vec<Blocker>, text: String) {
+        let text = match &self.target {
+            Target::Worktree {
+                previous: Some(journal),
+                ..
+            } => {
+                format!("{}\n\n{text}", journal.progress())
+            }
+            _ => text,
+        };
+        self.blocked = Some((blockers, CachedBody::new(text)));
     }
 
     pub(crate) async fn tick(&mut self) -> Option<Result<Discarded, String>> {
         if self
-            .archive_copy
+            .report_copy
             .as_ref()
             .is_some_and(|task| task.is_finished())
         {
-            let task = self.archive_copy.take().expect("finished copy");
+            let task = self.report_copy.take().expect("finished copy");
             self.copy_status = Some(match task.await {
                 Ok(Ok(())) => "Message copied".into(),
                 Ok(Err(error)) => error,
@@ -714,15 +758,43 @@ impl Modal {
         match self.task.take().expect("ready task") {
             Task::Review { task, .. } => {
                 match task.await.unwrap_or_else(|e| Err(e.to_string())) {
+                    Ok((Ok(_), _)) if self.resume.is_some() => self.show_blocked(
+                        Vec::new(),
+                        "Idle release checks finished. Choose Retry to continue discard.".into(),
+                    ),
                     Ok((Ok(plan), text)) => self.review = Some((plan, CachedBody::new(text))),
-                    Ok((Err(blockers), text)) => {
-                        self.blocked = Some((blockers, CachedBody::new(text)))
+                    Ok((Err(blockers), text)) => self.show_blocked(blockers, text),
+                    Err(error) if self.resume.is_some() => {
+                        self.show_blocked(Vec::new(), safe_text(&error));
                     }
                     Err(error) => self.error = Some(error),
                 }
                 None
             }
             Task::Discard(task) => Some(task.await.unwrap_or_else(|e| Err(e.to_string()))),
+            Task::Worktree(task) => match task.await.unwrap_or_else(|e| Err(e.to_string())) {
+                Ok(discard::Execution::Finished(main)) => Some(Ok(Discarded::Worktree(main))),
+                Ok(discard::Execution::Review { plan, notice }) => {
+                    let body = plan.review(Some(&notice));
+                    self.review = Some((Review::Worktree(plan), CachedBody::new(body)));
+                    None
+                }
+                Ok(discard::Execution::Paused {
+                    blockers,
+                    journal,
+                    approved,
+                }) => {
+                    let Target::Worktree { previous, .. } = &mut self.target else {
+                        unreachable!("paused execution requires a worktree target");
+                    };
+                    *previous = journal;
+                    self.resume = Some(approved);
+                    let body = Blocker::review(&blockers);
+                    self.show_blocked(blockers, body);
+                    None
+                }
+                Err(error) => Some(Err(error)),
+            },
             Task::Archive(task) => match task.await {
                 Ok(Ok(())) => Some(Ok(Discarded::Archived(
                     self.session_key().expect("archive target").clone(),
@@ -785,8 +857,25 @@ impl Modal {
             .is_some_and(|(blockers, _)| blockers.iter().any(Blocker::can_release))
     }
 
-    fn blocker_buttons(&self, compact: bool) -> [Button<Action>; 3] {
-        [
+    fn has_writer_report(&self) -> bool {
+        self.blocked.as_ref().is_some_and(|(blockers, _)| {
+            blockers
+                .iter()
+                .any(|blocker| blocker.writer_details().is_some())
+        })
+    }
+
+    fn writer_report(&self) -> Option<String> {
+        let (blockers, _) = self.blocked.as_ref()?;
+        let details = blockers
+            .iter()
+            .filter_map(Blocker::writer_details)
+            .collect::<Vec<_>>();
+        (!details.is_empty()).then(|| details.join("\n"))
+    }
+
+    fn blocker_buttons(&self, compact: bool) -> Vec<Button<Action>> {
+        let mut buttons = vec![
             Button {
                 action: Action::CloseDiscard,
                 label: "Cancel",
@@ -799,17 +888,28 @@ impl Modal {
                 enabled: true,
                 primary: true,
             },
-            Button {
+        ];
+        if self.can_release() {
+            buttons.push(Button {
                 action: Action::ReleaseDiscardIdle,
                 label: if compact {
                     "Release"
                 } else {
                     "Release idle conversations"
                 },
-                enabled: self.can_release(),
+                enabled: true,
                 primary: false,
-            },
-        ]
+            });
+        }
+        if self.has_writer_report() {
+            buttons.push(Button {
+                action: Action::CopyDiscardReport,
+                label: if compact { "Copy" } else { "Copy message" },
+                enabled: self.report_copy.is_none(),
+                primary: false,
+            });
+        }
+        buttons
     }
 
     fn archive_buttons(&self, compact: bool) -> Vec<Button<Action>> {
@@ -850,9 +950,9 @@ impl Modal {
             .is_some_and(|feedback| feedback.details.is_some())
         {
             buttons.push(Button {
-                enabled: self.archive_copy.is_none(),
+                enabled: self.report_copy.is_none(),
                 ..button(
-                    Action::CopyArchiveReport,
+                    Action::CopyDiscardReport,
                     if compact { "Copy" } else { "Copy message" },
                     false,
                 )
@@ -872,24 +972,30 @@ impl Modal {
         )
     }
 
-    pub(crate) fn copy_archive_report(&mut self) {
-        if self.archive_copy.is_none()
-            && let Some(feedback) = &self.archive_feedback
+    pub(crate) fn copy_report(&mut self) {
+        if self.report_copy.is_some() {
+            return;
+        }
+        let report = if let Some(feedback) = &self.archive_feedback
             && let Some(details) = &feedback.details
         {
-            let report = format!(
+            Some(format!(
                 "Archive session\n\n{}\n\n{}\n\n{details}",
                 self.archive_target_label(),
                 feedback.message
-            );
+            ))
+        } else {
+            self.writer_report()
+        };
+        if let Some(report) = report {
             self.copy_status = Some("Copying message…".into());
-            self.archive_copy = Some(tokio::spawn(crate::clipboard::copy(report)));
+            self.report_copy = Some(tokio::spawn(crate::clipboard::copy(report)));
         }
     }
 
     fn archive_key(&mut self, key: KeyEvent) -> Action {
         if key.code == KeyCode::Char('c') && !self.confirm_release {
-            return Action::CopyArchiveReport;
+            return Action::CopyDiscardReport;
         }
         if !self.fits.get() {
             return Action::Continue;
@@ -991,17 +1097,16 @@ impl Modal {
                 return Action::Continue;
             }
             let buttons = self.blocker_buttons(false);
-            let buttons = &buttons[..2 + usize::from(self.can_release())];
             let selected = self.focus - 1;
             if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
                 let mut selected = selected;
-                modal::cycle(
-                    &mut selected,
-                    &[true; 3][..buttons.len()],
-                    key.code == KeyCode::BackTab,
-                );
+                let enabled = buttons
+                    .iter()
+                    .map(|button| button.enabled)
+                    .collect::<Vec<_>>();
+                modal::cycle(&mut selected, &enabled, key.code == KeyCode::BackTab);
                 self.focus = selected + 1;
-            } else if let Some(action) = modal::activate(key, buttons, selected) {
+            } else if let Some(action) = modal::activate(key, &buttons, selected) {
                 return action;
             }
             return Action::Continue;
@@ -1107,8 +1212,9 @@ impl Modal {
                 regions.hints,
             );
         } else if let Some((_, body)) = &self.blocked {
-            let can_release = self.can_release();
-            let min_width = if can_release { 35 } else { 22 };
+            let copy = self.has_writer_report();
+            let release = self.can_release();
+            let min_width = 22 + 10 * u16::from(copy) + 13 * u16::from(release);
             let fits = inner.width >= min_width && inner.height >= 8;
             self.fits.set(fits);
             if !fits {
@@ -1121,16 +1227,12 @@ impl Modal {
             }
             self.limit.set(body.draw(frame, regions.body, self.scroll));
             frame.render_widget(
-                Paragraph::new(progress).wrap(Wrap { trim: true }),
+                Paragraph::new(self.copy_status.as_deref().unwrap_or("")).wrap(Wrap { trim: true }),
                 regions.status,
             );
-            let buttons = self.blocker_buttons(inner.width < 54);
-            modal::buttons(
-                frame,
-                regions.actions,
-                &buttons[..2 + usize::from(can_release)],
-                self.focus.checked_sub(1),
-            );
+            let long_width = 22 + 18 * u16::from(copy) + 30 * u16::from(release);
+            let buttons = self.blocker_buttons(inner.width < long_width);
+            modal::buttons(frame, regions.actions, &buttons, self.focus.checked_sub(1));
             frame.render_widget(
                 Paragraph::new("↑↓ Scroll  •  Tab Focus  •  Esc Cancel")
                     .style(Style::default().fg(Color::DarkGray)),
@@ -1304,7 +1406,7 @@ impl Drop for Modal {
         if let Some(Task::Review { task, .. }) = self.task.take() {
             task.abort();
         }
-        if let Some(task) = self.archive_copy.take() {
+        if let Some(task) = self.report_copy.take() {
             task.abort();
         }
     }

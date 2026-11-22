@@ -4,7 +4,10 @@ use crate::{
     domain::{RuntimeStatus, SessionSummary},
     folder_move::Source,
     git,
-    providers::codex::{Rpc, SOURCE_KINDS},
+    providers::{
+        ProviderError,
+        codex::{Rpc, SOURCE_KINDS},
+    },
     relocation,
 };
 use serde::{Deserialize, Serialize};
@@ -19,6 +22,42 @@ use std::{
 };
 
 type Result<T> = std::result::Result<T, String>;
+
+#[derive(Debug, thiserror::Error)]
+enum ChatError {
+    #[error("{details}")]
+    Writer { id: String, details: String },
+    #[error("Codex conversation {id} became loaded ({label}). Close it and retry.",
+        label = .status.label().unwrap_or("Status unknown"))]
+    Loaded { id: String, status: RuntimeStatus },
+    #[error("{0}")]
+    Other(String),
+}
+
+impl From<String> for ChatError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+impl From<&str> for ChatError {
+    fn from(message: &str) -> Self {
+        Self::Other(message.into())
+    }
+}
+
+impl ChatError {
+    fn rpc(error: ProviderError, id: &str) -> Self {
+        if error.is_active_writer(id) {
+            Self::Writer {
+                id: id.into(),
+                details: error.to_string(),
+            }
+        } else {
+            Self::Other(error.to_string())
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct FileStamp {
@@ -54,6 +93,12 @@ struct Checkout {
     nested_repositories: BTreeMap<PathBuf, NestedRepository>,
 }
 
+impl Checkout {
+    fn same_directory(&self, other: &Self) -> bool {
+        self.directory == other.directory && self.git_dir == other.git_dir
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum NestedRepository {
     Bare,
@@ -67,6 +112,38 @@ struct Target {
     common_dir: PathBuf,
     branch: String,
     tip: String,
+}
+
+impl Target {
+    fn check_registration(&self, observed: &Self) -> Result<()> {
+        if self.path != observed.path
+            || self.main != observed.main
+            || self.common_dir != observed.common_dir
+        {
+            return Err("The worktree registration was replaced. Recovery stopped.".into());
+        }
+        if self.branch != observed.branch {
+            let original = self
+                .branch
+                .strip_prefix("refs/heads/")
+                .unwrap_or(&self.branch);
+            return Err(format!(
+                "The worktree has switched branches. Check out {} before reviewing this discard.",
+                crate::browser::safe_text(original),
+            ));
+        }
+        Ok(())
+    }
+
+    fn tip_change(&self, previous: &Self) -> Option<String> {
+        (self.tip != previous.tip).then(|| {
+            format!(
+                "The branch tip changed. Review the current discard before confirming.\nPrevious commit  {}\nCurrent commit   {}",
+                crate::browser::safe_text(&previous.tip),
+                crate::browser::safe_text(&self.tip),
+            )
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,32 +212,28 @@ impl SessionPlan {
     }
 }
 
-impl Preview {
-    fn require_clear(self) -> Result<Plan> {
-        match self {
-            Self::Ready(plan) => Ok(*plan),
-            Self::Blocked(blockers) => Err(Blocker::review(&blockers)),
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Blocker {
     source: Source,
     home_identity: (u64, u64),
     id: String,
     title: String,
-    cwd: PathBuf,
+    cwd: Option<PathBuf>,
     status: RuntimeStatus,
     archive: bool,
     release: std::result::Result<SessionSummary, &'static str>,
+    writer: Option<String>,
 }
 
 impl Blocker {
     pub(crate) fn review(blockers: &[Self]) -> String {
         use std::fmt::Write;
 
-        let mut text = String::from("Codex still has these conversations loaded.\n");
+        let mut text = if blockers.iter().any(|blocker| blocker.writer.is_some()) {
+            String::from("Codex reports an active writer for a conversation.\n")
+        } else {
+            String::from("Codex still has these conversations loaded.\n")
+        };
         if !blockers.iter().any(Self::can_release) {
             text.push_str("No loaded conversation can be released from Tracr right now.\n");
         }
@@ -173,18 +246,58 @@ impl Blocker {
                 "\n{}  ·  {label}{archive}",
                 crate::browser::safe_text(&blocker.title),
             );
+            if let Some(details) = &blocker.writer {
+                let _ = writeln!(text, "{}", crate::browser::safe_text(details));
+            }
             if let Err(reason) = blocker.release {
                 let _ = writeln!(text, "{reason}");
             }
+            if let Some(cwd) = &blocker.cwd {
+                let _ = writeln!(
+                    text,
+                    "Folder  {}",
+                    crate::browser::safe_text(&cwd.display().to_string())
+                );
+            }
             let _ = writeln!(
                 text,
-                "Folder  {}\nSession  {}\nCodex home  {}",
-                crate::browser::safe_text(&blocker.cwd.display().to_string()),
+                "Session  {}\nCodex home  {}",
                 blocker.id,
                 crate::browser::safe_text(&blocker.source.home.display().to_string()),
             );
         }
         text
+    }
+
+    pub(crate) fn writer_details(&self) -> Option<&str> {
+        self.writer.as_deref()
+    }
+
+    fn paused(
+        failure: ChatError,
+        source: &Source,
+        home_identity: (u64, u64),
+        chat: Option<&Chat>,
+    ) -> Result<Self> {
+        let (id, status, writer) = match failure {
+            ChatError::Writer { id, details } => (id, RuntimeStatus::Unknown, Some(details)),
+            ChatError::Loaded { id, status } => (id, status, None),
+            ChatError::Other(message) => return Err(message),
+        };
+        Ok(Self {
+            source: source.clone(),
+            home_identity,
+            title: chat.map_or_else(
+                || "Conversation blocked during inventory".into(),
+                |chat| chat.title.clone(),
+            ),
+            id,
+            cwd: chat.map(|chat| chat.cwd.clone()),
+            status,
+            archive: chat.is_some_and(|chat| chat.archived),
+            release: Err("Tracr could not verify that this conversation can be released."),
+            writer,
+        })
     }
 
     pub(crate) fn can_release(&self) -> bool {
@@ -200,12 +313,14 @@ impl Plan {
             .expect("validated branch")
     }
 
-    pub(crate) fn review(&self) -> String {
+    pub(crate) fn review(&self, notice: Option<&str>) -> String {
         use crate::browser::safe_text;
         use std::fmt::Write;
 
-        let mut body = format!(
-            "This permanently deletes the items below.\n\nWorktree  {}\nLocal branch  {}\n{} commits absent from the main checkout\n",
+        let mut body = notice.map_or_else(String::new, |notice| format!("{notice}\n\n"));
+        let _ = writeln!(
+            body,
+            "This permanently deletes the items below.\n\nWorktree  {}\nLocal branch  {}\n{} commits absent from the main checkout",
             safe_text(&self.target.path.display().to_string()),
             safe_text(self.branch()),
             self.unique_commits,
@@ -306,6 +421,10 @@ pub(crate) struct Journal {
 impl Journal {
     pub(crate) fn root(&self) -> &Path {
         &self.approved.target.path
+    }
+
+    pub(crate) fn tip_change(&self, plan: &Plan) -> Option<String> {
+        plan.target.tip_change(&self.approved.target)
     }
 
     pub(crate) fn progress(&self) -> String {
@@ -836,7 +955,10 @@ fn rollout_ids(home: &Path) -> Result<BTreeMap<String, bool>> {
     Ok(ids)
 }
 
-async fn catalog(rpc: &mut Rpc, home: &Path) -> Result<BTreeMap<String, Chat>> {
+async fn catalog(
+    rpc: &mut Rpc,
+    home: &Path,
+) -> std::result::Result<BTreeMap<String, Chat>, ChatError> {
     let mut chats = BTreeMap::new();
     for (thread, archived) in page_threads(rpc, None, false).await? {
         let chat = parse_chat(&thread, archived)?;
@@ -851,13 +973,13 @@ async fn catalog(rpc: &mut Rpc, home: &Path) -> Result<BTreeMap<String, Chat>> {
     for (id, archived) in rollouts {
         if let Some(chat) = chats.get(&id) {
             if chat.archived != archived {
-                return Err(format!("Codex archive state changed for {id}."));
+                return Err(format!("Codex archive state changed for {id}.").into());
             }
         } else {
             let record = rpc
                 .call("thread/read", json!({"threadId":id,"includeTurns":false}))
                 .await
-                .map_err(error)?;
+                .map_err(|error| ChatError::rpc(error, &id))?;
             let chat = parse_chat(&record["thread"], archived)?;
             if chat.id != id {
                 return Err("Codex rollout and native thread identities disagree.".into());
@@ -993,11 +1115,27 @@ async fn source_chats(
     let mut rpc = Rpc::start(&source.binary, &source.home)
         .await
         .map_err(error)?;
-    let all = catalog(&mut rpc, &source.home).await?;
+    let all = match catalog(&mut rpc, &source.home).await {
+        Ok(all) => all,
+        Err(failure) => {
+            let blocker = Blocker::paused(failure, source, home_identity, None)?;
+            rpc.close().await;
+            return Ok((Vec::new(), vec![blocker]));
+        }
+    };
     let selected = select_chats(&mut rpc, &all, root).await?;
     let mut blockers = BTreeMap::new();
     for chat in &selected {
-        let status = read_status(&mut rpc, chat).await?;
+        let status = match read_status(&mut rpc, chat).await {
+            Ok(status) => status,
+            Err(failure) => {
+                let blocker = Blocker::paused(failure, source, home_identity, Some(chat))?;
+                blockers.insert(chat.id.clone(), blocker);
+                // Rpc::call closes the transport after a failed request.
+                rpc.close().await;
+                return Ok((selected, blockers.into_values().collect()));
+            }
+        };
         if status != RuntimeStatus::Unloaded {
             blockers.insert(
                 chat.id.clone(),
@@ -1006,11 +1144,12 @@ async fn source_chats(
                     home_identity,
                     id: chat.id.clone(),
                     title: chat.title.clone(),
-                    cwd: chat.cwd.clone(),
+                    cwd: Some(chat.cwd.clone()),
                     status,
                     archive: chat.archived,
                     release: Err(release_candidate(Some(chat), status, None)
                         .expect_err("the shared server has not been checked")),
+                    writer: None,
                 },
             );
         }
@@ -1058,10 +1197,11 @@ async fn source_chats(
                     home_identity,
                     id: key.native_id,
                     title: session.title,
-                    cwd,
+                    cwd: Some(cwd),
                     status,
                     archive: saved.is_some_and(|chat| chat.archived),
                     release,
+                    writer: None,
                 },
             );
         }
@@ -1069,14 +1209,14 @@ async fn source_chats(
     Ok((selected, blockers.into_values().collect()))
 }
 
-async fn read_status(rpc: &mut Rpc, chat: &Chat) -> Result<RuntimeStatus> {
+async fn read_status(rpc: &mut Rpc, chat: &Chat) -> std::result::Result<RuntimeStatus, ChatError> {
     let record = rpc
         .call(
             "thread/read",
             json!({"threadId":chat.id,"includeTurns":false}),
         )
         .await
-        .map_err(error)?;
+        .map_err(|error| ChatError::rpc(error, &chat.id))?;
     let thread = &record["thread"];
     let actual = parse_chat(thread, chat.archived)?;
     if actual.id != chat.id
@@ -1086,22 +1226,18 @@ async fn read_status(rpc: &mut Rpc, chat: &Chat) -> Result<RuntimeStatus> {
         || actual.attached_to != chat.attached_to
         || actual.spawned_by != chat.spawned_by
     {
-        return Err(format!(
-            "Codex conversation {} changed. Review it again.",
-            chat.id
-        ));
+        return Err(format!("Codex conversation {} changed. Review it again.", chat.id).into());
     }
     Ok(RuntimeStatus::from_codex(thread.get("status")))
 }
 
-async fn ensure_unloaded(rpc: &mut Rpc, chat: &Chat) -> Result<()> {
+async fn ensure_unloaded(rpc: &mut Rpc, chat: &Chat) -> std::result::Result<(), ChatError> {
     let status = read_status(rpc, chat).await?;
     if status != RuntimeStatus::Unloaded {
-        return Err(format!(
-            "Codex conversation {} became loaded ({}). Close it and retry.",
-            crate::browser::safe_text(&chat.title),
-            status.label().unwrap_or("Status unknown")
-        ));
+        return Err(ChatError::Loaded {
+            id: chat.id.clone(),
+            status,
+        });
     }
     Ok(())
 }
@@ -1160,8 +1296,9 @@ async fn conversations(
 async fn inspect(
     state: &Path,
     sources: &[Source],
-    target: Target,
+    mut target: Target,
     previous: Option<&Journal>,
+    reviewing: bool,
 ) -> Result<Preview> {
     relocation_clear(state)?;
     for location in [&target.common_dir, &target.main, state]
@@ -1181,20 +1318,40 @@ async fn inspect(
     {
         return Err("The surviving checkout changed.".into());
     }
-    let branch = branch_tip(&target).await?;
     let present = repo.worktrees.iter().any(|row| row.path == target.path);
     let checkout = if present {
         if previous.is_some_and(|old| old.phase == Phase::RemovingBranch) {
             return Err("The worktree path became registered again. Recovery stopped.".into());
         }
-        if identify(target.path.clone()).await? != target || branch.as_deref() != Some(&target.tip)
-        {
-            return Err("The registered worktree or feature branch changed.".into());
-        }
+        let observed = identify(target.path.clone()).await?;
+        target.check_registration(&observed)?;
         let checkout = checkout(&target).await?;
-        if let Some(original) = previous.and_then(|old| old.approved.checkout.as_ref()) {
-            if checkout.directory != original.directory || checkout.git_dir != original.git_dir {
-                return Err("The worktree directory was replaced. Recovery stopped.".into());
+        if let Some(original) = previous.and_then(|old| old.approved.checkout.as_ref())
+            && !checkout.same_directory(original)
+        {
+            return Err(
+                "The worktree directory or Git metadata was replaced. Recovery stopped.".into(),
+            );
+        }
+        if branch_tip(&target).await?.as_ref() != Some(&observed.tip) {
+            return Err(
+                "The branch tip changed during the check. Reopen the discard review.".into(),
+            );
+        }
+        if observed.tip != target.tip {
+            if reviewing
+                && previous.is_some_and(|journal| {
+                    journal.phase == Phase::Conversations && journal.approved.checkout.is_some()
+                })
+            {
+                // Only execution after confirmation saves the new tip.
+                target.tip = observed.tip;
+            } else if previous.is_some_and(|journal| journal.phase != Phase::Conversations) {
+                return Err(
+                    "The branch tip changed after Git cleanup began. Recovery stopped.".into(),
+                );
+            } else {
+                return Err("The branch tip changed. Reopen the discard review.".into());
             }
         }
         Some(checkout)
@@ -1210,6 +1367,7 @@ async fn inspect(
         {
             return Err("The local branch is now checked out in another worktree.".into());
         }
+        let branch = branch_tip(&target).await?;
         if branch.as_deref() != Some(&target.tip)
             && !(branch.is_none() && previous.is_some_and(|old| old.phase == Phase::RemovingBranch))
         {
@@ -1318,7 +1476,7 @@ pub(crate) async fn preview(
         }
         None => identify(selected.ok_or("Select a linked feature worktree.")?).await?,
     };
-    inspect(state, sources, target, previous).await
+    inspect(state, sources, target, previous, true).await
 }
 
 fn session_operations_clear(state: &Path) -> Result<()> {
@@ -1437,10 +1595,11 @@ async fn inspect_session(
         home_identity,
         id: chat.id,
         title: chat.title,
-        cwd: chat.cwd,
+        cwd: Some(chat.cwd),
         status,
         archive: chat.archived,
         release,
+        writer: None,
     }))
 }
 
@@ -1505,7 +1664,7 @@ pub(crate) async fn execute_session(
     if fresh != reviewed {
         return Err("The reviewed session changed. Open a new review.".into());
     }
-    delete_chat(&mut rpc, &fresh.chat).await?;
+    delete_chat(&mut rpc, &fresh.chat).await.map_err(error)?;
     rpc.close().await;
     verify_deleted(source, &fresh.chat)
         .await
@@ -1537,7 +1696,9 @@ pub(crate) async fn release_idle(
         let Ok(session) = &blocker.release else {
             continue;
         };
-        if !blockers.contains(blocker) {
+        let mut observed = blocker.clone();
+        observed.writer = None;
+        if !blockers.contains(&observed) {
             let _ = writeln!(
                 report,
                 "{} changed. Review its current status before releasing.",
@@ -1595,7 +1756,7 @@ async fn release_blocker(blocker: &Blocker) -> Result<String> {
     ))
 }
 
-async fn verify_deleted(source: &Source, chat: &Chat) -> Result<()> {
+async fn verify_deleted(source: &Source, chat: &Chat) -> std::result::Result<(), ChatError> {
     // A native read supplements listing: a thread that disappeared from the
     // index alone may still have a saved rollout.
     let mut rpc = Rpc::start(&source.binary, &source.home)
@@ -1603,14 +1764,14 @@ async fn verify_deleted(source: &Source, chat: &Chat) -> Result<()> {
         .map_err(error)?;
     let result = rpc.thread_is_absent(&chat.id).await;
     rpc.close().await;
-    if result.map_err(error)? {
+    if result.map_err(|error| ChatError::rpc(error, &chat.id))? {
         Ok(())
     } else {
-        Err(format!("Codex conversation {} is still readable.", chat.id))
+        Err(format!("Codex conversation {} is still readable.", chat.id).into())
     }
 }
 
-async fn delete_one(source: &Source, expected: &Chat) -> Result<()> {
+async fn delete_one(source: &Source, expected: &Chat) -> std::result::Result<(), ChatError> {
     let mut rpc = Rpc::start(&source.binary, &source.home)
         .await
         .map_err(error)?;
@@ -1619,12 +1780,12 @@ async fn delete_one(source: &Source, expected: &Chat) -> Result<()> {
     verify_deleted(source, expected).await
 }
 
-async fn delete_chat(rpc: &mut Rpc, expected: &Chat) -> Result<()> {
+async fn delete_chat(rpc: &mut Rpc, expected: &Chat) -> std::result::Result<(), ChatError> {
     ensure_unloaded(rpc, expected).await?;
     let result = rpc
         .call("thread/delete", json!({"threadId":expected.id}))
         .await
-        .map_err(error)?;
+        .map_err(|error| ChatError::rpc(error, &expected.id))?;
     if result != json!({}) {
         return Err("Codex returned an invalid deletion acknowledgment.".into());
     }
@@ -1635,23 +1796,80 @@ fn save(state: &Path, journal: &Journal) -> Result<()> {
     relocation::persist(&path(state), journal)
 }
 
+pub(crate) enum Execution {
+    Finished(PathBuf),
+    Review {
+        plan: Box<Plan>,
+        notice: String,
+    },
+    Paused {
+        blockers: Vec<Blocker>,
+        journal: Option<Box<Journal>>,
+        approved: Box<Plan>,
+    },
+}
+
 pub(crate) async fn execute(
     state: &Path,
     sources: &[Source],
-    plan: Plan,
-    previous: Option<Journal>,
-) -> Result<PathBuf> {
+    approved: Box<Plan>,
+    previous: Option<Box<Journal>>,
+    retry: bool,
+) -> Result<Execution> {
     let _lock = crate::folder_move::lock(state)?;
-    let target = &plan.target;
-    let fresh = preview(state, sources, Some(target.path.clone()), previous.as_ref())
-        .await?
-        .require_clear()?;
-    if fresh != plan {
-        return Err(
-            "The reviewed worktree or its conversations changed. Open a new preview.".into(),
-        );
+    let (plan, changed) = match preview(
+        state,
+        sources,
+        Some(approved.target.path.clone()),
+        previous.as_deref(),
+    )
+    .await?
+    {
+        Preview::Blocked(blockers) => {
+            return Ok(Execution::Paused {
+                blockers,
+                journal: previous,
+                approved,
+            });
+        }
+        Preview::Ready(fresh) => {
+            let mut expected = (*approved).clone();
+            if retry && let Some(journal) = &previous {
+                for group in &mut expected.conversations {
+                    group.chats.retain(|chat| {
+                        !journal
+                            .verified
+                            .contains(&(group.source.home.clone(), chat.id.clone()))
+                    });
+                }
+            }
+            let changed = *fresh != expected;
+            (*fresh, changed)
+        }
+    };
+    if changed {
+        approved.target.check_registration(&plan.target)?;
+        if let Some((observed, original)) = plan.checkout.as_ref().zip(approved.checkout.as_ref())
+            && !observed.same_directory(original)
+        {
+            return Err(
+                "The worktree directory or Git metadata was replaced. Recovery stopped.".into(),
+            );
+        }
+        let tip_change = plan.target.tip_change(&approved.target);
+        return if retry || tip_change.is_some() {
+            let notice = tip_change
+                .unwrap_or_else(|| "The reviewed worktree or its conversations changed.".into());
+            Ok(Execution::Review {
+                plan: Box::new(plan),
+                notice,
+            })
+        } else {
+            Err("The reviewed worktree or its conversations changed. Open a new preview.".into())
+        };
     }
 
+    let target = &plan.target;
     let mut journal = Journal {
         format: 1,
         approved: plan.clone(),
@@ -1675,7 +1893,15 @@ pub(crate) async fn execute(
                 .iter()
                 .filter(|chat| !current.chats.iter().any(|new| new.id == chat.id))
             {
-                verify_deleted(&old.source, chat).await?;
+                if let Err(failure) = verify_deleted(&old.source, chat).await {
+                    let blocker =
+                        Blocker::paused(failure, &old.source, old.home_identity, Some(chat))?;
+                    return Ok(Execution::Paused {
+                        blockers: vec![blocker],
+                        journal: Some(previous.clone()),
+                        approved,
+                    });
+                }
                 journal
                     .verified
                     .insert((old.source.home.clone(), chat.id.clone()));
@@ -1693,7 +1919,11 @@ pub(crate) async fn execute(
             .await
             .map_err(|_| "Codex revalidation timed out.")??;
             if !blockers.is_empty() {
-                return Err(Blocker::review(&blockers));
+                return Ok(Execution::Paused {
+                    blockers,
+                    journal: Some(Box::new(journal)),
+                    approved,
+                });
             }
             if current != group.chats[index..] {
                 return Err(
@@ -1708,7 +1938,29 @@ pub(crate) async fn execute(
             if directory_identity(&group.source.home)? != group.home_identity {
                 return Err("A configured Codex home was replaced. Discard stopped.".into());
             }
-            delete_one(&group.source, chat).await?;
+            if let Err(failure) = delete_one(&group.source, chat).await {
+                let mut blocker =
+                    Blocker::paused(failure, &group.source, group.home_identity, Some(chat))?;
+                // A client may have attached between revalidation and deletion.
+                // Look for a currently eligible release without discarding the native error.
+                if let Ok(Ok((_, blockers))) = tokio::time::timeout(
+                    Duration::from_secs(12),
+                    source_chats(&group.source, &target.path, group.home_identity),
+                )
+                .await
+                    && let Some(observed) = blockers.into_iter().find(|row| row.id == chat.id)
+                {
+                    blocker = Blocker {
+                        writer: blocker.writer.or(observed.writer.clone()),
+                        ..observed
+                    };
+                }
+                return Ok(Execution::Paused {
+                    blockers: vec![blocker],
+                    journal: Some(Box::new(journal)),
+                    approved,
+                });
+            }
             journal
                 .verified
                 .insert((group.source.home.clone(), chat.id.clone()));
@@ -1716,9 +1968,16 @@ pub(crate) async fn execute(
         }
     }
 
-    let verified = inspect(state, sources, target.clone(), Some(&journal))
-        .await?
-        .require_clear()?;
+    let verified = match inspect(state, sources, target.clone(), Some(&journal), false).await? {
+        Preview::Ready(verified) => verified,
+        Preview::Blocked(blockers) => {
+            return Ok(Execution::Paused {
+                blockers,
+                journal: Some(Box::new(journal)),
+                approved,
+            });
+        }
+    };
     if verified
         .conversations
         .iter()
@@ -1784,5 +2043,5 @@ pub(crate) async fn execute(
     }
     journal.phase = Phase::Complete;
     save(state, &journal)?;
-    Ok(target.main.clone())
+    Ok(Execution::Finished(target.main.clone()))
 }

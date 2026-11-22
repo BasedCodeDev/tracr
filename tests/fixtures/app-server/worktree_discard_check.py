@@ -144,7 +144,13 @@ def fake():
                 chats[tid]['archived'] = True
             save_state(store, state)
         elif method == 'thread/delete':
-            if state.get('fail') == tid:
+            if state.get('writer_on_delete') == tid:
+                error = f'thread {tid} already has an active writer'
+                if 'writer_load' in state:
+                    state['shared'] = state.pop('writer_load')
+                    del state['writer_on_delete']
+                    save_state(store, state)
+            elif state.get('fail') == tid:
                 error = 'injected delete failure'
             else:
                 assert tid in chats
@@ -152,6 +158,8 @@ def fake():
                 assert not any(t.get('parentThreadId') == tid for t in chats.values())
                 assert Path(state['worktree']).is_dir(), 'Git cleanup ran before Codex deletion'
                 state['deleted'].append(tid)
+                if state.get('delete_rollouts'):
+                    (store.parent / 'sessions' / f'rollout-writer-{tid}.jsonl').unlink()
                 del chats[tid]
                 save_state(store, state)
         elif method != 'initialize':
@@ -298,6 +306,195 @@ def check_local_terminals(root, binary):
         t.close()
 
 
+def check_writer_recovery(root, binary, scenario):
+    root.mkdir()
+    env = {**os.environ, 'XDG_STATE_HOME': str(root / 'state'), 'TMPDIR': str(root),
+           'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_CONFIG_NOSYSTEM': '1'}
+    env.pop('TRACR_DEV_CONTROL', None)
+    main, worktree, git = setup(root, env)
+    home = root / 'codex'
+    home.mkdir()
+    store = home / 'threads.json'
+    sessions = home / 'sessions'
+    sessions.mkdir()
+    first, blocked = (str(UUID(int=n)) for n in (31, 32))
+    chats = {}
+    for n, tid in enumerate((first, blocked), 31):
+        rollout = sessions / f'rollout-writer-{tid}.jsonl'
+        rollout.write_text(json.dumps({'type': 'session_meta', 'payload': {'id': tid}}) + '\n'
+                           + json.dumps({'type': 'turn_context', 'payload': {
+                               'active_permission_profile': None}}) + '\n')
+        chats[tid] = dict(id=tid, cwd=str(worktree), name=f'Conversation {n}',
+                          createdAt=n, updatedAt=n, archived=False,
+                          status={'type': 'notLoaded'}, source='cli', path=str(rollout))
+    state = dict(chats=chats, deleted=[], worktree=str(worktree),
+                 writer_on_delete=blocked, delete_rollouts=True)
+    if scenario == 'release':
+        state['writer_load'] = {'loaded': {blocked: {'type': 'idle'}}, 'attached': True}
+    save_state(store, state)
+
+    def retry():
+        t.send(b'\t')
+        t.expect('>[ Retry ]')
+        t.send(b'\r')
+
+    def still_paused():
+        assert worktree.is_dir()
+        assert git('branch', '--list', 'feature')
+        assert json.loads(store.read_text())['deleted'] == [first]
+
+    def launch(folder=worktree):
+        return Terminal([binary, '--codex-home', str(home), '--codex-bin',
+                         str(Path(__file__).resolve()), str(folder)], env, start_in_sessions=False)
+
+    def expect_tip_review(before, after):
+        t.expect('Type the branch name')
+        t.expect('The branch tip changed.')
+        t.expect('Previous commit ' + before)
+        t.expect('Current commit ' + after)
+        t.send(b'\x1b[6~')
+        t.expect('1 Codex conversations remaining')
+        t.expect('>[ Cancel ]')
+        still_paused()
+        assert journal.read_bytes() == original_journal
+
+    journal = root / 'state' / 'tracr' / 'worktree-discard' / 'current.json'
+    t = launch()
+    try:
+        t.expect('[◇ feature *]')
+        t.expect_focus('Folders')
+        t.expect_action('Discard worktree')
+        t.send(b'\x1b[3~')
+        t.expect('2 Codex conversations remaining')
+        confirm(t)
+        t.expect('Codex reports an active writer')
+        t.expect('1 conversation deletions verified')
+        t.expect('Conversation 32')
+        t.expect('Copy message')
+        t.expect('>[ Cancel ]')
+        still_paused()
+
+        if scenario == 'release':
+            def release():
+                t.send(b'\t\t')
+                t.expect('>[ Release idle conversations ]')
+                t.send(b'\r')
+
+            release()
+            t.expect('Still loaded. Close any Codex client')
+            still_paused()
+            saved = json.loads(store.read_text())
+            saved['shared']['attached'] = False
+            save_state(store, saved)
+            release()
+            t.expect('Choose Retry to continue discard')
+            assert (home / 'release.log').read_text().splitlines() == [
+                'thread/resume', 'thread/unsubscribe',
+            ] * 2
+            still_paused()
+        else:
+            assert 'Release idle conversations' not in t.text()
+            retry()
+            t.expect('>[ Cancel ]')
+            t.expect('Codex reports an active writer')
+            still_paused()
+            saved = json.loads(store.read_text())
+            del saved['writer_on_delete']
+            save_state(store, saved)
+            if scenario == 'changed':
+                (worktree / 'new-file.txt').write_text('Created while discard was paused.\n')
+            elif scenario == 'tip':
+                original_journal = journal.read_bytes()
+                original_tip = git('rev-parse', 'feature')
+                git('commit', '--allow-empty', '--only', '-qm', 'New tip during discard', cwd=worktree)
+                refreshed_tip = git('rev-parse', 'feature')
+
+        retry()
+        if scenario == 'changed':
+            t.expect('Type the branch name')
+            t.expect('changed.')
+            still_paused()
+            confirm(t)
+        elif scenario == 'tip':
+            expect_tip_review(original_tip, refreshed_tip)
+            t.send(b'\x1b')
+            t.wait(lambda: 'Type the branch name' not in t.text())
+            t.finish()
+            t.close()
+
+            other = worktree.with_name('unrelated')
+            git('worktree', 'add', '-q', str(other), 'unrelated')
+            t = launch(other)
+            t.expect('Unfinished discard')
+            t.expect('[◇ unrelated]')
+            t.expect_focus('Folders')
+            t.send(b'\x1b[3~')
+            t.expect(f'Unfinished discard for {worktree}. Press D to review it.')
+            t.send(b'D')
+            expect_tip_review(original_tip, refreshed_tip)
+            t.send(b'\x1b')
+            t.wait(lambda: 'Type the branch name' not in t.text())
+            t.finish()
+            t.close()
+            git('worktree', 'remove', str(other))
+
+            # Both recovery entry points should reopen the journal at the new tip.
+            t = launch()
+            t.expect('Unfinished discard')
+            t.expect('[◇ feature *]')
+            t.expect_focus('Folders')
+            t.expect_action('Discard worktree')
+            t.send(b'\x1b[3~')
+            expect_tip_review(original_tip, refreshed_tip)
+            t.send(b'\x1b')
+            t.wait(lambda: 'Type the branch name' not in t.text())
+
+            git('switch', '-qc', 'different', cwd=worktree)
+            t.send(b'D')
+            t.expect('The worktree has switched branches.')
+            assert journal.read_bytes() == original_journal
+            still_paused()
+            t.send(b'\x1b')
+            t.wait(lambda: 'The worktree has switched branches.' not in t.text())
+            git('switch', '-q', 'feature', cwd=worktree)
+            git('branch', '-d', 'different', cwd=worktree)
+
+            original_directory = worktree.with_name('original')
+            worktree.rename(original_directory)
+            worktree.mkdir()
+            for item in original_directory.iterdir():
+                item.rename(worktree / item.name)
+            t.send(b'D')
+            t.expect('The worktree directory or Git metadata was replaced.')
+            assert journal.read_bytes() == original_journal
+            still_paused()
+            t.send(b'\x1b')
+            t.wait(lambda: 'The worktree directory or Git metadata was replaced.' not in t.text())
+            for item in worktree.iterdir():
+                item.rename(original_directory / item.name)
+            worktree.rmdir()
+            original_directory.rename(worktree)
+
+            t.send(b'D')
+            expect_tip_review(original_tip, refreshed_tip)
+            git('commit', '--allow-empty', '--only', '-qm', 'New tip during review', cwd=worktree)
+            last_tip = git('rev-parse', 'feature')
+            confirm(t)
+            expect_tip_review(refreshed_tip, last_tip)
+            confirm(t)
+        t.expect('Worktree, local branch, and conversations discarded')
+        assert json.loads(store.read_text())['deleted'] == [first, blocked]
+        verify_git(main, worktree, git)
+        assert json.loads(journal.read_bytes())['phase'] == 'Complete'
+        if scenario == 'tip':
+            t.expect_action('Review unfinished discard', False)
+        t.finish()
+    except Exception as error:
+        raise AssertionError(t.text()) from error
+    finally:
+        t.close()
+
+
 def check_fake(root, binary):
     env = {**os.environ, 'XDG_STATE_HOME': str(root / 'state'),
            'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_CONFIG_NOSYSTEM': '1'}
@@ -439,7 +636,7 @@ def check_fake(root, binary):
         t.expect('Feature conversation · Running')
         assert worktree.exists() and not json.loads(store.read_text())['deleted']
         t.send(b'\x1b')
-        t.wait(lambda: 'Discard stopped' not in t.text())
+        t.wait(lambda: 'Codex still has these conversations loaded.' not in t.text())
         store.write_text(json.dumps(state))
 
         bare = worktree / '.tmp/real3/paginated/codex/.tmp/git-fixture'
@@ -1083,4 +1280,6 @@ if __name__ == '__main__':
                 check_archive(root / 'archive-sessions', binary)
                 check_archive_recovery(root / 'archive-recovery', binary)
                 check_fake(root, binary)
+                for scenario in ('resume', 'changed', 'release', 'tip'):
+                    check_writer_recovery(root / ('writer-' + scenario), binary, scenario)
         print('worktree discard: passed')

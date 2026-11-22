@@ -447,7 +447,7 @@ pub struct View {
     #[doc(hidden)]
     pub discard: Option<crate::worktree_discard_ui::Modal>,
     #[doc(hidden)]
-    pub discard_recovery_available: bool,
+    pub discard_recovery_root: Option<std::path::PathBuf>,
     pub recovery_index: usize,
     pub recovery_available: bool,
     pub error_dialog: Option<crate::error_dialog::ErrorDialog>,
@@ -513,7 +513,7 @@ impl Default for View {
             folder_move: Default::default(),
             worktree_create: Default::default(),
             discard: None,
-            discard_recovery_available: false,
+            discard_recovery_root: None,
             recovery_index: Default::default(),
             recovery_available: Default::default(),
             error_dialog: Default::default(),
@@ -2444,14 +2444,14 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
     }
     if view.context() == 0 {
         entries.push((CreateWorktree, "Folders", "w", "Create worktree"));
-        if crate::worktree_discard_ui::selected(browser).is_some()
-            && !view.discard_recovery_available
+        if let Some(selected) = crate::worktree_discard_ui::selected(browser)
+            && view.discard_recovery_root.as_deref().is_none_or(|root| root == selected)
             && crate::worktree_discard_ui::unavailable(browser).is_none()
         {
             entries.push((DiscardWorktree, "Folders", "Delete", "Discard worktree…"));
         }
     }
-    if view.discard_recovery_available && view.context() != 2 {
+    if view.discard_recovery_root.is_some() && view.context() != 2 {
         entries.push((RecoverDiscard, "Folders", "D", "Review unfinished discard"));
     }
     if view.context() == 2 {
@@ -4096,7 +4096,7 @@ pub enum Action {
     RetryDiscard,
     ReleaseDiscardIdle,
     ReviewArchiveRelease,
-    CopyArchiveReport,
+    CopyDiscardReport,
     ReviewDiscardTerminals,
     ConfirmDiscardTerminals,
     CloseDiscard,
@@ -4839,7 +4839,7 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
         {
             Command::DeleteSession
         }
-        KeyCode::Char('D') if view.discard_recovery_available => Command::RecoverDiscard,
+        KeyCode::Char('D') if view.discard_recovery_root.is_some() => Command::RecoverDiscard,
         KeyCode::Char('u') => Command::Recover,
         KeyCode::Char('a') => Command::Archives,
         KeyCode::Char('l') if view.focus == 0 => Command::FolderRight,
@@ -5397,7 +5397,7 @@ pub async fn run_with_startup_trace(
     if let Some(state) = &relocation_state {
         match crate::worktree_discard::pending(state) {
             Ok(Some(journal)) => {
-                view.discard_recovery_available = true;
+                view.discard_recovery_root = Some(journal.root().to_owned());
                 view.message = Some(format!(
                     "Unfinished discard. Press D to review. {}",
                     journal.progress()
@@ -5654,7 +5654,7 @@ pub async fn run_with_startup_trace(
                             browser.open_folder(main);
                             view.focus = 0;
                             view.git_focus = false;
-                            view.discard_recovery_available = false;
+                            view.discard_recovery_root = None;
                             view.message = Some("Worktree, local branch, and conversations discarded.".into());
                         }
                         Err(error) if session => {
@@ -5666,11 +5666,11 @@ pub async fn run_with_startup_trace(
                             let pending = relocation_state.as_deref().map(crate::worktree_discard::pending).transpose();
                             let progress = match pending {
                                 Ok(Some(Some(journal))) => {
-                                    view.discard_recovery_available = true;
+                                    view.discard_recovery_root = Some(journal.root().to_owned());
                                     format!("{} Press D to review remaining cleanup.", journal.progress())
                                 }
                                 Ok(_) => {
-                                    view.discard_recovery_available = false;
+                                    view.discard_recovery_root = None;
                                     String::new()
                                 }
                                 Err(error) => format!("Cannot read discard progress: {error}"),
@@ -5686,6 +5686,8 @@ pub async fn run_with_startup_trace(
                         candidates_dirty = true;
                     }
                     discovery.refresh(&mut browser);
+                } else if let Some(root) = modal.recovery_root() {
+                    view.discard_recovery_root = Some(root.to_owned());
                 } else if refreshing_archive {
                     discovery.refresh(&mut browser);
                 }
@@ -6018,9 +6020,9 @@ pub async fn run_with_startup_trace(
                             }
                         }
                         Action::ReviewArchiveRelease => {}
-                        Action::CopyArchiveReport => {
+                        Action::CopyDiscardReport => {
                             if let Some(modal) = &mut view.discard {
-                                modal.copy_archive_report();
+                                modal.copy_report();
                             }
                         }
                         Action::OpenSessionDelete => {
@@ -6043,10 +6045,16 @@ pub async fn run_with_startup_trace(
                                 Ok(journal) => journal,
                                 Err(error) => { view.message = Some(error); continue; }
                             };
-                            view.discard_recovery_available = journal.is_some();
+                            view.discard_recovery_root = journal.as_ref().map(|journal| journal.root().to_owned());
                             let selected = crate::worktree_discard_ui::selected(&browser);
-                            if matches!(action, Action::OpenDiscard) && journal.is_some() {
-                                view.message = Some("Press D to review the unfinished discard first.".into());
+                            if matches!(action, Action::OpenDiscard)
+                                && let Some(journal) = &journal
+                                && Some(journal.root()) != selected
+                            {
+                                view.message = Some(format!(
+                                    "Unfinished discard for {}. Press D to review it.",
+                                    crate::browser::safe_text(&journal.root().display().to_string())
+                                ));
                                 continue;
                             }
                             let Some(root) = journal.as_ref().map(|journal| journal.root()).or(selected) else { continue };
