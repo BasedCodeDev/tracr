@@ -13,9 +13,7 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::Span,
-    widgets::{
-        Block, BorderType, Borders, Cell, Clear, Padding, Paragraph, Row, Table, TableState, Wrap,
-    },
+    widgets::{Block, BorderType, Borders, Cell, Padding, Paragraph, Row, Table, TableState, Wrap},
 };
 use std::{
     io::{self, Read, Write},
@@ -1688,10 +1686,7 @@ impl Manager {
             width,
             height,
         );
-        if let Some(animation) = animation {
-            animation.cover(area);
-        }
-        frame.render_widget(Clear, area);
+        crate::modal::clear_popup(frame, area);
         let block = Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Thick)

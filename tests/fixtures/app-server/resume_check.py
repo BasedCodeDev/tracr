@@ -93,6 +93,7 @@ for action in ('normal', 'nonzero', 'ctrl-c', 'sigterm', 'kill-timeout', 'reload
                 if action in ('nonzero', 'ctrl-c'):
                     wait(lambda: 'Terminal exited' in screen.text())
                     os.write(master, b'\x1b')
+                    wait(lambda: 'Terminal exited' not in screen.text())
                 wait(lambda: os.tcgetpgrp(master) == child.pid)
                 # Wait for refreshed browser before quitting.
                 wait(lambda: b'Sessions' in output[return_mark:])

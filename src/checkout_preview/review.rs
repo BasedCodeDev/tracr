@@ -8,7 +8,7 @@ use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, 
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
-    style::{Color, Modifier, Style},
+    style::{Color, Style},
     text::{Line, Span},
     widgets::{Block, BorderType, Borders, Padding},
 };
@@ -134,15 +134,7 @@ impl Review {
             .min(self.scroll_limit.get());
     }
 
-    pub fn draw(
-        &self,
-        frame: &mut Frame<'_>,
-        title: &str,
-        checkout: &Path,
-        stopping: bool,
-        background: Option<[u8; 3]>,
-    ) {
-        dim_backdrop(frame, background);
+    pub fn draw(&self, frame: &mut Frame<'_>, title: &str, checkout: &Path, stopping: bool) {
         let heading = if stopping {
             "Stopping preview…"
         } else {
@@ -296,28 +288,6 @@ fn draw_details(frame: &mut Frame<'_>, area: Rect, title: &str, checkout: &Path)
     );
 }
 
-fn dim_backdrop(frame: &mut Frame<'_>, background: Option<[u8; 3]>) {
-    let (foreground, dim) = background.map_or((Color::DarkGray, Modifier::DIM), |[r, g, b]| {
-        // Move a short distance away from the terminal background in either
-        // direction, so the same low emphasis works on dark and light themes.
-        let light = u32::from(r) * 212 + u32::from(g) * 715 + u32::from(b) * 73 >= 128_000;
-        let [r, g, b] = [r, g, b].map(|channel| {
-            let channel = u16::from(channel);
-            if light {
-                (channel * 86 / 100) as u8
-            } else {
-                (channel + (255 - channel) * 14 / 100) as u8
-            }
-        });
-        (Color::Rgb(r, g, b), Modifier::empty())
-    });
-    for cell in &mut frame.buffer_mut().content {
-        cell.fg = foreground;
-        cell.bg = Color::Reset;
-        cell.modifier = (cell.modifier & Modifier::HIDDEN) | dim;
-    }
-}
-
 impl Drop for Review {
     fn drop(&mut self) {
         self.stop_loading();
@@ -328,7 +298,9 @@ impl Drop for Review {
 mod tests {
     use super::*;
     use crossterm::event::{KeyEvent, MouseEvent};
-    use ratatui::{Terminal, backend::TestBackend, buffer::Buffer, widgets::Paragraph};
+    use ratatui::{
+        Terminal, backend::TestBackend, buffer::Buffer, style::Modifier, widgets::Paragraph,
+    };
 
     fn draw(
         terminal: &mut Terminal<TestBackend>,
@@ -343,13 +315,14 @@ mod tests {
                     .bg(Color::Red)
                     .add_modifier(Modifier::BOLD | Modifier::REVERSED);
                 frame.render_widget(Paragraph::new("Codex").style(bright), frame.area());
-                review.draw(
-                    frame,
-                    "Update review flow",
-                    Path::new("/home/example/very-long-project-root/.worktrees/feature"),
-                    stopping,
-                    background,
-                );
+                modal::draw_overlay(frame, background, None, |frame| {
+                    review.draw(
+                        frame,
+                        "Update review flow",
+                        Path::new("/home/example/very-long-project-root/.worktrees/feature"),
+                        stopping,
+                    );
+                });
             })
             .unwrap();
     }

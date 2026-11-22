@@ -178,7 +178,8 @@ while True:
         terminal.send(b'\r')
         terminal.expect('>[ Save & launch ]')
         terminal.send(b'\x1b[Z\r')
-        terminal.expect('F5 Preview')
+        # The terminal hint can repaint before the old editor contents disappear.
+        terminal.wait(lambda: 'F5 Preview' in terminal.text() and 'This checkout only' not in terminal.text())
         assert '# external change' in config.read_text()
         assert 'one argument' in config.read_text()
         assert '# keep project comment' in command_path.read_text()

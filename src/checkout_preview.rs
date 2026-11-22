@@ -167,17 +167,12 @@ impl Controller {
         matches!(&self.state, Some(State::Running { owner, .. }) if terminal == Some(owner.id))
     }
 
-    pub(crate) fn draw_review(
-        &self,
-        frame: &mut Frame<'_>,
-        title: &str,
-        background: Option<[u8; 3]>,
-    ) {
+    pub(crate) fn draw_review(&self, frame: &mut Frame<'_>, title: &str) {
         if let Some(State::Running {
             root, stop, review, ..
         }) = &self.state
         {
-            review.draw(frame, title, root, stop.is_none(), background);
+            review.draw(frame, title, root, stop.is_none());
         }
     }
 

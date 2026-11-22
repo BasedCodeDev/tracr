@@ -110,7 +110,7 @@ impl Dialog {
             width,
             height,
         );
-        frame.render_widget(Clear, popup);
+        crate::modal::clear_popup(frame, popup);
         let mut text = format!("{}\n\n", self.context);
         match &self.reason {
             Reason::StillLoaded => text.push_str(crate::relocation::STILL_LOADED_DETAIL),
