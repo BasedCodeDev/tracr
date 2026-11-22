@@ -1722,16 +1722,19 @@ impl Discovery {
         }
     }
     pub fn detail(&mut self, browser: &Browser) {
-        let Some(key) = browser.selected.clone() else {
-            return;
-        };
-        if self.requested.contains(&key) {
+        if let Some(key) = browser.selected.as_ref() {
+            self.detail_for(browser, key);
+        }
+    }
+
+    pub(crate) fn detail_for(&mut self, browser: &Browser, key: &SessionKey) {
+        if self.requested.contains(key) {
             return;
         }
         let owner = browser
             .sources
             .iter()
-            .find(|s| s.committed.contains_key(&key) || s.staging.contains_key(&key));
+            .find(|s| s.committed.contains_key(key) || s.staging.contains_key(key));
         // Wait for this source's discovery so a detail request cannot delay its pagination.
         let Some(provider) = owner
             .filter(|s| !s.loading)
@@ -1739,6 +1742,7 @@ impl Discovery {
         else {
             return;
         };
+        let key = key.clone();
         self.requested.insert(key.clone());
         let tx = self.tx.clone();
         let generation = browser.generation;

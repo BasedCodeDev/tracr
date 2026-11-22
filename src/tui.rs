@@ -895,8 +895,6 @@ impl View {
             Some(Modal::Error(dialog))
         } else if let Some(modal) = &self.session_release {
             Some(Modal::SessionRelease(modal))
-        } else if let Some(picker) = &self.open_sessions {
-            Some(Modal::OpenSessions(picker))
         } else if let Some(modal) = &self.discard {
             Some(Modal::Discard(modal))
         } else if let Some(modal) = &self.worktree_create {
@@ -907,6 +905,8 @@ impl View {
             Some(Modal::CommitInfo(info))
         } else if let Some(info) = &self.info {
             Some(Modal::SessionInfo(info))
+        } else if let Some(picker) = &self.open_sessions {
+            Some(Modal::OpenSessions(picker))
         } else if let Some(modal) = &self.relink {
             Some(Modal::Relink(modal))
         } else if self.editing {
@@ -2128,6 +2128,8 @@ fn draw_modal(frame: &mut Frame<'_>, browser: &Browser, view: &View, modal: Moda
     }
 }
 
+const STOP_SESSION_SHORTCUT: &str = "Del / x / Shift+U";
+
 #[derive(Default)]
 pub struct OpenSessionPicker {
     selected: Option<crate::domain::SessionKey>,
@@ -2148,10 +2150,16 @@ impl OpenSessionPicker {
         let rows = browser.open_sessions();
         let size = u16::try_from(rows.len())
             .unwrap_or(u16::MAX)
-            .saturating_add(3);
+            .saturating_add(4);
         let title = format!("Open sessions ({})", rows.len());
         let body = crate::modal::shell(frame, &title, 78, size.clamp(5, 100));
-        let footer = u16::from(body.height > 1);
+        let hints = Paragraph::new(format!(
+            "Enter → Open  │  {STOP_SESSION_SHORTCUT} → Stop  │  i → Info  │  Esc → Close"
+        ))
+        .wrap(Wrap { trim: true });
+        let footer = hints
+            .line_count(body.width)
+            .min(usize::from(body.height.saturating_sub(1))) as u16;
         let list_area = Rect {
             height: body.height.saturating_sub(footer),
             ..body
@@ -2196,10 +2204,10 @@ impl OpenSessionPicker {
         }
         if footer > 0 {
             frame.render_widget(
-                Paragraph::new("Enter → Open  │  x / Del → Stop  │  Esc → Close"),
+                hints,
                 Rect {
-                    y: body.bottom() - 1,
-                    height: 1,
+                    y: body.bottom() - footer,
+                    height: footer,
                     ..body
                 },
             );
@@ -2719,6 +2727,7 @@ enum Command {
     Resume,
     BackgroundTerminal,
     Info,
+    WorktreeInfo,
     CommitInfo,
     CommitDetailsKey(KeyCode),
     Relink,
@@ -2781,6 +2790,14 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
         }
     }
     use Command::*;
+    let stop_session = |section| {
+        (
+            ReleaseSession,
+            section,
+            STOP_SESSION_SHORTCUT,
+            "Stop session…",
+        )
+    };
     let folder_child = if view.context() == 0 {
         view.folder_child(browser)
     } else {
@@ -2878,42 +2895,43 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
             ]);
         }
     } else {
-        entries.push(if can_create(browser) && browser.visible().is_empty() {
+        let enter_creates = can_create(browser)
+            && browser.visible().is_empty()
+            && view.selected_session_terminal(browser).is_none();
+        entries.push(if enter_creates {
             (Create, "Sessions", "Enter / n", "Create new session")
         } else {
             (Resume, "Sessions", "Enter", "Open session")
         });
-        if !browser.visible().is_empty() || !can_create(browser) {
+        if !enter_creates {
             entries.push((Create, "Sessions", "n", "Create new session"));
         }
         entries.extend([
             (Info, "Sessions", "i", "Session information"),
             (Relink, "Sessions", "m", "Move session"),
             (ArchiveSession, "Sessions", "Shift+A", "Archive session"),
-            (DeleteSession, "Sessions", "Delete", "Delete session…"),
-            (ReleaseSession, "Sessions", "x / Shift+U", "Stop session…"),
+            (DeleteSession, "Sessions", "Shift+Del", "Delete session…"),
+            stop_session("Sessions"),
         ]);
     }
-    if view.context() == 0 && selected_checkout(browser).is_some() {
-        entries.push((Info, "Folders", "i", "Worktree information"));
-    }
     if view.context() == 0 {
-        if matches!(browser.folder, FolderFilter::Path(_)) {
-            let (command, label) = if folder_child.is_some() {
-                (ReleaseSession, "Stop session…")
-            } else {
-                (ReleaseFolderSessions, "Stop sessions…")
-            };
-            entries.push((
-                command,
-                "Folders",
-                if folder_child.is_some() {
-                    "x / Shift+U"
-                } else {
-                    "Shift+U"
-                },
-                label,
-            ));
+        if folder_child.is_some() {
+            entries.extend([
+                (Info, "Folders", "i", "Session information"),
+                stop_session("Folders"),
+            ]);
+        } else {
+            if selected_checkout(browser).is_some() {
+                entries.push((WorktreeInfo, "Folders", "i", "Worktree information"));
+            }
+            if matches!(browser.folder, FolderFilter::Path(_)) {
+                entries.push((
+                    ReleaseFolderSessions,
+                    "Folders",
+                    "Shift+U",
+                    "Stop sessions…",
+                ));
+            }
         }
         entries.push((CreateWorktree, "Folders", "w", "Create worktree"));
         if folder_child.is_none()
@@ -2924,7 +2942,7 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
                 .is_none_or(|root| root == selected)
             && crate::worktree_discard_ui::unavailable(browser).is_none()
         {
-            entries.push((DiscardWorktree, "Folders", "Delete", "Discard worktree…"));
+            entries.push((DiscardWorktree, "Folders", "Del", "Discard worktree…"));
         }
     }
     if view.discard_recovery_root.is_some() && view.context() != 2 {
@@ -2944,11 +2962,15 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
             },
         ));
         if !view.git_hidden && !view.git_size_limited {
+            let git_conversation = selected_git_session(browser, view);
+            let session_selected = !view.git_details_focused && git_conversation.is_some();
             entries.push((
-                CommitInfo,
+                if session_selected { Info } else { CommitInfo },
                 "Git",
                 "i",
-                if view.git_details_focused {
+                if session_selected {
+                    "Session information"
+                } else if view.git_details_focused {
                     "Focus Git history"
                 } else if view.git_zoomed {
                     "Focus commit details"
@@ -2956,7 +2978,6 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
                     "Commit information"
                 },
             ));
-            let git_conversation = selected_git_session(browser, view);
             entries.push((
                 GitSelectWorktree,
                 "Git",
@@ -2980,8 +3001,8 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
                 "w",
                 "Create worktree from selected commit",
             ));
-            if !view.git_details_focused && git_conversation.is_some() {
-                entries.push((ReleaseSession, "Git", "x / Shift+U", "Stop session…"));
+            if session_selected {
+                entries.push(stop_session("Git"));
             }
             entries.extend([
                 (GitUp, "Git", "↑ / k", "Previous commit/session"),
@@ -3324,14 +3345,17 @@ fn unavailable(command: Command, browser: &Browser, view: &View) -> Option<Strin
         {
             Some("Select a concrete folder first.".into())
         }
-        Command::Info if view.focus == 0 && selected_checkout(browser).is_none() => {
+        Command::WorktreeInfo if selected_checkout(browser).is_none() => {
             Some("Select a checkout folder first.".into())
         }
-        Command::Info if view.focus == 1 && selected_session(browser).is_none() => {
-            Some("Select a session first.".into())
-        }
+        Command::Info => selected_session_details(browser, view).err(),
         Command::Relink => relink_unavailable(browser),
         Command::ArchiveSession => session_archive_target(browser).err(),
+        Command::DeleteSession
+            if view.context() != 1 || view.selected_session_terminal(browser).is_some() =>
+        {
+            Some("Select a saved session in Sessions.".into())
+        }
         Command::DeleteSession => session_delete_target(browser).err(),
         Command::OpenFolderSession
             if !matches!(
@@ -3367,6 +3391,11 @@ fn unavailable(command: Command, browser: &Browser, view: &View) -> Option<Strin
             } else {
                 None
             }
+        }
+        Command::Resume
+            if view.context() == 1 && view.selected_session_terminal(browser).is_some() =>
+        {
+            None
         }
         Command::Resume => {
             let session = browser
@@ -4339,7 +4368,7 @@ fn draw_pane(frame: &mut Frame<'_>, area: Rect, pane: usize, browser: &Browser, 
                     ListItem::new(vec![
                         title_line(s).0,
                         if manager.owns(&s.key) {
-                            Line::from("Open here · Enter Open · x Stop session")
+                            Line::from("Open here · Enter → Open · Del → Stop")
                         } else {
                             session_metadata(browser, s, now)
                         },
@@ -4568,7 +4597,9 @@ fn session_information(
         }
         Some(Err(error)) => notices.push(format!("Could not load session information: {error}")),
         Some(Ok(None)) => notices.push("Session no longer available".into()),
-        None => notices.push("Fetching metadata…".into()),
+        None if browser.saved_session(&s.key).is_some() => {
+            notices.push("Fetching metadata…".into());
+        }
         _ => (),
     }
     if is_unlinked(browser, s) || crate::domain::resume_blocker(s).is_some() {
@@ -4637,7 +4668,14 @@ fn session_information(
                 rows: vec![
                     status,
                     Row::new("Last activity", activity),
-                    Row::new("Created", local_date(s.created_at)),
+                    Row::new(
+                        "Created",
+                        if s.created_at == 0 {
+                            "Not recorded".into()
+                        } else {
+                            local_date(s.created_at)
+                        },
+                    ),
                     Row::new(
                         "Agent",
                         if s.key.provider.0 == "codex" {
@@ -4692,10 +4730,7 @@ impl InfoModal {
         }
     }
     pub fn refresh(&mut self, browser: &Browser) {
-        let current = browser
-            .all()
-            .into_iter()
-            .find(|s| s.key == self.session.key);
+        let current = session_details(browser, &self.session.key);
         let missing = current.is_none() && !browser.loading();
         if let Some(current) = current {
             self.session = current;
@@ -4804,52 +4839,28 @@ fn stop_target(
     Ok((state, target))
 }
 
-fn release_targets(
+fn panel_session_key(
     browser: &Browser,
     view: &View,
-) -> Result<Vec<crate::worktree_discard::SessionTarget>, String> {
-    if coordination_state_dir(browser).is_none() {
-        return Err("Persistent state is required to coordinate stopping sessions.".into());
-    }
-    let sessions = browser.open_sessions();
-    let key = match view.context() {
-        0 => match view.folder_child(browser) {
-            Some(FolderChild::Conversation(key)) => Some(key.clone()),
-            None => {
-                let FolderFilter::Path(root) = &browser.folder else {
-                    return Err("Select a concrete folder first.".into());
-                };
-                let targets: Vec<_> = sessions
-                    .into_iter()
-                    .filter(|(session, _)| {
-                        session
-                            .cwd
-                            .as_ref()
-                            .is_some_and(|cwd| browser.path_in_subtree(cwd, root))
-                    })
-                    .filter_map(|(session, _)| codex_target(browser, session))
-                    .collect();
-                return if targets.is_empty() {
-                    Err("This folder has no open Codex sessions.".into())
-                } else {
-                    Ok(targets)
-                };
-            }
-        },
+) -> Result<Option<crate::domain::SessionKey>, String> {
+    Ok(match view.context() {
+        0 => view
+            .folder_child(browser)
+            .map(|FolderChild::Conversation(key)| key.clone()),
         1 => {
             let id = view
                 .terminals
                 .borrow()
                 .active
                 .or_else(|| view.selected_session_terminal(browser));
-            let terminals = view.terminals.borrow();
             if let Some(id) = id {
-                let key = terminals
-                    .open_terminals()
-                    .find(|terminal| terminal.id == id)
-                    .and_then(|terminal| terminals.conversation_key(terminal));
+                let terminals = view.terminals.borrow();
                 Some(
-                    key.ok_or("Waiting for Codex to identify this session.")?
+                    terminals
+                        .open_terminals()
+                        .find(|terminal| terminal.id == id)
+                        .and_then(|terminal| terminals.conversation_key(terminal))
+                        .ok_or("Waiting for Codex to identify this session.")?
                         .clone(),
                 )
             } else {
@@ -4860,12 +4871,73 @@ fn release_targets(
             selected_git_session(browser, view).map(|row| row.session.key)
         }
         _ => None,
-    };
+    })
+}
+
+fn session_details(
+    browser: &Browser,
+    key: &crate::domain::SessionKey,
+) -> Option<crate::domain::SessionSummary> {
+    browser
+        .open_sessions()
+        .into_iter()
+        .find_map(|(session, _)| (&session.key == key).then_some(session))
+        .or_else(|| browser.saved_session(key))
+}
+
+fn selected_session_details(
+    browser: &Browser,
+    view: &View,
+) -> Result<crate::domain::SessionSummary, String> {
+    panel_session_key(browser, view)?
+        .and_then(|key| session_details(browser, &key))
+        .ok_or_else(|| "Select a session first.".into())
+}
+
+fn release_targets(
+    browser: &Browser,
+    view: &View,
+) -> Result<Vec<crate::worktree_discard::SessionTarget>, String> {
+    if coordination_state_dir(browser).is_none() {
+        return Err("Persistent state is required to coordinate stopping sessions.".into());
+    }
+    let sessions = browser.open_sessions();
+    let key = panel_session_key(browser, view)?;
+    if view.context() == 0 && key.is_none() {
+        let FolderFilter::Path(root) = &browser.folder else {
+            return Err("Select a concrete folder first.".into());
+        };
+        let targets: Vec<_> = sessions
+            .into_iter()
+            .filter(|(session, _)| {
+                session
+                    .cwd
+                    .as_ref()
+                    .is_some_and(|cwd| browser.path_in_subtree(cwd, root))
+            })
+            .filter_map(|(session, _)| codex_target(browser, session))
+            .collect();
+        return if targets.is_empty() {
+            Err("This folder has no open Codex sessions.".into())
+        } else {
+            Ok(targets)
+        };
+    }
     let session = sessions
         .into_iter()
         .find(|(session, _)| Some(&session.key) == key.as_ref())
         .map(|(session, _)| session)
-        .ok_or("Select an open session first.")?;
+        .ok_or_else(|| {
+            if view.context() == 1
+                && key.as_ref().is_some_and(|key| {
+                    browser.runtime_status(key) == crate::domain::RuntimeStatus::Unloaded
+                })
+            {
+                "This session is already stopped."
+            } else {
+                "Select an open session first."
+            }
+        })?;
     let (_, target) = stop_target(browser, session)?;
     Ok(vec![target])
 }
@@ -5206,6 +5278,15 @@ fn drawer_shortcut(key: KeyEvent) -> bool {
             .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER)
 }
 
+fn stop_session_key(key: KeyEvent) -> bool {
+    key.kind == KeyEventKind::Press
+        && match key.modifiers {
+            KeyModifiers::NONE => matches!(key.code, KeyCode::Delete | KeyCode::Char('x' | 'U')),
+            KeyModifiers::SHIFT => matches!(key.code, KeyCode::Char('u' | 'U')),
+            _ => false,
+        }
+}
+
 pub fn handle_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Action {
     if let Some(modal) = &mut view.session_release {
         return modal.key(key);
@@ -5256,47 +5337,6 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
             }
             return execute_command(command, browser, view);
         }
-    }
-    if let Some(mut picker) = view.open_sessions.take() {
-        let rows = browser.open_sessions();
-        let index = picker.selection(&rows);
-        let selected = rows.get(index).map(|(session, _)| session.clone());
-        match key.code {
-            KeyCode::Esc | KeyCode::Char('g' | 'o' | 'O') => return Action::Continue,
-            KeyCode::Enter if key.kind == KeyEventKind::Press => {
-                if let Some(session) = selected {
-                    return open_conversation(browser, view, session.key);
-                }
-            }
-            KeyCode::Delete | KeyCode::Char('x' | 'U') if key.kind == KeyEventKind::Press => {
-                if let Some(session) = selected {
-                    match stop_target(browser, session) {
-                        Ok((state, target)) => {
-                            view.session_release = Some(crate::session_release_ui::Modal::new(
-                                state.to_path_buf(),
-                                vec![target],
-                                false,
-                            ));
-                        }
-                        Err(reason) => view.message = Some(reason),
-                    }
-                    view.open_sessions = Some(picker);
-                    return Action::Continue;
-                }
-            }
-            code => {
-                let code = match code {
-                    KeyCode::Char('j') => KeyCode::Down,
-                    KeyCode::Char('k') => KeyCode::Up,
-                    code => code,
-                };
-                picker.selected = rows
-                    .get(list_index(code, index, rows.len(), picker.page.get()))
-                    .map(|(session, _)| session.key.clone());
-            }
-        }
-        view.open_sessions = Some(picker);
-        return Action::Continue;
     }
     if let Some(dialog) = view.terminal_recovery.as_mut() {
         use crate::terminal_recovery::Event;
@@ -5371,6 +5411,54 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
                 return Action::Continue;
             }
         }
+    }
+    if let Some(mut picker) = view.open_sessions.take() {
+        let rows = browser.open_sessions();
+        let index = picker.selection(&rows);
+        let selected = rows.get(index).map(|(session, _)| session.clone());
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('g' | 'o' | 'O') => return Action::Continue,
+            KeyCode::Enter if key.kind == KeyEventKind::Press => {
+                if let Some(session) = selected {
+                    return open_conversation(browser, view, session.key);
+                }
+            }
+            _ if stop_session_key(key) => {
+                if let Some(session) = selected {
+                    picker.selected = Some(session.key.clone());
+                    match stop_target(browser, session) {
+                        Ok((state, target)) => {
+                            view.session_release = Some(crate::session_release_ui::Modal::new(
+                                state.to_path_buf(),
+                                vec![target],
+                                false,
+                            ));
+                        }
+                        Err(reason) => view.message = Some(reason),
+                    }
+                    view.open_sessions = Some(picker);
+                    return Action::Continue;
+                }
+            }
+            KeyCode::Char('i') if key.kind == KeyEventKind::Press && key.modifiers.is_empty() => {
+                if let Some(session) = selected {
+                    picker.selected = Some(session.key.clone());
+                    view.info = Some(InfoModal::new(browser, session));
+                }
+            }
+            code => {
+                let code = match code {
+                    KeyCode::Char('j') => KeyCode::Down,
+                    KeyCode::Char('k') => KeyCode::Up,
+                    code => code,
+                };
+                picker.selected = rows
+                    .get(list_index(code, index, rows.len(), picker.page.get()))
+                    .map(|(session, _)| session.key.clone());
+            }
+        }
+        view.open_sessions = Some(picker);
+        return Action::Continue;
     }
     if let Some(modal) = view.folder_move.as_mut() {
         return modal.key(key);
@@ -5739,13 +5827,13 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
     if key.modifiers.contains(KeyModifiers::ALT) {
         return Action::Continue;
     }
-    if key.kind == KeyEventKind::Press
-        && matches!(key.code, KeyCode::Char('U' | 'u'))
-        && (key.modifiers == KeyModifiers::SHIFT
-            || (key.code == KeyCode::Char('U') && key.modifiers.is_empty()))
-    {
+    if stop_session_key(key) {
         let command = if view.context() == 0 && view.folder_child(browser).is_none() {
-            Command::ReleaseFolderSessions
+            match key.code {
+                KeyCode::Delete => Command::DiscardWorktree,
+                KeyCode::Char('u' | 'U') => Command::ReleaseFolderSessions,
+                _ => Command::ReleaseSession,
+            }
         } else {
             Command::ReleaseSession
         };
@@ -5756,7 +5844,6 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
             KeyCode::Char('b') => Command::GitToggle,
             KeyCode::Esc => Command::GitReturn,
             KeyCode::Char('g' | 'o' | 'O') => Command::OpenSessions,
-            KeyCode::Char('x') => Command::ReleaseSession,
             KeyCode::Char('q') => Command::Quit,
             KeyCode::Char('r') => Command::Refresh,
             KeyCode::Char('?') => Command::Help,
@@ -5765,6 +5852,7 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
             }
             KeyCode::Enter if key.kind != KeyEventKind::Repeat => Command::GitSelectWorktree,
             KeyCode::Char('w') => Command::CreateWorktree,
+            KeyCode::Char('i') if selected_git_session(browser, view).is_some() => Command::Info,
             KeyCode::Char('i') => Command::CommitInfo,
             KeyCode::Up | KeyCode::Char('k') => Command::GitUp,
             KeyCode::Down | KeyCode::Char('j') => Command::GitDown,
@@ -5785,11 +5873,13 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
             return Action::Continue;
         }
         KeyCode::Char('g' | 'o' | 'O') => Command::OpenSessions,
-        KeyCode::Char('x') => Command::ReleaseSession,
         KeyCode::Char('q') => Command::Quit,
         KeyCode::Char('/') => Command::Search,
         KeyCode::Char('r') => Command::Refresh,
-        KeyCode::Char('i') if !view.git_focus => Command::Info,
+        KeyCode::Char('i') if view.focus == 0 && view.folder_child(browser).is_none() => {
+            Command::WorktreeInfo
+        }
+        KeyCode::Char('i') => Command::Info,
         KeyCode::Char('n') if view.focus == 1 => Command::Create,
         KeyCode::Char('n') if view.focus == 0 => Command::Create,
         KeyCode::Char('m') if view.focus == 1 => Command::Relink,
@@ -5805,12 +5895,9 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
             Command::ArchiveSession
         }
         KeyCode::Delete
-            if view.focus == 0 && key.kind == KeyEventKind::Press && key.modifiers.is_empty() =>
-        {
-            Command::DiscardWorktree
-        }
-        KeyCode::Delete
-            if view.focus == 1 && key.kind == KeyEventKind::Press && key.modifiers.is_empty() =>
+            if view.context() == 1
+                && key.kind == KeyEventKind::Press
+                && key.modifiers == KeyModifiers::SHIFT =>
         {
             Command::DeleteSession
         }
@@ -5850,7 +5937,7 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
     if view.context() == 1
         && matches!(
             command,
-            Command::Info | Command::Relink | Command::ArchiveSession | Command::DeleteSession
+            Command::Relink | Command::ArchiveSession | Command::DeleteSession
         )
         && view.selected_session_terminal(browser).is_some()
     {
@@ -6063,20 +6150,20 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
                 view.message = Some("Select a visible Git commit first.".into());
             }
         }
-        Command::Info => {
-            if view.focus == 0 {
-                if let Some(path) = selected_checkout(browser) {
-                    view.error_dialog = Some(crate::error_dialog::ErrorDialog::information(
-                        "Worktree information",
-                        format!(
-                            "{}\n\nUncommitted changes: {}\n\n* marks staged, unstaged, or untracked changes. Ignored files are excluded.",
-                            path.display(),
-                            worktree_status_description(browser, path)
-                        ),
-                    ));
-                }
-            } else if let Some(session) = selected_session(browser) {
-                view.info = Some(InfoModal::new(browser, session));
+        Command::Info => match selected_session_details(browser, view) {
+            Ok(session) => view.info = Some(InfoModal::new(browser, session)),
+            Err(reason) => view.message = Some(reason),
+        },
+        Command::WorktreeInfo => {
+            if let Some(path) = selected_checkout(browser) {
+                view.error_dialog = Some(crate::error_dialog::ErrorDialog::information(
+                    "Worktree information",
+                    format!(
+                        "{}\n\nUncommitted changes: {}\n\n* marks staged, unstaged, or untracked changes. Ignored files are excluded.",
+                        path.display(),
+                        worktree_status_description(browser, path)
+                    ),
+                ));
             }
         }
         Command::OpenSessions => {
@@ -6912,7 +6999,11 @@ pub async fn run_with_preview_config(
                 checks.finish("ok", None);
             }
             if pending.iter().all(Option::is_none) && relink_task.iter().all(Option::is_none) {
-                discovery.detail(&browser);
+                if let Some(info) = &view.info {
+                    discovery.detail_for(&browser, &info.session.key);
+                } else {
+                    discovery.detail(&browser);
+                }
             }
             if pending[usize::from(view.dialog_area)].as_ref().is_some_and(|p| p.task.is_finished()) {
                 let mut ready = pending[usize::from(view.dialog_area)].take().expect("finished preparation");
@@ -8392,6 +8483,8 @@ mod cleanup_tests {
             .collect();
         assert_eq!(rendered.matches("Input · Shared title").count(), 1);
         assert_eq!(rendered.matches("Idle · Shared title").count(), 1);
+        assert!(rendered.contains("Del / x / Shift+U → Stop"));
+        assert!(rendered.contains("i → Info"));
 
         browser.set_hosted_sessions(BTreeMap::new());
         browser.sources[0]
@@ -8399,6 +8492,161 @@ mod cleanup_tests {
             .insert(key.clone(), RuntimeStatus::Unloaded);
         assert_eq!(browser.open_sessions()[0].0.key, other);
         assert!(browser.all().iter().any(|session| session.key == key));
+    }
+
+    #[tokio::test]
+    async fn session_shortcuts_use_the_highlighted_session_in_each_view() {
+        use crate::domain::RuntimeStatus;
+        use crate::git_sessions::tests::{add_session, fixture};
+
+        let (mut browser, history) = fixture().await;
+        browser.specs[0] = crate::browser::SourceSpec::Codex {
+            binary: "codex".into(),
+            source: crate::config::SourceConfig {
+                id: crate::domain::SourceId("test".into()),
+                home: "/codex".into(),
+            },
+        };
+        browser.state_path = Some("/state/browser-state.json".into());
+        let selected = add_session(
+            &mut browser,
+            "Selected session",
+            "/repo",
+            "/repo",
+            "/repo/.git",
+            RuntimeStatus::Idle,
+            2,
+        );
+        let other = add_session(
+            &mut browser,
+            "Other session",
+            "/repo",
+            "/repo",
+            "/repo/.git",
+            RuntimeStatus::Idle,
+            1,
+        );
+        browser.open_folder("/repo".into());
+        browser.toggle_folder_focus();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let delete = key(KeyCode::Delete);
+        let shift_delete = KeyEvent::new(KeyCode::Delete, KeyModifiers::SHIFT);
+        let stop = [
+            delete,
+            key(KeyCode::Char('x')),
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::SHIFT),
+        ];
+        let mut folders = folder_view();
+        press(&mut browser, &mut folders, KeyCode::Down);
+        let mut git = View {
+            history,
+            git_focus: true,
+            drawer_git: true,
+            ..folder_view()
+        };
+        press(&mut browser, &mut git, KeyCode::Down);
+        let mut sessions = View {
+            focus: 1,
+            ..View::default()
+        };
+        for (view, is_history) in [
+            (&mut folders, false),
+            (&mut git, false),
+            (&mut sessions, true),
+        ] {
+            browser.selected = Some(if is_history {
+                selected.clone()
+            } else {
+                other.clone()
+            });
+            for shortcut in stop {
+                assert_eq!(
+                    handle_key(&mut browser, view, shortcut),
+                    Action::OpenSessionRelease
+                );
+                assert_eq!(
+                    release_targets(&browser, view).unwrap()[0].session.key,
+                    selected
+                );
+            }
+            assert_eq!(
+                handle_key(&mut browser, view, key(KeyCode::Char('i'))),
+                Action::Continue
+            );
+            assert_eq!(view.info.as_ref().unwrap().session.key, selected);
+            assert_eq!(
+                handle_key(&mut browser, view, key(KeyCode::Esc)),
+                Action::CloseInformation
+            );
+            assert_eq!(
+                handle_key(&mut browser, view, shift_delete),
+                if is_history {
+                    Action::OpenSessionDelete
+                } else {
+                    Action::Continue
+                }
+            );
+            let entries = menu_entries(&browser, view);
+            assert!(
+                entries
+                    .iter()
+                    .any(|e| e.command == Command::Info && e.shortcut == "i")
+            );
+            assert!(entries.iter().any(
+                |e| e.command == Command::ReleaseSession && e.shortcut == STOP_SESSION_SHORTCUT
+            ));
+            assert_eq!(
+                entries
+                    .iter()
+                    .any(|e| e.command == Command::DeleteSession && e.shortcut == "Shift+Del"),
+                is_history
+            );
+        }
+
+        browser.selected = Some(other.clone());
+        press(&mut browser, &mut sessions, KeyCode::Char('O'));
+        browser.sources[0]
+            .live
+            .insert(other.clone(), RuntimeStatus::Unloaded);
+        press(&mut browser, &mut sessions, KeyCode::Char('i'));
+        assert_eq!(sessions.info.as_ref().unwrap().session.key, selected);
+        assert!(matches!(
+            sessions.workflow_modal(),
+            Some(Modal::SessionInfo(_))
+        ));
+        browser.sources[0]
+            .live
+            .insert(other.clone(), RuntimeStatus::Running);
+        assert_eq!(
+            handle_key(&mut browser, &mut sessions, key(KeyCode::Esc)),
+            Action::CloseInformation
+        );
+        assert_eq!(
+            sessions.open_sessions.as_ref().unwrap().selected.as_ref(),
+            Some(&selected)
+        );
+        assert_eq!(browser.selected.as_ref(), Some(&other));
+        assert_eq!(
+            handle_key(&mut browser, &mut sessions, shift_delete),
+            Action::Continue
+        );
+        assert!(sessions.session_release.is_none());
+        for shortcut in stop {
+            assert_eq!(
+                handle_key(&mut browser, &mut sessions, shortcut),
+                Action::Continue
+            );
+            assert!(sessions.session_release.is_some());
+            assert_eq!(
+                handle_key(&mut browser, &mut sessions, key(KeyCode::Esc)),
+                Action::CloseSessionRelease
+            );
+            sessions.session_release = None;
+            assert_eq!(
+                sessions.open_sessions.as_ref().unwrap().selected.as_ref(),
+                Some(&selected)
+            );
+        }
     }
 
     #[tokio::test]
@@ -10054,6 +10302,9 @@ mod cleanup_tests {
         assert_eq!(view.git_details.as_ref().unwrap().selected_tab(), 1);
         assert_eq!(view.git_details.as_ref().unwrap().dialog.scroll, 3);
         press(&mut browser, &mut view, KeyCode::Char('i'));
+        assert_eq!(view.info.as_ref().unwrap().session.title, "Running session");
+        press(&mut browser, &mut view, KeyCode::Esc);
+        press(&mut browser, &mut view, KeyCode::Right);
         assert!(view.git_details_focused);
         assert!(worktree_unavailable(&browser, &view).is_some());
         view.git_zoomed = false;

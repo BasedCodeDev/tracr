@@ -858,7 +858,7 @@ def check_selected_sessions(root, binary):
     try:
         t.inspect('ID: ' + tid)
         t.expect_action('Delete session')
-        t.send(b'\x1b[3~')
+        t.send(b'\x1b[3;2~')
         review()
         t.expect('Selected conversation')
         t.send(b'\r')
@@ -885,7 +885,7 @@ def check_selected_sessions(root, binary):
         assert not json.loads(store.read_text()).get('archive_requests')
         t.send(b'\x1b')
         t.wait(lambda: 'terminal before archiving.' not in t.text())
-        t.send(b'\x1b[3~')
+        t.send(b'\x1b[3;2~')
         t.expect('1 terminal in Tracr')
 
         sessions = home / 'sessions'
@@ -912,7 +912,7 @@ def check_selected_sessions(root, binary):
         assert deleted() == [tid]
         assert json.loads(other_store.read_text()) == other_state
         t.inspect('ID: ' + parent['id'])
-        t.send(b'\x1b[3~')
+        t.send(b'\x1b[3;2~')
         t.expect('This session has a side chat.')
         assert deleted() == [tid]
         t.send(b'\x1b')
@@ -920,7 +920,7 @@ def check_selected_sessions(root, binary):
 
         t.send(b'a\x1b[H')
         t.inspect('ID: ' + archived['id'])
-        t.send(b'\x1b[3~')
+        t.send(b'\x1b[3;2~')
         review()
         t.expect('Status Archived')
         confirm_session()
@@ -932,7 +932,7 @@ def check_selected_sessions(root, binary):
         incident = json.loads(store.read_text())
         incident['unverified'] = uncertain['id']
         save_state(store, incident)
-        t.send(b'\x1b[3~')
+        t.send(b'\x1b[3;2~')
         review()
         confirm_session()
         t.expect('Codex deletion could not be verified.')
@@ -1192,7 +1192,7 @@ def check_native(root, binary, codex):
             })['data'])
         finally:
             server.close()
-        t.send(b'\x1b[3~')
+        t.send(b'\x1b[3;2~')
         t.expect('Permanently delete this Codex session?')
         t.expect('Status Archived')
         t.send(b'\t')
@@ -1213,7 +1213,7 @@ def check_native(root, binary, codex):
                   str(folder)], session_env)
     try:
         t.inspect('ID: ' + tid)
-        t.send(b'\x1b[3~')
+        t.send(b'\x1b[3;2~')
         t.expect('Permanently delete this Codex session?')
         t.send(b'\t')
         t.expect('>[ Delete session ]')

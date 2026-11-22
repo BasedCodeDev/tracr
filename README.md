@@ -455,8 +455,9 @@ tracr tries to release detached idle sessions while the folder-move dialog is
 open and after you confirm an individual relink. Sessions still attached to another client remain protected;
 close that client and retry. Running or waiting sessions cannot be moved. Session details explain availability.
 
-Press **x**, **Shift+U**, or choose **Stop session…** from **?** with an open
-session selected. In **Open sessions**, **Delete** also opens this review.
+With an open session selected in Folders, Git, Sessions, or the **Open sessions**
+picker, press **Del**, **x**, or **Shift+U** to review stopping it. The panel
+action menus also offer **Stop session…**.
 Use **Shift+U** on a folder header to review stopping the open sessions in
 that folder and its displayed descendants. Saved conversations stay in folder
 history and return to the open lists when reopened.
@@ -495,10 +496,10 @@ focused-folder status use one row when needed. Full-screen coding retains the dr
 reminder. Open the drawer’s action menu to find **Background session (Ctrl+B)**.
 The drawer shortcut and navigation behavior are unchanged.
 
-Press **i** in Sessions, or
-choose **Session information** in the action menu, to open a centered information
-modal. Use arrows, PageUp/PageDown, Home/End to scroll, **c** to copy the information,
-and **i**, Enter, or Escape to close it. The selected session and pane are preserved.
+Press **i** on a session in Folders, Git, Sessions, or the **Open sessions** picker
+to view its information. The panel action menus also offer **Session information**.
+Use arrows, PageUp/PageDown, or Home/End to scroll, **c** to copy, and **i**, Enter,
+or Escape to close. Closing information returns to the selected session.
 
 Information is grouped into Session, Location, and Technical details, with aligned
 labels and wrapped values. Narrow terminals stack labels above values. The title
@@ -930,7 +931,7 @@ confirmation or offer to release an eligible idle Codex session.
 
 ## Delete a Codex session
 
-Select a row in **Sessions** and press **Delete**, or choose **Delete session…**
+Select a row in **Sessions** and press **Shift+Del**, or choose **Delete session…**
 from `?`. Review the conversation and confirm **Delete session**. This
 permanently deletes the selected Codex conversation and preserves its folder,
 Git worktree, and other sessions. Use **a** to show archived sessions.
@@ -942,7 +943,7 @@ attached side chats or spawned conversations.
 
 ## Discard a Git worktree and its conversations
 
-Select a linked feature worktree in **Folders** and press **Delete**, or choose
+Select a linked feature worktree header in **Folders** and press **Del**, or choose
 **Discard worktree…** from `?`. The warning dialog previews local changes,
 unmerged commits, and saved Codex conversations, including archived sessions
 and side chats. Scroll to review the list, use Tab to focus the confirmation
