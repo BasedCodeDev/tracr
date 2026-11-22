@@ -2,7 +2,7 @@
 //! Both own only their byte proxy, never the shared daemon.
 use crate::{
     config::SourceConfig,
-    domain::{ProviderId, RuntimeStatus, SessionKey},
+    domain::{ProviderId, RuntimeStatus, SessionKey, SessionSummary},
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -29,6 +29,7 @@ pub struct LiveSession {
     pub title: String,
     pub cwd: Option<PathBuf>,
     pub status: RuntimeStatus,
+    pub(crate) summary: Option<SessionSummary>,
 }
 
 pub struct LiveClient {
@@ -216,6 +217,12 @@ impl LiveClient {
                         .to_owned(),
                     cwd: thread.get("cwd").and_then(Value::as_str).map(PathBuf::from),
                     status,
+                    summary: thread.get("path").and_then(Value::as_str).and_then(|path| {
+                        let archived =
+                            Path::new(path).starts_with(self.source.home.join("archived_sessions"));
+                        super::codex::CodexProvider::summary(&self.source, thread.clone(), archived)
+                            .ok()
+                    }),
                 },
             );
         }

@@ -27,7 +27,8 @@ class Owner:
     def __init__(self, codex, env):
         self.sock=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
         self.sock.settimeout(8)
-        self.sock.connect(str(Path(env['CODEX_HOME'])/'app-server-control/app-server-control.sock'))
+        control = Path(env['CODEX_HOME']) / 'app-server-control/app-server-control.sock'
+        self.sock.connect(str(control.resolve()))
         self.p=SimpleNamespace(stdin=self.sock.makefile('wb'),stdout=self.sock.makefile('rb'))
         self.q=queue.Queue();self.seq=0
         key=base64.b64encode(os.urandom(16)).decode()
@@ -101,7 +102,12 @@ def main():
     server=http.server.ThreadingHTTPServer(('127.0.0.1',0),Handler)
     threading.Thread(target=server.serve_forever,daemon=True).start()
     config=home/'codex/config.toml'
-    config.write_text(config.read_text().replace('http://127.0.0.1:1/v1',f'http://127.0.0.1:{server.server_port}/v1'))
+    launch_project = home / 'new-session-project'
+    launch_project.mkdir()
+    config.write_text(
+        config.read_text().replace('http://127.0.0.1:1/v1', f'http://127.0.0.1:{server.server_port}/v1')
+        + f'\n[projects."{launch_project}"]\ntrust_level = "trusted"\n'
+    )
     project=home/'project';project.mkdir()
     daemon_log=(home/'daemon.log').open('w')
     daemon=subprocess.Popen([codex,'app-server','--listen','unix://'],env=env,cwd=home,stdout=daemon_log,stderr=daemon_log)
@@ -129,6 +135,40 @@ def main():
         terminal.wait(lambda:'Waiting for input' not in terminal.text() and 'Running' not in terminal.text());results.append('idle')
         terminal.finish();assert daemon.poll() is None;
         assert owner.call('thread/read', {'threadId':thread['id'],'includeTurns':False})['thread']['status']['type'] == 'idle';results.append('shared daemon survives browser exit')
+        terminal.close()
+        terminal = None
+
+        release.clear()
+        received.clear()
+        terminal = Terminal([binary, '--codex-home', str(home / 'codex'),
+                             '--codex-bin', codex, str(launch_project)], env)
+        terminal.expect('Create new session')
+        terminal.send(b'\x1b`')
+        terminal.expect_focus('Folders')
+        terminal.send(b'n')
+        terminal.expect('OpenAI Codex')
+        terminal.send(b'Synthetic Tracr launch status test.\r')
+        terminal.wait(received.is_set)
+        terminal.send(b'\x02')  # Background Codex and inspect the same browser's session list.
+        terminal.expect('Running')
+        terminal.expect('Synthetic Tracr launch status test.')
+        ids = owner.call('thread/loaded/list', {'limit': 100})['data']
+        loaded = [
+            owner.call('thread/read', {'threadId': thread_id, 'includeTurns': False})['thread']
+            for thread_id in ids
+        ]
+        launched, = (session for session in loaded
+                     if session['cwd'] == str(launch_project)
+                     and session['preview'] == 'Synthetic Tracr launch status test.')
+        assert launched['status'] == {'type': 'active', 'activeFlags': []}
+        settings, = (
+            row['payload']['thread_settings']
+            for row in map(json.loads, Path(launched['path']).read_text().splitlines())
+            if row['type'] == 'event_msg' and row['payload']['type'] == 'thread_settings_applied'
+        )
+        assert settings['approval_policy'] == 'on-request'
+        assert settings['approvals_reviewer'] == 'auto_review'
+        results.append('new session visible live with automatic approval review')
         result={'status':'passed','checks':results,'evidence':str(home)}
         (home/'results.json').write_text(json.dumps(result,indent=2)+'\n')
         print(json.dumps(result))

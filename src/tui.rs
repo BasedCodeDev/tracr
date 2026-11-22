@@ -5473,7 +5473,7 @@ pub async fn run_with_startup_trace(
                             (span, count)
                         });
                         if browser.update_changes(&update) {
-                            let paths_changed = matches!(&update, crate::browser::Update::Page { .. } | crate::browser::Update::Finished { .. });
+                            let paths_changed = matches!(&update, crate::browser::Update::Page { .. } | crate::browser::Update::Finished { .. } | crate::browser::Update::Live { .. });
                             candidates_dirty |= paths_changed; folder_checks_dirty |= paths_changed;
                             browser.apply(update); idle.wake();
                             if let Some((span, count)) = timing { span.finish("ok", count); }
@@ -9425,6 +9425,7 @@ mod cleanup_tests {
                 generation: 1,
                 source: 0,
                 statuses,
+                sessions: Default::default(),
                 error: (status == RuntimeStatus::Unknown).then(|| "offline".into()),
             });
             assert_eq!(browser.runtime_status(&session.key), status);

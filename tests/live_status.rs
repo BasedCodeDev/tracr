@@ -72,26 +72,46 @@ fn snapshots_are_source_and_generation_scoped() {
         source_id: source.id.clone(),
         native_id: "same".into(),
     };
+    let session = SessionSummary {
+        key: key.clone(),
+        title: "A session started after discovery".into(),
+        cwd: Some("/work/live".into()),
+        created_at: 1,
+        updated_at: 1,
+        archived: false,
+        can_accept_direct_input: None,
+        source_kind: Some("cli".into()),
+        git: None,
+    };
     let mut browser = Browser::new(vec![SourceSpec::Codex { binary, source }]);
     browser.begin_refresh();
     browser.apply(Update::Live {
         generation: 0,
         source: 0,
         statuses: BTreeMap::from([(key.clone(), RuntimeStatus::Running)]),
+        sessions: BTreeMap::from([(key.clone(), session.clone())]),
         error: None,
     });
     assert_eq!(browser.runtime_status(&key), RuntimeStatus::Unknown);
+    assert!(browser.all().is_empty());
     browser.apply(Update::Live {
         generation: 1,
         source: 0,
         statuses: BTreeMap::from([(key.clone(), RuntimeStatus::Running)]),
+        sessions: BTreeMap::from([(key.clone(), session.clone())]),
         error: None,
     });
     assert_eq!(browser.runtime_status(&key), RuntimeStatus::Running);
+    assert_eq!(browser.all(), vec![session.clone()]);
+    assert_eq!(
+        browser.folder_activity(&FolderFilter::Path("/work/live".into())),
+        RuntimeStatus::Running
+    );
     browser.apply(Update::Live {
         generation: 1,
         source: 0,
         statuses: BTreeMap::from([(key.clone(), RuntimeStatus::Idle)]),
+        sessions: BTreeMap::from([(key.clone(), session)]),
         error: None,
     });
     assert_eq!(browser.runtime_status(&key), RuntimeStatus::Idle);
@@ -99,9 +119,11 @@ fn snapshots_are_source_and_generation_scoped() {
         generation: 1,
         source: 0,
         statuses: BTreeMap::new(),
+        sessions: Default::default(),
         error: None,
     });
     assert_eq!(browser.runtime_status(&key), RuntimeStatus::Unloaded);
+    assert!(browser.all().is_empty());
     let mut other = key.clone();
     other.source_id = tracr::domain::SourceId("other-home".into());
     assert_eq!(browser.runtime_status(&other), RuntimeStatus::Unknown);
@@ -109,6 +131,7 @@ fn snapshots_are_source_and_generation_scoped() {
         generation: 1,
         source: 0,
         statuses: BTreeMap::new(),
+        sessions: Default::default(),
         error: Some("offline".into()),
     });
     assert_eq!(browser.runtime_status(&key), RuntimeStatus::Unknown);
@@ -155,6 +178,7 @@ fn folder_colors_follow_visible_descendants_and_waiting_wins() {
             ),
             (archived.key.clone(), RuntimeStatus::Running),
         ]),
+        sessions: Default::default(),
         error: None,
     });
     let folder = |path: &str| FolderFilter::Path(path.into());
@@ -225,6 +249,7 @@ fn folder_colors_follow_visible_descendants_and_waiting_wins() {
         generation: 1,
         source: 0,
         statuses: BTreeMap::new(),
+        sessions: Default::default(),
         error: None,
     });
     assert_eq!(
@@ -306,6 +331,7 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
         generation: 1,
         source: 0,
         statuses: statuses.clone(),
+        sessions: Default::default(),
         error: None,
     });
 
@@ -427,6 +453,7 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
         generation: 1,
         source: 0,
         statuses: statuses.clone(),
+        sessions: Default::default(),
         error: None,
     });
     let updated = FolderStatusCounts {
@@ -460,6 +487,7 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
         generation: 1,
         source: 0,
         statuses,
+        sessions: Default::default(),
         error: None,
     });
     let rows = render(&browser, 100, 20);
@@ -483,6 +511,7 @@ fn identical_native_ids_in_different_homes_keep_independent_status() {
         generation: 1,
         source: 0,
         statuses: BTreeMap::from([(key("one"), RuntimeStatus::Running)]),
+        sessions: Default::default(),
         error: None,
     });
     browser.apply(Update::Live {
@@ -495,12 +524,14 @@ fn identical_native_ids_in_different_homes_keep_independent_status() {
                 input: true,
             },
         )]),
+        sessions: Default::default(),
         error: None,
     });
     browser.apply(Update::Live {
         generation: 1,
         source: 0,
         statuses: BTreeMap::new(),
+        sessions: Default::default(),
         error: Some("disconnected".into()),
     });
     assert_eq!(browser.runtime_status(&key("one")), RuntimeStatus::Unknown);
