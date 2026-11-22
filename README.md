@@ -852,6 +852,21 @@ clear the override.
 command = ["./scripts/preview", "--open", "--port", "5174"]
 ```
 
+To configure a worktree from an agent or script, run `tracr preview set` and
+pass the executable and each argument after `--`. Quote arguments containing
+spaces the same way you would when running the command directly.
+
+```sh
+tracr preview set -- ./scripts/preview --port 5174
+tracr preview set --worktree /path/to/checkout -- ./scripts/preview --port 5174
+```
+
+Without `--worktree`, Tracr uses the checkout containing the current directory.
+The command saves a **This checkout only** override in the active Tracr config
+and prints the resolved worktree and saved argument array as JSON. Use
+`--config` to select the same configuration file you use to open Tracr. After
+saving, tell the user to press **F5** to review and approve the command.
+
 **Save & launch** approves the command for the current Tracr run. When F5
 finds a command that still needs approval, it shows the checkout and command.
 Shared approval applies across the repository’s checkouts. Override approval

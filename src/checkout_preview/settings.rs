@@ -106,7 +106,7 @@ impl Snapshot {
         match Self::read(self.filename.clone()) {
             Ok(current) if current == *self => Ok(()),
             Ok(_) => Err(format!(
-                "Settings changed on disk. Press Ctrl+R to reload.\n{}",
+                "Settings changed on disk. Reload the settings and try again.\n{}",
                 self.filename.display()
             )),
             Err(error) => Err(format!(
@@ -272,7 +272,7 @@ impl Settings {
 
     pub fn write(&self, change: &Change) -> Result<Self, String> {
         if !self.checkout.locations.iter().all(Location::still_present) {
-            return Err("The checkout changed. Cancel and reopen preview settings.".into());
+            return Err("The checkout changed while saving preview settings.".into());
         }
         match change {
             Change::Command(Scope::Shared, command) => {
@@ -426,5 +426,20 @@ mod tests {
         assert_eq!(updated.effective().unwrap(), Some((Scope::Local, command)));
         assert_eq!(fs::read_to_string(file).unwrap(), malformed);
         assert!(fs::read_to_string(config).unwrap().starts_with("# keep"));
+    }
+
+    #[test]
+    fn local_save_preserves_settings_changed_after_reading() {
+        let temp = tempfile::tempdir().unwrap();
+        let checkout = test_checkout(&temp.path().join("worktree"));
+        let config = temp.path().join("config.toml");
+        fs::write(&config, "").unwrap();
+        let settings = Settings::read(checkout, Some(&config));
+        let updated = "# written by another editor\ncodex_homes = []\n";
+        fs::write(&config, updated).unwrap();
+
+        let result = settings.write(&Change::Command(Scope::Local, vec!["program".into()]));
+        assert!(result.err().unwrap().contains("Settings changed on disk"));
+        assert_eq!(fs::read_to_string(config).unwrap(), updated);
     }
 }

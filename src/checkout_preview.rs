@@ -25,6 +25,19 @@ const OUTPUT_LIMIT: usize = 64 * 1024;
 const STOP_GRACE: Duration = Duration::from_secs(1);
 const COMPLETION_TIME: Duration = Duration::from_secs(4);
 
+/// Save a checkout-specific preview command and return the resolved checkout root.
+pub async fn set_override(
+    folder: &Path,
+    config: &Path,
+    command: Vec<String>,
+) -> Result<PathBuf, String> {
+    settings::validate(&command)?;
+    let checkout = Checkout::resolve(folder).await?;
+    let saved = Settings::read(checkout, Some(config))
+        .write(&Change::Command(settings::Scope::Local, command))?;
+    Ok(saved.checkout.root().to_owned())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Owner {
     pub id: u64,

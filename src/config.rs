@@ -68,6 +68,15 @@ impl Environment {
         })
     }
 
+    pub fn config_path(&self, explicit: Option<&Path>) -> Result<PathBuf, ConfigError> {
+        match explicit {
+            Some(path) => absolute_path(path, &self.cwd),
+            None => Ok(self
+                .xdg(&self.config_home, ".config")?
+                .join("tracr/config.toml")),
+        }
+    }
+
     fn xdg(&self, value: &Option<PathBuf>, fallback: &str) -> Result<PathBuf, ConfigError> {
         if let Some(path) = value.as_ref().filter(|p| p.is_absolute()) {
             return Ok(path.clone());
@@ -152,12 +161,7 @@ pub fn resolve(
     explicit: Option<&Path>,
     cli_homes: &[PathBuf],
 ) -> Result<ResolvedConfig, ConfigError> {
-    let config_path = match explicit {
-        Some(path) => absolute_path(path, &env.cwd)?,
-        None => env
-            .xdg(&env.config_home, ".config")?
-            .join("tracr/config.toml"),
-    };
+    let config_path = env.config_path(explicit)?;
     let file = match std::fs::read_to_string(&config_path) {
         Ok(text) => toml::from_str::<FileConfig>(&text).map_err(|source| ConfigError::Parse {
             path: config_path.clone(),

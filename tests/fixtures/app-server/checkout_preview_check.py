@@ -7,6 +7,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import tomllib
 
 from pty_support import Terminal
 
@@ -87,6 +88,30 @@ while True:
     args = [binary, '--config', str(config), '--codex-home', str(home), '--codex-bin', str(fake), str(nested)]
     record = checkout / 'preview.json'
     command_path = checkout / '.tracr-preview.toml'
+
+    def preview_cli(*extra, cwd=nested, check=True):
+        return subprocess.run(
+            [binary, 'preview', 'set', *extra], cwd=cwd, check=check,
+            capture_output=True, text=True, env={**os.environ, 'XDG_CONFIG_HOME': str(home / 'xdg')},
+        )
+
+    default_config = home / 'xdg' / 'tracr' / 'config.toml'
+    shared = command_path.read_bytes()
+    default_args = ['python3', './preview.py', 'default']
+    result = preview_cli('--', *default_args)
+    assert json.loads(result.stdout) == {'worktree': str(checkout), 'command': default_args}
+    assert tomllib.loads(default_config.read_text())['preview_overrides'][str(checkout)]['command'] == default_args
+    previous = default_config.read_bytes()
+    for invalid in ([], ['python3'], ['--', ''], ['--worktree', str(home / 'missing'), '--', 'python3']):
+        assert preview_cli(*invalid, check=False).returncode != 0
+    malformed = home / 'malformed.toml'
+    malformed.write_text('preview_overrides = [')
+    result = preview_cli('--config', str(malformed), '--', 'python3', check=False)
+    assert result.returncode != 0 and str(malformed) in result.stderr
+    assert malformed.read_text() == 'preview_overrides = ['
+    assert default_config.read_bytes() == previous
+    assert command_path.read_bytes() == shared
+    assert not record.exists()
 
     def open_terminal():
         terminal = Terminal(args)
@@ -367,14 +392,29 @@ while True:
     finally:
         terminal.close()
 
-    config.write_text(f'[preview_overrides.{json.dumps(str(checkout))}]\ncommand = ["python3", "./preview.py", "override"]\n')
+    config.write_text(f'# keep note\n[preview_overrides.{json.dumps(str(main))}]\ncommand = ["other"]\n')
     command_path.write_text('invalid shared TOML')
     terminal = open_terminal()
     try:
+        record.unlink(missing_ok=True)
+        preview_args = ['python3', './preview.py', 'override', '雪 and spaces', '--config', '']
+        result = preview_cli('--config', 'config.toml', '--worktree', 'checkout/nested',
+                             '--', *preview_args, cwd=home)
+        assert json.loads(result.stdout) == {'worktree': str(checkout), 'command': preview_args}
+        saved = config.read_text()
+        assert saved.startswith('# keep note\n')
+        assert tomllib.loads(saved)['preview_overrides'] == {
+            str(main): {'command': ['other']},
+            str(checkout): {'command': preview_args},
+        }
+        assert command_path.read_text() == 'invalid shared TOML'
+        assert default_config.read_bytes() == previous
         terminal.send(F5)
         terminal.expect('Approve this override for this checkout')
+        assert not record.exists()
         approve(terminal)
         overridden = preview_moment(terminal, 'override')
+        assert overridden['args'] == preview_args[3:]
         git(main, 'worktree', 'remove', '--force', str(checkout))
         stopped(terminal, overridden)
         terminal.expect('F5 Preview')
