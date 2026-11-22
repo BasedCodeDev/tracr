@@ -1768,7 +1768,7 @@ fn git_session_spans(
     ));
     if let Some(label) = annotation.label.as_ref().filter(|_| !grouped) {
         spans.push(Span::styled(
-            format!(" · {}", safe_text(label)),
+            format!("  {}", safe_text(label)),
             Style::default().fg(Color::DarkGray),
         ));
     }
@@ -9428,6 +9428,7 @@ mod cleanup_tests {
                 .iter()
                 .any(|e| e.label == "Resume session")
         );
+        use unicode_width::UnicodeWidthStr;
         let mut annotation = selected_git_session(&browser, &view).unwrap();
         let mut name_column = None;
         let status_width = 8;
@@ -9461,7 +9462,7 @@ mod cleanup_tests {
             );
             let line: String = spans.iter().map(|span| span.content.as_ref()).collect();
             let title_start = line.find(&annotation.session.title).unwrap();
-            let column = unicode_width::UnicodeWidthStr::width(&line[..title_start]);
+            let column = line[..title_start].width();
             let expected = match status {
                 crate::domain::RuntimeStatus::Idle => "Idle",
                 crate::domain::RuntimeStatus::Running => "Running",
@@ -9474,7 +9475,10 @@ mod cleanup_tests {
                 _ => "Input",
             };
             assert!(line[..title_start].ends_with(&format!("{expected:>8} └─ ")));
-            assert_eq!(&line[title_start..], "Implement login 界 · feature");
+            assert_eq!(&line[title_start..], "Implement login 界  feature");
+            let title_end = column + annotation.session.title.width();
+            let clipped = graph_viewport(spans, 0, title_end + 2).to_string();
+            assert!(clipped.trim_end().ends_with("Implement login 界"));
             let continuing: String =
                 git_session_spans(&view, 0, None, &annotation, false, false, status_width)
                     .iter()
@@ -9487,10 +9491,7 @@ mod cleanup_tests {
                 .iter()
                 .map(|span| span.content.as_ref())
                 .collect();
-            assert_eq!(
-                column,
-                unicode_width::UnicodeWidthStr::width(prefix.as_str()) + 12
-            );
+            assert_eq!(column, prefix.width() + 12);
             assert_eq!(*name_column.get_or_insert(column), column);
         }
         for (width, height) in [(119, 40), (80, 24), (60, 20), (40, 16), (12, 9)] {
@@ -9505,8 +9506,8 @@ mod cleanup_tests {
                     .iter()
                     .map(|c| c.symbol())
                     .collect();
-                assert!(text.contains("Input └─ Implement login 界"));
-                assert!(text.contains("· feature"));
+                let (_, after_title) = text.split_once("Input └─ Implement login 界").unwrap();
+                assert!(after_title.trim_start().starts_with("feature"));
             }
         }
         assert!(matches!(

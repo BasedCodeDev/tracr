@@ -89,7 +89,7 @@ pub fn annotations(browser: &Browser, history: &History) -> Vec<Annotation> {
             let branch = name(worktree);
             if peers.iter().filter(|w| name(w) == branch).count() > 1 {
                 // Full paths distinguish worktrees even when basenames coincide.
-                format!("{branch} · {}", root.display())
+                format!("{branch}  {}", root.display())
             } else {
                 branch
             }
@@ -953,6 +953,18 @@ pub(crate) mod tests {
                 .iter()
                 .any(|a| a.session.title == "waiting")
         );
+
+        let repo = browser
+            .repositories
+            .get_mut(std::path::Path::new("/repo/.git"))
+            .unwrap();
+        repo.worktrees.push(crate::git::Worktree {
+            path: "/other-worktree".into(),
+            ..repo.worktrees[1].clone()
+        });
+        let result = annotations(&browser, &history);
+        let detached = result.iter().find(|a| a.session.title == "error").unwrap();
+        assert_eq!(detached.label.as_deref(), Some("detached  /worktree"));
     }
 
     #[tokio::test]
