@@ -105,7 +105,6 @@ while True:
         terminal.wait(lambda: all(not running(data[process]) for process in ('leader', 'worker')))
 
     def approve(terminal):
-        terminal.send(b'\t')
         terminal.expect('>[ Launch ]')
         terminal.send(b'\r')
 
@@ -203,7 +202,10 @@ while True:
 
         terminal.send(F5)
         terminal.expect('Launch checkout preview?')
-        terminal.send(b'\r')
+        terminal.expect('>[ Launch ]')
+        terminal.send(b'\t')
+        terminal.expect('>[ Cancel ]')
+        terminal.send(b'\x1b')
         terminal.wait(lambda: 'Launch checkout preview?' not in terminal.text())
         assert not record.exists()
         terminal.send(F5)

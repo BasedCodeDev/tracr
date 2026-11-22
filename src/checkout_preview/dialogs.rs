@@ -519,7 +519,10 @@ impl Confirmation {
     pub fn new(recipe: Recipe) -> Self {
         Self {
             recipe,
-            scroll: Scroll::default(),
+            scroll: Scroll {
+                focus: 1,
+                ..Scroll::default()
+            },
         }
     }
 
