@@ -1020,7 +1020,7 @@ fn result_text(result: &Result<ReleaseOutcome, String>) -> String {
         Ok(ReleaseOutcome::Released) => "Stopped.".into(),
         Ok(ReleaseOutcome::AlreadyUnloaded) => "Already stopped.".into(),
         Ok(ReleaseOutcome::StillLoaded) => {
-            "Another Codex client still has this session open. Stop it from that client.".into()
+            "This session is still loaded. If open elsewhere, close it there.".into()
         }
         Ok(ReleaseOutcome::SideChat(_)) => {
             "This session is a side chat. Close it in its parent Codex session.".into()

@@ -224,9 +224,10 @@ with tempfile.TemporaryDirectory(prefix='tracr-folder-release-') as tmp:
         settings(changed, updated_at=201)
         t.send(b'\t\r')
         t.expect('Stop results')
+        t.resize(80, 220)
         report = scroll_pages(t, 7)
         for outcome in (
-            'Another Codex client still has this session', 'Active or live status could not be verified.',
+            'This session is still loaded.', 'Active or live status could not be verified.',
             'Background commands are running.',
             'Session changed before release', 'This session is a side chat.',
         ):
