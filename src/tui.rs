@@ -550,6 +550,8 @@ pub struct View {
     pub terminals: std::cell::RefCell<crate::inline_terminal::Manager>,
     #[doc(hidden)]
     pub activity_animation: ActivityAnimation,
+    #[doc(hidden)]
+    pub terminal_background: Option<[u8; 3]>,
     pub session_preview: std::cell::RefCell<crate::session_preview::Controller>,
     #[doc(hidden)]
     pub checkout_preview: crate::checkout_preview::Controller,
@@ -628,6 +630,7 @@ impl Default for View {
             layout_mode: Default::default(),
             terminals: Default::default(),
             activity_animation: Default::default(),
+            terminal_background: None,
             session_preview: Default::default(),
             terminal_recovery: Default::default(),
             history: Default::default(),
@@ -1843,7 +1846,8 @@ pub fn draw(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
                 .open_terminals()
                 .find(|terminal| Some(terminal.id) == terminals.active)
                 .map_or("Agent terminal", |terminal| terminal.title.as_str());
-            view.checkout_preview.draw_review(frame, title);
+            view.checkout_preview
+                .draw_review(frame, title, view.terminal_background);
             return;
         }
         let overlay = terminals.has_overlay();
@@ -6218,6 +6222,11 @@ pub async fn run_with_preview_config(
             // A snapshot must never survive discovery, scope, or tree changes.
             view.folder_rows_snapshot = None;
             if view.activity_animation.set_palette(input_reader.activity_palette()) { idle.wake(); }
+            let background = input_reader.terminal_background();
+            if view.terminal_background != background {
+                view.terminal_background = background;
+                idle.wake();
+            }
             if let Some(notice) = browser.focus_notice.take() { view.message = Some(notice); idle.wake(); }
             // Terminal output and copy results belong to the coding surface even
             // when the drawer currently owns input.

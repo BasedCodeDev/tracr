@@ -224,6 +224,8 @@ while True:
         terminal.send(b'\x1b[6~' * 8)
         terminal.expect('REVIEW END')
         terminal.resize(16, 40)
+        terminal.expect('Session details')
+        terminal.expect('Latest completed reply')
         terminal.expect('[ Stop preview ]')
         terminal.expect('Checkout …/checkout')
         terminal.resize(24, 80)
@@ -369,7 +371,7 @@ while True:
         approve(terminal)
         last = preview_moment(terminal, 'override')
         terminal.child.send_signal(signal.SIGTERM)
-        terminal.child.wait(timeout=8)
+        terminal.wait(lambda: terminal.child.poll() is not None, timeout=8)
         assert terminal.child.returncode == 0
         assert all(not running(last[process]) for process in ('leader', 'worker'))
     finally:
