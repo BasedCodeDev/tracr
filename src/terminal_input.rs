@@ -1,4 +1,5 @@
 //! Terminal input transport. One stdin reader preserves rich key data before UI adaptation.
+use crate::activity_shimmer::{Palette, Rgb};
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers, MouseButton, MouseEvent,
     MouseEventKind,
@@ -8,6 +9,24 @@ use std::{
     io::{self, Read},
     time::{Duration, Instant},
 };
+
+fn palette_rgb(payload: &[u8]) -> Option<Rgb> {
+    let mut channels = payload.strip_prefix(b"rgb:")?.split(|&byte| byte == b'/');
+    let mut rgb = [0; 3];
+    for channel in &mut rgb {
+        let component = channels.next()?;
+        if component.is_empty()
+            || component.len() > 4
+            || !component.iter().all(u8::is_ascii_hexdigit)
+        {
+            return None;
+        }
+        let value = u32::from_str_radix(std::str::from_utf8(component).ok()?, 16).ok()?;
+        let max = (1 << (component.len() * 4)) - 1;
+        *channel = ((value * 255 + max / 2) / max) as u8;
+    }
+    channels.next().is_none().then_some(rgb)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Key {
@@ -199,6 +218,9 @@ pub struct Decoder {
     pub detected: bool,
     since: Option<Instant>,
     button: Option<MouseButton>,
+    palette_query: bool,
+    palette_green: Option<Rgb>,
+    palette_background: Option<Rgb>,
 }
 impl Decoder {
     pub fn feed(&mut self, bytes: &[u8]) {
@@ -215,6 +237,39 @@ impl Decoder {
     fn simple(&mut self, code: KeyCode, modifiers: KeyModifiers) {
         self.key(Key::from_event(KeyEvent::new(code, modifiers)));
     }
+
+    // A zero length means a partial reply. Other input stays in the usual decoder.
+    fn palette_reply(&mut self, timeout: bool) -> Option<usize> {
+        for (prefix, color) in [
+            (b"\x1b]4;2;".as_slice(), &mut self.palette_green),
+            (b"\x1b]11;".as_slice(), &mut self.palette_background),
+        ] {
+            if let Some(payload) = self.bytes.strip_prefix(prefix) {
+                let end = payload.iter().position(|&byte| byte < 0x20 || byte == 0x7f);
+                let Some(end) = end else {
+                    if timeout || payload.len() > 64 {
+                        return Some(self.bytes.len());
+                    }
+                    return Some(0);
+                };
+                let terminator = match &payload[end..] {
+                    [7, ..] => 1,
+                    [27, b'\\', ..] => 2,
+                    [27] if !timeout => return Some(0),
+                    _ => return Some(prefix.len() + end),
+                };
+                if color.is_none() {
+                    *color = palette_rgb(&payload[..end]);
+                }
+                return Some(prefix.len() + end + terminator);
+            }
+            if prefix.starts_with(&self.bytes) && !timeout {
+                return Some(0);
+            }
+        }
+        None
+    }
+
     fn decode(&mut self, timeout: bool) {
         while !self.bytes.is_empty() {
             if self.bytes.starts_with(b"\x1b[200~") {
@@ -271,6 +326,15 @@ impl Decoder {
                     self.simple(KeyCode::Esc, KeyModifiers::NONE);
                 }
                 break;
+            }
+            if self.palette_query && self.bytes.starts_with(b"\x1b]") {
+                if let Some(length) = self.palette_reply(timeout) {
+                    if length == 0 {
+                        break;
+                    }
+                    self.bytes.drain(..length);
+                    continue;
+                }
             }
             if self.bytes.starts_with(b"\x1b[M") {
                 let mut values = Vec::new();
@@ -534,6 +598,24 @@ pub struct Reader {
     navigation_release: Option<KeyCode>,
 }
 impl Reader {
+    pub(crate) fn query_activity_palette(&mut self, mut out: impl io::Write) {
+        let truecolor = std::env::var("COLORTERM")
+            .is_ok_and(|value| matches!(value.as_str(), "truecolor" | "24bit"))
+            || std::env::var("TERM").is_ok_and(|value| value.ends_with("-direct"));
+        if truecolor && !crossterm::style::Colored::ansi_color_disabled_memoized() {
+            self.decoder.palette_query = true;
+            let _ = out.write_all(b"\x1b]4;2;?\x1b\\\x1b]11;?\x1b\\");
+            let _ = out.flush();
+        }
+    }
+
+    pub(crate) fn activity_palette(&self) -> Option<Palette> {
+        Some(Palette {
+            green: self.decoder.palette_green?,
+            background: self.decoder.palette_background?,
+        })
+    }
+
     /// Read a main-list navigation run without replaying stale held-key input.
     /// Other consumers (especially child terminals) must use `read` unchanged.
     pub fn read_navigation(&mut self) -> io::Result<Input> {
@@ -590,6 +672,7 @@ impl Reader {
     }
     pub fn poll(&mut self, timeout: Duration) -> io::Result<bool> {
         let deadline = Instant::now() + timeout;
+        let palette = self.activity_palette();
         loop {
             if self
                 .decoder
@@ -634,7 +717,7 @@ impl Reader {
                 }
                 self.decoder.feed(&bytes[..n]);
             }
-            if Instant::now() >= deadline {
+            if Instant::now() >= deadline || self.activity_palette() != palette {
                 return Ok(!self.decoder.ready.is_empty());
             }
         }
@@ -946,6 +1029,60 @@ fn legacy(key: &Key, application: bool, keypad: bool) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn palette_replies_are_sideband_and_paste_is_preserved() {
+        let mut decoder = Decoder {
+            palette_query: true,
+            ..Decoder::default()
+        };
+        for chunk in [
+            b"j\x1b]4;".as_slice(),
+            b"2;rgb:1111/ab",
+            b"cd/0000\x1b",
+            b"\\k\x1b]11;rgb:wrong\x07\x1b[200~",
+            b"\x1b]11;rgb:ffff/ffff/ffff\x07\x1b[201~\x1b]11;rgb:00/88/ff\x07l",
+        ] {
+            decoder.feed(chunk);
+        }
+        assert_eq!(decoder.palette_green, Some([17, 171, 0]));
+        assert_eq!(decoder.palette_background, Some([0, 136, 255]));
+        let events: Vec<_> = decoder
+            .ready
+            .into_iter()
+            .map(|packet| packet.event)
+            .collect();
+        assert_eq!(
+            events,
+            [
+                Event::Key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE)),
+                Event::Key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE)),
+                Event::Paste("\x1b]11;rgb:ffff/ffff/ffff\x07".into()),
+                Event::Key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE)),
+            ]
+        );
+    }
+
+    #[test]
+    fn truncated_palette_reply_does_not_consume_following_escape_input() {
+        let mut decoder = Decoder {
+            palette_query: true,
+            ..Decoder::default()
+        };
+        decoder.feed(b"\x1b]11;rgb:00/\x1b[A");
+        assert_eq!(decoder.palette_background, None);
+        assert_eq!(
+            decoder.ready.pop_front().unwrap().event,
+            Event::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE))
+        );
+        decoder.feed(b"\x1b]");
+        decoder.decode(true);
+        assert_eq!(
+            decoder.ready.pop_front().unwrap().event,
+            Event::Key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::ALT))
+        );
+        assert!(decoder.ready.is_empty());
+    }
     fn navigation_reader(events: Vec<Input>, enhanced: bool) -> Reader {
         let mut ready: VecDeque<_> = events.into();
         // A boundary avoids touching real stdin in these transport tests.

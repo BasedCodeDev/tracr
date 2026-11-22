@@ -1,3 +1,5 @@
+#[doc(hidden)]
+pub mod activity_shimmer;
 pub mod app;
 pub mod config;
 pub mod domain;

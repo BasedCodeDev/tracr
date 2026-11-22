@@ -136,6 +136,14 @@ impl ErrorDialog {
         }
     }
     pub fn draw(&self, frame: &mut Frame<'_>) {
+        self.draw_with_shimmer(frame, None);
+    }
+
+    pub(crate) fn draw_with_shimmer(
+        &self,
+        frame: &mut Frame<'_>,
+        shimmer: Option<&crate::activity_shimmer::Shimmer>,
+    ) {
         let area = frame.area();
         if area.width < 12 || area.height < 4 {
             frame.render_widget(Paragraph::new("tracr: enlarge terminal"), area);
@@ -149,8 +157,12 @@ impl ErrorDialog {
         );
         let regions = crate::modal::regions(inner);
         if let Some(content) = &self.content {
-            self.scroll_limit
-                .set(content.draw(frame, regions.body, self.scroll, None));
+            self.scroll_limit.set(content.draw_with_shimmer(
+                frame,
+                regions.body,
+                self.scroll,
+                shimmer,
+            ));
         } else {
             let text = if self.summary.is_empty() {
                 self.body.clone()

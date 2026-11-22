@@ -14,6 +14,7 @@ pub struct Row {
     pub value: String,
     pub color: Option<Color>,
     pub note: Option<String>,
+    pub(crate) running_activity: bool,
 }
 impl Row {
     pub fn new(label: &'static str, value: impl Into<String>) -> Self {
@@ -22,6 +23,7 @@ impl Row {
             value: value.into(),
             color: None,
             note: None,
+            running_activity: false,
         }
     }
 }
@@ -53,8 +55,9 @@ impl Information {
         }
         lines.join("\n")
     }
-    fn lines(&self, width: usize, stacked: bool) -> Vec<Line<'static>> {
+    fn lines(&self, width: usize, stacked: bool) -> (Vec<Line<'static>>, Vec<usize>) {
         let mut lines = Vec::new();
+        let mut running = Vec::new();
         let muted = Style::default().add_modifier(Modifier::DIM);
         for notice in &self.notices {
             for line in wrap(notice, width) {
@@ -76,6 +79,9 @@ impl Information {
                         lines.push(Line::styled(line, muted));
                     }
                     for line in wrap(&row.value, width) {
+                        if row.running_activity {
+                            running.push(lines.len());
+                        }
                         lines.push(Line::styled(line, style));
                     }
                 } else {
@@ -83,6 +89,9 @@ impl Information {
                         .into_iter()
                         .enumerate()
                     {
+                        if row.running_activity {
+                            running.push(lines.len());
+                        }
                         let label = if i == 0 {
                             format!("{:<16}", row.label)
                         } else {
@@ -106,7 +115,7 @@ impl Information {
             }
             lines.push(Line::default());
         }
-        lines
+        (lines, running)
     }
     pub fn draw(
         &self,
@@ -114,6 +123,16 @@ impl Information {
         inner: Rect,
         scroll: u16,
         _feedback: Option<&str>,
+    ) -> u16 {
+        self.draw_with_shimmer(frame, inner, scroll, None)
+    }
+
+    pub(crate) fn draw_with_shimmer(
+        &self,
+        frame: &mut Frame<'_>,
+        inner: Rect,
+        scroll: u16,
+        shimmer: Option<&crate::activity_shimmer::Shimmer>,
     ) -> u16 {
         let title = Paragraph::new(safe_text(&self.title))
             .style(Style::default().add_modifier(Modifier::BOLD))
@@ -123,7 +142,7 @@ impl Information {
             .split(inner);
         frame.render_widget(title, parts[0]);
         let build_lines = |width: usize| {
-            let mut lines = self.lines(width, inner.width + 2 < 50);
+            let (mut lines, mut running) = self.lines(width, inner.width + 2 < 50);
             // Extremely long titles remain available in full in the scrolling content.
             if wrap(&self.title, width).len() > 3 {
                 let mut full = wrap(&self.title, width)
@@ -131,21 +150,36 @@ impl Information {
                     .map(Line::from)
                     .collect::<Vec<_>>();
                 full.push(Line::default());
+                for index in &mut running {
+                    *index += full.len();
+                }
                 full.append(&mut lines);
                 lines = full;
             }
-            lines
+            (lines, running)
         };
-        let mut lines = build_lines(usize::from(parts[1].width));
+        let (mut lines, mut running) = build_lines(usize::from(parts[1].width));
         let body = crate::scrollbar::content_area(parts[1], lines.len());
         if body.width < parts[1].width {
-            lines = build_lines(usize::from(body.width));
+            (lines, running) = build_lines(usize::from(body.width));
         }
         let total = lines.len();
         let max = lines
             .len()
             .saturating_sub(parts[1].height as usize)
             .min(u16::MAX as usize) as u16;
+        let top = usize::from(scroll.min(max));
+        if let Some(shimmer) = shimmer {
+            for index in running {
+                if (top..top + usize::from(body.height)).contains(&index) {
+                    shimmer.mark(
+                        &lines[index],
+                        Rect::new(body.x, body.y + (index - top) as u16, body.width, 1),
+                        0,
+                    );
+                }
+            }
+        }
         frame.render_widget(Paragraph::new(lines).scroll((scroll.min(max), 0)), body);
         if body.width < parts[1].width {
             crate::scrollbar::draw(
@@ -269,7 +303,7 @@ mod tests {
     fn table_and_stacked_layouts_preserve_values_and_report_has_no_decoration() {
         let info = example();
         for (width, stacked) in [(78, false), (48, true), (22, true)] {
-            let lines = info.lines(width, stacked);
+            let (lines, _) = info.lines(width, stacked);
             assert!(lines.iter().all(|line| line.width() <= width));
             let rendered = lines
                 .iter()
