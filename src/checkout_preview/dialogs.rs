@@ -1,0 +1,623 @@
+use super::{
+    Approval, Recipe,
+    settings::{Change, Scope, Settings, validate},
+};
+use crate::modal::{self, Button};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::{
+    Frame,
+    layout::{Constraint, Layout},
+    style::{Color, Style},
+    widgets::{Paragraph, Wrap},
+};
+use std::{cell::Cell, sync::Arc};
+
+pub(super) enum Action {
+    Close,
+    Launch,
+    Retry,
+    Edit,
+    Save(Change, bool),
+    Reload,
+}
+
+pub(super) enum Dialog {
+    Confirm(Confirmation),
+    Edit(Box<Editor>),
+    Failure(Failure),
+}
+
+impl Dialog {
+    pub fn draw(&self, frame: &mut Frame<'_>) {
+        match self {
+            Self::Confirm(dialog) => dialog.draw(frame),
+            Self::Edit(dialog) => dialog.draw(frame, false),
+            Self::Failure(dialog) => dialog.draw(frame),
+        }
+    }
+
+    pub fn input(&mut self, event: Event) -> Option<Action> {
+        match (self, event) {
+            (Self::Edit(dialog), Event::Paste(text)) => {
+                dialog.paste(&text);
+                None
+            }
+            (Self::Edit(dialog), Event::Key(key)) => dialog.key(key),
+            (Self::Confirm(dialog), Event::Key(key)) => dialog.key(key),
+            (Self::Failure(dialog), Event::Key(key)) => dialog.key(key),
+            _ => None,
+        }
+    }
+}
+
+pub(super) struct Editor {
+    pub settings: Arc<Settings>,
+    command: String,
+    caret: usize,
+    scope: Scope,
+    focus: usize,
+    setup: bool,
+    clear: bool,
+    fits: Cell<bool>,
+    feedback: Option<(String, bool)>,
+}
+
+#[derive(Clone, Copy)]
+enum EditButton {
+    Cancel,
+    Save,
+    SaveAndLaunch,
+}
+
+impl Editor {
+    pub fn new(settings: Settings) -> Self {
+        let effective = settings.effective();
+        let setup = !matches!(effective, Ok(Some(_)));
+        let (scope, command) = match &effective {
+            Ok(Some((scope, command))) => (*scope, shell_words::join(command)),
+            _ if settings.has_override() => (Scope::Local, String::new()),
+            _ => (Scope::Shared, String::new()),
+        };
+        let feedback = effective.err().map(|error| (error, true));
+        Self {
+            settings: Arc::new(settings),
+            caret: command.len(),
+            command,
+            scope,
+            focus: 0,
+            setup,
+            clear: false,
+            fits: Cell::new(false),
+            feedback,
+        }
+    }
+
+    pub fn refresh(&mut self, settings: Settings, cleared: bool) {
+        self.settings = Arc::new(settings);
+        self.clear = false;
+        self.focus = 0;
+        if cleared {
+            self.scope = Scope::Shared;
+            match self.settings.shared_command() {
+                Ok(command) => {
+                    self.command = command.map_or_else(String::new, shell_words::join);
+                    self.caret = self.command.len();
+                    self.feedback = Some(("Checkout override removed.".into(), false));
+                }
+                Err(error) => {
+                    self.feedback = Some((error, true));
+                }
+            }
+        } else {
+            if self.settings.has_override() {
+                self.scope = Scope::Local;
+            }
+            self.feedback = Some(("Settings reloaded. Your draft is still here.".into(), false));
+        }
+    }
+
+    pub fn error(&mut self, error: String) {
+        self.clear = false;
+        self.feedback = Some((error, true));
+    }
+
+    fn arguments(&self) -> Result<Vec<String>, String> {
+        let command = shell_words::split(&self.command)
+            .map_err(|_| "Close the quote or finish the escaped character.".to_owned())?;
+        validate(&command)?;
+        self.settings.scope_available(self.scope)?;
+        Ok(command)
+    }
+
+    fn buttons(&self) -> [Button<EditButton>; 3] {
+        let enabled = self.arguments().is_ok();
+        [
+            button(EditButton::Cancel, "Cancel", true, false),
+            button(EditButton::Save, "Save", enabled, false),
+            button(EditButton::SaveAndLaunch, "Save & launch", enabled, true),
+        ]
+    }
+
+    fn paste(&mut self, text: &str) {
+        if self.focus == 0 && !self.clear && self.fits.get() {
+            let text: String = text
+                .chars()
+                .filter_map(|c| match c {
+                    '\t' | '\n' => Some(' '),
+                    value if !value.is_control() => Some(value),
+                    _ => None,
+                })
+                .collect();
+            self.command.insert_str(self.caret, &text);
+            self.caret += text.len();
+            self.feedback = None;
+        }
+    }
+
+    fn key(&mut self, key: KeyEvent) -> Option<Action> {
+        if key.kind == KeyEventKind::Release {
+            return None;
+        }
+        if key.code == KeyCode::Esc {
+            if self.clear {
+                self.clear = false;
+                self.focus = 0;
+                return None;
+            }
+            return Some(Action::Close);
+        }
+        if !self.fits.get() {
+            return None;
+        }
+        if self.clear {
+            if let Some(clear) = select(key, &CLEAR, &mut self.focus) {
+                if clear {
+                    return Some(Action::Save(Change::ClearOverride, false));
+                }
+                self.clear = false;
+                self.focus = 0;
+            }
+            return None;
+        }
+        if key.kind == KeyEventKind::Press && key.modifiers == KeyModifiers::CONTROL {
+            if key.code == KeyCode::Char('r') {
+                return Some(Action::Reload);
+            }
+            if key.code == KeyCode::Char('d') && self.settings.has_override() {
+                self.clear = true;
+                self.focus = 0;
+                return None;
+            }
+        }
+
+        let valid = self.arguments().is_ok();
+        let controls = [true, true, true, valid, valid];
+        if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) && key.kind == KeyEventKind::Press {
+            modal::cycle(&mut self.focus, &controls, key.code == KeyCode::BackTab);
+            return None;
+        }
+        if self.focus == 0 {
+            if key.code == KeyCode::Enter && key.kind == KeyEventKind::Press {
+                if controls[4] {
+                    self.focus = 4;
+                }
+            } else if modal::edit(&mut self.command, &mut self.caret, key) {
+                self.feedback = None;
+            }
+            return None;
+        }
+        if self.focus == 1 {
+            if matches!(
+                key.code,
+                KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') | KeyCode::Enter
+            ) && key.kind == KeyEventKind::Press
+            {
+                if self.settings.has_override() {
+                    self.clear = true;
+                    self.focus = 0;
+                    return None;
+                }
+                self.feedback = None;
+                self.scope = if self.scope == Scope::Shared {
+                    Scope::Local
+                } else {
+                    Scope::Shared
+                };
+            }
+            return None;
+        }
+        match modal::activate(key, &self.buttons(), self.focus - 2)? {
+            EditButton::Cancel => Some(Action::Close),
+            action => self.arguments().ok().map(|args| {
+                Action::Save(
+                    Change::Command(self.scope, args),
+                    matches!(action, EditButton::SaveAndLaunch),
+                )
+            }),
+        }
+    }
+
+    pub fn draw(&self, frame: &mut Frame<'_>, busy: bool) {
+        let title = if self.clear {
+            "Use shared command?"
+        } else if self.setup {
+            "Set up preview"
+        } else {
+            "Edit preview"
+        };
+        let inner = modal::shell(frame, title, 68, 16);
+        let fits = inner.width >= 29 && inner.height >= 11;
+        self.fits.set(fits);
+        if !fits {
+            modal::static_body(
+                frame,
+                inner,
+                if busy {
+                    "Saving…"
+                } else {
+                    "Enlarge terminal · Esc cancel"
+                },
+            );
+            return;
+        }
+        if self.clear {
+            let regions = modal::regions(inner);
+            modal::static_body(
+                frame,
+                regions.body,
+                "Remove the local preview override for this checkout and load the shared settings.",
+            );
+            if busy {
+                modal::static_body(frame, regions.actions, "Saving…");
+            } else {
+                modal::buttons(frame, regions.actions, &CLEAR, Some(self.focus));
+                modal::static_body(frame, regions.hints, "Tab select · Esc back");
+            }
+            return;
+        }
+        let compact = inner.width < 43;
+        let rows = Layout::vertical([
+            Constraint::Length(2),
+            Constraint::Length(3),
+            Constraint::Length(1),
+            Constraint::Min(2),
+            Constraint::Length(if compact { 2 } else { 1 }),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+        frame.render_widget(
+            Paragraph::new(crate::browser::safe_text(
+                &self.settings.checkout.root().display().to_string(),
+            ))
+            .style(Style::default().fg(Color::DarkGray))
+            .wrap(Wrap { trim: false }),
+            rows[0],
+        );
+        let example = "e.g. ./scripts/preview --open";
+        modal::text_field(
+            frame,
+            rows[1],
+            "Command",
+            &self.command,
+            self.caret,
+            self.focus == 0 && !busy,
+            !busy,
+        );
+        let scope = match self.scope {
+            Scope::Shared => "Shared project",
+            Scope::Local => "This checkout only",
+        };
+        frame.render_widget(
+            Paragraph::new(format!(
+                "Save to  {scope}{}",
+                if self.focus == 1 { "  ‹ ›" } else { "" }
+            ))
+            .style(Style::default().fg(if self.focus == 1 {
+                Color::Cyan
+            } else {
+                Color::Gray
+            })),
+            rows[2],
+        );
+        let scope_error = self.settings.scope_available(self.scope).err();
+        let validation = (!self.command.is_empty())
+            .then(|| self.arguments().err())
+            .flatten();
+        let issue = self
+            .feedback
+            .as_ref()
+            .map(|(text, error)| (text.as_str(), *error))
+            .or_else(|| {
+                scope_error
+                    .as_deref()
+                    .or(validation.as_deref())
+                    .map(|entry| (entry, true))
+            });
+        let local_path = self
+            .settings
+            .local_path()
+            .map(|path| path.display().to_string());
+        let detail = match (self.scope, self.command.is_empty()) {
+            (_, true) => example,
+            (Scope::Shared, false) => "Writes .tracr-preview.toml in this checkout.",
+            (Scope::Local, false) => local_path.as_deref().unwrap_or("Tracr config"),
+        };
+        let (detail, color) = if busy {
+            ("Saving…", Color::Cyan)
+        } else if let Some((issue, error)) = issue {
+            (issue, if error { Color::Yellow } else { Color::Cyan })
+        } else {
+            (detail, Color::DarkGray)
+        };
+        frame.render_widget(
+            Paragraph::new(
+                detail
+                    .lines()
+                    .map(crate::browser::safe_text)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+            .style(Style::default().fg(color))
+            .wrap(Wrap { trim: false }),
+            rows[3],
+        );
+        if !busy {
+            let buttons = self.buttons();
+            let selection = self.focus.checked_sub(2);
+            if compact {
+                let rows =
+                    Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).split(rows[4]);
+                modal::buttons(frame, rows[0], &buttons[..2], selection.filter(|i| *i < 2));
+                modal::buttons(
+                    frame,
+                    rows[1],
+                    &buttons[2..],
+                    selection.filter(|i| *i == 2).map(|_| 0),
+                );
+            } else {
+                modal::buttons(frame, rows[4], &buttons, selection);
+            }
+            let hints = if self.settings.has_override() {
+                "Tab select · Ctrl+D use shared · Esc"
+            } else if self.feedback.is_some() {
+                "Tab select · Ctrl+R reload · Esc"
+            } else {
+                "Tab select · Esc cancel"
+            };
+            modal::static_body(frame, rows[5], hints);
+        }
+    }
+}
+
+const fn button<A>(action: A, label: &'static str, enabled: bool, primary: bool) -> Button<A> {
+    Button {
+        action,
+        label,
+        enabled,
+        primary,
+    }
+}
+
+const CLEAR: [Button<bool>; 2] = [
+    button(false, "Cancel", true, false),
+    button(true, "Use shared", true, true),
+];
+
+#[derive(Clone, Copy)]
+enum Choice {
+    Launch,
+    Retry,
+    Edit,
+    Close,
+}
+
+fn select<A: Copy, const N: usize>(
+    key: KeyEvent,
+    buttons: &[Button<A>; N],
+    focus: &mut usize,
+) -> Option<A> {
+    if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) && key.kind == KeyEventKind::Press {
+        modal::cycle(focus, &[true; N], key.code == KeyCode::BackTab);
+        None
+    } else {
+        modal::activate(key, buttons, *focus)
+    }
+}
+
+#[derive(Default)]
+struct Scroll {
+    focus: usize,
+    value: u16,
+    limit: Cell<u16>,
+    fits: Cell<bool>,
+}
+
+impl Scroll {
+    fn key<const N: usize>(
+        &mut self,
+        key: KeyEvent,
+        buttons: &[Button<Choice>; N],
+    ) -> Option<Action> {
+        if key.kind == KeyEventKind::Release {
+            return None;
+        }
+        if key.code == KeyCode::Esc {
+            return Some(Action::Close);
+        }
+        if !self.fits.get() {
+            return None;
+        }
+        self.value = self.value.min(self.limit.get());
+        match key.code {
+            KeyCode::Up => self.value = self.value.saturating_sub(1),
+            KeyCode::Down => self.value = self.value.saturating_add(1).min(self.limit.get()),
+            KeyCode::PageUp => self.value = self.value.saturating_sub(6),
+            KeyCode::PageDown => self.value = self.value.saturating_add(6).min(self.limit.get()),
+            _ => {
+                return select(key, buttons, &mut self.focus).map(|choice| match choice {
+                    Choice::Launch => Action::Launch,
+                    Choice::Retry => Action::Retry,
+                    Choice::Edit => Action::Edit,
+                    Choice::Close => Action::Close,
+                });
+            }
+        }
+        None
+    }
+
+    fn draw(&self, frame: &mut Frame<'_>, title: &str, text: String, buttons: &[Button<Choice>]) {
+        let inner = modal::shell(frame, title, 68, 16);
+        let fits = inner.width >= 28 && inner.height >= 7;
+        self.fits.set(fits);
+        if !fits {
+            modal::static_body(frame, inner, "Enlarge terminal · Esc close");
+            return;
+        }
+        let regions = modal::regions(inner);
+        self.limit
+            .set(modal::body(frame, regions.body, text, self.value));
+        if buttons.len() == 3 && inner.width < 43 {
+            let row = ratatui::layout::Rect {
+                y: regions.actions.y - 1,
+                ..regions.actions
+            };
+            modal::buttons(
+                frame,
+                row,
+                &buttons[..2],
+                Some(self.focus).filter(|i| *i < 2),
+            );
+            modal::buttons(
+                frame,
+                regions.actions,
+                &buttons[2..],
+                (self.focus == 2).then_some(0),
+            );
+        } else {
+            modal::buttons(frame, regions.actions, buttons, Some(self.focus));
+        }
+        let hint = if self.limit.get() > 0 {
+            "Tab select · ↑/↓ scroll · Esc"
+        } else {
+            "Tab select · Esc close"
+        };
+        modal::static_body(frame, regions.hints, hint);
+    }
+}
+
+pub(super) struct Confirmation {
+    pub recipe: Recipe,
+    scroll: Scroll,
+}
+
+impl Confirmation {
+    const BUTTONS: [Button<Choice>; 2] = [
+        button(Choice::Close, "Cancel", true, false),
+        button(Choice::Launch, "Launch", true, true),
+    ];
+
+    pub fn new(recipe: Recipe) -> Self {
+        Self {
+            recipe,
+            scroll: Scroll::default(),
+        }
+    }
+
+    fn key(&mut self, key: KeyEvent) -> Option<Action> {
+        self.scroll.key(key, &Self::BUTTONS)
+    }
+
+    fn draw(&self, frame: &mut Frame<'_>) {
+        let scope = match self.recipe.approval {
+            Approval::Shared(..) => {
+                "Approve this shared command for this repository during this Tracr run."
+            }
+            Approval::Override(..) => {
+                "Approve this override for this checkout during this Tracr run."
+            }
+        };
+        self.scroll.draw(
+            frame,
+            "Launch checkout preview?",
+            format!(
+                "{}\n\n{}\n\n{scope}",
+                self.recipe.root().display(),
+                shell_words::join(&self.recipe.command)
+            ),
+            &Self::BUTTONS,
+        );
+    }
+}
+
+pub(super) struct Failure {
+    error: String,
+    scroll: Scroll,
+}
+
+impl Failure {
+    const BUTTONS: [Button<Choice>; 3] = [
+        button(Choice::Close, "Close", true, false),
+        button(Choice::Edit, "Edit command", true, false),
+        button(Choice::Retry, "Retry", true, true),
+    ];
+
+    pub fn new(error: String) -> Self {
+        Self {
+            error,
+            scroll: Scroll::default(),
+        }
+    }
+
+    fn key(&mut self, key: KeyEvent) -> Option<Action> {
+        self.scroll.key(key, &Self::BUTTONS)
+    }
+
+    fn draw(&self, frame: &mut Frame<'_>) {
+        self.scroll
+            .draw(frame, "Preview failed", self.error.clone(), &Self::BUTTONS);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::checkout_preview::settings::test_checkout;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    #[test]
+    fn form_retains_quoted_unicode_draft_and_fits_supported_dimensions() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("a-very-long-checkout-name".repeat(5));
+        let checkout = test_checkout(&root);
+        let mut editor = Editor::new(Settings::read(checkout, None));
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+        for (width, height) in [(120, 40), (80, 24), (60, 20), (40, 16)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal.draw(|frame| editor.draw(frame, false)).unwrap();
+            assert!(editor.fits.get());
+            let buffer = terminal.backend().buffer();
+            assert!((0..height).any(|y| {
+                (0..width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+                    .contains("Save & launch")
+            }));
+        }
+
+        editor.paste("demo '雪 with spaces' \"\"");
+        assert!(editor.key(key(KeyCode::Enter)).is_none());
+        assert_eq!(editor.focus, 4);
+        let mut tiny = Terminal::new(TestBackend::new(20, 8)).unwrap();
+        tiny.draw(|frame| editor.draw(frame, false)).unwrap();
+        assert!(editor.key(key(KeyCode::Enter)).is_none());
+        assert!(matches!(editor.key(key(KeyCode::Esc)), Some(Action::Close)));
+        let mut regular = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        regular.draw(|frame| editor.draw(frame, false)).unwrap();
+        assert!(matches!(
+            editor.key(key(KeyCode::Enter)),
+            Some(Action::Save(Change::Command(Scope::Shared, args), true))
+                if args == ["demo", "雪 with spaces", ""]
+        ));
+    }
+}

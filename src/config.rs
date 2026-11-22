@@ -91,7 +91,25 @@ pub struct ResolvedConfig {
     pub codex_sources: Vec<SourceConfig>,
     pub state_dir: PathBuf,
     pub cache_dir: PathBuf,
-    pub preview_overrides: PreviewOverrides,
+    pub config_path: PathBuf,
+}
+
+impl FileConfig {
+    fn validate_preview_paths(&self) -> Result<(), ConfigError> {
+        for path in self.preview_overrides.keys() {
+            if !path.is_absolute() {
+                return Err(ConfigError::RelativePreviewPath(path.clone()));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn preview_overrides(text: &str) -> Result<PreviewOverrides, String> {
+    let file: FileConfig = toml::from_str(text).map_err(|error| error.to_string())?;
+    file.validate_preview_paths()
+        .map_err(|error| error.to_string())?;
+    Ok(file.preview_overrides)
 }
 
 /// Lexical normalization deliberately does not resolve symlinks or require existence.
@@ -155,6 +173,7 @@ pub fn resolve(
             });
         }
     };
+    file.validate_preview_paths()?;
     let (homes, base) = if !cli_homes.is_empty() {
         (cli_homes.to_vec(), env.cwd.clone())
     } else if !file.codex_homes.is_empty() {
@@ -190,15 +209,6 @@ pub fn resolve(
         codex_sources,
         state_dir: env.xdg(&env.state_home, ".local/state")?.join("tracr"),
         cache_dir: env.xdg(&env.cache_home, ".cache")?.join("tracr"),
-        preview_overrides: file
-            .preview_overrides
-            .into_iter()
-            .map(|(path, command)| {
-                if !path.is_absolute() {
-                    return Err(ConfigError::RelativePreviewPath(path));
-                }
-                Ok((absolute_path(&path, Path::new("/"))?, command))
-            })
-            .collect::<Result<_, _>>()?,
+        config_path,
     })
 }

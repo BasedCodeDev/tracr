@@ -1,18 +1,20 @@
 //! A review command belongs to the active terminal and this Tracr process.
-use crate::{
-    config::{PreviewCommand, PreviewOverrides},
-    domain::{RuntimeStatus, SessionKey},
-    modal,
+mod dialogs;
+mod settings;
+
+use self::{
+    dialogs::{Action, Confirmation, Dialog, Editor, Failure},
+    settings::{Change, Checkout, Settings},
 };
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
-use ratatui::{Frame, widgets::Paragraph};
+use crate::domain::{RuntimeStatus, SessionKey};
+use crossterm::event::Event;
+use ratatui::Frame;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     io::{self, Read},
     os::unix::{fs::MetadataExt, net::UnixStream, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::Arc,
     time::Duration,
 };
 use tokio::{sync::oneshot, task::JoinHandle, time::Instant};
@@ -33,7 +35,7 @@ enum Approval {
     Override(PathBuf, Vec<String>),
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct Location {
     path: PathBuf,
     device: u64,
@@ -66,51 +68,6 @@ impl Recipe {
         &self.locations[0].path
     }
 
-    async fn resolve(folder: &Path, overrides: &PreviewOverrides) -> Result<Self, String> {
-        let root = crate::git::checkout_path(folder)
-            .await
-            .map_err(|error| format!("Cannot resolve the terminal's Git checkout: {error}"))?
-            .ok_or("The terminal needs a Git checkout to run a preview.")?;
-        let dirs = crate::git::resolve_directory(&root).await?;
-        let locations = [root.clone(), root.join(".git"), dirs.git_dir].map(Location::read);
-        let [root_location, marker, git_dir] = locations;
-        let locations = [
-            root_location.map_err(|error| format!("Cannot inspect checkout: {error}"))?,
-            marker.map_err(|error| format!("Cannot inspect checkout marker: {error}"))?,
-            git_dir.map_err(|error| format!("Cannot inspect Git directory: {error}"))?,
-        ];
-        let config = root.join(".tracr-preview.toml");
-        let (command, approval) = if let Some(entry) = overrides.get(&root) {
-            let command = entry.command.clone();
-            let approval = Approval::Override(root, command.clone());
-            (command, approval)
-        } else {
-            let content = match std::fs::read_to_string(&config) {
-                Ok(content) => content,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    return Err("Add .tracr-preview.toml at the checkout root or a preview_overrides entry in Tracr's config.".into());
-                }
-                Err(error) => return Err(format!("Cannot read {}: {error}", config.display())),
-            };
-            let PreviewCommand { command } = toml::from_str(&content)
-                .map_err(|error| format!("Invalid {}: {error}", config.display()))?;
-            let approval = Approval::Shared(dirs.common_dir, command.clone());
-            (command, approval)
-        };
-        if command
-            .first()
-            .is_none_or(|program| program.trim().is_empty())
-            || command.iter().any(|argument| argument.contains('\0'))
-        {
-            return Err("Preview command must contain an executable and valid arguments.".into());
-        }
-        Ok(Self {
-            locations,
-            command,
-            approval,
-        })
-    }
-
     fn present(&self) -> bool {
         self.locations.iter().all(Location::still_present)
     }
@@ -118,7 +75,7 @@ impl Recipe {
 
 #[derive(Default)]
 pub struct Controller {
-    overrides: Arc<PreviewOverrides>,
+    config: Option<PathBuf>,
     approved: HashSet<Approval>,
     state: Option<State>,
     errors: HashMap<u64, (Owner, String)>,
@@ -126,8 +83,14 @@ pub struct Controller {
 }
 
 enum State {
-    Resolving(Owner, JoinHandle<Result<Recipe, String>>),
-    Confirming(Owner, Confirmation),
+    Resolving(Owner, bool, JoinHandle<Result<Settings, String>>),
+    Dialog(Owner, Dialog),
+    Saving(
+        Owner,
+        Box<Editor>,
+        Option<(Change, bool)>,
+        JoinHandle<Result<Settings, String>>,
+    ),
     Running {
         owner: Owner,
         root: PathBuf,
@@ -139,17 +102,17 @@ enum State {
 }
 
 impl Controller {
-    pub fn set_overrides(&mut self, overrides: PreviewOverrides) {
-        self.overrides = Arc::new(overrides);
+    pub fn set_config(&mut self, config: Option<PathBuf>) {
+        self.config = config;
     }
 
-    pub(crate) fn press(&mut self, owner: Owner) {
+    pub(crate) fn press(&mut self, owner: Owner, edit: bool) {
         match &mut self.state {
             Some(State::Running {
                 owner: previous,
                 stop,
                 ..
-            }) => {
+            }) if !edit => {
                 // Closing the sender wakes the worker. It retains the slot through cleanup.
                 stop.take();
                 if *previous != owner {
@@ -157,55 +120,90 @@ impl Controller {
                 }
             }
             Some(_) => {}
-            None => {
-                self.errors.remove(&owner.id);
-                let folder = owner.folder.clone();
-                let overrides = self.overrides.clone();
-                let task = tokio::spawn(async move { Recipe::resolve(&folder, &overrides).await });
-                self.state = Some(State::Resolving(owner, task));
-            }
+            None => self.resolve(owner, edit),
         }
+    }
+
+    fn resolve(&mut self, owner: Owner, edit: bool) {
+        self.errors.remove(&owner.id);
+        let folder = owner.folder.clone();
+        let config = self.config.clone();
+        let task = tokio::spawn(async move {
+            let checkout = Checkout::resolve(&folder).await?;
+            tokio::task::spawn_blocking(move || Settings::read(checkout, config.as_deref()))
+                .await
+                .map_err(|error| error.to_string())
+        });
+        self.state = Some(State::Resolving(owner, edit, task));
     }
 
     pub(crate) fn needs_poll(&self) -> bool {
         self.state.is_some() || !self.errors.is_empty()
     }
 
-    pub(crate) fn confirmation(&self) -> Option<&Confirmation> {
+    pub(crate) fn has_dialog(&self) -> bool {
+        matches!(self.state, Some(State::Dialog(..) | State::Saving(..)))
+    }
+
+    pub(crate) fn draw_dialog(&self, frame: &mut Frame<'_>) {
         match &self.state {
-            Some(State::Confirming(_, confirmation)) => Some(confirmation),
-            _ => None,
+            Some(State::Dialog(_, dialog)) => dialog.draw(frame),
+            Some(State::Saving(_, editor, ..)) => editor.draw(frame, true),
+            _ => {}
         }
     }
 
     pub fn label(&self, terminal: u64) -> &'static str {
         match &self.state {
-            Some(State::Resolving(owner, _)) if owner.id == terminal => "Preparing preview…",
+            Some(State::Resolving(owner, ..)) if owner.id == terminal => "Preparing preview…",
             Some(State::Running {
                 owner,
                 stop: Some(_),
                 ..
             }) if owner.id == terminal => "F5 Stop preview",
             Some(State::Running { stop: None, .. }) => "Stopping preview…",
-            _ => "F5 Preview",
+            _ => "F5 Preview · Shift+F5 Edit",
         }
     }
 
-    pub(crate) fn input(&mut self, key: KeyEvent, status: impl FnOnce(&Owner) -> RuntimeStatus) {
-        let Some(State::Confirming(_, confirmation)) = &mut self.state else {
+    pub(crate) fn input(&mut self, event: Event, status: impl FnOnce(&Owner) -> RuntimeStatus) {
+        let Some(State::Dialog(_, dialog)) = &mut self.state else {
             return;
         };
-        let Some(launch) = confirmation.key(key) else {
+        let Some(action) = dialog.input(event) else {
             return;
         };
-        let Some(State::Confirming(owner, confirmation)) = self.state.take() else {
-            unreachable!("confirmation owns input");
+        let Some(State::Dialog(owner, dialog)) = self.state.take() else {
+            unreachable!("dialog owns input");
         };
-        if launch {
-            let runtime = status(&owner);
-            self.approved.insert(confirmation.recipe.approval.clone());
-            self.launch(owner, confirmation.recipe, runtime);
+        match (action, dialog) {
+            (Action::Launch, Dialog::Confirm(confirmation)) => {
+                let runtime = status(&owner);
+                self.approved.insert(confirmation.recipe.approval.clone());
+                self.launch(owner, confirmation.recipe, runtime);
+            }
+            (Action::Retry, _) => self.resolve(owner, false),
+            (Action::Edit, _) => self.resolve(owner, true),
+            (Action::Save(change, launch), Dialog::Edit(editor)) => {
+                let settings = editor.settings.clone();
+                let requested = change.clone();
+                let task = tokio::task::spawn_blocking(move || settings.write(&requested));
+                self.state = Some(State::Saving(owner, editor, Some((change, launch)), task));
+            }
+            (Action::Reload, Dialog::Edit(editor)) => {
+                let settings = editor.settings.clone();
+                let task = tokio::task::spawn_blocking(move || Ok(settings.reload()));
+                self.state = Some(State::Saving(owner, editor, None, task));
+            }
+            _ => {}
         }
+    }
+
+    fn configure(&mut self, owner: Owner, settings: Settings) {
+        self.state = Some(State::Dialog(
+            owner,
+            Dialog::Edit(Box::new(Editor::new(settings))),
+        ));
     }
 
     fn launch(&mut self, owner: Owner, recipe: Recipe, status: RuntimeStatus) {
@@ -230,28 +228,76 @@ impl Controller {
         catalog_in_checkout: impl Fn(&Owner, &Path) -> Option<bool>,
     ) -> bool {
         match &mut self.state {
-            Some(State::Resolving(owner, task)) if active != Some(owner) || !interactive => {
+            Some(State::Resolving(owner, _, task)) if active != Some(owner) || !interactive => {
                 task.abort();
                 self.state = None;
             }
-            Some(State::Resolving(_, task)) if task.is_finished() => {
-                let Some(State::Resolving(owner, task)) = self.state.take() else {
+            Some(State::Resolving(_, _, task)) if task.is_finished() => {
+                let Some(State::Resolving(owner, edit, task)) = self.state.take() else {
                     unreachable!("finished resolution must own the task");
                 };
                 match task.await {
-                    Ok(Ok(recipe)) if self.approved.contains(&recipe.approval) => {
-                        let status = status_for(&owner);
-                        self.launch(owner, recipe, status);
-                    }
-                    Ok(Ok(recipe)) => {
-                        self.state = Some(State::Confirming(owner, Confirmation::new(recipe)))
+                    Ok(Ok(settings)) => {
+                        if let (false, Ok(Some((scope, command)))) = (edit, settings.effective()) {
+                            let recipe = settings.checkout.recipe(scope, command);
+                            if self.approved.contains(&recipe.approval) {
+                                let status = status_for(&owner);
+                                self.launch(owner, recipe, status);
+                            } else {
+                                self.state = Some(State::Dialog(
+                                    owner,
+                                    Dialog::Confirm(Confirmation::new(recipe)),
+                                ));
+                            }
+                        } else {
+                            self.configure(owner, settings);
+                        }
                     }
                     Ok(Err(error)) => self.record(owner, error),
                     Err(error) => self.record(owner, format!("Preview setup failed: {error}")),
                 }
             }
-            Some(State::Confirming(owner, _)) if active != Some(owner) || !interactive => {
+            Some(State::Dialog(owner, _)) if active != Some(owner) || !interactive => {
                 self.state = None;
+            }
+            Some(State::Saving(_, _, _, task)) if task.is_finished() => {
+                let Some(State::Saving(owner, mut editor, change, task)) = self.state.take() else {
+                    unreachable!("finished save must own the task");
+                };
+                let result = match task.await {
+                    Ok(result) => result,
+                    Err(error) => Err(format!("Preview save failed: {error}")),
+                };
+                if active == Some(&owner) && interactive {
+                    match (result, change) {
+                        (Ok(settings), Some((Change::Command(scope, command), true))) => {
+                            if settings
+                                .effective()
+                                .is_ok_and(|effective| effective == Some((scope, command.clone())))
+                            {
+                                let recipe = settings.checkout.recipe(scope, command);
+                                self.approved.insert(recipe.approval.clone());
+                                let status = status_for(&owner);
+                                self.launch(owner, recipe, status);
+                            } else {
+                                editor.refresh(settings, false);
+                                editor.error("Preview settings changed after the save. Review the draft before launching.".into());
+                                self.state = Some(State::Dialog(owner, Dialog::Edit(editor)));
+                            }
+                        }
+                        (Ok(_), Some((Change::Command(..), false))) => {}
+                        (Ok(settings), change) => {
+                            editor.refresh(settings, change.is_some());
+                            self.state = Some(State::Dialog(owner, Dialog::Edit(editor)));
+                        }
+                        (Err(error), _) => {
+                            editor.error(error);
+                            self.state = Some(State::Dialog(owner, Dialog::Edit(editor)));
+                        }
+                    }
+                } else if let Err(error) = result {
+                    self.record(owner, error);
+                }
             }
             Some(State::Running { task, .. }) if task.is_finished() => {
                 let Some(State::Running { owner, task, .. }) = self.state.take() else {
@@ -266,7 +312,7 @@ impl Controller {
                     && active == Some(&next)
                     && interactive
                 {
-                    self.press(next);
+                    self.press(next, false);
                 }
             }
             Some(State::Running {
@@ -291,7 +337,18 @@ impl Controller {
                 }
                 stop.take();
             }
-            _ => return false,
+            _ => {
+                if interactive
+                    && self.state.is_none()
+                    && let Some(active) = active
+                    && let Some((owner, error)) = self.errors.remove(&active.id)
+                    && &owner == active
+                {
+                    self.state = Some(State::Dialog(owner, Dialog::Failure(Failure::new(error))));
+                    return true;
+                }
+                return false;
+            }
         }
         true
     }
@@ -300,99 +357,18 @@ impl Controller {
         self.errors.insert(owner.id, (owner, error));
     }
 
-    pub(crate) fn take_error(&mut self, active: &Owner) -> Option<String> {
-        self.errors
-            .remove(&active.id)
-            .and_then(|(owner, error)| (&owner == active).then_some(error))
-    }
-
     pub async fn shutdown(&mut self) {
         match self.state.take() {
-            Some(State::Resolving(_, task)) => task.abort(),
+            Some(State::Resolving(_, _, task)) => task.abort(),
+            Some(State::Saving(_, _, _, task)) => {
+                let _ = task.await;
+            }
             Some(State::Running { stop, task, .. }) => {
                 drop(stop);
                 let _ = task.await;
             }
             _ => {}
         }
-    }
-}
-
-pub(crate) struct Confirmation {
-    recipe: Recipe,
-    focus: usize,
-    scroll: u16,
-    limit: std::cell::Cell<u16>,
-}
-
-const BUTTONS: [modal::Button<bool>; 2] = [
-    modal::Button {
-        action: false,
-        label: "Cancel",
-        enabled: true,
-        primary: false,
-    },
-    modal::Button {
-        action: true,
-        label: "Launch",
-        enabled: true,
-        primary: true,
-    },
-];
-
-impl Confirmation {
-    fn new(recipe: Recipe) -> Self {
-        Self {
-            recipe,
-            focus: 0,
-            scroll: 0,
-            limit: Default::default(),
-        }
-    }
-
-    fn key(&mut self, key: KeyEvent) -> Option<bool> {
-        if key.kind == KeyEventKind::Release {
-            return None;
-        }
-        self.scroll = self.scroll.min(self.limit.get());
-        match key.code {
-            KeyCode::Esc => return Some(false),
-            KeyCode::Tab | KeyCode::BackTab => {
-                modal::cycle(&mut self.focus, &[true; 2], key.code == KeyCode::BackTab);
-            }
-            KeyCode::Up => self.scroll = self.scroll.saturating_sub(1),
-            KeyCode::Down => self.scroll = self.scroll.saturating_add(1).min(self.limit.get()),
-            _ => return modal::activate(key, &BUTTONS, self.focus),
-        }
-        None
-    }
-
-    pub fn draw(&self, frame: &mut Frame<'_>) {
-        let inner = modal::shell(frame, "Launch checkout preview?", 82, 18);
-        let regions = modal::regions(inner);
-        let scope = match self.recipe.approval {
-            Approval::Shared(..) => {
-                "Approve this command for this repository's checkouts during this Tracr run."
-            }
-            Approval::Override(..) => {
-                "Approve this override for this checkout during this Tracr run."
-            }
-        };
-        self.limit.set(modal::body(
-            frame,
-            regions.body,
-            format!(
-                "Checkout\n{:?}\n\nCommand\n{:?}\n\n{scope}",
-                self.recipe.root(),
-                self.recipe.command
-            ),
-            self.scroll,
-        ));
-        modal::buttons(frame, regions.actions, &BUTTONS, Some(self.focus));
-        frame.render_widget(
-            Paragraph::new("Tab select · Enter activate · Esc cancel"),
-            regions.hints,
-        );
     }
 }
 
@@ -602,20 +578,11 @@ mod tests {
         let mut controller = Controller::default();
         let mut ticks = tokio::time::interval(Duration::from_millis(10));
 
-        let recipe = Recipe::resolve(&main, &PreviewOverrides::new())
-            .await
-            .unwrap();
-        let override_recipe = Recipe::resolve(
-            &main,
-            &PreviewOverrides::from([(
-                main.clone(),
-                PreviewCommand {
-                    command: recipe.command.clone(),
-                },
-            )]),
-        )
-        .await
-        .unwrap();
+        let checkout = Checkout::resolve(&main).await.unwrap();
+        let settings = Settings::read(checkout, None);
+        let (scope, command) = settings.effective().unwrap().unwrap();
+        let recipe = settings.checkout.recipe(scope, command.clone());
+        let override_recipe = settings.checkout.recipe(settings::Scope::Local, command);
         assert_ne!(recipe.approval, override_recipe.approval);
         controller.approved.insert(recipe.approval.clone());
         controller.launch(first, recipe, RuntimeStatus::Idle);
@@ -633,14 +600,14 @@ mod tests {
         .await
         .unwrap();
 
-        controller.press(second.clone());
+        controller.press(second.clone(), false);
         let linked_pid = linked.join("preview.pid");
         tokio::time::timeout(Duration::from_secs(5), async {
             while !linked_pid.exists() {
                 controller
                     .update(Some(&second), true, |_| RuntimeStatus::Idle, |_, _| None)
                     .await;
-                assert!(controller.confirmation().is_none());
+                assert!(!controller.has_dialog());
                 ticks.tick().await;
             }
         })

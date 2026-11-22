@@ -1773,10 +1773,6 @@ pub fn draw(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
     view.drawer_reminder.set(reminder);
     view.terminals.borrow_mut().visible = false;
     view.session_preview.borrow_mut().terminals.visible = false;
-    if let Some(dialog) = view.checkout_preview.confirmation() {
-        dialog.draw(frame);
-        return;
-    }
     if let Some(dialog) = &view.terminal_recovery {
         dialog.draw(frame);
         return;
@@ -1815,17 +1811,29 @@ pub fn draw(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
     view.layout_mode
         .set(LayoutMode::for_size(area.width, area.height));
     if !view.drawer_open && view.terminals.borrow().active.is_some() && !view.modal_open() {
+        let preview_dialog = view.checkout_preview.has_dialog();
         let label =
             view.terminals.borrow().active_folder().and_then(|folder| {
                 crate::inline_terminal::WorktreeLabel::for_folder(browser, &folder)
             });
         let mut terminals = view.terminals.borrow_mut();
-        let preview_hint = (!terminals.has_overlay())
+        let preview_hint = (!preview_dialog && !terminals.has_overlay())
             .then(|| terminals.active.map(|id| view.checkout_preview.label(id)))
             .flatten();
-        terminals.draw_with_worktree(frame, area, true, false, label.as_ref(), preview_hint);
+        terminals.draw_with_worktree(
+            frame,
+            area,
+            !preview_dialog,
+            false,
+            label.as_ref(),
+            preview_hint,
+        );
         let overlay = terminals.has_overlay();
         drop(terminals);
+        if preview_dialog {
+            view.checkout_preview.draw_dialog(frame);
+            return;
+        }
         let mut reminder = view.drawer_reminder.get();
         let visible = reminder.visible(
             std::time::Instant::now(),
@@ -6065,7 +6073,7 @@ pub async fn run_with_startup_trace(
 pub async fn run_with_preview_config(
     mut browser: Browser,
     mut trace: crate::startup_trace::Trace,
-    overrides: crate::config::PreviewOverrides,
+    config: Option<std::path::PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err("interactive browsing requires a terminal; use 'tracr list'".into());
@@ -6100,7 +6108,7 @@ pub async fn run_with_preview_config(
         message: browser.state_warning.take(),
         ..View::default()
     };
-    view.checkout_preview.set_overrides(overrides);
+    view.checkout_preview.set_config(config);
     let host = match crate::terminal_host::Client::connect() {
         Ok(host) => host,
         Err(error) => {
@@ -6273,14 +6281,6 @@ pub async fn run_with_preview_config(
                     |owner, root| owner.key.as_ref().and_then(|key| browser.session_folder(key))
                         .map(|folder| folder.starts_with(root)),
                 ).await {
-                    idle.wake();
-                }
-                if interactive && let Some(owner) = owner.as_ref()
-                    && let Some(error) = view.checkout_preview.take_error(owner)
-                {
-                    view.error_dialog = Some(crate::error_dialog::ErrorDialog::new(
-                        "Checkout preview", "Press F5 to try again after closing this dialog.", error,
-                    ));
                     idle.wake();
                 }
             }
@@ -6733,7 +6733,8 @@ pub async fn run_with_preview_config(
                 }
             }
             guard.enhanced(input_reader.enhanced())?;
-            if let Err(error) = view.terminals.borrow_mut().sync_focus(outer_focused && view.terminal_focused()) { view.message = Some(error.to_string()); }
+            let terminal_focus = outer_focused && view.terminal_focused() && !view.checkout_preview.has_dialog();
+            if let Err(error) = view.terminals.borrow_mut().sync_focus(terminal_focus) { view.message = Some(error.to_string()); }
             if view.terminals.borrow().input_backlogged() {tokio::time::sleep(wait).await;}
             else if input_reader.poll(wait)? {
                 idle.wake();
@@ -6744,19 +6745,18 @@ pub async fn run_with_preview_config(
                     if view.folder_navigation.pending() { view.folder_navigation.deadline = Some(std::time::Instant::now()); }
                     continue;
                 }
-                if view.checkout_preview.confirmation().is_some() {
-                    if let Event::Key(key) = incoming {
-                        view.checkout_preview.input(key, |owner| preview_runtime(&browser, owner));
-                    }
+                if view.checkout_preview.has_dialog() {
+                    view.checkout_preview.input(incoming, |owner| preview_runtime(&browser, owner));
                     continue;
                 }
                 if let Event::Key(key) = &incoming
-                    && key.code == KeyCode::F(5) && key.modifiers == KeyModifiers::NONE
+                    && key.code == KeyCode::F(5)
+                    && matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT)
                     && view.terminal_focused() && !view.terminals.borrow().has_overlay()
                     && let Some(owner) = view.checkout_preview_owner()
                 {
                     if key.kind == KeyEventKind::Press {
-                        view.checkout_preview.press(owner);
+                        view.checkout_preview.press(owner, key.modifiers == KeyModifiers::SHIFT);
                     }
                     continue;
                 }

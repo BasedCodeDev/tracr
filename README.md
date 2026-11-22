@@ -829,27 +829,34 @@ The verifier reports passed, failed, and blocked stages and retains logs. See
 ## Launch a checkout preview
 
 Press **F5** in an active Tracr agent terminal to run a preview from that Git
-checkout’s root. Add `.tracr-preview.toml` to the project with an executable
-and its arguments.
+checkout’s root. If there’s no command yet, Tracr opens **Set up preview**.
+Enter an executable and its arguments, then choose **Save & launch** or **Save**.
+Use quotes for paths or arguments with spaces. Tracr passes the arguments
+directly to the executable.
+
+**Shared project** saves `.tracr-preview.toml` in the current checkout. Review
+and commit it like any project file. New worktrees inherit it from their starting
+commit. This is the file format.
 
 ```toml
 command = ["./scripts/preview", "--open"]
 ```
 
-Tracr reads the working copy of this file. New worktrees inherit the committed
-settings from their starting commit. To customize one checkout locally, add
-an override in Tracr’s `config.toml` and restart Tracr.
+**This checkout only** saves an override in the active Tracr config. Both
+choices take effect immediately. Press **Shift+F5** to edit the current command.
+With a checkout override active, choose **Use shared command** with Ctrl+D to
+clear the override.
 
 ```toml
 [preview_overrides."/home/me/project/.worktrees/my-branch"]
 command = ["./scripts/preview", "--open", "--port", "5174"]
 ```
 
-On first launch, Tracr shows the checkout and command for approval. A shared
-command is approved for the current Tracr run across the repository’s
-checkouts. An override is approved for its specific checkout. Changes to the
-argument list or executable require a new approval. The checkout supplies any
-project scripts or code the command runs.
+**Save & launch** approves the command for the current Tracr run. When F5
+finds a command that still needs approval, it shows the checkout and command.
+Shared approval applies across the repository’s checkouts. Override approval
+applies to its checkout. Changes to the argument list or executable require a
+new approval.
 
 The command handles building, readiness, and opening the app. Keep the
 launcher in the foreground for the whole review and keep its workers in the
@@ -857,7 +864,7 @@ same process group so Tracr can stop them. Each Tracr instance manages one
 preview. F5 stops it. Switching terminals, starting another Codex turn,
 removing the checkout, or quitting Tracr also stops it. Opening the drawer
 or switching to the app’s window keeps the preview running. When the command
-fails, Tracr shows the end of its output. Close the dialog and press F5 to retry.
+fails, Tracr shows the end of its output with **Retry** and **Edit command**.
 
 ## Create a Git worktree
 
