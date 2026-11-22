@@ -24,7 +24,7 @@ pub struct Source {
     pub id: SourceId,
 }
 impl Source {
-    fn config(&self) -> SourceConfig {
+    pub(crate) fn config(&self) -> SourceConfig {
         SourceConfig {
             id: self.id.clone(),
             home: self.home.clone(),

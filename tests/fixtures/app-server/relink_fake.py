@@ -22,7 +22,7 @@ for line in sys.stdin:
     recorded=state.get('recorded_profile', state.get('profile'))
     if isinstance(recorded,str):recorded={'id':recorded}
     metadata.write_text(json.dumps({'type':'session_meta','payload':{'id':'session'}})+'\n'+json.dumps({'type':'turn_context','payload':{'active_permission_profile':recorded}})+'\n')
-    thread=dict(path=str(metadata),id='session',name='Relink fixture',preview='',cwd=state['cwd'],createdAt=100,updatedAt=200,source='cli',historyMode='legacy',model='probe',modelProvider='probe',canAcceptDirectInput=True)
+    thread=dict(path=str(metadata),id='session',name=state.get('title', 'Relink fixture'),preview='',cwd=state['cwd'],createdAt=100,updatedAt=state.get('updated_at', 200),source='cli',historyMode='legacy',model='probe',modelProvider='probe',canAcceptDirectInput=True)
     method=request['method'];params=request.get('params',{})
     try:
         if method=='initialize':result={}

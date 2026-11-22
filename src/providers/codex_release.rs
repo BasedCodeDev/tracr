@@ -31,7 +31,7 @@ pub(crate) async fn release_idle(
     release_idle_checked(binary, source, session, false).await
 }
 
-pub(crate) async fn release_discard_idle(
+pub(crate) async fn release_reviewed_idle(
     binary: &Path,
     source: &SourceConfig,
     session: &crate::domain::SessionSummary,

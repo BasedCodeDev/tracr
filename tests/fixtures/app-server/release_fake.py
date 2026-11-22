@@ -44,7 +44,7 @@ if sys.argv[1:]==['app-server','proxy']:
             method = request['method']
             if method == 'initialized': continue
             params = request.get('params', {})
-            if method == 'initialize': result = {}
+            if method == 'initialize': result = {'codexHome': settings.get('server_home', str(home))}
             elif method == 'thread/loaded/list':
                 result = {'data':['session'] if settings.get('loaded') else [], 'nextCursor':None}
             elif method == 'thread/read':

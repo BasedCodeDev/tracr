@@ -605,6 +605,8 @@ pub struct View {
     #[doc(hidden)]
     pub discard: Option<crate::worktree_discard_ui::Modal>,
     #[doc(hidden)]
+    pub session_release: Option<crate::session_release_ui::Modal>,
+    #[doc(hidden)]
     pub discard_recovery_root: Option<std::path::PathBuf>,
     pub recovery_index: usize,
     pub recovery_available: bool,
@@ -675,6 +677,7 @@ impl Default for View {
             folder_move: Default::default(),
             worktree_create: Default::default(),
             discard: None,
+            session_release: None,
             discard_recovery_root: None,
             recovery_index: Default::default(),
             recovery_available: Default::default(),
@@ -931,6 +934,7 @@ impl View {
             || self.worktree_create.is_some()
             || self.folder_move.is_some()
             || self.discard.is_some()
+            || self.session_release.is_some()
             || self.relink.is_some()
             || self.info.is_some()
             || self.commit_info.is_some()
@@ -1758,6 +1762,10 @@ pub fn draw(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
         dialog.draw(frame);
         return;
     }
+    if let Some(modal) = &view.session_release {
+        modal.draw(frame);
+        return;
+    }
     if let Some(modal) = &view.discard {
         modal.draw(frame);
         return;
@@ -2566,6 +2574,7 @@ enum Command {
     DiscardWorktree,
     ArchiveSession,
     DeleteSession,
+    ReleaseIdle,
     RecoverDiscard,
     GitToggle,
     GitZoom,
@@ -2773,12 +2782,18 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
             (Relink, "Sessions", "m", "Move session"),
             (ArchiveSession, "Sessions", "Shift+A", "Archive session"),
             (DeleteSession, "Sessions", "Delete", "Delete session…"),
+            (ReleaseIdle, "Sessions", "Shift+U", "Release idle session…"),
         ]);
     }
     if view.context() == 0 && selected_checkout(browser).is_some() {
         entries.push((Info, "Folders", "i", "Worktree information"));
     }
     if view.context() == 0 {
+        if matches!(browser.folder, FolderFilter::Path(_))
+            && view.selected_folder_terminal(browser).is_none()
+        {
+            entries.push((ReleaseIdle, "Folders", "Shift+U", "Release idle sessions…"));
+        }
         entries.push((CreateWorktree, "Folders", "w", "Create worktree"));
         if let Some(selected) = crate::worktree_discard_ui::selected(browser)
             && view
@@ -2842,6 +2857,9 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
                 "w",
                 "Create worktree from selected commit",
             ));
+            if !view.git_details_focused && selected_git_session(browser, view).is_some() {
+                entries.push((ReleaseIdle, "Git", "Shift+U", "Release idle session…"));
+            }
             entries.extend([
                 (GitUp, "Git", "↑ / k", "Previous commit/session"),
                 (GitDown, "Git", "↓ / j", "Next commit/session"),
@@ -3203,6 +3221,7 @@ fn unavailable(command: Command, browser: &Browser, view: &View) -> Option<Strin
         Command::Relink => relink_unavailable(browser),
         Command::ArchiveSession => session_archive_target(browser).err(),
         Command::DeleteSession => session_delete_target(browser).err(),
+        Command::ReleaseIdle => idle_release_targets(browser, view).err(),
         Command::MoveFolder => crate::folder_move_ui::unavailable(browser),
         Command::Create => {
             if browser.loading() {
@@ -4561,6 +4580,9 @@ pub enum Action {
     OpenDiscard,
     ArchiveSession,
     OpenSessionDelete,
+    OpenIdleRelease,
+    ApplyIdleRelease,
+    CloseIdleRelease,
     RecoverDiscard,
     ApplyDiscard,
     RetryDiscard,
@@ -4597,23 +4619,86 @@ fn codex_session_target(
     browser: &Browser,
 ) -> Result<crate::worktree_discard::SessionTarget, String> {
     let session = selected_session(browser).ok_or("Select a session first.")?;
-    let source = browser
-        .specs
-        .iter()
-        .find_map(|spec| match spec {
-            crate::browser::SourceSpec::Codex { binary, source }
-                if session.key.provider.0 == "codex" && session.key.source_id == source.id =>
-            {
-                Some(crate::folder_move::Source {
-                    id: source.id.clone(),
-                    home: source.home.clone(),
-                    binary: binary.clone(),
-                })
-            }
-            _ => None,
-        })
-        .ok_or("Fixture data is browse-only.")?;
-    Ok(crate::worktree_discard::SessionTarget { source, session })
+    codex_target(browser, session).ok_or_else(|| "Fixture data is browse-only.".into())
+}
+
+fn codex_target(
+    browser: &Browser,
+    session: crate::domain::SessionSummary,
+) -> Option<crate::worktree_discard::SessionTarget> {
+    let source = browser.specs.iter().find_map(|spec| match spec {
+        crate::browser::SourceSpec::Codex { binary, source }
+            if session.key.provider.0 == "codex" && session.key.source_id == source.id =>
+        {
+            Some(crate::folder_move::Source {
+                id: source.id.clone(),
+                home: source.home.clone(),
+                binary: binary.clone(),
+            })
+        }
+        _ => None,
+    })?;
+    Some(crate::worktree_discard::SessionTarget { source, session })
+}
+
+fn idle_release_targets(
+    browser: &Browser,
+    view: &View,
+) -> Result<Vec<crate::worktree_discard::SessionTarget>, String> {
+    use crate::domain::RuntimeStatus;
+
+    if browser.state_path.is_none() {
+        return Err("Persistent state is required to coordinate idle release.".into());
+    }
+    let is_idle = |session: &crate::domain::SessionSummary| {
+        !session.archived
+            && session.cwd.is_some()
+            && browser.runtime_status(&session.key) == RuntimeStatus::Idle
+    };
+    if view.context() == 0 {
+        let FolderFilter::Path(root) = &browser.folder else {
+            return Err("Select a concrete folder first.".into());
+        };
+        if view.selected_folder_terminal(browser).is_some() {
+            return Err("Select a folder row first.".into());
+        }
+        let targets: Vec<_> = browser
+            .all()
+            .into_iter()
+            .filter(|session| {
+                session
+                    .cwd
+                    .as_ref()
+                    .is_some_and(|cwd| browser.path_in_subtree(cwd, root))
+                    && is_idle(session)
+            })
+            .filter_map(|session| codex_target(browser, session))
+            .collect();
+        if targets.is_empty() {
+            return Err("This folder has no eligible idle Codex sessions.".into());
+        }
+        return Ok(targets);
+    }
+    let session = match view.context() {
+        1 if view.selected_session_terminal(browser).is_none() => selected_session(browser),
+        2 if !view.git_details_focused && !view.git_hidden && !view.git_size_limited => {
+            selected_git_session(browser, view).map(|row| row.session)
+        }
+        _ => None,
+    }
+    .ok_or("Select a session first.")?;
+    let target =
+        codex_target(browser, session).ok_or("Release requires a configured Codex session.")?;
+    if target.session.archived {
+        return Err("Release is unavailable for archived sessions.".into());
+    }
+    if target.session.cwd.is_none() {
+        return Err("The session directory is unknown.".into());
+    }
+    if !is_idle(&target.session) {
+        return Err("The session must have a verified Idle status.".into());
+    }
+    Ok(vec![target])
 }
 
 fn session_delete_target(
@@ -4857,6 +4942,9 @@ fn drawer_shortcut(key: KeyEvent) -> bool {
 }
 
 pub fn handle_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Action {
+    if let Some(modal) = &mut view.session_release {
+        return modal.key(key);
+    }
     if let Some(discard) = &mut view.discard {
         return discard.key(key);
     }
@@ -5348,6 +5436,13 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
     if key.modifiers.contains(KeyModifiers::ALT) {
         return Action::Continue;
     }
+    if key.kind == KeyEventKind::Press
+        && matches!(key.code, KeyCode::Char('U' | 'u'))
+        && (key.modifiers == KeyModifiers::SHIFT
+            || (key.code == KeyCode::Char('U') && key.modifiers.is_empty()))
+    {
+        return execute_command(Command::ReleaseIdle, browser, view);
+    }
     if view.git_focus {
         let command = match key.code {
             KeyCode::Char('b') => Command::GitToggle,
@@ -5568,6 +5663,7 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
         Command::ArchiveSession => {}
         Command::DeleteSession if view.context() == 1 => return Action::OpenSessionDelete,
         Command::DeleteSession => {}
+        Command::ReleaseIdle => return Action::OpenIdleRelease,
         Command::RecoverDiscard => return Action::RecoverDiscard,
         Command::CreateWorktree => {
             if worktree_unavailable(browser, view).is_some() {
@@ -6136,7 +6232,7 @@ pub async fn run_with_startup_trace(
                 || view.hidden_dialogs.info.as_ref().is_some_and(|i| i.dialog.copy_task.is_some());
             let hidden_tick = hidden_busy && now >= modal_deadline;
             if hidden_tick { modal_deadline = now + Duration::from_millis(100); }
-            let activity = view.discard.as_ref().is_some_and(|modal| modal.ready()) || view.folder_navigation.ready(now, input_waiting) || hidden_tick || view.commit_info.as_ref().is_some_and(|info| info.ready()) || view.git_details.as_ref().is_some_and(|info| info.ready()) || reload_requested || view.worktree_create.as_ref().is_some_and(|modal| modal.ready()) || resized || (!defer_git && (candidates_dirty || git_discovery.needs_poll() || view.history.needs_poll())) || copy_ready || picker_ready || modal_timer
+            let activity = view.session_release.as_ref().is_some_and(|modal| modal.ready()) || view.discard.as_ref().is_some_and(|modal| modal.ready()) || view.folder_navigation.ready(now, input_waiting) || hidden_tick || view.commit_info.as_ref().is_some_and(|info| info.ready()) || view.git_details.as_ref().is_some_and(|info| info.ready()) || reload_requested || view.worktree_create.as_ref().is_some_and(|modal| modal.ready()) || resized || (!defer_git && (candidates_dirty || git_discovery.needs_poll() || view.history.needs_poll())) || copy_ready || picker_ready || modal_timer
                 || pending[usize::from(view.dialog_area)].as_ref().is_some_and(|p| p.task.is_finished())
                 || relink_task[usize::from(view.dialog_area)].as_ref().is_some_and(|task| task.is_finished()) || folder_task[usize::from(view.dialog_area)].as_ref().is_some_and(|task| task.is_finished())
                 || !relink_rx[usize::from(view.dialog_area)].is_empty() || !folder_rx[usize::from(view.dialog_area)].is_empty()
@@ -6229,16 +6325,24 @@ pub async fn run_with_startup_trace(
             }
             // Finish the bounded operation and archive restoration before exiting.
             if (signals.terminate.load(std::sync::atomic::Ordering::Relaxed)
-                || signals.interrupt.load(std::sync::atomic::Ordering::Relaxed)) && relink_task.iter().all(Option::is_none) && folder_task.iter().all(Option::is_none) && !view.discard.as_ref().is_some_and(|modal| modal.executing()) && !view.worktree_create.as_ref().is_some_and(|modal| modal.executing) && !view.hidden_dialogs.worktree_create.as_ref().is_some_and(|modal| modal.executing) {
+                || signals.interrupt.load(std::sync::atomic::Ordering::Relaxed)) && relink_task.iter().all(Option::is_none) && folder_task.iter().all(Option::is_none) && !view.session_release.as_ref().is_some_and(|modal| modal.executing()) && !view.discard.as_ref().is_some_and(|modal| modal.executing()) && !view.worktree_create.as_ref().is_some_and(|modal| modal.executing) && !view.hidden_dialogs.worktree_create.as_ref().is_some_and(|modal| modal.executing) {
                 break;
             }
             // Reload is distinct from termination: never interrupt interactive Codex.
             // This window's known terminals and mutations must also settle first.
             if reload_requested && !view.terminals.borrow().has_known_terminals() && relink_task.iter().all(Option::is_none) && folder_task.iter().all(Option::is_none)
+                && !view.session_release.as_ref().is_some_and(|modal| modal.executing())
                 && !view.discard.as_ref().is_some_and(|modal| modal.executing())
                 && !view.worktree_create.as_ref().is_some_and(|modal| modal.executing) && !view.hidden_dialogs.worktree_create.as_ref().is_some_and(|modal| modal.executing) {
                 reloading = true;
                 break;
+            }
+            if let Some(modal) = view.session_release.as_mut().filter(|modal| modal.ready())
+                && let Some(report) = modal.tick().await
+            {
+                while input_reader.poll(Duration::ZERO)? { let _ = input_reader.read()?; }
+                view.session_release = None;
+                view.error_dialog = Some(report);
             }
             if let Some(modal) = view.discard.as_mut().filter(|modal| modal.ready()) {
                 while input_reader.poll(Duration::ZERO)? { let _ = input_reader.read()?; }
@@ -6516,7 +6620,7 @@ pub async fn run_with_startup_trace(
                 .into_iter().chain(view.drawer_reminder.get().deadline).chain(animation_deadline).min();
             }
             let busy = view.session_preview.borrow().active() || terminal_copy.is_some() || !view.terminals.borrow().is_empty() || browser.loading() || git_discovery.pending() || view.history.loading() || pending.iter().any(Option::is_some) || relink_task.iter().any(Option::is_some) || folder_task.iter().any(Option::is_some)
-                || view.relink.is_some() || view.folder_move.is_some() || view.worktree_create.is_some() || view.discard.is_some()
+                || view.relink.is_some() || view.folder_move.is_some() || view.worktree_create.is_some() || view.discard.is_some() || view.session_release.is_some()
                 || view.error_dialog.as_ref().is_some_and(|dialog| dialog.copy_task.is_some())
                 || view.info.as_ref().is_some_and(|info| info.dialog.copy_task.is_some());
             let mut wait = Duration::from_millis(if busy { 40 } else { 250 });
@@ -6573,6 +6677,7 @@ pub async fn run_with_startup_trace(
                     continue;
                 }
                 let mutation_running = relink_task.iter().any(Option::is_some) || folder_task.iter().any(Option::is_some)
+                    || view.session_release.as_ref().is_some_and(|m| m.executing())
                     || view.discard.as_ref().is_some_and(|m| m.executing())
                     || view.worktree_create.as_ref().is_some_and(|m| m.executing)
                     || view.hidden_dialogs.worktree_create.as_ref().is_some_and(|m| m.executing);
@@ -6623,6 +6728,27 @@ pub async fn run_with_startup_trace(
                         }
                     }
                     match action {
+                        Action::OpenIdleRelease => {
+                            match idle_release_targets(&browser, &view) {
+                                Ok(targets) => {
+                                    let Some(state) = relocation_state.clone() else { continue };
+                                    view.session_release = Some(crate::session_release_ui::Modal::new(
+                                        state, targets, view.context() == 0,
+                                    ));
+                                }
+                                Err(reason) => view.message = Some(reason),
+                            }
+                        }
+                        Action::ApplyIdleRelease => {
+                            if mutation_running || pending.iter().any(Option::is_some) {
+                                if let Some(modal) = view.session_release.as_mut() {
+                                    modal.wait_for_operation();
+                                }
+                            } else if let Some(modal) = view.session_release.as_mut() {
+                                modal.start();
+                            }
+                        }
+                        Action::CloseIdleRelease => view.session_release = None,
                         Action::ArchiveSession => {
                             let target = if pending.iter().any(Option::is_some) {
                                 Err("Wait for resume preparation to finish, then try archiving again.".into())

@@ -454,6 +454,13 @@ Closing a Codex window may leave a session idle briefly before Codex releases it
 tracr tries to release detached idle sessions while the folder-move dialog is
 open and after you confirm an individual relink. Sessions still attached to another client remain protected;
 close that client and retry. Running or waiting sessions cannot be moved. Session details explain availability.
+
+Press **Shift+U** or choose **Release idle session…** from **?** with a session
+selected in Sessions or Git. In Folders, **Release idle sessions…** covers the
+selected folder and its displayed descendants, including linked worktrees.
+Review the list and choose **Release**. Tracr reports the outcome for each
+session. Released sessions remain saved and can be reopened normally.
+
 Before the first successful check, or if monitoring fails, sessions show **Status
 unknown**. On failure, activity highlights are cleared and the footer reports that
 live status is unavailable; retries occur after five seconds.

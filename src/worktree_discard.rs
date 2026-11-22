@@ -1724,7 +1724,7 @@ async fn release_blocker(blocker: &Blocker) -> Result<String> {
         id: source.id.clone(),
         home: source.home.clone(),
     };
-    let message = match crate::providers::codex_release::release_discard_idle(
+    let message = match crate::providers::codex_release::release_reviewed_idle(
         &source.binary,
         &config,
         session,

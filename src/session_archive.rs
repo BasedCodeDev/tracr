@@ -248,7 +248,7 @@ pub(crate) async fn release(
         );
     }
     use codex_release::ReleaseOutcome;
-    match codex_release::release_discard_idle(
+    match codex_release::release_reviewed_idle(
         &target.source.binary,
         &source_config(target),
         reviewed,
