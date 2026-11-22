@@ -474,8 +474,8 @@ fn session_terminal_rows(
     if !browser.query.trim().is_empty() {
         return Vec::new();
     }
-    view.terminals
-        .borrow()
+    let terminals = view.terminals.borrow();
+    terminals
         .open_terminals()
         .filter(|terminal| {
             browser.folder_matches_path(folder, &terminal.folder)
@@ -485,7 +485,7 @@ fn session_terminal_rows(
         })
         .map(|terminal| SessionTerminalRow {
             id: terminal.id,
-            title: safe_text(&terminal.title),
+            title: terminals.display_title(terminal),
             status: terminal.status_span(browser),
         })
         .collect()
@@ -719,7 +719,7 @@ impl View {
                             id: terminal.id,
                             folder: folder.clone(),
                             marker,
-                            title: safe_text(&terminal.title),
+                            title: terminals.display_title(terminal),
                             depth,
                             title_style: terminal.status_span(browser).style,
                         }
@@ -6216,6 +6216,7 @@ pub async fn run_with_startup_trace(
                     Err(_) => break,
                 }
             }
+            if view.terminals.get_mut().tick_titles(&browser).await { idle.wake(); }
             let search_active = view.editing && browser.deep_search && !view.search_query.trim().is_empty();
             if content_search.tick(&mut browser, search_active) {
                 if view.editing && view.search_selected.is_none() {
@@ -7052,7 +7053,7 @@ pub async fn run_with_startup_trace(
                                     continue;
                                 }
                             };
-                            let title = format!("New session · {}", path.display());
+                            let title = crate::inline_terminal::titles::untitled(&path);
                             save_folder(&mut browser, last_folder.as_deref(), &mut view);
                             let result = if automatic {
                                 view.terminals.borrow_mut().launch_in_empty_folder(&command, title)

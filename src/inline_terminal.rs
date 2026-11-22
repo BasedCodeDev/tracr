@@ -25,6 +25,7 @@ use std::{
 };
 
 mod shared;
+pub(crate) mod titles;
 use shared::host_size;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -137,6 +138,7 @@ struct Pty {
     output_closed: bool,
     delivery_failed: bool,
     exit: Option<Instant>,
+    title_source: Option<titles::Source>,
 }
 
 struct Remote {
@@ -155,6 +157,7 @@ pub(crate) struct Session {
     pub(crate) key: Option<SessionKey>,
     pub(crate) codex_activity: Option<RuntimeStatus>,
     pub(crate) title: String,
+    title_thread: Option<titles::Thread>,
     pub(crate) folder: std::path::PathBuf,
     modes: crate::terminal_input::Modes,
     focused: Option<bool>,
@@ -384,6 +387,7 @@ pub struct Manager {
     preview: bool,
     last_poll: Option<Instant>,
     exit_cursor: u64,
+    titles: titles::Controller,
 }
 #[derive(Default)]
 pub(crate) struct OverlayState {
@@ -441,6 +445,37 @@ fn tick_selection(s: &mut Session, visible: bool, height: u16) -> bool {
 }
 
 impl Manager {
+    pub(crate) fn display_title(&self, session: &Session) -> String {
+        if let Some(title) = session
+            .title_thread
+            .as_ref()
+            .and_then(|thread| self.titles.title(thread))
+        {
+            return crate::browser::safe_text(title);
+        }
+        let title = if session.key.is_none()
+            && session
+                .title
+                .strip_prefix("New session · ")
+                .is_some_and(|path| path == session.folder.to_string_lossy())
+        {
+            // A host started by an older Tracr keeps its original launch label.
+            titles::untitled(&session.folder)
+        } else {
+            session.title.clone()
+        };
+        crate::browser::safe_text(&title)
+    }
+
+    pub(crate) async fn tick_titles(&mut self, browser: &crate::browser::Browser) -> bool {
+        let threads = self
+            .sessions
+            .iter()
+            .filter(|session| session.ownership == Ownership::Owned)
+            .filter_map(|session| session.title_thread.as_ref());
+        self.titles.tick(browser, threads).await
+    }
+
     pub(crate) fn swap_overlay(&mut self, other: &mut OverlayState) {
         std::mem::swap(&mut self.picker, &mut other.picker);
         std::mem::swap(&mut self.selected, &mut other.selected);
@@ -801,6 +836,7 @@ impl Manager {
             key,
             codex_activity: None,
             title,
+            title_thread: None,
             folder: command.cwd.clone(),
             pty: Some(Pty {
                 master: pair.master,
@@ -814,6 +850,7 @@ impl Manager {
                 exit: None,
                 io_stop,
                 output_closed: false,
+                title_source: titles::Source::from_launch(command),
             }),
             remote: None,
             preview_owner: None,
@@ -915,6 +952,16 @@ impl Manager {
             }
             if received_output {
                 s.revision += 1;
+                if let Some(source) = &pty.title_source {
+                    let title = s.parser.screen().title();
+                    if !s
+                        .title_thread
+                        .as_ref()
+                        .is_some_and(|thread| thread.matches_title(title))
+                    {
+                        s.title_thread = source.thread(title);
+                    }
+                }
             }
             if let Some(selection) = s.selection.as_ref().filter(|_| received_output) {
                 let mut current = selection.clone();
@@ -1627,7 +1674,7 @@ impl Manager {
                     "○"
                 };
                 let title = crate::tui::ellipsize(
-                    format!("{branch} {marker} {}", crate::browser::safe_text(&s.title)),
+                    format!("{branch} {marker} {}", self.display_title(s)),
                     title_width,
                 );
                 let provider = s.key.as_ref().map_or_else(

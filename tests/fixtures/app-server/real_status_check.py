@@ -246,6 +246,8 @@ def main():
         assert settings['approval_policy'] == 'on-request'
         assert settings['approvals_reviewer'] == 'auto_review'
         results.append('new session visible live with automatic approval review')
+        terminal.expect('○ Synthetic Tracr launch status test.')
+        results.append('open terminal label uses the exact live conversation')
         release.set()
         for window in (terminal, observer):
             window.wait(lambda:'Open terminals' in window.text() and 'idle' in window.text())

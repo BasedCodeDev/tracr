@@ -122,6 +122,8 @@ pub(crate) struct Terminal {
     pub id: u64,
     pub key: Option<SessionKey>,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_thread: Option<crate::inline_terminal::titles::Thread>,
     pub folder: OsPath,
     pub preview: bool,
     pub closing: bool,

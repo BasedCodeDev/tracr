@@ -101,7 +101,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
 
         second.send(b'\x02')
         picker(second)
-        second.expect('New session')
+        second.expect('Untitled · listed')
         second.expect('○ Task')
         second.expect('other/listed')
         second.resize(80, 145)
@@ -179,16 +179,16 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         windows.extend([reopened, observer])
         picker(reopened)
         reopened.expect('Open terminals (2)')
-        reopened.expect('○ New session')
+        reopened.expect('○ Untitled · listed')
         reopened.send(b'\x1b[H\r')
         reopened.expect('HISTORY-0199')
         reopened.send(b't')
         reopened.wait(lambda: inputs.read_bytes().endswith(b'ust'))
 
         observer.expect_focus('Folders')
-        observer.expect('○ New session')
+        observer.expect('○ Untitled · listed')
         observer.send(b'\x1b[B')
-        observer.wait(lambda: any('>' in line and '○ New session' in line
+        observer.wait(lambda: any('>' in line and '○ Untitled · listed' in line
                                   for line in observer.text().splitlines()))
         observer.send(b'\r')
         observer.expect('HISTORY-0199')
@@ -199,10 +199,10 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
 
         observer.send(b'\x1b`')
         observer.expect_focus('Folders')
-        observer.expect('◆ New session')
+        observer.expect('◆ Untitled · listed')
         close_selected(observer, new_pid, from_picker=False)
-        observer.wait(lambda: '◆ New session' not in observer.text()
-                      and '○ New session' not in observer.text())
+        observer.wait(lambda: '◆ Untitled · listed' not in observer.text()
+                      and '○ Untitled · listed' not in observer.text())
         reopened.wait(lambda: 'HISTORY-0199' not in reopened.text())
         picker(reopened)
         reopened.expect('Open terminals (1)')
@@ -213,6 +213,87 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         reopened.wait(lambda: 'Open terminals' not in reopened.text())
         reopened.finish()
         observer.finish()
+
+        # Titles follow the conversation in each terminal, even when both
+        # terminals share a folder and another window uses a different home.
+        config = root / 'fake.json'
+        settings = json.loads(config.read_text())
+        settings.update(session_title_fixture=True, session_titles={})
+
+        def save_titles():
+            pending = config.with_suffix('.tmp')
+            pending.write_text(json.dumps(settings))
+            pending.replace(config)
+
+        def thread_id(index):
+            return f'{index:08d}-0000-4000-8000-abcdef000000'
+
+        save_titles()
+        owner = Terminal(command)
+        witness = Terminal([*other_command[:-1], str(root)], start_in_sessions=False)
+        windows.extend([owner, witness])
+        owner.send(b'n')
+        owner.expect('COMPOSER')
+        owner.send(b'?1')
+        owner.send(b'\x02')
+        owner.expect('Untitled · listed')
+        requests = root / 'requests.jsonl'
+        owner.wait(lambda: thread_id(1) in requests.read_text())
+        settings['session_titles'][thread_id(1)] = {'preview': 'Explain the parser'}
+        save_titles()
+        owner.expect('Explain the parser')
+        witness.expect('○ Explain the parser')
+
+        owner.send(b'n')
+        owner.expect('COMPOSER')
+        settings['session_titles'][thread_id(1)]['name'] = 'Parser notes'
+        settings['session_titles'][thread_id(2)] = {
+            'preview': 'Update the docs', 'name': 'Documentation\x1b',
+        }
+        save_titles()
+        owner.send(b'2\x02')
+        owner.expect('Parser notes')
+        owner.expect(r'Documentation\u{1b}')
+        witness.expect('○ Parser notes')
+        witness.expect(r'○ Documentation\u{1b}')
+        picker(owner)
+        owner.expect('Open terminals (2)')
+        owner.expect('○ Parser notes')
+        owner.expect(r'○ Documentation\u{1b}')
+
+        # Switch the second terminal away while a reply for its old thread is
+        # pending. The stale reply must never become the new thread's title.
+        second_title = settings['session_titles'][thread_id(2)]
+        second_title.update(name='Stale documentation', delay=1.5)
+        save_titles()
+        offset = requests.stat().st_size
+        owner.wait(lambda: thread_id(2) in requests.read_text()[offset:])
+        owner.send(b'\x1b[F\r')
+        owner.expect('COMPOSER')
+        owner.send(b'3\x02')
+        owner.expect('Untitled · listed')
+        settings['session_titles'][thread_id(3)] = {'preview': 'Check the release'}
+        save_titles()
+        owner.expect('Check the release')
+        witness.expect('○ Check the release')
+        assert 'Stale documentation' not in owner.text()
+        assert 'Stale documentation' not in witness.text()
+
+        picker(owner)
+        for title in ('Parser notes', 'Check the release'):
+            owner.expect(f'○ {title}')
+        title_pids = [record['pid'] for path in root.glob('launch-*.json')
+                      if (record := json.loads(path.read_text()))['cwd'] == str(project)
+                      and not exited(record['pid'])]
+        assert len(title_pids) == 2
+        for pid in sorted(title_pids):
+            owner.send(b'\x1b[H')
+            close_selected(owner, pid)
+        owner.expect('No open terminals')
+        owner.send(b'g')
+        owner.wait(lambda: 'Open terminals' not in owner.text())
+        owner.finish()
+        witness.finish()
 
         # Both windows see an empty folder and press Enter before either can
         # depend on the next shared-terminal inventory poll.

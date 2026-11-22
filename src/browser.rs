@@ -778,6 +778,38 @@ impl Browser {
         }
         records.into_values().collect()
     }
+
+    pub(crate) fn live_context_title(&self, key: &SessionKey) -> Option<&str> {
+        let title = self
+            .sources
+            .iter()
+            .find_map(|source| source.live_sessions.get(key))?
+            .title
+            .as_str();
+        // CodexProvider::summary uses a shortened ID when context is absent.
+        (!title.chars().eq(key.native_id.chars().take(12))).then_some(title)
+    }
+
+    pub(crate) fn keys_with_prefix<'a>(
+        &'a self,
+        prefix: &'a SessionKey,
+    ) -> impl Iterator<Item = &'a SessionKey> + 'a {
+        self.sources.iter().flat_map(move |source| {
+            [&source.live_sessions, &source.staging, &source.committed]
+                .into_iter()
+                .flat_map(move |sessions| {
+                    sessions
+                        .range(prefix.clone()..)
+                        .map(|(key, _)| key)
+                        .take_while(move |key| {
+                            key.provider == prefix.provider
+                                && key.source_id == prefix.source_id
+                                && key.native_id.starts_with(&prefix.native_id)
+                        })
+                })
+        })
+    }
+
     pub fn visible(&self) -> Vec<SessionSummary> {
         self.matching_sessions(&self.query, !self.query.trim().is_empty(), false)
     }

@@ -740,6 +740,8 @@ fn empty_folder_creation_picker_and_validation() {
             std::ffi::OsString::from("--cd"),
             temp.path().as_os_str().to_owned(),
             "--approve-for-me".into(),
+            "-c".into(),
+            r#"tui.terminal_title=["session-id"]"#.into(),
         ]
     );
     assert_eq!(command.env[0].1, temp.path().join("one").as_os_str());
