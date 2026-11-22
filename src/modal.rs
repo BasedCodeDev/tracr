@@ -75,13 +75,7 @@ pub fn shell(frame: &mut Frame<'_>, title: &str, width: u16, height: u16) -> Rec
         height,
     );
     clear_popup(frame, popup);
-    let padding = if width >= 60 && height >= 20 {
-        Padding::new(2, 2, 1, 1)
-    } else if width >= 24 {
-        Padding::horizontal(1)
-    } else {
-        Padding::ZERO
-    };
+    let padding = shell_padding(width, height);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -92,6 +86,16 @@ pub fn shell(frame: &mut Frame<'_>, title: &str, width: u16, height: u16) -> Rec
     frame.render_widget(block, popup);
     inner
 }
+pub(crate) fn shell_padding(width: u16, height: u16) -> Padding {
+    if width >= 60 && height >= 20 {
+        Padding::new(2, 2, 1, 1)
+    } else if width >= 24 {
+        Padding::horizontal(1)
+    } else {
+        Padding::ZERO
+    }
+}
+
 pub fn regions(inner: Rect) -> Regions {
     let parts = Layout::vertical([
         Constraint::Min(1),
@@ -275,17 +279,17 @@ fn body_text(text: impl Into<String>) -> String {
         .join("\n")
 }
 
+pub(crate) fn wrapped_body(text: impl Into<String>) -> Paragraph<'static> {
+    Paragraph::new(body_text(text)).wrap(Wrap { trim: false })
+}
+
 /// Fixed summaries have no navigation and must not advertise scrolling.
 pub(crate) fn static_body(frame: &mut Frame<'_>, area: Rect, text: impl Into<String>) {
-    frame.render_widget(
-        Paragraph::new(body_text(text)).wrap(Wrap { trim: false }),
-        area,
-    );
+    frame.render_widget(wrapped_body(text), area);
 }
 
 pub fn body(frame: &mut Frame<'_>, area: Rect, text: impl Into<String>, scroll: u16) -> u16 {
-    let paragraph = Paragraph::new(body_text(text)).wrap(Wrap { trim: false });
-    crate::scrollbar::paragraph(frame, area, paragraph, scroll)
+    crate::scrollbar::paragraph(frame, area, wrapped_body(text), scroll)
 }
 
 /// A fixed review body can be reused across edits to the surrounding form.

@@ -131,17 +131,16 @@ impl Review {
         } else {
             "Preview running"
         };
-        let viewport = frame.area();
-        let inner = modal::shell(
-            frame,
-            heading,
-            viewport.width.saturating_sub(4).clamp(1, 84),
-            viewport.height.saturating_sub(2).clamp(1, 28),
-        );
         self.stop_area.set(Rect::default());
         self.summary_area.set(Rect::default());
         self.scroll_limit.set(0);
-        if inner.width < STOP_WIDTH || inner.height < 2 {
+
+        let viewport = frame.area();
+        let width = viewport.width.saturating_sub(4).clamp(1, 84);
+        let max_height = viewport.height.saturating_sub(2).clamp(1, 28);
+        let compact_width = shell_content_width(width, 0);
+        if compact_width < STOP_WIDTH || max_height < 4 {
+            let inner = modal::shell(frame, heading, width, max_height.min(3));
             if !stopping {
                 modal::static_body(frame, inner, "F5 stop");
             }
@@ -149,22 +148,48 @@ impl Review {
         }
 
         let title = title.trim();
-        let title_rows = u16::from(!title.is_empty() && inner.height >= 4);
-        let gap = u16::from(inner.height >= 13);
+        let title_rows = u16::from(!title.is_empty() && max_height >= 5);
+        let bordered = compact_width >= 19 && max_height >= 5 + title_rows;
+        let notes = match &self.summary {
+            Summary::Pending | Summary::Loading(_) => "Loading review notes…",
+            Summary::Ready(Some(reply)) => reply,
+            Summary::Ready(None) => "No review notes available",
+        };
+        let paragraph = modal::wrapped_body(notes);
+        let height_at = |height| {
+            let pad = modal::shell_padding(width, height);
+            let content_width = shell_content_width(width, height);
+            let notes_width = if bordered {
+                content_width - 3 - panel_padding(content_width)
+            } else {
+                content_width
+            };
+            let fixed_rows = 3 + title_rows + 2 * u16::from(bordered) + pad.top + pad.bottom;
+            paragraph
+                .line_count(notes_width)
+                .max(1)
+                .saturating_add(usize::from(fixed_rows))
+                .min(usize::from(max_height)) as u16
+        };
+        // The shared shell gains padding at larger sizes, changing the wrap width.
+        let compact_height = height_at(0);
+        let height =
+            if modal::shell_padding(width, compact_height) == modal::shell_padding(width, 0) {
+                compact_height
+            } else {
+                height_at(compact_height)
+            };
+        let inner = modal::shell(frame, heading, width, height);
         let rows = Layout::vertical([
             Constraint::Length(title_rows),
-            Constraint::Length(gap * title_rows),
             Constraint::Min(1),
-            Constraint::Length(gap),
             Constraint::Length(1),
         ])
         .split(inner);
 
         frame.render_widget(Paragraph::new(crate::browser::safe_text(title)), rows[0]);
-        let reply = rows[2];
-        let reply = if reply.width >= 19 && reply.height >= 4 {
-            let xpad = if reply.width >= 48 { 2 } else { 1 };
-            let ypad = u16::from(reply.height >= 8);
+        let reply = rows[1];
+        let reply = if bordered {
             let panel = Block::default()
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
@@ -173,17 +198,26 @@ impl Review {
                     " What to review ",
                     Style::default().fg(Color::Gray),
                 ))
-                .padding(Padding::new(xpad, 1, ypad, ypad));
+                .padding(Padding::new(panel_padding(reply.width), 1, 0, 0));
             let body = panel.inner(reply);
             frame.render_widget(panel, reply);
             body
         } else {
             reply
         };
-        self.draw_reply(frame, reply);
-
+        if matches!(self.summary, Summary::Ready(Some(_))) {
+            self.summary_area.set(reply);
+            self.scroll_limit.set(crate::scrollbar::paragraph(
+                frame,
+                reply,
+                paragraph,
+                self.scroll,
+            ));
+        } else {
+            frame.render_widget(paragraph, reply);
+        }
         if !stopping {
-            let footer = rows[4];
+            let footer = rows[2];
             modal::buttons(frame, footer, &[STOP], Some(0));
             self.stop_area.set(Rect::new(
                 footer.right() - STOP_WIDTH,
@@ -193,22 +227,15 @@ impl Review {
             ));
         }
     }
+}
 
-    fn draw_reply(&self, frame: &mut Frame<'_>, area: Rect) {
-        match &self.summary {
-            Summary::Pending | Summary::Loading(_) => {
-                modal::static_body(frame, area, "Loading review notes…");
-            }
-            Summary::Ready(Some(reply)) => {
-                self.summary_area.set(area);
-                self.scroll_limit
-                    .set(modal::body(frame, area, reply, self.scroll));
-            }
-            Summary::Ready(None) => {
-                modal::static_body(frame, area, "No review notes available");
-            }
-        }
-    }
+fn shell_content_width(width: u16, height: u16) -> u16 {
+    let pad = modal::shell_padding(width, height);
+    width.saturating_sub(pad.left + pad.right + 2)
+}
+
+fn panel_padding(width: u16) -> u16 {
+    if width >= 48 { 2 } else { 1 }
 }
 
 impl Drop for Review {
@@ -282,9 +309,7 @@ mod tests {
             ] {
                 assert!(!screen.contains(clutter));
             }
-            if width == 120 {
-                assert!(lines[reply_title - 1].trim_matches([' ', '│']).is_empty());
-            }
+            assert_eq!(reply_title, session_title + 1);
             assert!(review.scroll_limit.get() > 0);
             assert_eq!(buffer[(stop.x, stop.y)].symbol(), ">");
             assert_eq!(buffer[(stop.x, stop.y)].bg, Color::Cyan);
@@ -324,6 +349,48 @@ mod tests {
             assert!(stopped.iter().any(|row| row.contains("Stopping preview")));
             assert!(stopped[session_title].contains("Update review flow"));
             assert!(review.stop_area.get().is_empty());
+        }
+    }
+
+    #[test]
+    fn short_notes_use_only_the_rows_they_need() {
+        for (width, height) in [(120, 40), (80, 24), (40, 16)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let mut review = Review::default();
+            for (summary, text) in [
+                (Summary::Pending, "Loading review notes"),
+                (Summary::Ready(None), "No review notes available"),
+                (
+                    Summary::Ready(Some("Check the Save button.".into())),
+                    "Check the Save button.",
+                ),
+            ] {
+                review.summary = summary;
+                draw(&mut terminal, &review, None, false);
+                let lines = rows(terminal.backend().buffer());
+                let title = lines
+                    .iter()
+                    .position(|line| line.contains("Preview running"))
+                    .unwrap();
+                assert_eq!(usize::from(review.stop_area.get().y) + 2 - title, 7);
+                assert!(lines.iter().any(|line| line.contains(text)));
+                assert_eq!(review.scroll_limit.get(), 0);
+            }
+
+            review.summary = Summary::Ready(Some(
+                "Check the Save button at the bottom of the preview. FINISH".into(),
+            ));
+            draw(&mut terminal, &review, None, false);
+            assert_eq!(
+                review.summary_area.get().height,
+                if width == 40 { 3 } else { 1 }
+            );
+            assert!(
+                rows(terminal.backend().buffer())
+                    .iter()
+                    .any(|line| line.contains("FINISH"))
+            );
+            assert_eq!(review.scroll_limit.get(), 0);
         }
     }
 
