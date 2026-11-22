@@ -7,11 +7,12 @@ import subprocess
 import sys
 import tempfile
 import time
-from pty_support import Terminal
+from pty_support import Terminal, fixture_daemon
 
 binary = str(Path(sys.argv[1]).resolve())
 with tempfile.TemporaryDirectory(prefix='tracr-git-sessions-') as tmp:
     home = Path(tmp)
+    fixture_daemon(home)
     project = home / 'project'
     linked = home / 'listed'
     project.mkdir()
@@ -116,7 +117,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-git-sessions-') as tmp:
         t.wait(lambda: (home/'launch.json').exists())
         launch = json.loads((home/'launch.json').read_text())
         assert launch['args'] == ['resume', '--cd', str(linked), '-c',
-                                  'tui.terminal_title=["session-id"]', '--', 'first'], launch
+                                  'tui.terminal_title=["session-id"]', '--remote', 'unix://', '--', 'first'], launch
         assert launch['cwd'] == str(linked) and launch['foreground'], launch
         t.send(b'\x1b[15;2~')  # Shift+F5 exits Attention mode.
         t.expect('FAKE CODING SESSION')

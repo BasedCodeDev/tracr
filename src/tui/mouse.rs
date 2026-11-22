@@ -15,6 +15,7 @@ pub(super) enum Target {
     TerminalRow(u64),
     CreateSession(FolderFilter),
     Folder(FolderFilter),
+    FolderTerminals(PathBuf),
     Child(FolderFilter, SessionKey),
     Disclosure(FolderFilter),
     Subagents(Box<Target>),
@@ -44,6 +45,7 @@ pub(super) enum Target {
 
 pub(super) fn folder_target(row: &FolderPaneRow) -> Target {
     match row {
+        FolderPaneRow::OpenTerminals { folder, .. } => Target::FolderTerminals(folder.clone()),
         FolderPaneRow::Folder(folder) => Target::Folder(folder.filter.clone()),
         FolderPaneRow::Conversation { group, key, .. } => Target::Child(group.clone(), key.clone()),
     }
@@ -810,6 +812,7 @@ impl Target {
             || matches!(
                 self,
                 Self::CreateSession(_)
+                    | Self::FolderTerminals(_)
                     | Self::Disclosure(_)
                     | Self::GitPane
                     | Self::FolderPane
@@ -827,6 +830,7 @@ fn select_target(target: &Target, browser: &mut Browser, view: &mut View) -> boo
     let drawer = match target {
         Target::Session(_) | Target::TerminalRow(_) | Target::CreateSession(_) => Some(false),
         Target::Folder(_)
+        | Target::FolderTerminals(_)
         | Target::Child(..)
         | Target::Disclosure(_)
         | Target::Git(..)
@@ -889,7 +893,10 @@ fn select_target(target: &Target, browser: &mut Browser, view: &mut View) -> boo
             view.session_create_folder = None;
             view.selected_session_terminal = Some(*id)
         }
-        Target::Folder(_) | Target::Child(..) | Target::Disclosure(_) => {
+        Target::Folder(_)
+        | Target::FolderTerminals(_)
+        | Target::Child(..)
+        | Target::Disclosure(_) => {
             view.folder_rows_snapshot = None;
             let wanted = match target {
                 Target::Disclosure(f) => Target::Folder(f.clone()),
@@ -1433,6 +1440,97 @@ mod tests {
         assert_eq!(pointer.target(event(row.kind, 0, 0)), Some(Target::Barrier));
         pointer.invalidate(&mut view);
         assert_eq!(pointer.target(row), None);
+    }
+
+    #[tokio::test]
+    async fn ambiguous_folder_terminals_open_the_list_without_attaching() {
+        use crate::{
+            browser::Update,
+            domain::RuntimeStatus,
+            git_sessions::tests::{add_session, fixture},
+        };
+        let (mut browser, _) = fixture().await;
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path();
+        let path = folder.to_str().unwrap();
+        browser
+            .repositories
+            .get_mut(Path::new("/repo/.git"))
+            .unwrap()
+            .worktrees[1]
+            .path = folder.into();
+        let first = add_session(
+            &mut browser,
+            "First",
+            path,
+            path,
+            "/repo/.git",
+            RuntimeStatus::Idle,
+            1,
+        );
+        let second = add_session(
+            &mut browser,
+            "Second",
+            path,
+            path,
+            "/repo/.git",
+            RuntimeStatus::Running,
+            2,
+        );
+        browser.open_folder(folder.into());
+        browser.toggle_folder_focus();
+        let mut view = View::default();
+        view.toggle_drawer();
+        let title = crate::inline_terminal::titles::untitled(folder);
+        let first_terminal = launch_folder_terminal(&view, folder, &title);
+        launch_folder_terminal(&view, folder, &title);
+        view.sync_terminal_folders(&mut browser);
+        browser.apply(Update::Live {
+            generation: browser.generation,
+            source: 0,
+            poll_started: Instant::now(),
+            statuses: [
+                (first.clone(), RuntimeStatus::Idle),
+                (second, RuntimeStatus::Running),
+            ]
+            .into(),
+            titles: [(first.clone(), "Renamed conversation".into())].into(),
+            sessions: Default::default(),
+            folders: Default::default(),
+            unsaved: Default::default(),
+            error: None,
+        });
+        assert!(view.folder_rows(&browser).iter().any(|r| matches!(r, FolderPaneRow::Conversation { key, title, .. } if *key == first && title == "Renamed conversation")));
+        let mut display = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        let mut router = Router::default();
+        router.publish(render(&mut display, &browser, &view), &mut view);
+        let row = router
+            .hits
+            .targets
+            .iter()
+            .find(|(_, t)| *t == Target::FolderTerminals(folder.into()))
+            .unwrap()
+            .0;
+        let down = event(Kind::Down(MouseButton::Left), row.x + 1, row.y);
+        assert_eq!(
+            router.dispatch(down, &mut browser, &mut view),
+            Some(Action::Continue)
+        );
+        assert!(super::super::panel_session_key(&browser, &view).is_err());
+        assert!(view.drawer_open);
+        router.dispatch(
+            event(Kind::Up(MouseButton::Left), down.column, down.row),
+            &mut browser,
+            &mut view,
+        );
+        router.dispatch(down, &mut browser, &mut view);
+        assert!(!view.drawer_open);
+        assert_eq!(
+            view.selected_session_terminal(&browser),
+            Some(first_terminal)
+        );
+        assert!(view.terminals.borrow().active.is_none());
+        view.terminals.get_mut().shutdown().await;
     }
 
     #[test]
