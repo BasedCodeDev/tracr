@@ -1,5 +1,5 @@
 //! Terminal input transport. One stdin reader preserves rich key data before UI adaptation.
-use crate::activity_shimmer::{Palette, Rgb};
+use crate::activity_animation::{Palette, Rgb};
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers, MouseButton, MouseEvent,
     MouseEventKind,
@@ -611,7 +611,7 @@ impl Reader {
 
     pub(crate) fn activity_palette(&self) -> Option<Palette> {
         Some(Palette {
-            green: self.decoder.palette_green?,
+            green: self.decoder.palette_green,
             background: self.decoder.palette_background?,
         })
     }
@@ -1082,6 +1082,28 @@ mod tests {
             Event::Key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::ALT))
         );
         assert!(decoder.ready.is_empty());
+    }
+
+    #[test]
+    fn activity_background_is_available_independently_of_green() {
+        let mut reader = Reader::default();
+        reader.decoder.palette_query = true;
+        reader.decoder.feed(b"\x1b]11;rgb:aa/bb/cc\x07");
+        assert_eq!(
+            reader.activity_palette(),
+            Some(Palette {
+                green: None,
+                background: [0xaa, 0xbb, 0xcc],
+            })
+        );
+        reader.decoder.feed(b"\x1b]4;2;rgb:00/cc/00\x07");
+        assert_eq!(
+            reader.activity_palette(),
+            Some(Palette {
+                green: Some([0, 0xcc, 0]),
+                background: [0xaa, 0xbb, 0xcc],
+            })
+        );
     }
     fn navigation_reader(events: Vec<Input>, enhanced: bool) -> Reader {
         let mut ready: VecDeque<_> = events.into();

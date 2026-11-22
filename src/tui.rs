@@ -1,6 +1,5 @@
-use crate::activity_shimmer::Shimmer;
+use crate::activity_animation::{ActivityAnimation, IDLE_COLOR};
 use crate::browser::{Browser, Discovery, FolderFilter, FolderRow, safe_text};
-use crate::domain::RuntimeStatus;
 use crate::scrollbar;
 use crossterm::{
     event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
@@ -550,7 +549,7 @@ pub struct View {
     pub layout_mode: std::cell::Cell<LayoutMode>,
     pub terminals: std::cell::RefCell<crate::inline_terminal::Manager>,
     #[doc(hidden)]
-    pub activity_shimmer: Shimmer,
+    pub activity_animation: ActivityAnimation,
     pub session_preview: std::cell::RefCell<crate::session_preview::Controller>,
     pub terminal_recovery: Option<crate::terminal_recovery::Dialog>,
     pub history: crate::git_history::History,
@@ -624,7 +623,7 @@ impl Default for View {
             hidden_dialogs: Default::default(),
             layout_mode: Default::default(),
             terminals: Default::default(),
-            activity_shimmer: Default::default(),
+            activity_animation: Default::default(),
             session_preview: Default::default(),
             terminal_recovery: Default::default(),
             history: Default::default(),
@@ -1758,7 +1757,7 @@ pub fn draw(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
     }
     if let Some(info) = &view.info {
         info.dialog
-            .draw_with_shimmer(frame, Some(&view.activity_shimmer));
+            .draw_with_animation(frame, Some(&view.activity_animation));
         return;
     }
     let area = frame.area();
@@ -1926,14 +1925,14 @@ pub fn draw(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
                         ),
                     };
                     // References carry the activity style assigned by branch status.
-                    let running = match row {
-                        Row::References { .. } => true,
-                        Row::Session { annotation, .. } => {
-                            presentation.annotations[*annotation].status == RuntimeStatus::Running
-                        }
+                    let animated = match row {
+                        Row::References { .. } => view.activity_animation.enabled(),
+                        Row::Session { annotation, .. } => view
+                            .activity_animation
+                            .supports(presentation.annotations[*annotation].status),
                         Row::Graph(_) => false,
                     };
-                    if running && view.activity_shimmer.enabled() {
+                    if animated {
                         activity.push((index, Line::from(spans.clone())));
                     }
                     let item = ListItem::new(graph_viewport(spans, offset, width));
@@ -1974,7 +1973,7 @@ pub fn draw(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
             );
             for (index, line) in activity {
                 if let Some(y) = index.checked_sub(state.offset()).filter(|&y| y < height) {
-                    view.activity_shimmer.mark(
+                    view.activity_animation.mark(
                         &line,
                         Rect::new(inner.x + 2, inner.y + y as u16, width as u16, 1),
                         offset,
@@ -2091,7 +2090,7 @@ pub fn draw(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
                 ])
             })
             .collect();
-        view.activity_shimmer.cover(popup);
+        view.activity_animation.cover(popup);
         frame.render_widget(Clear, popup);
         let lines = scrollbar::ListLines::new(&items);
         let mut state = ListState::default().with_selected(Some(picker.selected));
@@ -2119,12 +2118,12 @@ pub fn draw(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
         draw_help(frame, browser, view);
     }
     if let Some(selected) = view.source_picker {
-        let inner = crate::modal::shell_with_shimmer(
+        let inner = crate::modal::shell_with_animation(
             frame,
             "Choose harness",
             76,
             18,
-            Some(&view.activity_shimmer),
+            Some(&view.activity_animation),
         );
         let regions = crate::modal::regions(inner);
         modal_actions(
@@ -2207,7 +2206,7 @@ pub fn draw(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
         if let Some(error) = modal.error.as_ref().filter(|_| !modal.busy) {
             text.push_str(&format!("\n\n{}", safe_text(error)));
         }
-        let inner = crate::modal::shell_with_shimmer(
+        let inner = crate::modal::shell_with_animation(
             frame,
             if modal.recovery {
                 "Inspect/recover relocation"
@@ -2216,7 +2215,7 @@ pub fn draw(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
             },
             84,
             28,
-            Some(&view.activity_shimmer),
+            Some(&view.activity_animation),
         );
         let regions = crate::modal::regions(inner);
         view.relink_scroll_limit.set(crate::modal::body(
@@ -3235,12 +3234,12 @@ fn filtered_menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
 }
 
 fn draw_help(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
-    let inner = crate::modal::shell_with_shimmer(
+    let inner = crate::modal::shell_with_animation(
         frame,
         "Actions & shortcuts",
         80,
         28,
-        Some(&view.activity_shimmer),
+        Some(&view.activity_animation),
     );
     if inner.width < 26 || inner.height < 7 {
         view.help_page.borrow_mut().clear();
@@ -3421,7 +3420,7 @@ pub(crate) fn session_status_color(status: crate::domain::RuntimeStatus) -> Colo
     use crate::domain::RuntimeStatus::*;
     match status {
         Running => Color::Green,
-        Idle => Color::Rgb(255, 255, 170),
+        Idle => IDLE_COLOR,
         Waiting { .. } => Color::Rgb(255, 165, 0),
         Unloaded => Color::Cyan,
         Unknown => Color::Magenta,
@@ -3484,7 +3483,7 @@ fn session_title(
 
 fn draw_search(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
     let area = frame.area();
-    let inner = crate::modal::shell_with_shimmer(
+    let inner = crate::modal::shell_with_animation(
         frame,
         if browser.focus_root.is_some() {
             "Search within folder"
@@ -3495,7 +3494,7 @@ fn draw_search(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
             .saturating_sub(if area.width >= 28 { 4 } else { 0 }),
         area.height
             .saturating_sub(if area.height >= 12 { 2 } else { 0 }),
-        Some(&view.activity_shimmer),
+        Some(&view.activity_animation),
     );
     let compact = inner.height < 18;
     let short = inner.height < 12;
@@ -3681,20 +3680,17 @@ fn draw_search(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
         sections[3],
         &mut state,
     );
-    if view.activity_shimmer.enabled() {
+    if view.activity_animation.enabled() {
         let top = lines.top(state.offset());
         for (i, session) in results.iter().enumerate().skip(state.offset()) {
             let y = lines.top(i) - top;
             if lines.top(i + 1) - top > usize::from(body.height) {
                 break;
             }
-            if browser.runtime_status(&session.key) == RuntimeStatus::Running {
-                let title = session_title(
-                    session,
-                    RuntimeStatus::Running,
-                    sections[3].width.saturating_sub(6),
-                );
-                view.activity_shimmer.mark(
+            let status = browser.runtime_status(&session.key);
+            if view.activity_animation.supports(status) {
+                let title = session_title(session, status, sections[3].width.saturating_sub(6));
+                view.activity_animation.mark(
                     &title,
                     Rect::new(
                         body.x + 2,
@@ -4081,7 +4077,7 @@ fn draw_pane(frame: &mut Frame<'_>, area: Rect, pane: usize, browser: &Browser, 
                 list_area,
                 &mut state,
             );
-            if view.activity_shimmer.enabled() && width > 0 {
+            if view.activity_animation.enabled() && width > 0 {
                 for (y, (row, prefix)) in folders
                     .iter()
                     .zip(&prefixes)
@@ -4089,7 +4085,7 @@ fn draw_pane(frame: &mut Frame<'_>, area: Rect, pane: usize, browser: &Browser, 
                     .take(usize::from(list_area.height))
                     .enumerate()
                 {
-                    view.activity_shimmer.mark(
+                    view.activity_animation.mark(
                         &folder_line(row, prefix),
                         Rect::new(list_area.x + 2, list_area.y + y as u16, width as u16, 1),
                         0,
@@ -4255,7 +4251,7 @@ fn draw_pane(frame: &mut Frame<'_>, area: Rect, pane: usize, browser: &Browser, 
                 inner,
                 &mut state,
             );
-            if view.activity_shimmer.enabled() {
+            if view.activity_animation.enabled() {
                 let marker = if state.selected().is_some() { 2 } else { 0 };
                 for (i, session) in sessions
                     .iter()
@@ -4263,13 +4259,10 @@ fn draw_pane(frame: &mut Frame<'_>, area: Rect, pane: usize, browser: &Browser, 
                     .take(visible_rows / 3)
                     .enumerate()
                 {
-                    if browser.runtime_status(&session.key) == RuntimeStatus::Running {
-                        let title = session_title(
-                            session,
-                            RuntimeStatus::Running,
-                            inner.width.saturating_sub(2),
-                        );
-                        view.activity_shimmer.mark(
+                    let status = browser.runtime_status(&session.key);
+                    if view.activity_animation.supports(status) {
+                        let title = session_title(session, status, inner.width.saturating_sub(2));
+                        view.activity_animation.mark(
                             &title,
                             Rect::new(
                                 inner.x + marker,
@@ -4472,7 +4465,7 @@ fn session_information(
         },
     );
     status.color = Some(session_status_color(runtime));
-    status.running_activity = runtime == RuntimeStatus::Running;
+    status.animated_activity = matches!(runtime, RuntimeStatus::Running | RuntimeStatus::Idle);
     status.note = Some(
         match runtime {
             RuntimeStatus::Idle => "Cached by Codex; release is attempted when moving.",
@@ -6075,7 +6068,7 @@ pub async fn run_with_startup_trace(
         loop {
             // A snapshot must never survive discovery, scope, or tree changes.
             view.folder_rows_snapshot = None;
-            if view.activity_shimmer.set_palette(input_reader.activity_palette()) { idle.wake(); }
+            if view.activity_animation.set_palette(input_reader.activity_palette()) { idle.wake(); }
             if let Some(notice) = browser.focus_notice.take() { view.message = Some(notice); idle.wake(); }
             // Terminal output and copy results belong to the coding surface even
             // when the drawer currently owns input.
@@ -6526,11 +6519,11 @@ pub async fn run_with_startup_trace(
             view.selected_folder_terminal = view.selected_folder_terminal(&browser);
             view.folder_rows_snapshot = Some(view.folder_rows(&browser));
             view.session_rows_drawn.set(false);
-            let mut shimmer_deadline = None;
+            let mut animation_deadline = None;
             terminal.draw(|frame| {
                 draw(frame, &browser, &view);
-                view.terminals.borrow().draw_activity_overlay(frame, &browser, Some(&view.activity_shimmer));
-                shimmer_deadline = view.activity_shimmer.finish(frame, std::time::Instant::now());
+                view.terminals.borrow().draw_activity_overlay(frame, &browser, Some(&view.activity_animation));
+                animation_deadline = view.activity_animation.finish(frame, std::time::Instant::now());
             })?;
             frame_timing.finish("ok", None);
             if trace.enabled() {
@@ -6556,7 +6549,7 @@ pub async fn run_with_startup_trace(
             }
             guard.mouse_capture(view.terminals.borrow().active.is_some() || view.session_preview.borrow().terminals.visible)?;
             idle.deadline = next_age_update(&browser, &view, size.height)
-                .into_iter().chain(view.drawer_reminder.get().deadline).chain(shimmer_deadline).min();
+                .into_iter().chain(view.drawer_reminder.get().deadline).chain(animation_deadline).min();
             }
             let busy = view.session_preview.borrow().active() || terminal_copy.is_some() || !view.terminals.borrow().is_empty() || browser.loading() || git_discovery.pending() || view.history.loading() || pending.iter().any(Option::is_some) || relink_task.iter().any(Option::is_some) || folder_task.iter().any(Option::is_some)
                 || view.relink.is_some() || view.folder_move.is_some() || view.worktree_create.is_some() || view.discard.is_some()
@@ -7007,6 +7000,7 @@ pub async fn run_with_startup_trace(
 #[cfg(test)]
 mod cleanup_tests {
     use super::*;
+    use crate::domain::RuntimeStatus;
 
     #[test]
     fn browser_paging_uses_the_rendered_pane_height() {
@@ -8014,23 +8008,26 @@ mod cleanup_tests {
     }
 
     #[test]
-    fn running_activity_shimmers_in_lists_search_and_session_information() {
+    fn running_and_idle_activity_animate_in_lists_search_and_session_information() {
+        assert_browser_activity_animation(RuntimeStatus::Running, Color::Rgb(10, 100, 20));
+        assert_browser_activity_animation(RuntimeStatus::Idle, Color::Rgb(204, 204, 136));
+    }
+
+    fn assert_browser_activity_animation(status: RuntimeStatus, color: Color) {
         let mut browser = entry_fixture(10, 1);
         let session = browser.visible()[0].clone();
         browser.selected = Some(session.key.clone());
-        browser.sources[0]
-            .live
-            .insert(session.key.clone(), RuntimeStatus::Running);
+        browser.sources[0].live.insert(session.key.clone(), status);
         browser.deep_search = true;
         let mut view = folder_view();
-        view.activity_shimmer
-            .set_palette(Some(crate::activity_shimmer::Palette {
-                green: [20, 200, 40],
+        view.activity_animation
+            .set_palette(Some(crate::activity_animation::Palette {
+                green: Some([20, 200, 40]),
                 background: [0, 0, 0],
             }));
         let now = std::time::Instant::now();
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 26)).unwrap();
-        let mut render = |view: &View, browser: &Browser, surface| {
+        let mut render = |view: &View, browser: &Browser, surface, elapsed| {
             let mut deadline = None;
             terminal
                 .draw(|frame| {
@@ -8039,13 +8036,15 @@ mod cleanup_tests {
                         2 => draw_search(frame, browser, view),
                         _ => draw(frame, browser, view),
                     }
-                    deadline = view.activity_shimmer.finish(frame, now);
+                    deadline = view
+                        .activity_animation
+                        .finish(frame, now + Duration::from_millis(elapsed));
                 })
                 .unwrap();
             let cells = &terminal.backend().buffer().content;
             let animated = cells
                 .iter()
-                .filter(|c| c.fg == Color::Rgb(10, 100, 20))
+                .filter(|c| c.fg == color)
                 .map(|c| c.symbol())
                 .collect::<String>();
             if surface == 2 {
@@ -8056,26 +8055,46 @@ mod cleanup_tests {
             }
             (animated, deadline)
         };
-        let (folders, deadline) = render(&view, &browser, 0);
+        let elapsed = if status == RuntimeStatus::Idle {
+            1500
+        } else {
+            0
+        };
+        let label = status.label().unwrap();
+        render(&view, &browser, 0, 0);
+        let (folders, deadline) = render(&view, &browser, 0, elapsed);
         assert!(folders.contains("tmp"), "{folders}");
         assert!(folders.contains('1'), "{folders}");
         assert!(deadline.is_some());
-        assert_eq!(render(&view, &browser, 1).0, "Running");
-        assert_eq!(render(&view, &browser, 2).0, "Running");
+        assert_eq!(render(&view, &browser, 1, elapsed).0, label);
+        assert_eq!(render(&view, &browser, 2, elapsed).0, label);
         browser.selected = Some(browser.visible().last().unwrap().key.clone());
-        assert_eq!(render(&view, &browser, 1), (String::new(), None));
+        assert_eq!(render(&view, &browser, 1, elapsed), (String::new(), None));
 
         view.info = Some(InfoModal::new(&browser, session.clone()));
-        assert_eq!(render(&view, &browser, 3).0, "Running");
-        browser.sources[0]
-            .live
-            .insert(session.key, RuntimeStatus::Idle);
+        render(&view, &browser, 3, elapsed);
+        assert_eq!(render(&view, &browser, 3, elapsed * 2).0, label);
+        browser.sources[0].live.insert(
+            session.key,
+            RuntimeStatus::Waiting {
+                approval: true,
+                input: false,
+            },
+        );
         view.info.as_mut().unwrap().refresh(&browser);
-        assert_eq!(render(&view, &browser, 3), (String::new(), None));
+        assert_eq!(
+            render(&view, &browser, 3, elapsed * 2),
+            (String::new(), None)
+        );
     }
 
     #[tokio::test]
-    async fn git_running_annotation_and_its_branch_shimmer() {
+    async fn git_running_and_idle_annotations_and_branches_animate() {
+        assert_git_activity_animation(RuntimeStatus::Running, Color::Rgb(10, 100, 20)).await;
+        assert_git_activity_animation(RuntimeStatus::Idle, Color::Rgb(204, 204, 136)).await;
+    }
+
+    async fn assert_git_activity_animation(status: RuntimeStatus, color: Color) {
         use crate::git::{RefKind, RefLabel};
         use crate::git_sessions::tests::{add_session, fixture};
         let (mut browser, mut history) = fixture().await;
@@ -8086,7 +8105,7 @@ mod cleanup_tests {
             "/worktree",
             "/worktree",
             "/repo/.git",
-            RuntimeStatus::Running,
+            status,
             1,
         );
         history.set_references(std::collections::BTreeMap::from([(
@@ -8108,31 +8127,45 @@ mod cleanup_tests {
             drawer_git: true,
             ..folder_view()
         };
-        view.activity_shimmer
-            .set_palette(Some(crate::activity_shimmer::Palette {
-                green: [20, 200, 40],
+        view.activity_animation
+            .set_palette(Some(crate::activity_animation::Palette {
+                green: Some([20, 200, 40]),
                 background: [0, 0, 0],
             }));
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 26)).unwrap();
-        terminal
-            .draw(|frame| {
-                draw(frame, &browser, &view);
-                assert!(
-                    view.activity_shimmer
-                        .finish(frame, std::time::Instant::now())
-                        .is_some()
-                );
-            })
-            .unwrap();
+        let now = std::time::Instant::now();
+        let elapsed = if status == RuntimeStatus::Idle {
+            1500
+        } else {
+            0
+        };
+        for ms in [0, elapsed] {
+            terminal
+                .draw(|frame| {
+                    draw(frame, &browser, &view);
+                    assert!(
+                        view.activity_animation
+                            .finish(frame, now + Duration::from_millis(ms))
+                            .is_some()
+                    );
+                })
+                .unwrap();
+        }
         let cells = &terminal.backend().buffer().content;
         let animated = cells
             .iter()
-            .filter(|c| c.fg == Color::Rgb(10, 100, 20))
+            .filter(|c| c.fg == color)
             .map(|c| c.symbol())
             .collect::<String>();
         assert!(animated.contains("[feature]"), "{animated}");
-        assert!(animated.contains("Running"), "{animated}");
+        assert!(animated.contains(status.label().unwrap()), "{animated}");
         assert!(!animated.contains("unattached"), "{animated}");
+        let steady = cells
+            .iter()
+            .filter(|c| c.fg == Color::Yellow)
+            .map(|c| c.symbol())
+            .collect::<String>();
+        assert!(steady.contains("[unattached]"), "{steady}");
     }
 
     #[test]

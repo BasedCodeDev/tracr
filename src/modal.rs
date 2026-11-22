@@ -16,15 +16,15 @@ pub struct Regions {
     pub hints: Rect,
 }
 pub fn shell(frame: &mut Frame<'_>, title: &str, width: u16, height: u16) -> Rect {
-    shell_with_shimmer(frame, title, width, height, None)
+    shell_with_animation(frame, title, width, height, None)
 }
 
-pub(crate) fn shell_with_shimmer(
+pub(crate) fn shell_with_animation(
     frame: &mut Frame<'_>,
     title: &str,
     width: u16,
     height: u16,
-    shimmer: Option<&crate::activity_shimmer::Shimmer>,
+    animation: Option<&crate::activity_animation::ActivityAnimation>,
 ) -> Rect {
     let area = frame.area();
     let margin_x = if area.width > width + 4 { 2 } else { 0 };
@@ -37,8 +37,8 @@ pub(crate) fn shell_with_shimmer(
         width,
         height,
     );
-    if let Some(shimmer) = shimmer {
-        shimmer.cover(popup);
+    if let Some(animation) = animation {
+        animation.cover(popup);
     }
     frame.render_widget(Clear, popup);
     let padding = if width >= 60 && height >= 20 {

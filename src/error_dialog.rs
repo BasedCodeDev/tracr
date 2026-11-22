@@ -136,13 +136,13 @@ impl ErrorDialog {
         }
     }
     pub fn draw(&self, frame: &mut Frame<'_>) {
-        self.draw_with_shimmer(frame, None);
+        self.draw_with_animation(frame, None);
     }
 
-    pub(crate) fn draw_with_shimmer(
+    pub(crate) fn draw_with_animation(
         &self,
         frame: &mut Frame<'_>,
-        shimmer: Option<&crate::activity_shimmer::Shimmer>,
+        animation: Option<&crate::activity_animation::ActivityAnimation>,
     ) {
         let area = frame.area();
         if area.width < 12 || area.height < 4 {
@@ -157,11 +157,11 @@ impl ErrorDialog {
         );
         let regions = crate::modal::regions(inner);
         if let Some(content) = &self.content {
-            self.scroll_limit.set(content.draw_with_shimmer(
+            self.scroll_limit.set(content.draw_with_animation(
                 frame,
                 regions.body,
                 self.scroll,
-                shimmer,
+                animation,
             ));
         } else {
             let text = if self.summary.is_empty() {

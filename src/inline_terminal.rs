@@ -1,5 +1,5 @@
 //! Terminal views and PTY management. Output is parsed before rendering.
-use crate::activity_shimmer::Shimmer;
+use crate::activity_animation::ActivityAnimation;
 use crate::{
     domain::{LaunchCommand, RuntimeStatus, SessionKey},
     terminal_host::{self as host, Reply, Request},
@@ -1496,7 +1496,7 @@ impl Manager {
         &self,
         frame: &mut Frame<'_>,
         browser: &crate::browser::Browser,
-        shimmer: Option<&Shimmer>,
+        animation: Option<&ActivityAnimation>,
     ) {
         let screen = frame.area();
         let width = screen
@@ -1546,8 +1546,8 @@ impl Manager {
             width,
             height,
         );
-        if let Some(shimmer) = shimmer {
-            shimmer.cover(area);
+        if let Some(animation) = animation {
+            animation.cover(area);
         }
         frame.render_widget(Clear, area);
         let block = Block::default()
@@ -1647,8 +1647,8 @@ impl Manager {
                 .row_highlight_style(Style::default().add_modifier(Modifier::BOLD));
             let mut state = TableState::default().with_selected(selected);
             frame.render_stateful_widget(table, rows_area, &mut state);
-            if let Some(shimmer) =
-                shimmer.filter(|s| s.enabled() && show_details && selected.is_some())
+            if let Some(animation) =
+                animation.filter(|a| a.enabled() && show_details && selected.is_some())
             {
                 let columns_area = Layout::horizontal([
                     Constraint::Length(highlight.len() as u16),
@@ -1664,7 +1664,7 @@ impl Manager {
                     .enumerate()
                 {
                     let label = ratatui::text::Line::from(session.status_span(browser));
-                    shimmer.mark(
+                    animation.mark(
                         &label,
                         Rect::new(status_area.x, rows_area.y + y as u16, status_area.width, 1),
                         0,
@@ -1699,12 +1699,12 @@ impl Manager {
         &self,
         frame: &mut Frame<'_>,
         browser: &crate::browser::Browser,
-        shimmer: Option<&Shimmer>,
+        animation: Option<&ActivityAnimation>,
     ) {
         if !self.picker && self.confirmation.is_none() {
             return;
         }
-        self.draw_terminal_dialog(frame, browser, shimmer);
+        self.draw_terminal_dialog(frame, browser, animation);
     }
 }
 fn color(c: vt100::Color) -> Color {
@@ -1891,9 +1891,9 @@ mod tests {
                 "Agent".into(),
             )
             .unwrap();
-        let shimmer = Shimmer::default();
-        shimmer.set_palette(Some(crate::activity_shimmer::Palette {
-            green: [20, 200, 40],
+        let animation = ActivityAnimation::default();
+        animation.set_palette(Some(crate::activity_animation::Palette {
+            green: Some([20, 200, 40]),
             background: [0, 0, 0],
         }));
         let render = |manager: &Manager, width| {
@@ -1902,8 +1902,8 @@ mod tests {
             let mut deadline = None;
             terminal
                 .draw(|frame| {
-                    manager.draw_activity_overlay(frame, &browser, Some(&shimmer));
-                    deadline = shimmer.finish(frame, Instant::now());
+                    manager.draw_activity_overlay(frame, &browser, Some(&animation));
+                    deadline = animation.finish(frame, Instant::now());
                 })
                 .unwrap();
             let animated = terminal
