@@ -360,8 +360,8 @@ With fewer than 12 content rows, only the focused drawer panel is shown.
   use Up/Down, `j`/`k`, or Page Up/Down to scroll. Press `c` to copy all details,
   `y` to copy the full hash, and Escape or `i` to close.
 - Loaded sessions appear directly beneath their worktree's HEAD commit, including
-  sessions in the main project folder and subfolders. Rows show title, provider,
-  and live status; a worktree label appears when several worktrees share a commit.
+  sessions in the main project folder and subfolders. Rows show the title and
+  live status, with worktree labels when several worktrees share a commit.
   Waiting sessions appear first, followed by errors, running, and idle sessions;
   newer sessions come first within each status. Unloaded and unknown sessions are
   omitted. Updates use the same live-status feed as Sessions, without reloading Git.
