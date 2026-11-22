@@ -158,6 +158,7 @@ pub(crate) struct Session {
     pub(crate) codex_activity: Option<RuntimeStatus>,
     pub(crate) title: String,
     title_thread: Option<titles::Thread>,
+    tracks_title: bool,
     pub(crate) folder: std::path::PathBuf,
     modes: crate::terminal_input::Modes,
     focused: Option<bool>,
@@ -445,26 +446,45 @@ fn tick_selection(s: &mut Session, visible: bool, height: u16) -> bool {
 }
 
 impl Manager {
-    pub(crate) fn display_title(&self, session: &Session) -> String {
+    pub(crate) fn display_title(
+        &self,
+        session: &Session,
+        browser: &crate::browser::Browser,
+    ) -> String {
+        use crate::browser::safe_text;
         if let Some(title) = session
             .title_thread
             .as_ref()
             .and_then(|thread| self.titles.title(thread))
+            .or_else(|| {
+                session
+                    .key
+                    .as_ref()
+                    .and_then(|key| browser.live_context_title(key))
+            })
         {
-            return crate::browser::safe_text(title);
+            return safe_text(title);
         }
-        let title = if session.key.is_none()
-            && session
+        if session.key.is_none() && !session.tracks_title && session.title_thread.is_none() {
+            let fallback = titles::untitled(&session.folder);
+            let legacy_label = session
                 .title
                 .strip_prefix("New session · ")
-                .is_some_and(|path| path == session.folder.to_string_lossy())
-        {
-            // A host started by an older Tracr keeps its original launch label.
-            titles::untitled(&session.folder)
-        } else {
-            session.title.clone()
-        };
-        crate::browser::safe_text(&title)
+                .is_some_and(|path| path == session.folder.to_string_lossy());
+            if legacy_label || session.title == fallback {
+                // Protocol v2 hosts predating session-ID capture only know the folder.
+                // Use this association for labels and require a one-to-one match.
+                if !self
+                    .open_terminals()
+                    .any(|other| other.id != session.id && other.folder == session.folder)
+                    && let Some(title) = browser.sole_live_context_title(&session.folder)
+                {
+                    return safe_text(title);
+                }
+                return safe_text(&fallback);
+            }
+        }
+        safe_text(&session.title)
     }
 
     pub(crate) async fn tick_titles(&mut self, browser: &crate::browser::Browser) -> bool {
@@ -830,6 +850,7 @@ impl Manager {
         self.next_id += 1;
         self.active = Some(self.next_id);
         self.folder_views.insert(command.cwd.clone(), self.next_id);
+        let title_source = titles::Source::from_launch(command);
         self.sessions.push(Session {
             ownership: Ownership::Owned,
             id: self.next_id,
@@ -837,6 +858,7 @@ impl Manager {
             codex_activity: None,
             title,
             title_thread: None,
+            tracks_title: title_source.is_some(),
             folder: command.cwd.clone(),
             pty: Some(Pty {
                 master: pair.master,
@@ -850,7 +872,7 @@ impl Manager {
                 exit: None,
                 io_stop,
                 output_closed: false,
-                title_source: titles::Source::from_launch(command),
+                title_source,
             }),
             remote: None,
             preview_owner: None,
@@ -1674,7 +1696,7 @@ impl Manager {
                     "○"
                 };
                 let title = crate::tui::ellipsize(
-                    format!("{branch} {marker} {}", self.display_title(s)),
+                    format!("{branch} {marker} {}", self.display_title(s, browser)),
                     title_width,
                 );
                 let provider = s.key.as_ref().map_or_else(

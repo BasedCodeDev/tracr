@@ -780,14 +780,23 @@ impl Browser {
     }
 
     pub(crate) fn live_context_title(&self, key: &SessionKey) -> Option<&str> {
-        let title = self
-            .sources
+        self.sources
             .iter()
             .find_map(|source| source.live_sessions.get(key))?
-            .title
-            .as_str();
-        // CodexProvider::summary uses a shortened ID when context is absent.
-        (!title.chars().eq(key.native_id.chars().take(12))).then_some(title)
+            .context_title()
+    }
+
+    pub(crate) fn sole_live_context_title(&self, folder: &std::path::Path) -> Option<&str> {
+        let mut matches = self
+            .sources
+            .iter()
+            .flat_map(|source| source.live_sessions.values())
+            .filter(|session| session.cwd.as_deref() == Some(folder));
+        let session = matches.next()?;
+        if matches.next().is_some() || session.archived {
+            return None;
+        }
+        session.context_title()
     }
 
     pub(crate) fn keys_with_prefix<'a>(

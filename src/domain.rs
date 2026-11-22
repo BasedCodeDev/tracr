@@ -44,6 +44,15 @@ pub struct SessionSummary {
     pub git: Option<GitMetadata>,
 }
 
+impl SessionSummary {
+    pub(crate) fn context_title(&self) -> Option<&str> {
+        // Codex falls back to a shortened ID when it has neither a name nor a prompt preview.
+        (!self.title.trim().is_empty()
+            && !self.title.chars().eq(self.key.native_id.chars().take(12)))
+        .then_some(self.title.as_str())
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum FolderStatus {

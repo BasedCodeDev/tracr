@@ -485,7 +485,7 @@ fn session_terminal_rows(
         })
         .map(|terminal| SessionTerminalRow {
             id: terminal.id,
-            title: terminals.display_title(terminal),
+            title: terminals.display_title(terminal, browser),
             status: terminal.status_span(browser),
         })
         .collect()
@@ -719,7 +719,7 @@ impl View {
                             id: terminal.id,
                             folder: folder.clone(),
                             marker,
-                            title: terminals.display_title(terminal),
+                            title: terminals.display_title(terminal, browser),
                             depth,
                             title_style: terminal.status_span(browser).style,
                         }
@@ -8048,6 +8048,63 @@ mod cleanup_tests {
                 .any(|entry| entry.label == "Release sessions…")
         );
         assert_eq!(view.terminals.borrow().open_terminals().count(), 2);
+    }
+
+    #[test]
+    fn folders_show_renamed_live_titles_for_unambiguous_legacy_terminals() {
+        use crate::{browser::Update, domain::RuntimeStatus};
+
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path();
+        let fallback = crate::inline_terminal::titles::untitled(folder);
+        let mut browser = entry_fixture(1, 1);
+        let mut session = browser.visible()[0].clone();
+        session.cwd = Some(folder.into());
+        browser.open_folder(folder.into());
+        browser.toggle_folder_focus();
+        let view = folder_view();
+        let legacy = format!("New session · {}", folder.display());
+        launch_folder_terminal(&view, folder, &legacy);
+        view.sync_terminal_folders(&mut browser);
+
+        let titles = |browser: &Browser| {
+            view.folder_rows(browser)
+                .iter()
+                .filter(|row| matches!(row, FolderPaneRow::Terminal { .. }))
+                .map(FolderPaneRow::text)
+                .collect::<Vec<_>>()
+        };
+        let publish = |browser: &mut Browser, sessions: Vec<crate::domain::SessionSummary>| {
+            browser.apply(Update::Live {
+                generation: browser.generation,
+                source: 0,
+                statuses: sessions
+                    .iter()
+                    .map(|session| (session.key.clone(), RuntimeStatus::Idle))
+                    .collect(),
+                sessions: sessions.into_iter().map(|s| (s.key.clone(), s)).collect(),
+                error: None,
+            });
+        };
+
+        assert_eq!(titles(&browser), [format!("◆ {fallback}")]);
+        session.title = "Original title".into();
+        publish(&mut browser, vec![session.clone()]);
+        assert_eq!(titles(&browser), ["◆ Original title"]);
+        session.title = "Fix Session Name Accuracy".into();
+        publish(&mut browser, vec![session.clone()]);
+        assert_eq!(titles(&browser), ["◆ Fix Session Name Accuracy"]);
+
+        let mut other = session.clone();
+        other.key.native_id = "other-live-session".into();
+        publish(&mut browser, vec![session.clone(), other]);
+        assert_eq!(titles(&browser), [format!("◆ {fallback}")]);
+        publish(&mut browser, vec![session]);
+        launch_folder_terminal(&view, folder, "A second terminal");
+        assert_eq!(
+            titles(&browser),
+            [format!("○ {fallback}"), "◆ A second terminal".into()]
+        );
     }
 
     #[test]

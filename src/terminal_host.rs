@@ -124,6 +124,8 @@ pub(crate) struct Terminal {
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title_thread: Option<crate::inline_terminal::titles::Thread>,
+    #[serde(default)]
+    pub tracks_title: bool,
     pub folder: OsPath,
     pub preview: bool,
     pub closing: bool,

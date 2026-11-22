@@ -595,7 +595,9 @@ From the browser, press **g** for Open terminals. The picker lists running termi
 from every Tracr window under the same Linux user, including newly started sessions.
 For newly started Codex sessions, Tracr shows the conversation name or first prompt
 as soon as Codex makes it available. Until then, the label shows `Untitled` and
-the folder name.
+the folder name. For an older terminal without a session ID, Tracr uses the live
+conversation title when exactly one terminal and one live conversation share the
+same folder.
 Use ↑/↓ or j/k to select, Enter to attach, and g or Escape to return.
 
 The Folders drawer also shows shared terminals under their folders, including

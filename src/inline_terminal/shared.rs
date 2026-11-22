@@ -16,6 +16,7 @@ impl Session {
             codex_activity: terminal.codex_activity,
             title: terminal.title,
             title_thread: terminal.title_thread,
+            tracks_title: terminal.tracks_title,
             folder: terminal.folder.path(),
             ownership: if terminal.preview {
                 Ownership::Preview
@@ -55,6 +56,7 @@ impl Session {
             key: self.key.clone(),
             title: self.title.clone(),
             title_thread: self.title_thread.clone(),
+            tracks_title: self.tracks_title,
             folder: self.folder.as_path().into(),
             preview: self.preview_owner.is_some(),
             closing: self.stopping.is_some(),
@@ -72,8 +74,10 @@ impl Session {
         let changed = remote.control != terminal.control
             || self.stopping.is_some() != terminal.closing
             || self.codex_activity != terminal.codex_activity
-            || self.title_thread != terminal.title_thread;
+            || self.title_thread != terminal.title_thread
+            || self.tracks_title != terminal.tracks_title;
         self.title_thread = terminal.title_thread;
+        self.tracks_title = terminal.tracks_title;
         if remote.control != terminal.control {
             remote.viewport_top = (terminal.control.is_none()
                 && self.parser.screen().scrollback() > 0)
