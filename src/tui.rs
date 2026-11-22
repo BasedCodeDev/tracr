@@ -1926,13 +1926,7 @@ pub fn draw(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
                     };
                     // References carry the activity style assigned by branch status.
                     let animated = match row {
-                        Row::References { line, .. } => {
-                            view.activity_animation.enabled()
-                                || line
-                                    .spans
-                                    .iter()
-                                    .any(|span| span.style.fg == Some(WAITING_COLOR))
-                        }
+                        Row::References { .. } => view.activity_animation.enabled(),
                         Row::Session { annotation, .. } => view
                             .activity_animation
                             .supports(presentation.annotations[*annotation].status),
@@ -4083,7 +4077,7 @@ fn draw_pane(frame: &mut Frame<'_>, area: Rect, pane: usize, browser: &Browser, 
                 list_area,
                 &mut state,
             );
-            if width > 0 {
+            if view.activity_animation.enabled() && width > 0 {
                 for (y, (row, prefix)) in folders
                     .iter()
                     .zip(&prefixes)
@@ -4091,16 +4085,6 @@ fn draw_pane(frame: &mut Frame<'_>, area: Rect, pane: usize, browser: &Browser, 
                     .take(usize::from(list_area.height))
                     .enumerate()
                 {
-                    if !view.activity_animation.enabled()
-                        && !match row {
-                            FolderPaneRow::Folder(row) => row.status_counts.waiting > 0,
-                            FolderPaneRow::Terminal { status, .. } => {
-                                status.style.fg == Some(WAITING_COLOR)
-                            }
-                        }
-                    {
-                        continue;
-                    }
                     view.activity_animation.mark(
                         &folder_line(row, prefix),
                         Rect::new(list_area.x + 2, list_area.y + y as u16, width as u16, 1),
@@ -8043,7 +8027,7 @@ mod cleanup_tests {
     fn is_animated_activity(status: RuntimeStatus, cell: &ratatui::buffer::Cell) -> bool {
         match status {
             RuntimeStatus::Idle => matches!(cell.fg, Color::Rgb(255, 255, 171..=194)),
-            RuntimeStatus::Waiting { .. } => cell.fg == Color::Rgb(255, 184, 36),
+            RuntimeStatus::Waiting { .. } => cell.fg == Color::Rgb(255, 210, 128),
             _ => cell.fg == Color::Rgb(20, 200, 40),
         }
     }
@@ -8153,7 +8137,7 @@ mod cleanup_tests {
         };
         let elapsed = match status {
             RuntimeStatus::Idle => 300,
-            RuntimeStatus::Waiting { .. } => 800,
+            RuntimeStatus::Waiting { .. } => 200,
             _ => 0,
         };
         let label = status.label().unwrap();
@@ -8238,7 +8222,7 @@ mod cleanup_tests {
         let now = std::time::Instant::now();
         let elapsed = match status {
             RuntimeStatus::Idle => 300,
-            RuntimeStatus::Waiting { .. } => 800,
+            RuntimeStatus::Waiting { .. } => 200,
             _ => 0,
         };
         for ms in [0, elapsed] {

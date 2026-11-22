@@ -22,15 +22,15 @@ pub(crate) struct Palette {
 
 const IDLE_YELLOW: Rgb = [255, 255, 170];
 pub(crate) const IDLE_COLOR: Color = Color::Rgb(IDLE_YELLOW[0], IDLE_YELLOW[1], IDLE_YELLOW[2]);
-pub(crate) const WAITING_COLOR: Color = Color::Rgb(255, 165, 0);
-const WAITING_CURSOR: &str = "▏";
+const WAITING_ORANGE: Rgb = [255, 165, 0];
+pub(crate) const WAITING_COLOR: Color =
+    Color::Rgb(WAITING_ORANGE[0], WAITING_ORANGE[1], WAITING_ORANGE[2]);
 const DELAY: Duration = Duration::from_millis(600);
 const SWEEP: Duration = Duration::from_secs(1);
 const PERIOD: Duration = Duration::from_millis(1100);
 const PULSE_PERIOD: Duration = Duration::from_millis(600);
 const PULSE_ROW_DELAY: Duration = Duration::from_millis(35);
-const WAITING_PULSE_PERIOD: Duration = Duration::from_millis(1600);
-const CURSOR_HALF_PERIOD: Duration = Duration::from_millis(600);
+const WAITING_PULSE_PERIOD: Duration = Duration::from_millis(400);
 const FRAME: Duration = Duration::from_millis(32);
 
 #[derive(Default)]
@@ -40,7 +40,6 @@ pub struct ActivityAnimation {
     pulse_started: Cell<Option<Instant>>,
     waiting_started: Cell<Option<Instant>>,
     glyphs: RefCell<Vec<Glyph>>,
-    waiting_cursors: RefCell<Vec<WaitingCursor>>,
 }
 
 struct Glyph {
@@ -52,11 +51,6 @@ enum Effect {
     Shimmer { center: f64, width: f64 },
     Pulse { content_row: usize },
     Waiting,
-}
-
-struct WaitingCursor {
-    label: Position,
-    slots: [Option<Position>; 2],
 }
 
 impl ActivityAnimation {
@@ -71,8 +65,7 @@ impl ActivityAnimation {
     pub(crate) fn supports(&self, status: RuntimeStatus) -> bool {
         match status {
             RuntimeStatus::Running => self.palette.get().is_some_and(|p| p.green.is_some()),
-            RuntimeStatus::Idle => self.enabled(),
-            RuntimeStatus::Waiting { .. } => true,
+            RuntimeStatus::Idle | RuntimeStatus::Waiting { .. } => self.enabled(),
             _ => false,
         }
     }
@@ -81,14 +74,10 @@ impl ActivityAnimation {
     /// Offset and width describe the visible source columns. The unscrolled
     /// content row keeps the pulse phase attached to the cue as it moves.
     pub(crate) fn mark(&self, line: &Line<'_>, row: Rect, offset: usize, content_row: usize) {
-        if row.is_empty() {
+        let Some(palette) = self.palette.get().filter(|_| !row.is_empty()) else {
             return;
-        }
-        let palette = self.palette.get();
-        let has_green = palette.is_some_and(|p| p.green.is_some());
+        };
         let end = offset.saturating_add(usize::from(row.width));
-        let position = |column| Position::new(row.x + (column - offset) as u16, row.y);
-        let mut cursor = None;
         let mut column = 0;
         let mut glyphs = self.glyphs.borrow_mut();
         for span in &line.spans {
@@ -96,29 +85,24 @@ impl ActivityAnimation {
             let width = span.width();
             let foreground = line.style.patch(span.style).fg;
             let waiting = foreground == Some(WAITING_COLOR);
-            let pulses = foreground == Some(IDLE_COLOR) && palette.is_some();
-            let shimmers =
-                foreground == Some(Color::Green) && has_green && !bidi_sensitive(&span.content);
+            let pulses = foreground == Some(IDLE_COLOR);
+            let shimmers = foreground == Some(Color::Green)
+                && palette.green.is_some()
+                && !bidi_sensitive(&span.content);
             if start + width <= offset || !(waiting || pulses || shimmers) {
                 column += width;
                 continue;
             }
-            let mut first = None;
-            let mut last = 0;
             for grapheme in span.content.graphemes(true) {
                 let glyph_width = grapheme.width();
                 let next = column + glyph_width;
                 if column >= end {
-                    break;
+                    return;
                 }
                 if column >= offset && next <= end && glyph_width > 0 && !grapheme.trim().is_empty()
                 {
-                    if waiting {
-                        first.get_or_insert(column);
-                        last = next;
-                    }
                     glyphs.push(Glyph {
-                        position: position(column),
+                        position: Position::new(row.x + (column - offset) as u16, row.y),
                         effect: if waiting {
                             Effect::Waiting
                         } else if pulses {
@@ -133,21 +117,6 @@ impl ActivityAnimation {
                 }
                 column = next;
             }
-            if let Some(first) = first {
-                cursor = Some(WaitingCursor {
-                    label: position(first),
-                    slots: [
-                        (last < end).then(|| position(last)),
-                        (first > offset).then(|| position(first - 1)),
-                    ],
-                });
-            }
-            if column >= end {
-                break;
-            }
-        }
-        if let Some(cursor) = cursor {
-            self.waiting_cursors.borrow_mut().push(cursor);
         }
     }
 
@@ -156,27 +125,18 @@ impl ActivityAnimation {
         self.glyphs
             .borrow_mut()
             .retain(|glyph| !area.contains(glyph.position));
-        self.waiting_cursors.borrow_mut().retain_mut(|cursor| {
-            cursor.slots = cursor
-                .slots
-                .map(|slot| slot.filter(|slot| !area.contains(*slot)));
-            !area.contains(cursor.label)
-        });
     }
 
     pub(crate) fn finish(&self, frame: &mut Frame<'_>, now: Instant) -> Option<Instant> {
         let mut glyphs = self.glyphs.borrow_mut();
-        let mut cursors = self.waiting_cursors.borrow_mut();
-        if glyphs.is_empty() {
-            cursors.clear();
+        let Some(palette) = self.palette.get().filter(|_| !glyphs.is_empty()) else {
+            glyphs.clear();
             self.shimmer_started.set(None);
             self.pulse_started.set(None);
             self.waiting_started.set(None);
             return None;
-        }
+        };
 
-        let palette = self.palette.get();
-        let green = palette.and_then(|p| p.green);
         let shimmer_start = self.shimmer_started.get().unwrap_or(now);
         let pulse_start = self.pulse_started.get().unwrap_or(now);
         let waiting_start = self.waiting_started.get().unwrap_or(now);
@@ -185,36 +145,11 @@ impl ActivityAnimation {
         let pulse_elapsed = now.saturating_duration_since(pulse_start);
         let waiting_elapsed = now.saturating_duration_since(waiting_start);
         let waiting_color = waiting_pulse_color(waiting_elapsed);
-        let (cursor_visible, cursor_wait) = cursor_blink(waiting_elapsed);
         let mut pulse_row_color = None;
         let mut has_shimmer = false;
         let mut has_pulse = false;
         let mut has_waiting_pulse = false;
-        let mut has_cursor = false;
         let buffer = frame.buffer_mut();
-        for cursor in cursors.drain(..) {
-            if !buffer
-                .cell(cursor.label)
-                .is_some_and(|cell| cell.fg == WAITING_COLOR)
-            {
-                continue;
-            }
-            let slot = cursor.slots.into_iter().flatten().find(|&slot| {
-                buffer.cell(slot).is_some_and(|cell| cell.symbol() == " ")
-                    && !slot
-                        .x
-                        .checked_sub(1)
-                        .and_then(|x| buffer.cell(Position::new(x, slot.y)))
-                        .is_some_and(|cell| cell.symbol().width() > 1)
-            });
-            if let Some(cell) = slot.and_then(|slot| buffer.cell_mut(slot)) {
-                has_cursor = true;
-                if cursor_visible {
-                    cell.set_symbol(WAITING_CURSOR);
-                    cell.fg = WAITING_COLOR;
-                }
-            }
-        }
         for glyph in glyphs.drain(..) {
             let Some(cell) = buffer
                 .cell_mut(glyph.position)
@@ -224,12 +159,12 @@ impl ActivityAnimation {
             };
             match glyph.effect {
                 Effect::Shimmer { center, width } if cell.fg == Color::Green => {
-                    if let Some(green) = green {
+                    if let Some(green) = palette.green {
                         has_shimmer = true;
                         cell.fg = sweep_color(green, center, width, shimmer_phase);
                     }
                 }
-                Effect::Pulse { content_row } if cell.fg == IDLE_COLOR && palette.is_some() => {
+                Effect::Pulse { content_row } if cell.fg == IDLE_COLOR => {
                     has_pulse = true;
                     cell.fg = match pulse_row_color {
                         Some((row, color)) if row == content_row => color,
@@ -240,7 +175,7 @@ impl ActivityAnimation {
                         }
                     };
                 }
-                Effect::Waiting if cell.fg == WAITING_COLOR && palette.is_some() => {
+                Effect::Waiting if cell.fg == WAITING_COLOR => {
                     has_waiting_pulse = true;
                     cell.fg = waiting_color;
                 }
@@ -252,32 +187,24 @@ impl ActivityAnimation {
             .set(has_shimmer.then_some(shimmer_start));
         self.pulse_started.set(has_pulse.then_some(pulse_start));
         self.waiting_started
-            .set((has_waiting_pulse || has_cursor).then_some(waiting_start));
+            .set(has_waiting_pulse.then_some(waiting_start));
         has_shimmer
             .then(|| now + shimmer_wait(shimmer_elapsed, shimmer_phase))
             .into_iter()
             .chain((has_pulse || has_waiting_pulse).then_some(now + FRAME))
-            .chain(has_cursor.then_some(now + cursor_wait))
             .min()
     }
-}
-
-fn cursor_blink(elapsed: Duration) -> (bool, Duration) {
-    let half = CURSOR_HALF_PERIOD.as_nanos();
-    let elapsed = elapsed.as_nanos();
-    let visible = elapsed % (2 * half) < half;
-    let wait = Duration::from_nanos((half - elapsed % half) as u64);
-    (visible, wait)
 }
 
 fn waiting_pulse_color(elapsed: Duration) -> Color {
     let phase = elapsed.as_secs_f64() % WAITING_PULSE_PERIOD.as_secs_f64();
     let intensity =
         (1.0 - (std::f64::consts::TAU * phase / WAITING_PULSE_PERIOD.as_secs_f64()).cos()) / 2.0;
+    let [r, g, b] = WAITING_ORANGE;
     Color::Rgb(
-        255,
-        interpolate_channel(165, 184, intensity),
-        interpolate_channel(0, 36, intensity),
+        r,
+        interpolate_channel(g, 210, intensity),
+        interpolate_channel(b, 128, intensity),
     )
 }
 
@@ -351,7 +278,7 @@ mod tests {
     }
 
     #[test]
-    fn waiting_cursor_blinks_and_text_pulses_in_place() {
+    fn waiting_pulse_changes_only_the_text_color() {
         use ratatui::style::Modifier;
 
         let animation = ActivityAnimation::default();
@@ -363,18 +290,14 @@ mod tests {
         );
         let mut terminal = Terminal::new(TestBackend::new(12, 1)).unwrap();
         let start = Instant::now();
-        let mut draw = |ms, x, covered| {
+        let mut draw = |ms, covered| {
             let now = start + Duration::from_millis(ms);
             let mut deadline = None;
             terminal
                 .draw(|frame| {
                     let row = frame.area();
-                    let mut line = label.clone();
-                    if x == 1 {
-                        line.spans.insert(0, " ".into());
-                    }
-                    frame.render_widget(Paragraph::new(line.clone()), row);
-                    animation.mark(&line, row, 0, 0);
+                    frame.render_widget(Paragraph::new(label.clone()), row);
+                    animation.mark(&label, row, 0, 0);
                     if covered {
                         animation.cover(row);
                     }
@@ -382,43 +305,28 @@ mod tests {
                 })
                 .unwrap();
             let buffer = terminal.backend().buffer();
-            let color = buffer[(x, 0)].fg;
+            let color = buffer[(0, 0)].fg;
             for (i, ch) in "Needs input".chars().enumerate() {
-                let cell = &buffer[(x + i as u16, 0)];
+                let cell = &buffer[(i as u16, 0)];
                 assert_eq!(cell.symbol(), ch.to_string());
                 if ch != ' ' {
                     assert_eq!(cell.fg, color);
                 }
                 assert_eq!(cell.modifier, Modifier::BOLD);
             }
-            let slot = if x == 0 { 11 } else { 0 };
-            (
-                buffer[(slot, 0)].symbol() == WAITING_CURSOR,
-                color,
-                deadline.map(|d| d - now),
-            )
+            assert_eq!(buffer[(11, 0)].symbol(), " ");
+            (color, deadline.map(|d| d - now))
         };
-        assert_eq!(
-            draw(0, 0, false),
-            (true, WAITING_COLOR, Some(CURSOR_HALF_PERIOD))
-        );
-        assert_eq!(
-            draw(600, 0, false),
-            (false, WAITING_COLOR, Some(CURSOR_HALF_PERIOD))
-        );
-        assert_eq!(
-            draw(1200, 1, false),
-            (true, WAITING_COLOR, Some(CURSOR_HALF_PERIOD))
-        );
-        assert_eq!(draw(1210, 1, true), (false, WAITING_COLOR, None));
-
+        assert_eq!(draw(0, false), (WAITING_COLOR, None));
         animation.set_palette(Some(Palette { green: None }));
-        assert_eq!(draw(1300, 0, false), (true, WAITING_COLOR, Some(FRAME)));
-        assert_eq!(
-            draw(2100, 0, false),
-            (false, Color::Rgb(255, 184, 36), Some(FRAME))
-        );
-        assert_eq!(draw(2900, 0, false), (true, WAITING_COLOR, Some(FRAME)));
+        assert_eq!(draw(0, false), (WAITING_COLOR, Some(FRAME)));
+        assert_eq!(draw(100, false), (Color::Rgb(255, 188, 64), Some(FRAME)));
+        assert_eq!(draw(200, false), (Color::Rgb(255, 210, 128), Some(FRAME)));
+        assert_eq!(draw(300, false), (Color::Rgb(255, 188, 64), Some(FRAME)));
+        assert_eq!(draw(400, false), (WAITING_COLOR, Some(FRAME)));
+        assert_eq!(draw(600, false), (Color::Rgb(255, 210, 128), Some(FRAME)));
+        assert_eq!(draw(650, true), (WAITING_COLOR, None));
+        assert_eq!(draw(660, false), (WAITING_COLOR, Some(FRAME)));
     }
 
     #[test]
