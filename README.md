@@ -313,10 +313,12 @@ With fewer than 12 content rows, only the focused drawer panel is shown.
   Codex terminal is active. Inside Codex or a dialog, arrow keys retain their usual behavior.
 - **Escape** closes a dialog or search first, then focuses Sessions. The drawer stays
   visible beside the session list on wide screens.
-- Up / Down or `k/j` selects items. In Folders, `l` expands a folder;
-  Left / `h` collapses it or selects its displayed parent.
-- Enter opens the only existing session or attaches to the highlighted terminal.
-  With multiple choices, keyboard focus moves to Sessions. An open terminal can
+- In Folders, Up / Down or `k/j` visits every visible folder, session, and terminal
+  row. Left / `h` selects the owning folder from a session or terminal. On a
+  folder header, Left collapses it or selects its parent, and `l` expands it.
+  Right from a session or terminal focuses its item in Sessions when available.
+- On a folder header, Enter opens the only existing session or attaches to its
+  sole terminal. With multiple choices, keyboard focus moves to Sessions. An open terminal can
   appear there before its history is discovered. Enter starts a new session
   automatically after discovery confirms there are no open terminals or
   unarchived sessions in the folder. Press **n** to start another session.
@@ -458,10 +460,9 @@ open and after you confirm an individual relink. Sessions still attached to anot
 close that client and retry. Running or waiting sessions cannot be moved. Session details explain availability.
 
 Press **Shift+U** or choose **Release session…** from **?** with a session
-selected in Sessions, Git, or on its terminal row in Folders. In Folders,
-press **Left** or **h** on a terminal row to select its folder.
-**Release sessions…** covers the folder and its displayed descendants,
-including linked worktrees. Released sessions remain saved and can be reopened.
+selected in Sessions, Git, or on a saved conversation or terminal row in
+Folders. Select a folder header in Folders to use **Release sessions…** for
+the folder and its displayed descendants, including linked worktrees. Released sessions remain saved and can be reopened.
 
 Tracr reviews the work keeping each session loaded. Confirm interruption
 separately for listed running or waiting turns. Review listed background
@@ -601,12 +602,11 @@ uses the live conversation title when exactly one terminal and one live
 conversation share the same folder.
 Use ↑/↓ or j/k to select, Enter to attach, and g or Escape to return.
 
-The Folders drawer also shows shared terminals under their folders, including
-collapsed folders. Up and Down take one stop per folder with zero or one
-terminal. A sole terminal is highlighted. With multiple terminals, they stop
-on each terminal row. Press **Enter**
-to attach from a terminal row or a folder with one terminal. Press **Left** from a
-terminal row to return to its folder.
+The Folders drawer shows loaded Codex conversations under their worktrees and
+shared terminals under their folders, including collapsed folders. Press
+**Enter** on a saved conversation to open it. On an unsaved conversation, Enter
+selects its worktree folder. Enter attaches from a terminal row or a folder with
+one terminal.
 
 Attaching from either view opens the same live terminal and scrollback. The latest
 attachment controls keyboard input, mouse reporting to the child, and terminal size.
@@ -615,8 +615,8 @@ terminal focused, press **Enter** to take control. Tracr consumes that press.
 
 Quitting Tracr leaves terminals running in a per-user background process. Open a
 new Tracr window and use the Folders drawer or **g** to return to them. Use **x**
-from a terminal row, a folder with one terminal, or Sessions to close
-an individual terminal for all viewers. In the picker, use **Delete**.
+from a selected terminal row or Sessions to close an individual terminal for
+all viewers. In the picker, use **Delete**.
 Press **Enter** to confirm or **Escape** to cancel. Exiting Codex also
 closes that terminal and refreshes session metadata. Terminals last as long as
 the background process runs, up to logout if the system ends user processes,

@@ -223,6 +223,9 @@ fn select_git_worktree(browser: &mut Browser, view: &mut View, picker: &Worktree
 pub struct FolderNavigation {
     deadline: Option<std::time::Instant>,
     key: Option<KeyCode>,
+    selected_child: Option<FolderChild>,
+    // The Sessions folder may be deeper than the displayed parent in Folders.
+    return_from_sessions: Option<(PathBuf, PathBuf)>,
 }
 impl FolderNavigation {
     fn observe(&mut self, key: KeyEvent, folder_focused: bool, now: std::time::Instant) {
@@ -250,7 +253,8 @@ impl FolderNavigation {
     }
 
     fn finish(&mut self) {
-        *self = Self::default();
+        self.deadline = None;
+        self.key = None;
     }
 }
 
@@ -388,6 +392,8 @@ pub(crate) fn list_index(code: KeyCode, index: usize, len: usize, page: usize) -
 pub enum FolderPaneRow {
     Folder(FolderRow),
     Conversation {
+        key: crate::domain::SessionKey,
+        folder: PathBuf,
         title: String,
         status: crate::domain::RuntimeStatus,
         depth: usize,
@@ -423,37 +429,21 @@ impl FolderPaneRow {
     }
 }
 
-fn folder_navigation_stops(rows: &[FolderPaneRow]) -> impl DoubleEndedIterator<Item = usize> + '_ {
-    // A folder's terminal rows are consecutive and sit immediately after it.
-    let is_terminal = move |index| matches!(rows.get(index), Some(FolderPaneRow::Terminal { .. }));
-    (0..rows.len()).filter(move |&index| {
-        if matches!(rows[index], FolderPaneRow::Conversation { .. }) {
-            false
-        } else if is_terminal(index) {
-            is_terminal(index + 1) || (index > 0 && is_terminal(index - 1))
-        } else {
-            !(is_terminal(index + 1) && is_terminal(index + 2))
-        }
-    })
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FolderChild {
+    Terminal(u64),
+    Conversation(crate::domain::SessionKey),
 }
 
-fn folder_navigation_target(
-    rows: &[FolderPaneRow],
-    current: Option<usize>,
-    delta: isize,
-) -> Option<usize> {
-    let target = current.unwrap_or(0).saturating_add_signed(delta);
-    let mut stops = folder_navigation_stops(rows);
-    if delta < 0 {
-        stops
-            .rfind(|&index| index <= target)
-            .or_else(|| folder_navigation_stops(rows).next())
-            .filter(|&index| current.is_none_or(|current| index <= current))
-    } else {
-        stops
-            .find(|&index| index >= target)
-            .or_else(|| folder_navigation_stops(rows).next_back())
-            .filter(|&index| current.is_none_or(|current| index >= current))
+impl FolderPaneRow {
+    fn child(&self) -> Option<(&Path, FolderChild)> {
+        match self {
+            Self::Folder(_) => None,
+            Self::Terminal { id, folder, .. } => Some((folder, FolderChild::Terminal(*id))),
+            Self::Conversation { key, folder, .. } => {
+                Some((folder, FolderChild::Conversation(key.clone())))
+            }
+        }
     }
 }
 
@@ -546,8 +536,6 @@ pub struct View {
     #[doc(hidden)]
     pub folder_rows_snapshot: Option<std::rc::Rc<Vec<FolderPaneRow>>>,
     #[doc(hidden)]
-    pub selected_folder_terminal: Option<u64>,
-    #[doc(hidden)]
     pub selected_session_terminal: Option<u64>,
     pub drawer_reminder: std::cell::Cell<DrawerReminder>,
     // Keyboard focus / explicit opening; wide session browsing also pins visibility.
@@ -631,7 +619,6 @@ impl Default for View {
             folder_navigation: Default::default(),
             checkout_preview: Default::default(),
             folder_rows_snapshot: Default::default(),
-            selected_folder_terminal: None,
             selected_session_terminal: None,
             drawer_reminder: Default::default(),
             drawer_open: Default::default(),
@@ -773,6 +760,8 @@ impl View {
                         conversations
                             .into_iter()
                             .map(|row| FolderPaneRow::Conversation {
+                                key: row.session.key,
+                                folder: row.root,
                                 title: safe_text(&row.session.title),
                                 status: row.status,
                                 depth,
@@ -794,37 +783,49 @@ impl View {
         )
     }
 
+    fn folder_child_index(&self, browser: &Browser, rows: &[FolderPaneRow]) -> Option<usize> {
+        let selected = self.folder_navigation.selected_child.as_ref()?;
+        let FolderFilter::Path(parent) = &browser.folder else {
+            return None;
+        };
+        rows.iter().position(|row| match (selected, row) {
+            (FolderChild::Terminal(selected), FolderPaneRow::Terminal { id, folder, .. }) => {
+                id == selected && folder == parent
+            }
+            (
+                FolderChild::Conversation(selected),
+                FolderPaneRow::Conversation { key, folder, .. },
+            ) => key == selected && folder == parent,
+            _ => false,
+        })
+    }
+
     fn folder_selection(&self, browser: &Browser, rows: &[FolderPaneRow]) -> Option<usize> {
-        self.selected_folder_terminal(browser)
-            .and_then(|selected| {
-                rows.iter().position(
-                    |row| matches!(row, FolderPaneRow::Terminal { id, .. } if *id == selected),
-                )
-            })
-            .or_else(|| {
-                rows.iter().position(
-                    |row| matches!(row, FolderPaneRow::Folder(row) if row.filter == browser.folder),
-                )
-            })
+        self.folder_child_index(browser, rows).or_else(|| {
+            rows.iter().position(
+                |row| matches!(row, FolderPaneRow::Folder(row) if row.filter == browser.folder),
+            )
+        })
+    }
+
+    fn folder_child(&self, browser: &Browser) -> Option<&FolderChild> {
+        let selected = self.folder_navigation.selected_child.as_ref()?;
+        self.folder_child_index(browser, &self.folder_rows(browser))?;
+        Some(selected)
     }
 
     fn selected_folder_terminal(&self, browser: &Browser) -> Option<u64> {
-        let selected = self.selected_folder_terminal?;
+        match self.folder_child(browser)? {
+            FolderChild::Terminal(id) => Some(*id),
+            FolderChild::Conversation(_) => None,
+        }
+    }
+
+    fn sole_folder_terminal(&self, browser: &Browser) -> Option<u64> {
         let terminals = self.terminals.borrow();
         let mut ids = folder_terminal_ids(&terminals, &browser.folder);
         let first = ids.next()?;
-        let second = ids.next()?;
-        (first == selected || second == selected || ids.any(|id| id == selected))
-            .then_some(selected)
-    }
-
-    fn folder_terminal_target(&self, browser: &Browser) -> Option<u64> {
-        self.selected_folder_terminal(browser).or_else(|| {
-            let terminals = self.terminals.borrow();
-            let mut ids = folder_terminal_ids(&terminals, &browser.folder);
-            let first = ids.next()?;
-            ids.next().is_none().then_some(first)
-        })
+        ids.next().is_none().then_some(first)
     }
 
     fn folder_terminal_session_key(&self, id: u64) -> Option<crate::domain::SessionKey> {
@@ -837,18 +838,16 @@ impl View {
 
     fn select_folder_row(&mut self, browser: &mut Browser, row: &FolderPaneRow) {
         self.selected_session_terminal = None;
-        match row {
-            FolderPaneRow::Folder(row) => {
-                self.selected_folder_terminal = None;
+        if let Some((folder, child)) = row.child() {
+            self.folder_navigation.selected_child = Some(child);
+            if !matches!(&browser.folder, FolderFilter::Path(path) if path == folder) {
+                browser.select_folder(FolderFilter::Path(folder.to_owned()));
+            }
+        } else if let FolderPaneRow::Folder(row) = row {
+            self.folder_navigation.selected_child = None;
+            if browser.folder != row.filter {
                 browser.select_folder(row.filter.clone());
             }
-            FolderPaneRow::Terminal { id, folder, .. } => {
-                self.selected_folder_terminal = Some(*id);
-                if !matches!(&browser.folder, FolderFilter::Path(path) if path == folder) {
-                    browser.select_folder(FolderFilter::Path(folder.clone()));
-                }
-            }
-            FolderPaneRow::Conversation { .. } => {}
         }
     }
 
@@ -1766,9 +1765,12 @@ fn git_session_status_width(presentation: &crate::git_sessions::Presentation) ->
         .rows
         .iter()
         .filter_map(|row| match row {
-            crate::git_sessions::Row::Session { annotation, .. } => {
-                Some(presentation.annotations[*annotation].status.compact_label().width())
-            }
+            crate::git_sessions::Row::Session { annotation, .. } => Some(
+                presentation.annotations[*annotation]
+                    .status
+                    .compact_label()
+                    .width(),
+            ),
             _ => None,
         })
         .max()
@@ -2700,12 +2702,14 @@ enum Command {
     ToggleDrawer,
     OpenTerminals,
     OpenFolderTerminal,
+    OpenFolderConversation,
     CloseTerminal,
     CreateWorktree,
     DiscardWorktree,
     ArchiveSession,
     DeleteSession,
     ReleaseSession,
+    ReleaseFolderSessions,
     RecoverDiscard,
     GitToggle,
     GitZoom,
@@ -2771,6 +2775,7 @@ fn available_when_folders_hidden(command: Command) -> bool {
             | Command::PaneRight
             | Command::EnterFolder
             | Command::OpenFolderTerminal
+            | Command::OpenFolderConversation
             | Command::PreviousPane
     )
 }
@@ -2805,7 +2810,20 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
         }
     }
     use Command::*;
-    let has_folder_terminal = view.context() == 0 && view.folder_terminal_target(browser).is_some();
+    let folder_child = if view.context() == 0 {
+        view.folder_child(browser)
+    } else {
+        None
+    };
+    let has_folder_terminal = matches!(folder_child, Some(FolderChild::Terminal(_)));
+    let (folder_enter, folder_enter_label) = match folder_child {
+        Some(FolderChild::Terminal(_)) => (OpenFolderTerminal, "Open terminal"),
+        Some(FolderChild::Conversation(key)) if browser.is_unsaved_live_session(key) => {
+            (OpenFolderConversation, "Select worktree folder")
+        }
+        Some(FolderChild::Conversation(_)) => (OpenFolderConversation, "Open session"),
+        None => (EnterFolder, "Open location / session"),
+    };
     let mut entries = vec![
         (Help, "General", "?", "Help / actions"),
         (Quit, "General", "q / Ctrl-C", "Quit tracr"),
@@ -2844,20 +2862,7 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
             "← / Esc / Backspace",
             "Select Folders",
         ),
-        (
-            if has_folder_terminal {
-                OpenFolderTerminal
-            } else {
-                EnterFolder
-            },
-            "Folders",
-            "Enter",
-            if has_folder_terminal {
-                "Open terminal"
-            } else {
-                "Open location / session (drawer stays open)"
-            },
-        ),
+        (folder_enter, "Folders", "Enter", folder_enter_label),
         (
             PreviousItem,
             "Navigation",
@@ -2872,7 +2877,10 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
     ];
     entries.retain(|entry| {
         (entry.0 != Recover || view.recovery_available)
-            && (!matches!(entry.0, EnterFolder | OpenFolderTerminal) || view.context() == 0)
+            && (!matches!(
+                entry.0,
+                EnterFolder | OpenFolderTerminal | OpenFolderConversation
+            ) || view.context() == 0)
             && (entry.0 != PreviousPane || view.context() == 1)
             && (!matches!(entry.0, PageUp | PageDown | FirstItem | LastItem) || view.context() != 2)
     });
@@ -2893,11 +2901,19 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
                 FolderLeft,
                 "Folders",
                 "← / h",
-                "Collapse folder / select parent",
+                if folder_child.is_some() {
+                    "Select owning folder"
+                } else {
+                    "Collapse folder / select parent"
+                },
             ),
-            (FolderRight, "Folders", "l", "Expand folder"),
-            (MoveFolder, "Folders", "m", "Move folder"),
         ]);
+        if folder_child.is_none() {
+            entries.extend([
+                (FolderRight, "Folders", "l", "Expand folder"),
+                (MoveFolder, "Folders", "m", "Move folder"),
+            ]);
+        }
     } else {
         entries.push(if can_create(browser) && browser.visible().is_empty() {
             (Create, "Sessions", "Enter / n", "Create new session")
@@ -2920,18 +2936,16 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
     }
     if view.context() == 0 {
         if matches!(browser.folder, FolderFilter::Path(_)) {
-            match view.selected_folder_terminal(browser) {
-                Some(id) if view.folder_terminal_session_key(id).is_some() => {
-                    entries.push((ReleaseSession, "Folders", "Shift+U", "Release session…"));
-                }
-                None => {
-                    entries.push((ReleaseSession, "Folders", "Shift+U", "Release sessions…"));
-                }
-                _ => {}
-            }
+            let (command, label) = if folder_child.is_some() {
+                (ReleaseSession, "Release session…")
+            } else {
+                (ReleaseFolderSessions, "Release sessions…")
+            };
+            entries.push((command, "Folders", "Shift+U", label));
         }
         entries.push((CreateWorktree, "Folders", "w", "Create worktree"));
-        if let Some(selected) = crate::worktree_discard_ui::selected(browser)
+        if folder_child.is_none()
+            && let Some(selected) = crate::worktree_discard_ui::selected(browser)
             && view
                 .discard_recovery_root
                 .as_deref()
@@ -3096,7 +3110,11 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
             ExpandFolderOrFocusSessions,
             "Folders",
             "→",
-            "Expand folder / focus Sessions",
+            if folder_child.is_some() {
+                "Focus Sessions"
+            } else {
+                "Expand folder / focus Sessions"
+            },
         ));
     } else if view.drawer_open {
         entries.push((
@@ -3336,7 +3354,7 @@ fn worktree_unavailable(browser: &Browser, view: &View) -> Option<String> {
 fn unavailable(command: Command, browser: &Browser, view: &View) -> Option<String> {
     match command {
         Command::OpenFolderTerminal | Command::CloseTerminal
-            if view.context() == 0 && view.folder_terminal_target(browser).is_none() =>
+            if view.context() == 0 && view.selected_folder_terminal(browser).is_none() =>
         {
             Some("Select an open terminal first.".into())
         }
@@ -3363,7 +3381,29 @@ fn unavailable(command: Command, browser: &Browser, view: &View) -> Option<Strin
         Command::Relink => relink_unavailable(browser),
         Command::ArchiveSession => session_archive_target(browser).err(),
         Command::DeleteSession => session_delete_target(browser).err(),
-        Command::ReleaseSession => release_targets(browser, view).err(),
+        Command::OpenFolderConversation
+            if !matches!(
+                view.folder_child(browser),
+                Some(FolderChild::Conversation(_))
+            ) =>
+        {
+            Some("Select a conversation first.".into())
+        }
+        Command::ReleaseSession | Command::ReleaseFolderSessions
+            if view.context() == 0
+                && (view.folder_child(browser).is_none()
+                    != (command == Command::ReleaseFolderSessions)) =>
+        {
+            Some("Select the intended session or folder first.".into())
+        }
+        Command::ReleaseSession | Command::ReleaseFolderSessions => {
+            release_targets(browser, view).err()
+        }
+        Command::MoveFolder | Command::DiscardWorktree
+            if view.context() == 0 && view.folder_child(browser).is_some() =>
+        {
+            Some("Select the owning folder first.".into())
+        }
         Command::MoveFolder => crate::folder_move_ui::unavailable(browser),
         Command::Create => {
             if browser.loading() {
@@ -4161,14 +4201,7 @@ fn draw_pane(frame: &mut Frame<'_>, area: Rect, pane: usize, browser: &Browser, 
     match pane {
         0 => {
             let folders = view.folder_rows(browser);
-            let selected = view
-                .folder_terminal_target(browser)
-                .and_then(|terminal| {
-                    folders.iter().position(
-                        |row| matches!(row, FolderPaneRow::Terminal { id, .. } if *id == terminal),
-                    )
-                })
-                .or_else(|| view.folder_selection(browser, &folders));
+            let selected = view.folder_selection(browser, &folders);
             let title = folder_title(browser, area.width.saturating_sub(2));
             let block = block(&title, view.context() == 0);
             let list_body = block.inner(area);
@@ -4811,6 +4844,16 @@ fn selected_session(browser: &Browser) -> Option<crate::domain::SessionSummary> 
         .find(|s| Some(&s.key) == browser.selected.as_ref())
 }
 
+fn saved_session_by_key(
+    browser: &Browser,
+    key: &crate::domain::SessionKey,
+) -> Option<crate::domain::SessionSummary> {
+    browser
+        .all()
+        .into_iter()
+        .find(|session| &session.key == key)
+}
+
 fn codex_session_target(
     browser: &Browser,
 ) -> Result<crate::worktree_discard::SessionTarget, String> {
@@ -4844,12 +4887,10 @@ fn release_targets(
     if browser.state_path.is_none() {
         return Err("Persistent state is required to coordinate release.".into());
     }
-    let folder_terminal = if view.context() == 0 {
-        view.selected_folder_terminal(browser)
-    } else {
-        None
-    };
-    if view.context() == 0 && folder_terminal.is_none() {
+    let folder_child = (view.context() == 0)
+        .then(|| view.folder_child(browser))
+        .flatten();
+    if view.context() == 0 && folder_child.is_none() {
         let FolderFilter::Path(root) = &browser.folder else {
             return Err("Select a concrete folder first.".into());
         };
@@ -4872,10 +4913,23 @@ fn release_targets(
     }
     let session = match view.context() {
         0 => {
-            let key = folder_terminal
-                .and_then(|id| view.folder_terminal_session_key(id))
-                .ok_or("This terminal has no saved session to release.")?;
-            browser.all().into_iter().find(|session| session.key == key)
+            let key = match folder_child {
+                Some(FolderChild::Conversation(key)) => key.clone(),
+                Some(FolderChild::Terminal(id)) => {
+                    let terminals = view.terminals.borrow();
+                    terminals
+                        .open_terminals()
+                        .find(|terminal| terminal.id == *id)
+                        .and_then(|terminal| terminals.conversation_key(terminal))
+                        .cloned()
+                        .ok_or("This terminal has no saved session to release.")?
+                }
+                None => return Err("Select a session first.".into()),
+            };
+            if browser.is_unsaved_live_session(&key) {
+                return Err("This conversation has no saved session to release.".into());
+            }
+            saved_session_by_key(browser, &key)
         }
         1 => {
             if let Some(id) = view.selected_session_terminal(browser) {
@@ -4976,14 +5030,40 @@ fn creation_sources(browser: &Browser) -> Vec<usize> {
         .filter_map(|(i, spec)| spec.creation_source_id().map(|_| i))
         .collect()
 }
-fn enter_folder(browser: &mut Browser, view: &mut View) -> Action {
-    let FolderFilter::Path(folder) = browser.folder.clone() else {
-        return Action::Continue;
-    };
-    if let Some(id) = view.folder_terminal_target(browser) {
-        open_terminal(view, id);
+fn open_conversation(
+    browser: &mut Browser,
+    view: &mut View,
+    key: crate::domain::SessionKey,
+    root: PathBuf,
+) -> Action {
+    view.folder_navigation.selected_child = None;
+    view.folder_navigation.return_from_sessions = None;
+    if browser.is_unsaved_live_session(&key) {
+        browser.open_folder(root);
+        view.drawer_git = false;
+        view.git_focus = false;
+        view.focus = 0;
+        view.message = None;
         return Action::Continue;
     }
+    let Some(cwd) = saved_session_by_key(browser, &key).and_then(|session| session.cwd) else {
+        view.message = Some("The selected conversation is no longer available.".into());
+        return Action::Continue;
+    };
+    view.session_preview
+        .borrow_mut()
+        .promote(&mut view.terminals.borrow_mut(), &key);
+    browser.query.clear();
+    browser.open_folder(cwd);
+    browser.selected = Some(key);
+    view.selected_session_terminal = None;
+    view.git_focus = false;
+    view.focus = 1;
+    view.message = None;
+    execute_command(Command::Resume, browser, view)
+}
+
+fn focus_sessions_at_folder(browser: &mut Browser, view: &mut View, folder: &Path) {
     if view.drawer_open {
         view.toggle_drawer();
     }
@@ -4992,11 +5072,62 @@ fn enter_folder(browser: &mut Browser, view: &mut View) -> Action {
     browser.query.clear();
     browser.reconcile(0);
     view.selected_session_terminal = None;
-    // Reveal the list even if this folder previously displayed a terminal.
     let mut terminals = view.terminals.borrow_mut();
-    terminals.sync_folder(Some(&folder));
+    terminals.sync_folder(Some(folder));
     terminals.background();
-    drop(terminals);
+}
+
+fn focus_child_in_sessions(browser: &mut Browser, view: &mut View, child: FolderChild) {
+    let FolderFilter::Path(parent) = browser.folder.clone() else {
+        return;
+    };
+    let (folder, session_key, terminal_id) = match child {
+        FolderChild::Conversation(key) => {
+            let cwd = saved_session_by_key(browser, &key).and_then(|session| session.cwd);
+            (cwd.unwrap_or_else(|| parent.clone()), Some(key), None)
+        }
+        FolderChild::Terminal(id) => {
+            let terminals = view.terminals.borrow();
+            let Some(terminal) = terminals
+                .open_terminals()
+                .find(|terminal| terminal.id == id)
+            else {
+                return;
+            };
+            (
+                terminal.folder.clone(),
+                terminal.resume_key().cloned(),
+                Some(id),
+            )
+        }
+    };
+    if !matches!(&browser.folder, FolderFilter::Path(path) if path == &folder) {
+        browser.open_folder(folder.clone());
+    }
+    focus_sessions_at_folder(browser, view, &folder);
+    view.folder_navigation.return_from_sessions = Some((folder, parent));
+    let sessions = browser.visible();
+    if let Some(key) = session_key.filter(|key| sessions.iter().any(|session| &session.key == key))
+    {
+        browser.selected = Some(key);
+    } else if let Some(id) = terminal_id
+        && session_terminal_rows(browser, view, &sessions)
+            .iter()
+            .any(|row| row.id == id)
+    {
+        view.selected_session_terminal = Some(id);
+    }
+}
+
+fn enter_folder(browser: &mut Browser, view: &mut View) -> Action {
+    let FolderFilter::Path(folder) = browser.folder.clone() else {
+        return Action::Continue;
+    };
+    if let Some(id) = view.sole_folder_terminal(browser) {
+        open_terminal(view, id);
+        return Action::Continue;
+    }
+    focus_sessions_at_folder(browser, view, &folder);
     if browser.loading() || browser.diagnostics().iter().any(|source| !source.complete) {
         return Action::Continue;
     }
@@ -5638,7 +5769,12 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
         && (key.modifiers == KeyModifiers::SHIFT
             || (key.code == KeyCode::Char('U') && key.modifiers.is_empty()))
     {
-        return execute_command(Command::ReleaseSession, browser, view);
+        let command = if view.context() == 0 && view.folder_child(browser).is_none() {
+            Command::ReleaseFolderSessions
+        } else {
+            Command::ReleaseSession
+        };
+        return execute_command(command, browser, view);
     }
     if view.git_focus {
         let command = match key.code {
@@ -5718,10 +5854,11 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
         KeyCode::Home => Command::FirstItem,
         KeyCode::End => Command::LastItem,
         KeyCode::Enter if key.kind == KeyEventKind::Repeat => return Action::Continue,
-        KeyCode::Enter if view.focus == 0 && view.folder_terminal_target(browser).is_some() => {
-            Command::OpenFolderTerminal
-        }
-        KeyCode::Enter if view.focus == 0 => Command::EnterFolder,
+        KeyCode::Enter if view.focus == 0 => match view.folder_child(browser) {
+            Some(FolderChild::Terminal(_)) => Command::OpenFolderTerminal,
+            Some(FolderChild::Conversation(_)) => Command::OpenFolderConversation,
+            None => Command::EnterFolder,
+        },
         KeyCode::Enter
             if view.focus == 1
                 && view.selected_session_terminal(browser).is_none()
@@ -5769,6 +5906,19 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
     if view.context() == 0 && view.folders_hidden && !available_when_folders_hidden(command) {
         return Action::Continue;
     }
+    if view.context() == 0
+        && matches!(
+            command,
+            Command::MoveFolder
+                | Command::DiscardWorktree
+                | Command::ReleaseSession
+                | Command::ReleaseFolderSessions
+        )
+        && let Some(reason) = unavailable(command, browser, view)
+    {
+        view.message = Some(reason);
+        return Action::Continue;
+    }
     let previous_context = view.context();
     match command {
         Command::ToggleDrawer => view.toggle_drawer(),
@@ -5778,39 +5928,19 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
                 return Action::Continue;
             }
             if let Some(annotation) = selected_git_session(browser, view) {
-                if browser.is_unsaved_live_session(&annotation.session.key) {
-                    browser.open_folder(annotation.root);
-                    view.git_focus = false;
-                    view.focus = 0;
-                    view.message = None;
-                    return Action::Continue;
-                }
-                let session = annotation.session;
-                view.session_preview
-                    .borrow_mut()
-                    .promote(&mut view.terminals.borrow_mut(), &session.key);
-                if let Some(cwd) = session.cwd {
-                    if let Some(main) = view
+                if !browser.is_unsaved_live_session(&annotation.session.key)
+                    && let Some(main) = view
                         .history
                         .repository()
                         .as_ref()
                         .and_then(|id| browser.repositories.get(id))
                         .and_then(|r| r.worktrees.first())
-                    {
-                        browser
-                            .expanded
-                            .extend(main.path.ancestors().map(std::path::PathBuf::from));
-                    }
-                    browser.query.clear();
-                    browser.open_folder(cwd);
-                    browser.selected = Some(session.key);
-                    browser.reconcile(0);
-                    view.git_focus = false;
-                    view.focus = 1;
-                    view.message = None;
-                    return execute_command(Command::Resume, browser, view);
+                {
+                    browser
+                        .expanded
+                        .extend(main.path.ancestors().map(PathBuf::from));
                 }
-                return Action::Continue;
+                return open_conversation(browser, view, annotation.session.key, annotation.root);
             }
             if let Some(stash) = view
                 .history
@@ -5867,7 +5997,9 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
         Command::ArchiveSession => {}
         Command::DeleteSession if view.context() == 1 => return Action::OpenSessionDelete,
         Command::DeleteSession => {}
-        Command::ReleaseSession => return Action::OpenSessionRelease,
+        Command::ReleaseSession | Command::ReleaseFolderSessions => {
+            return Action::OpenSessionRelease;
+        }
         Command::RecoverDiscard => return Action::RecoverDiscard,
         Command::CreateWorktree => {
             if worktree_unavailable(browser, view).is_some() {
@@ -5974,14 +6106,22 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
             view.terminals.borrow_mut().open_picker();
         }
         Command::OpenFolderTerminal => {
-            if let Some(id) = view.folder_terminal_target(browser) {
+            if let Some(id) = view.selected_folder_terminal(browser) {
                 open_terminal(view, id);
+            }
+            return Action::Continue;
+        }
+        Command::OpenFolderConversation => {
+            if let Some(FolderChild::Conversation(key)) = view.folder_child(browser).cloned()
+                && let FolderFilter::Path(root) = browser.folder.clone()
+            {
+                return open_conversation(browser, view, key, root);
             }
             return Action::Continue;
         }
         Command::CloseTerminal => {
             if view.context() == 0 {
-                if let Some(id) = view.folder_terminal_target(browser) {
+                if let Some(id) = view.selected_folder_terminal(browser) {
                     view.terminals.borrow_mut().request_close_id(id);
                 }
             } else if let Some(id) = view.selected_session_terminal(browser) {
@@ -6062,8 +6202,12 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
                 0 => {
                     let rows = view.folder_rows(browser);
                     let current = view.folder_selection(browser, &rows);
-                    if let Some(index) = folder_navigation_target(&rows, current, delta) {
-                        view.select_folder_row(browser, &rows[index]);
+                    let index = current
+                        .unwrap_or(0)
+                        .saturating_add_signed(delta)
+                        .min(rows.len().saturating_sub(1));
+                    if let Some(row) = rows.get(index) {
+                        view.select_folder_row(browser, row);
                     }
                 }
                 1 => select_session_choice(browser, view, |current, last| {
@@ -6077,13 +6221,8 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
             match view.focus {
                 0 => {
                     let rows = view.folder_rows(browser);
-                    let mut stops = folder_navigation_stops(&rows);
-                    if let Some(index) = if first {
-                        stops.next()
-                    } else {
-                        stops.next_back()
-                    } {
-                        view.select_folder_row(browser, &rows[index]);
+                    if let Some(row) = if first { rows.first() } else { rows.last() } {
+                        view.select_folder_row(browser, row);
                     }
                 }
                 1 => {
@@ -6094,15 +6233,17 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
         }
         Command::FolderFocus => browser.toggle_folder_focus(),
         Command::ExpandFolderOrFocusSessions => {
-            if !browser.expand_selected_folder_with_children() {
+            if let Some(child) = view.folder_child(browser).cloned() {
+                focus_child_in_sessions(browser, view, child);
+            } else if !browser.expand_selected_folder_with_children() {
                 view.toggle_drawer();
             }
             return Action::Continue;
         }
         Command::FolderLeft | Command::FolderRight => {
-            if view.selected_folder_terminal(browser).is_some() {
+            if view.folder_child(browser).is_some() {
                 if command == Command::FolderLeft {
-                    view.selected_folder_terminal = None;
+                    view.folder_navigation.selected_child = None;
                 }
                 return Action::Continue;
             }
@@ -6148,6 +6289,12 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
     }
     if previous_context != 0 && view.context() == 0 {
         view.folders_hidden = false;
+        if let Some((session_folder, parent)) = view.folder_navigation.return_from_sessions.take()
+            && matches!(&browser.folder, FolderFilter::Path(path) if path == &session_folder)
+        {
+            view.folder_navigation.selected_child = None;
+            browser.select_folder(FolderFilter::Path(parent));
+        }
     }
     browser.reconcile(0);
     Action::Continue
@@ -6861,8 +7008,16 @@ pub async fn run_with_preview_config(
             if let Some(info) = view.git_details.as_mut() { info.tick().await; }
             let frame_timing = trace.span("ui_draw_frame");
             let size = terminal.size()?;
-            view.selected_folder_terminal = view.selected_folder_terminal(&browser);
-            view.folder_rows_snapshot = Some(view.folder_rows(&browser));
+            let folder_rows = view.folder_rows(&browser);
+            if view.folder_child_index(&browser, &folder_rows).is_none() {
+                view.folder_navigation.selected_child = None;
+            }
+            if view.folder_navigation.return_from_sessions.as_ref().is_some_and(
+                |(session_folder, _)| !matches!(&browser.folder, FolderFilter::Path(path) if path == session_folder),
+            ) {
+                view.folder_navigation.return_from_sessions = None;
+            }
+            view.folder_rows_snapshot = Some(folder_rows);
             view.session_rows_drawn.set(false);
             let mut animation_deadline = None;
             terminal.draw(|frame| {
@@ -6991,7 +7146,7 @@ pub async fn run_with_preview_config(
                         if previous_terminal != active || matches!(result, crate::inline_terminal::Input::Reattached) {
                             let folder = view.terminals.borrow().active_folder();
                             if let Some(folder) = folder {
-                                view.selected_folder_terminal = None;
+                                view.folder_navigation.selected_child = None;
                                 browser.open_folder(folder.clone());
                                 let mut terminals = view.terminals.borrow_mut();
                                 terminals.sync_folder(Some(&folder));
@@ -7031,7 +7186,7 @@ pub async fn run_with_preview_config(
                             match release_targets(&browser, &view) {
                                 Ok(targets) => {
                                     let Some(state) = relocation_state.clone() else { continue };
-                                    let folder = view.context() == 0 && view.selected_folder_terminal(&browser).is_none();
+                                    let folder = view.context() == 0 && view.folder_child(&browser).is_none();
                                     view.session_release = Some(crate::session_release_ui::Modal::new(
                                         state, targets, folder,
                                     ));
@@ -8136,7 +8291,7 @@ mod cleanup_tests {
     }
 
     #[test]
-    fn folder_navigation_skips_redundant_stops_in_both_directions() {
+    fn folder_navigation_visits_every_row_in_both_directions() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().to_owned();
         let single = root.join("a-single");
@@ -8152,34 +8307,33 @@ mod cleanup_tests {
         browser.toggle_folder_focus();
         browser.expanded.insert(multiple.clone());
         let mut view = folder_view();
-        launch_folder_terminal(&view, &single, "Single");
+        let sole = launch_folder_terminal(&view, &single, "Single");
         let first = launch_folder_terminal(&view, &multiple, "First");
         let second = launch_folder_terminal(&view, &multiple, "Second");
-        launch_folder_terminal(&view, &nested, "Nested");
+        let nested_terminal = launch_folder_terminal(&view, &nested, "Nested");
         view.sync_terminal_folders(&mut browser);
 
         view.folder_page_size.set(2);
         for (key, folder, terminal) in [
             (KeyCode::Home, &root, None),
             (KeyCode::Down, &single, None),
-            (KeyCode::Char('j'), &multiple, Some(first)),
-            (KeyCode::Down, &multiple, Some(second)),
-            (KeyCode::Down, &nested, None),
-            (KeyCode::Down, &empty, None),
-            (KeyCode::Down, &empty, None),
-            (KeyCode::Up, &nested, None),
-            (KeyCode::Char('k'), &multiple, Some(second)),
-            (KeyCode::Up, &multiple, Some(first)),
-            (KeyCode::Left, &multiple, None),
-            (KeyCode::Up, &single, None),
-            (KeyCode::Up, &root, None),
-            (KeyCode::PageDown, &multiple, Some(first)),
+            (KeyCode::Char('j'), &single, Some(sole)),
+            (KeyCode::Down, &multiple, None),
+            (KeyCode::Down, &multiple, Some(first)),
             (KeyCode::PageDown, &nested, None),
-            (KeyCode::PageUp, &multiple, Some(first)),
+            (KeyCode::Down, &nested, Some(nested_terminal)),
+            (KeyCode::Down, &empty, None),
+            (KeyCode::Down, &empty, None),
+            (KeyCode::Up, &nested, Some(nested_terminal)),
+            (KeyCode::Char('k'), &nested, None),
+            (KeyCode::Up, &multiple, Some(second)),
+            (KeyCode::Left, &multiple, None),
+            (KeyCode::Up, &single, Some(sole)),
+            (KeyCode::Left, &single, None),
+            (KeyCode::PageUp, &root, None),
             (KeyCode::End, &empty, None),
             (KeyCode::PageUp, &nested, None),
             (KeyCode::Up, &multiple, Some(second)),
-            (KeyCode::Up, &multiple, Some(first)),
         ] {
             press(&mut browser, &mut view, key);
             assert_eq!(
@@ -8190,7 +8344,7 @@ mod cleanup_tests {
             assert_eq!(view.selected_folder_terminal(&browser), terminal, "{key:?}");
         }
 
-        // The terminal under the cursor becomes the sole terminal in its group.
+        // Closing the selected terminal returns the cursor to its header.
         view.terminals.borrow_mut().request_close_id(second);
         confirm_terminal_close(&view, second);
         let rows = view.folder_rows(&browser);
@@ -8200,7 +8354,7 @@ mod cleanup_tests {
             FolderPaneRow::Folder(row) if row.filter == FolderFilter::Path(multiple)
         ));
         press(&mut browser, &mut view, KeyCode::Down);
-        assert_eq!(browser.folder, FolderFilter::Path(nested));
+        assert_eq!(view.selected_folder_terminal(&browser), Some(first));
     }
 
     #[test]
@@ -8306,7 +8460,7 @@ mod cleanup_tests {
         let mut conversation = browser.all().pop().unwrap();
         conversation.key.native_id = "unsaved".into();
         conversation.title = crate::providers::codex_live::UNSAVED_TITLE.into();
-        let view = folder_view();
+        let mut view = folder_view();
         let generation = browser.generation;
         let snapshot = |status: RuntimeStatus, saved: bool| {
             let entry = (conversation.key.clone(), conversation.clone());
@@ -8371,16 +8525,179 @@ mod cleanup_tests {
                 assert_eq!(annotations[0].session.key, conversation.key);
                 assert_eq!(annotations[0].status, status);
                 assert!(matches!(&rows[linked + 1], FolderPaneRow::Conversation {
-                    title, status: row_status, depth,
+                    title, status: row_status, depth, ..
                 } if title == &annotations[0].session.title
                     && *row_status == status && *depth == rows[linked].depth() + 1));
-                assert!(!folder_navigation_stops(&rows).any(|index| index == linked + 1));
+                view.select_folder_row(&mut browser, &rows[linked + 1]);
+                assert_eq!(view.folder_selection(&browser, &rows), Some(linked + 1));
+                if !saved {
+                    assert_eq!(enter(&mut browser, &mut view), Action::Continue);
+                    assert!(view.folder_child(&browser).is_none());
+                    assert_eq!(browser.folder, FolderFilter::Path("/worktree".into()));
+                    assert_eq!(view.context(), 0);
+                }
             }
             assert_eq!(
                 browser.all().iter().any(|s| s.key == conversation.key),
                 saved
             );
         }
+    }
+
+    #[tokio::test]
+    async fn folder_navigation_visits_main_worktree_conversations_and_targets_exact_session() {
+        use crate::browser::Update;
+        use crate::git_sessions::tests::{add_session, fixture};
+
+        let (mut browser, _) = fixture().await;
+        browser.specs[0] = crate::browser::SourceSpec::Codex {
+            binary: "codex".into(),
+            source: crate::config::SourceConfig {
+                id: crate::domain::SourceId("test".into()),
+                home: "/codex".into(),
+            },
+        };
+        browser.state_path = Some("/state".into());
+        browser.open_folder("/repo".into());
+        browser.toggle_folder_focus();
+        let keys: Vec<_> = ["a", "b", "c", "d", "e"]
+            .into_iter()
+            .map(|name| {
+                add_session(
+                    &mut browser,
+                    name,
+                    "/repo/src",
+                    "/repo",
+                    "/repo/.git",
+                    RuntimeStatus::Idle,
+                    1,
+                )
+            })
+            .collect();
+        let mut view = folder_view();
+        let linked = FolderFilter::Path("/worktree".into());
+        let parent = FolderFilter::Path("/repo".into());
+        browser.select_folder(linked.clone());
+        for key in keys.iter().rev() {
+            handle_key(
+                &mut browser,
+                &mut view,
+                KeyEvent::new_with_kind(KeyCode::Up, KeyModifiers::NONE, KeyEventKind::Repeat),
+            );
+            assert_eq!(browser.folder, parent);
+            assert_eq!(
+                view.folder_child(&browser),
+                Some(&FolderChild::Conversation(key.clone()))
+            );
+        }
+        press(&mut browser, &mut view, KeyCode::Up);
+        assert_eq!(browser.folder, parent);
+        assert!(view.folder_child(&browser).is_none());
+        press(&mut browser, &mut view, KeyCode::Down);
+        press(&mut browser, &mut view, KeyCode::Down);
+        let selected = &keys[1];
+        let expanded = browser.expanded.clone();
+        press(&mut browser, &mut view, KeyCode::Char('h'));
+        assert_eq!(browser.folder, parent);
+        assert_eq!(browser.expanded, expanded);
+        assert!(view.folder_child(&browser).is_none());
+        press(&mut browser, &mut view, KeyCode::Down);
+        press(&mut browser, &mut view, KeyCode::Down);
+        view.toggle_drawer();
+        view.toggle_drawer();
+
+        let mut statuses = browser.sources[0].live.clone();
+        statuses.insert(selected.clone(), RuntimeStatus::Running);
+        let update = |browser: &mut Browser, statuses| {
+            browser.apply(Update::Live {
+                generation: browser.generation,
+                source: 0,
+                titles: [(selected.clone(), "Renamed session".into())].into(),
+                statuses,
+                sessions: Default::default(),
+                unsaved: Default::default(),
+                error: None,
+            });
+        };
+        let previous = view.folder_selection(&browser, &view.folder_rows(&browser));
+        statuses.insert(keys[0].clone(), RuntimeStatus::Unloaded);
+        update(&mut browser, statuses.clone());
+        assert_eq!(
+            view.folder_child(&browser),
+            Some(&FolderChild::Conversation(selected.clone()))
+        );
+        assert!(view.folder_selection(&browser, &view.folder_rows(&browser)) < previous);
+        statuses.insert(keys[0].clone(), RuntimeStatus::Idle);
+        update(&mut browser, statuses.clone());
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 4)).unwrap();
+        terminal
+            .draw(|frame| draw_pane(frame, frame.area(), 0, &browser, &view))
+            .unwrap();
+        let highlight = terminal
+            .backend()
+            .buffer()
+            .content
+            .chunks_exact(80)
+            .find(|row| row[1].symbol() == ">")
+            .unwrap();
+        assert!(
+            highlight
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>()
+                .contains("Renamed session")
+        );
+
+        assert_eq!(
+            release_targets(&browser, &view).unwrap()[0].session.key,
+            *selected
+        );
+        assert_eq!(
+            execute_command(Command::MoveFolder, &mut browser, &mut view),
+            Action::Continue
+        );
+        assert_eq!(
+            execute_command(Command::DiscardWorktree, &mut browser, &mut view),
+            Action::Continue
+        );
+        assert!(
+            menu_entries(&browser, &view)
+                .iter()
+                .any(|entry| entry.command == Command::OpenFolderConversation)
+        );
+        press(&mut browser, &mut view, KeyCode::Right);
+        assert_eq!(view.context(), 1);
+        assert_eq!(browser.selected.as_ref(), Some(selected));
+        assert_eq!(browser.folder, FolderFilter::Path("/repo/src".into()));
+        assert!(view.terminals.borrow().active.is_none());
+        press(&mut browser, &mut view, KeyCode::Left);
+        assert_eq!(view.context(), 0);
+        assert_eq!(browser.folder, parent);
+        assert!(view.folder_child(&browser).is_none());
+        press(&mut browser, &mut view, KeyCode::Down);
+        press(&mut browser, &mut view, KeyCode::Down);
+        assert_eq!(enter(&mut browser, &mut view), Action::OpenRelink);
+        assert_eq!(browser.selected.as_ref(), Some(selected));
+
+        view.toggle_drawer();
+        browser.select_folder(parent.clone());
+        press(&mut browser, &mut view, KeyCode::Down);
+        press(&mut browser, &mut view, KeyCode::Down);
+        assert_eq!(
+            view.folder_child(&browser),
+            Some(&FolderChild::Conversation(selected.clone()))
+        );
+        statuses.insert(selected.clone(), RuntimeStatus::Unloaded);
+        update(&mut browser, statuses);
+        let rows = view.folder_rows(&browser);
+        assert!(matches!(
+            &rows[view.folder_selection(&browser, &rows).unwrap()],
+            FolderPaneRow::Folder(row) if row.filter == parent
+        ));
+        assert_eq!(
+            execute_command(Command::ReleaseSession, &mut browser, &mut view),
+            Action::Continue
+        );
     }
 
     #[test]
@@ -8405,6 +8722,14 @@ mod cleanup_tests {
         assert_eq!(view.terminals.borrow().active, None);
         assert_eq!(browser.folder, parent);
         press(&mut browser, &mut view, KeyCode::Left);
+        assert_eq!(view.selected_folder_terminal(&browser), None);
+        press(&mut browser, &mut view, KeyCode::Down);
+        press(&mut browser, &mut view, KeyCode::Right);
+        assert_eq!(view.context(), 1);
+        assert_eq!(view.selected_session_terminal(&browser), Some(first));
+        assert_eq!(view.terminals.borrow().active, None);
+        press(&mut browser, &mut view, KeyCode::Left);
+        assert_eq!(view.context(), 0);
         assert_eq!(view.selected_folder_terminal(&browser), None);
         view.folder_page_size.set(2);
         press(&mut browser, &mut view, KeyCode::PageDown);
@@ -8474,7 +8799,7 @@ mod cleanup_tests {
 
         press(&mut browser, &mut view, KeyCode::End);
         assert_eq!(browser.folder, parent);
-        assert_eq!(view.selected_folder_terminal(&browser), None);
+        assert_eq!(view.selected_folder_terminal(&browser), Some(first));
         for height in [4, 9] {
             let mut terminal =
                 Terminal::new(ratatui::backend::TestBackend::new(100, height)).unwrap();
@@ -8503,6 +8828,10 @@ mod cleanup_tests {
         assert_eq!(view.terminals.borrow().active, Some(first));
 
         view.toggle_drawer();
+        press(&mut browser, &mut view, KeyCode::Left);
+        press(&mut browser, &mut view, KeyCode::Char('x'));
+        assert!(!view.terminals.borrow().has_overlay());
+        press(&mut browser, &mut view, KeyCode::Down);
         press(&mut browser, &mut view, KeyCode::Char('x'));
         confirm_terminal_close(&view, first);
         assert!(view.sync_terminal_folders(&mut browser));
@@ -8777,10 +9106,10 @@ mod cleanup_tests {
                 sessions: BTreeMap::new(),
                 error: (runtime == RuntimeStatus::Unknown).then(|| "offline".into()),
             });
-            view.selected_folder_terminal = Some(other);
+            view.folder_navigation.selected_child = Some(FolderChild::Terminal(other));
             input(&view, KeyCode::End);
             assert_status(&view, &browser, label, color, false);
-            view.selected_folder_terminal = Some(tracked);
+            view.folder_navigation.selected_child = Some(FolderChild::Terminal(tracked));
             input(&view, KeyCode::Home);
             assert_status(&view, &browser, label, color, true);
         }
