@@ -104,6 +104,10 @@ while True:
     def stopped(terminal, data):
         terminal.wait(lambda: all(not running(data[process]) for process in ('leader', 'worker')))
 
+    def expect_stopping(terminal):
+        terminal.wait(lambda: 'Stopping preview' in (screen := terminal.text())
+                      and 'Preview running' not in screen and 'What to review' not in screen)
+
     def approve(terminal):
         terminal.expect('>[ Launch ]')
         terminal.send(b'\r')
@@ -251,7 +255,8 @@ while True:
 
         terminal.expect('>[ Stop preview ]')
         terminal.send(b'\r')
-        terminal.expect('Stopping preview')
+        expect_stopping(terminal)
+        assert running(first['leader'])
         terminal.send(b'during-cleanup' + ENTER_REPEAT + ENTER_RELEASE)
         stopped(terminal, first)
         terminal.expect('F5 Preview')
@@ -264,9 +269,12 @@ while True:
         retired = preview_moment(terminal, 'live')
         waiting = home / 'review-retired.waiting'
         terminal.wait(waiting.exists)
+        terminal.resize(16, 40)
         terminal.expect('[ Stop preview ]')
         click_stop(terminal)
+        expect_stopping(terminal)
         stopped(terminal, retired)
+        terminal.resize(24, 80)
         terminal.expect('F5 Preview')
         assert not running(int(waiting.read_text()))
         (home / 'review-retired.release').touch()

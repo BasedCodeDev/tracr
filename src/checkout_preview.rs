@@ -167,9 +167,18 @@ impl Controller {
         matches!(&self.state, Some(State::Running { owner, .. }) if terminal == Some(owner.id))
     }
 
+    pub(crate) fn shows_review(&self, terminal: Option<u64>) -> bool {
+        matches!(&self.state, Some(State::Running { owner, stop: Some(_), .. }) if terminal == Some(owner.id))
+    }
+
     pub(crate) fn draw_review(&self, frame: &mut Frame<'_>, title: &str) {
-        if let Some(State::Running { stop, review, .. }) = &self.state {
-            review.draw(frame, title, stop.is_none());
+        if let Some(State::Running {
+            stop: Some(_),
+            review,
+            ..
+        }) = &self.state
+        {
+            review.draw(frame, title);
         }
     }
 
@@ -206,6 +215,9 @@ impl Controller {
     pub fn label(&self, terminal: u64) -> &'static str {
         match &self.state {
             Some(State::Resolving(owner, ..)) if owner.id == terminal => "Preparing preview…",
+            Some(State::Running {
+                owner, stop: None, ..
+            }) if owner.id == terminal => "Stopping preview…",
             None if self.completion.as_ref().is_some_and(|completion| {
                 completion.owner.id == terminal && completion.expires.is_some()
             }) =>

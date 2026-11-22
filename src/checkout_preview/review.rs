@@ -125,12 +125,8 @@ impl Review {
             .min(self.scroll_limit.get());
     }
 
-    pub fn draw(&self, frame: &mut Frame<'_>, title: &str, stopping: bool) {
-        let heading = if stopping {
-            "Stopping preview…"
-        } else {
-            "Preview running"
-        };
+    pub fn draw(&self, frame: &mut Frame<'_>, title: &str) {
+        let heading = "Preview running";
         self.stop_area.set(Rect::default());
         self.summary_area.set(Rect::default());
         self.scroll_limit.set(0);
@@ -141,9 +137,7 @@ impl Review {
         let compact_width = shell_content_width(width, 0);
         if compact_width < STOP_WIDTH || max_height < 4 {
             let inner = modal::shell(frame, heading, width, max_height.min(3));
-            if !stopping {
-                modal::static_body(frame, inner, "F5 stop");
-            }
+            modal::static_body(frame, inner, "F5 stop");
             return;
         }
 
@@ -225,15 +219,13 @@ impl Review {
         } else {
             frame.render_widget(paragraph, reply);
         }
-        if !stopping {
-            modal::buttons(frame, footer, &[STOP], Some(0));
-            self.stop_area.set(Rect::new(
-                footer.right() - STOP_WIDTH,
-                footer.y,
-                STOP_WIDTH,
-                1,
-            ));
-        }
+        modal::buttons(frame, footer, &[STOP], Some(0));
+        self.stop_area.set(Rect::new(
+            footer.right() - STOP_WIDTH,
+            footer.y,
+            STOP_WIDTH,
+            1,
+        ));
     }
 }
 
@@ -258,12 +250,7 @@ mod tests {
     use crossterm::event::{KeyEvent, MouseEvent};
     use ratatui::{Terminal, backend::TestBackend, buffer::Buffer, style::Modifier};
 
-    fn draw(
-        terminal: &mut Terminal<TestBackend>,
-        review: &Review,
-        background: Option<[u8; 3]>,
-        stopping: bool,
-    ) {
+    fn draw(terminal: &mut Terminal<TestBackend>, review: &Review, background: Option<[u8; 3]>) {
         terminal
             .draw(|frame| {
                 let bright = Style::default()
@@ -272,7 +259,7 @@ mod tests {
                     .add_modifier(Modifier::BOLD | Modifier::REVERSED);
                 frame.render_widget(Paragraph::new("Codex").style(bright), frame.area());
                 modal::draw_overlay(frame, background, None, |frame| {
-                    review.draw(frame, "Update review flow", stopping);
+                    review.draw(frame, "Update review flow");
                 });
             })
             .unwrap();
@@ -296,7 +283,7 @@ mod tests {
             review.summary = Summary::Ready(Some(
                 "First review line\n".to_owned() + &"Detail\n".repeat(30) + "Last review line",
             ));
-            draw(&mut terminal, &review, Some([32, 35, 38]), false);
+            draw(&mut terminal, &review, Some([32, 35, 38]));
             let buffer = terminal.backend().buffer();
             let lines = rows(buffer);
             let row = |value| lines.iter().position(|line| line.contains(value)).unwrap();
@@ -348,17 +335,12 @@ mod tests {
             assert!(review.input(click(stop.x, stop.y)));
 
             review.scroll = review.scroll_limit.get();
-            draw(&mut terminal, &review, Some([32, 35, 38]), false);
+            draw(&mut terminal, &review, Some([32, 35, 38]));
             assert!(
                 rows(terminal.backend().buffer())
                     .iter()
                     .any(|line| line.contains("Last review line"))
             );
-            draw(&mut terminal, &review, Some([32, 35, 38]), true);
-            let stopped = rows(terminal.backend().buffer());
-            assert!(stopped.iter().any(|row| row.contains("Stopping preview")));
-            assert!(stopped[session_title].contains("Update review flow"));
-            assert!(review.stop_area.get().is_empty());
         }
     }
 
@@ -377,7 +359,7 @@ mod tests {
                 ),
             ] {
                 review.summary = summary;
-                draw(&mut terminal, &review, None, false);
+                draw(&mut terminal, &review, None);
                 let lines = rows(terminal.backend().buffer());
                 let title = lines
                     .iter()
@@ -398,7 +380,7 @@ mod tests {
             review.summary = Summary::Ready(Some(
                 "Check the Save button at the bottom of the preview. FINISH".into(),
             ));
-            draw(&mut terminal, &review, None, false);
+            draw(&mut terminal, &review, None);
             assert_eq!(
                 review.summary_area.get().height,
                 if width == 40 { 3 } else { 1 }
@@ -425,7 +407,7 @@ mod tests {
             ),
             (None, Color::DarkGray, Modifier::DIM),
         ] {
-            draw(&mut terminal, &review, background, false);
+            draw(&mut terminal, &review, background);
             let buffer = terminal.backend().buffer();
             let agent = &buffer[(0, 0)];
             assert_eq!(agent.symbol(), "C");
@@ -447,7 +429,7 @@ mod tests {
         let mut review = Review::default();
         for (width, height, control) in [(28, 12, ">[ Stop preview ]"), (16, 8, "F5 stop")] {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-            draw(&mut terminal, &review, None, false);
+            draw(&mut terminal, &review, None);
             let lines = rows(terminal.backend().buffer());
             assert!(lines.iter().any(|line| line.contains(control)));
             assert!(!lines.iter().any(|line| line.contains("Session details")));

@@ -866,6 +866,8 @@ preview.
 While the preview is open, the originating terminal shows **Preview running**
 with the session title and the latest completed Codex reply when available.
 Press Enter or F5 to return to prompting, or click **Stop preview**.
+The popup closes immediately. A brief **Stopping preview…** status appears
+while Tracr gives the preview process time to exit and cleans up its workers.
 Alt+backtick opens the drawer during review. Switching terminals, starting
 another Codex turn, removing the checkout, or quitting Tracr also stops the
 preview.
