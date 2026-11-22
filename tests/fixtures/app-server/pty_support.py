@@ -155,18 +155,16 @@ class Terminal:
     def expect_focus(self, pane):
         self.wait(lambda: '┏' + pane in self.text() and self.output.endswith((b'\x1b[?25l', b'\x1b[?25h')))
     def expect_action(self, label, present=True):
-        self.send(b'?/')
+        self.send(b'?')
         self.expect('Search:')
         self.send(label.encode())
         self.expect(label if present else 'No matching actions')
         if present:
             self.wait(lambda: self.text().count(label) >= 2)
-        self.send(b'\x1b')
-        self.wait(lambda: 'Search:' not in self.text())
-        self.send(b'\x1b')
+        self.send(b'?')
         self.wait(lambda: 'Actions & shortcuts' not in self.text())
     def action(self, label):
-        self.send(b'?/')
+        self.send(b'?')
         self.expect('Search:')
         self.send(label.encode())
         self.wait(lambda: self.text().count(label) >= 2)

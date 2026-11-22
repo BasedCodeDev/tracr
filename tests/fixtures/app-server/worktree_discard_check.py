@@ -965,7 +965,7 @@ def check_archive(root, binary):
 
     try:
         t.inspect('ID: ' + first['id'])
-        t.send(b'?/shift+a')
+        t.send(b'?shift+a')
         t.expect('Shift+A Archive session')
         t.send(b'\r')
         t.expect('Codex session archived.')
