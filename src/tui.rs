@@ -1103,7 +1103,13 @@ pub(crate) fn select_git_fixture(browser: &mut Browser, repository: &str) {
 
 // Shared by drawing, input navigation, Git scheduling, and terminal sizing.
 // Total dimensions choose the mode so footer messages cannot change it.
-fn panel_layout(area: Rect, terminal_height: u16, view: &View, present: bool) -> PanelLayout {
+fn panel_layout(
+    area: Rect,
+    terminal_height: u16,
+    view: &View,
+    browser: &Browser,
+    present: bool,
+) -> PanelLayout {
     let mode = LayoutMode::for_size(area.width, terminal_height);
     view.layout_mode.set(mode);
     let mut result = PanelLayout {
@@ -1156,8 +1162,19 @@ fn panel_layout(area: Rect, terminal_height: u16, view: &View, present: bool) ->
         }
     } else {
         let regions = Layout::vertical([Constraint::Ratio(1, 3), Constraint::Min(0)]).split(drawer);
-        result.folders = Some(regions[0]);
-        result.git = Some(regions[1]);
+        let folder_limit = regions[0];
+        let capacity = usize::from(pane_block("", false).inner(folder_limit).height);
+        let unused_rows = capacity.saturating_sub(view.folder_rows(browser).len()) as u16;
+        let folders = Rect {
+            height: folder_limit.height - unused_rows,
+            ..folder_limit
+        };
+        result.folders = Some(folders);
+        result.git = Some(Rect {
+            y: folders.bottom(),
+            height: drawer.height - folders.height,
+            ..drawer
+        });
     }
     result.graph_visible = result.git.is_some_and(|r| r.height >= 4 && r.width >= 12);
     result
@@ -1799,6 +1816,7 @@ pub fn draw(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
         layout[0],
         area.height,
         view,
+        browser,
         selected_git_repository(browser).is_some(),
     );
     if let Some(area) = panels.details {
@@ -6234,7 +6252,13 @@ pub async fn run_with_startup_trace(
             view.layout_mode.set(LayoutMode::for_size(size.width, size.height));
             let (_, footer_height) = browser_footer(area, &browser, &view);
             let content_height = size.height.saturating_sub(footer_height);
-            let panels = panel_layout(Rect::new(0, 0, size.width, content_height), size.height, &view, target.is_some());
+            let panels = panel_layout(
+                Rect::new(0, 0, size.width, content_height),
+                size.height,
+                &view,
+                &browser,
+                target.is_some(),
+            );
             view.git_size_limited = panels.git.is_none_or(|area| area.height < 4 || area.width < 12);
             let graph_visible = panels.graph_visible;
             let page = usize::from(panels.git.map_or(0, |area| area.height.saturating_sub(3))).max(1);
@@ -7296,6 +7320,7 @@ mod cleanup_tests {
                         Rect::new(0, 0, width, height),
                         height,
                         &view,
+                        &browser,
                         selected_git_repository(&browser).is_some(),
                     );
                     assert!(panels.git.is_none());
@@ -7382,7 +7407,13 @@ mod cleanup_tests {
             assert!(!text.contains("Destination commit"));
             assert!(!text.contains("Loading Git"));
             let (_, footer) = browser_footer(Rect::new(0, 0, width, height), &browser, &view);
-            let panels = panel_layout(Rect::new(0, 0, width, height - footer), height, &view, true);
+            let panels = panel_layout(
+                Rect::new(0, 0, width, height - footer),
+                height,
+                &view,
+                &browser,
+                true,
+            );
             let inner = pane_block("Git Worktrees", view.git_focus && !view.git_details_focused)
                 .inner(panels.git.unwrap());
             for y in 0..inner.height.min(original.area.height) {
@@ -10381,9 +10412,9 @@ mod cleanup_tests {
         ] {
             let area = Rect::new(0, 0, width, height - 2);
             view.git_zoomed = false;
-            let normal = panel_layout(area, height, &view, true);
+            let normal = panel_layout(area, height, &view, &browser, true);
             view.git_zoomed = true;
-            let zoomed = panel_layout(area, height, &view, true);
+            let zoomed = panel_layout(area, height, &view, &browser, true);
             let left = zoomed.git.unwrap();
             let right = zoomed.details.unwrap();
             assert_eq!(left.x, area.x);
@@ -10407,7 +10438,7 @@ mod cleanup_tests {
                 assert!(!screen.contains("Folders"));
             }
             view.git_zoomed = false;
-            let restored = panel_layout(area, height, &view, true);
+            let restored = panel_layout(area, height, &view, &browser, true);
             assert_eq!(restored.git, normal.git);
             assert_eq!(restored.folders, normal.folders);
             assert_eq!(restored.sessions, normal.sessions);
@@ -10536,7 +10567,7 @@ mod cleanup_tests {
         ] {
             let mut view = View::default();
             let area = Rect::new(0, 0, width, height - 2);
-            let closed = panel_layout(area, height, &view, true);
+            let closed = panel_layout(area, height, &view, &browser, true);
             let wide = width >= 120 && height >= 12;
             assert_eq!(closed.folders.is_some(), wide);
             assert_eq!(closed.sessions.unwrap().x > 0, wide);
@@ -10546,7 +10577,7 @@ mod cleanup_tests {
                 for git in [false, true] {
                     view.git_focus = git;
                     view.drawer_git = git;
-                    let panels = panel_layout(area, height, &view, present);
+                    let panels = panel_layout(area, height, &view, &browser, present);
                     let wide = width >= 120 && height >= 12;
                     assert_eq!(panels.sessions.is_some(), wide);
                     let drawer_width = if wide { (width * 2 / 5).min(60) } else { width };
@@ -10564,6 +10595,9 @@ mod cleanup_tests {
                     } else if area.height < 12 {
                         assert_eq!(panels.git.is_some(), git);
                         assert_eq!(panels.folders.is_some(), !git);
+                        if let Some(folders) = panels.folders {
+                            assert_eq!(folders.height, area.height);
+                        }
                     } else {
                         assert_eq!(panels.folders.unwrap().bottom(), panels.git.unwrap().y);
                     }
@@ -10584,6 +10618,67 @@ mod cleanup_tests {
                 assert!(text.contains("? Actions"));
             }
             assert!(!text.contains("Git Worktrees"));
+        }
+    }
+
+    #[test]
+    fn shared_drawer_fits_folder_rows_up_to_the_previous_split() {
+        for (width, height) in [(80, 43), (160, 44)] {
+            let mut browser = Browser::new(vec![]);
+            browser.open_folder("/project/last-folder".into());
+            select_git_fixture(&mut browser, "/project");
+            browser.expanded.remove(Path::new("/project"));
+            let mut view = folder_view();
+            let mut terminal =
+                Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+            let screen = Rect::new(0, 0, width, height);
+            let mut render = |browser: &Browser, view: &View| {
+                let (_, footer) = browser_footer(screen, browser, view);
+                let area = Rect::new(0, 0, width, height - footer);
+                let panels = panel_layout(area, height, view, browser, true);
+                let folders = panels.folders.unwrap();
+                let git = panels.git.unwrap();
+                let cap = Layout::vertical([Constraint::Ratio(1, 3), Constraint::Min(0)])
+                    .split(area)[0]
+                    .height;
+                let visible = usize::from(pane_block("", false).inner(folders).height);
+                let row_count = view.folder_rows(browser).len();
+                assert_eq!(folders.height, (row_count + 3).min(usize::from(cap)) as u16);
+                assert_eq!(git.y, folders.bottom());
+                assert_eq!(git.bottom(), area.bottom());
+
+                terminal.draw(|frame| draw(frame, browser, view)).unwrap();
+                assert_eq!(view.folder_page_size.get(), visible);
+                let buffer = terminal.backend().buffer();
+                let row_text = |y| -> String {
+                    (folders.x..folders.right())
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect()
+                };
+                assert!(row_text(git.y).contains("Git Worktrees"));
+                let folder_text: String = (folders.y..folders.bottom()).map(row_text).collect();
+                assert_eq!(folder_text.contains('🮇'), row_count > visible);
+                (folders.height, folder_text)
+            };
+
+            let (collapsed, _) = render(&browser, &view);
+            press(&mut browser, &mut view, KeyCode::Char('l'));
+            let (partly_expanded, _) = render(&browser, &view);
+            assert_eq!(partly_expanded, collapsed + 1);
+
+            browser.set_terminal_folders(
+                (0..24)
+                    .map(|i| format!("/project/child-{i:02}").into())
+                    .collect(),
+            );
+            select_git_fixture(&mut browser, "/project/last-folder");
+            let (fully_expanded, text) = render(&browser, &view);
+            assert!(fully_expanded > partly_expanded);
+            assert!(text.contains("last-folder"));
+
+            select_git_fixture(&mut browser, "/project");
+            press(&mut browser, &mut view, KeyCode::Char('h'));
+            assert_eq!(render(&browser, &view).0, collapsed);
         }
     }
 
@@ -11642,8 +11737,13 @@ mod action_discovery_tests {
                 let (_, footer) = browser_footer(Rect::new(0, 0, width, height), &browser, &view);
                 let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
                 terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
-                let panels =
-                    panel_layout(Rect::new(0, 0, width, height - footer), height, &view, true);
+                let panels = panel_layout(
+                    Rect::new(0, 0, width, height - footer),
+                    height,
+                    &view,
+                    &browser,
+                    true,
+                );
                 let area = match focus {
                     0 => panels.folders,
                     1 => panels.sessions,
