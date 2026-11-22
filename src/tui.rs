@@ -6277,6 +6277,7 @@ pub async fn run_with_preview_config(
                 if view.checkout_preview.update(
                     owner.as_ref(),
                     interactive,
+                    outer_focused,
                     |owner| preview_runtime(&browser, owner),
                     |owner, root| owner.key.as_ref().and_then(|key| browser.session_folder(key))
                         .map(|folder| folder.starts_with(root)),

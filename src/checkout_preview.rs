@@ -21,6 +21,7 @@ use tokio::{sync::oneshot, task::JoinHandle, time::Instant};
 
 const OUTPUT_LIMIT: usize = 64 * 1024;
 const STOP_GRACE: Duration = Duration::from_secs(1);
+const COMPLETION_TIME: Duration = Duration::from_secs(4);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Owner {
@@ -80,6 +81,17 @@ pub struct Controller {
     state: Option<State>,
     errors: HashMap<u64, (Owner, String)>,
     next: Option<Owner>,
+    completion: Option<Completion>,
+}
+
+struct Completion {
+    owner: Owner,
+    expires: Option<Instant>,
+}
+
+enum Outcome {
+    Completed,
+    Stopped,
 }
 
 enum State {
@@ -95,7 +107,7 @@ enum State {
         owner: Owner,
         root: PathBuf,
         stop: Option<oneshot::Sender<()>>,
-        task: JoinHandle<Result<(), String>>,
+        task: JoinHandle<Result<Outcome, String>>,
         status: RuntimeStatus,
         catalog_in_checkout: bool,
     },
@@ -107,6 +119,7 @@ impl Controller {
     }
 
     pub(crate) fn press(&mut self, owner: Owner, edit: bool) {
+        self.completion = None;
         match &mut self.state {
             Some(State::Running {
                 owner: previous,
@@ -138,7 +151,7 @@ impl Controller {
     }
 
     pub(crate) fn needs_poll(&self) -> bool {
-        self.state.is_some() || !self.errors.is_empty()
+        self.state.is_some() || self.completion.is_some() || !self.errors.is_empty()
     }
 
     pub(crate) fn has_dialog(&self) -> bool {
@@ -162,6 +175,12 @@ impl Controller {
                 ..
             }) if owner.id == terminal => "F5 Stop preview",
             Some(State::Running { stop: None, .. }) => "Stopping preview…",
+            None if self.completion.as_ref().is_some_and(|completion| {
+                completion.owner.id == terminal && completion.expires.is_some()
+            }) =>
+            {
+                "Preview complete · F5 Preview"
+            }
             _ => "F5 Preview · Shift+F5 Edit",
         }
     }
@@ -224,9 +243,13 @@ impl Controller {
         &mut self,
         active: Option<&Owner>,
         interactive: bool,
+        focused: bool,
         status_for: impl Fn(&Owner) -> RuntimeStatus,
         catalog_in_checkout: impl Fn(&Owner, &Path) -> Option<bool>,
     ) -> bool {
+        let visible = interactive && focused;
+        let now = Instant::now();
+        let completion_changed = self.update_completion(active, visible, now);
         match &mut self.state {
             Some(State::Resolving(owner, _, task)) if active != Some(owner) || !interactive => {
                 task.abort();
@@ -300,11 +323,20 @@ impl Controller {
                 }
             }
             Some(State::Running { task, .. }) if task.is_finished() => {
-                let Some(State::Running { owner, task, .. }) = self.state.take() else {
+                let Some(State::Running {
+                    owner, task, stop, ..
+                }) = self.state.take()
+                else {
                     unreachable!("finished command must own the task");
                 };
                 match task.await {
-                    Ok(Ok(())) => {}
+                    Ok(Ok(Outcome::Completed)) if stop.is_some() && active == Some(&owner) => {
+                        self.completion = Some(Completion {
+                            owner,
+                            expires: visible.then_some(now + COMPLETION_TIME),
+                        });
+                    }
+                    Ok(Ok(_)) => {}
                     Ok(Err(error)) => self.record(owner, error),
                     Err(error) => self.record(owner, format!("Preview task failed: {error}")),
                 }
@@ -333,7 +365,7 @@ impl Controller {
                 let relocated = *previous_catalog_match && catalog_match == Some(false);
                 *previous_catalog_match |= catalog_match == Some(true);
                 if active == Some(owner) && !resumed && !relocated {
-                    return false;
+                    return completion_changed;
                 }
                 stop.take();
             }
@@ -347,10 +379,25 @@ impl Controller {
                     self.state = Some(State::Dialog(owner, Dialog::Failure(Failure::new(error))));
                     return true;
                 }
-                return false;
+                return completion_changed;
             }
         }
         true
+    }
+
+    fn update_completion(&mut self, active: Option<&Owner>, visible: bool, now: Instant) -> bool {
+        let Some(completion) = &mut self.completion else {
+            return false;
+        };
+        if active != Some(&completion.owner) || completion.expires.is_some_and(|end| now >= end) {
+            self.completion = None;
+            true
+        } else if visible && completion.expires.is_none() {
+            completion.expires = Some(now + COMPLETION_TIME);
+            true
+        } else {
+            false
+        }
     }
 
     fn record(&mut self, owner: Owner, error: String) {
@@ -439,9 +486,9 @@ fn drain(reader: &mut UnixStream, output: &mut VecDeque<u8>) -> io::Result<()> {
     Ok(())
 }
 
-async fn run(recipe: Recipe, mut stop: oneshot::Receiver<()>) -> Result<(), String> {
+async fn run(recipe: Recipe, mut stop: oneshot::Receiver<()>) -> Result<Outcome, String> {
     if !matches!(stop.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
-        return Ok(());
+        return Ok(Outcome::Stopped);
     }
     if !recipe.present() {
         return Err("The preview checkout changed before launch.".into());
@@ -517,12 +564,45 @@ async fn run(recipe: Recipe, mut stop: oneshot::Receiver<()>) -> Result<(), Stri
             .join("\n");
         return Err(format!("Preview exited with {status}.\n\n{output}"));
     }
-    Ok(())
+    Ok(if exited {
+        Outcome::Completed
+    } else {
+        Outcome::Stopped
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completion_waits_for_focus_and_expires_or_clears_on_switch() {
+        let owner = Owner {
+            id: 1,
+            key: None,
+            folder: PathBuf::from("/checkout"),
+        };
+        let mut controller = Controller {
+            completion: Some(Completion {
+                owner: owner.clone(),
+                expires: None,
+            }),
+            ..Controller::default()
+        };
+        let focused_at = Instant::now() + Duration::from_secs(10);
+        assert!(!controller.update_completion(Some(&owner), false, focused_at));
+        assert!(controller.update_completion(Some(&owner), true, focused_at));
+        assert_eq!(controller.label(owner.id), "Preview complete · F5 Preview");
+        assert!(controller.update_completion(Some(&owner), true, focused_at + COMPLETION_TIME));
+        assert!(controller.completion.is_none());
+
+        controller.completion = Some(Completion {
+            owner,
+            expires: None,
+        });
+        assert!(controller.update_completion(None, false, focused_at));
+        assert!(controller.completion.is_none());
+    }
 
     fn git(path: &Path, args: &[&str]) {
         let output = Command::new("git")
@@ -605,7 +685,13 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), async {
             while !linked_pid.exists() {
                 controller
-                    .update(Some(&second), true, |_| RuntimeStatus::Idle, |_, _| None)
+                    .update(
+                        Some(&second),
+                        true,
+                        true,
+                        |_| RuntimeStatus::Idle,
+                        |_, _| None,
+                    )
                     .await;
                 assert!(!controller.has_dialog());
                 ticks.tick().await;

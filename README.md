@@ -863,8 +863,10 @@ launcher in the foreground for the whole review and keep its workers in the
 same process group so Tracr can stop them. Each Tracr instance manages one
 preview. F5 stops it. Switching terminals, starting another Codex turn,
 removing the checkout, or quitting Tracr also stops it. Opening the drawer
-or switching to the app’s window keeps the preview running. When the command
-fails, Tracr shows the end of its output with **Retry** and **Edit command**.
+or switching to the app’s window keeps the preview running. After a normal
+exit, Tracr briefly shows **Preview complete** when you return to the terminal.
+When the command fails, Tracr shows the end of its output with **Retry** and
+**Edit command**.
 
 ## Create a Git worktree
 

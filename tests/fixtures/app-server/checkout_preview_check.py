@@ -54,6 +54,10 @@ if mode == 'fail':
     print('fixture stdout', flush=True)
     print('fixture stderr', file=sys.stderr, flush=True)
     sys.exit(9)
+if mode == 'complete':
+    while not Path('finish-preview').exists():
+        time.sleep(.01)
+    sys.exit(0)
 while True:
     time.sleep(1)
 """)
@@ -196,6 +200,21 @@ while True:
         terminal.send(F5)
         stopped(terminal, first)
         terminal.expect('F5 Preview')
+        assert 'Preview complete' not in terminal.text()
+
+        command_path.write_text('command = ["python3", "./preview.py", "complete"]\n')
+        terminal.send(F5)
+        terminal.expect('Launch checkout preview?')
+        approve(terminal)
+        completed = preview_moment(terminal, 'complete')
+        terminal.send(b'\x1b[O')
+        (checkout / 'finish-preview').touch()
+        stopped(terminal, completed)
+        terminal.expect('F5 Preview')
+        assert 'Preview complete' not in terminal.text()
+        terminal.send(b'\x1b[I')
+        terminal.expect('Preview complete · F5 Preview')
+
         command_path.write_text('command = ["python3", "./preview.py", "fail"]\n')
         terminal.send(F5)
         terminal.expect('Launch checkout preview?')
