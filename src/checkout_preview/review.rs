@@ -1,0 +1,452 @@
+//! The overlay owns input and history for one running preview.
+use crate::{
+    browser::{Browser, SourceSpec},
+    domain::SessionKey,
+    modal,
+};
+use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
+use ratatui::{
+    Frame,
+    layout::{Constraint, Layout, Rect},
+    style::{Color, Style},
+    text::Span,
+    widgets::{Block, BorderType, Borders, Padding, Paragraph},
+};
+use std::cell::Cell;
+use tokio::task::JoinHandle;
+
+const STOP: modal::Button<()> = modal::Button {
+    action: (),
+    label: "Stop preview",
+    enabled: true,
+    primary: true,
+};
+const STOP_WIDTH: u16 = STOP.label.len() as u16 + 5;
+
+#[derive(Default)]
+enum Summary {
+    #[default]
+    Pending,
+    Loading(JoinHandle<Option<String>>),
+    Ready(Option<String>),
+}
+
+#[derive(Default)]
+pub(super) struct Review {
+    summary: Summary,
+    stop_area: Cell<Rect>,
+    summary_area: Cell<Rect>,
+    scroll: u16,
+    scroll_limit: Cell<u16>,
+}
+
+impl Review {
+    pub async fn poll(&mut self, browser: &Browser, key: Option<&SessionKey>) -> bool {
+        match &self.summary {
+            Summary::Pending => {
+                let source = key.filter(|key| key.provider.0 == "codex").and_then(|key| {
+                    browser
+                        .specs
+                        .iter()
+                        .find(|spec| spec.creation_source_id() == Some(&key.source_id))
+                });
+                self.summary = match (key, source) {
+                    (Some(key), Some(SourceSpec::Codex { binary, source })) => {
+                        let (binary, source, thread) =
+                            (binary.clone(), source.clone(), key.native_id.clone());
+                        Summary::Loading(tokio::spawn(async move {
+                            crate::providers::codex::review_reply(&binary, &source, &thread).await
+                        }))
+                    }
+                    _ => Summary::Ready(None),
+                };
+                true
+            }
+            Summary::Loading(task) if task.is_finished() => {
+                let Summary::Loading(task) = std::mem::take(&mut self.summary) else {
+                    unreachable!("finished history lookup owns its task");
+                };
+                self.summary = Summary::Ready(task.await.ok().flatten());
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn stop_loading(&mut self) {
+        if let Summary::Loading(task) = &self.summary {
+            task.abort();
+            self.summary = Summary::Ready(None);
+        }
+    }
+
+    /// Return true only for an explicit request to stop.
+    pub fn input(&mut self, event: Event) -> bool {
+        match event {
+            Event::Key(key) if key.kind != KeyEventKind::Release => match key.code {
+                KeyCode::F(5) | KeyCode::Enter => {
+                    return key.kind == KeyEventKind::Press
+                        && key.modifiers == KeyModifiers::NONE
+                        && (key.code == KeyCode::F(5) || !self.stop_area.get().is_empty());
+                }
+                KeyCode::Up => self.scroll_by(-1),
+                KeyCode::Down => self.scroll_by(1),
+                KeyCode::PageUp => self.scroll_by(-self.page()),
+                KeyCode::PageDown => self.scroll_by(self.page()),
+                _ => {}
+            },
+            Event::Mouse(mouse) => {
+                let point = (mouse.column, mouse.row).into();
+                if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+                    return self.stop_area.get().contains(point);
+                }
+                if self.summary_area.get().contains(point) {
+                    match mouse.kind {
+                        MouseEventKind::ScrollUp => self.scroll_by(-3),
+                        MouseEventKind::ScrollDown => self.scroll_by(3),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
+    fn page(&self) -> i16 {
+        self.summary_area.get().height.saturating_sub(1).max(1) as i16
+    }
+
+    fn scroll_by(&mut self, amount: i16) {
+        self.scroll = self
+            .scroll
+            .min(self.scroll_limit.get())
+            .saturating_add_signed(amount)
+            .min(self.scroll_limit.get());
+    }
+
+    pub fn draw(&self, frame: &mut Frame<'_>, title: &str) {
+        let heading = "Preview running";
+        self.stop_area.set(Rect::default());
+        self.summary_area.set(Rect::default());
+        self.scroll_limit.set(0);
+
+        let viewport = frame.area();
+        let width = viewport.width.saturating_sub(4).clamp(1, 84);
+        let max_height = viewport.height.saturating_sub(2).clamp(1, 28);
+        let compact_width = shell_content_width(width, 0);
+        if compact_width < STOP_WIDTH || max_height < 4 {
+            let inner = modal::shell(frame, heading, width, max_height.min(3));
+            modal::static_body(frame, inner, "F5 stop");
+            return;
+        }
+
+        let title = title.trim();
+        let title_rows = u16::from(!title.is_empty() && max_height >= 5);
+        let title_pad = title_rows * u16::from(max_height >= 14);
+        let bordered = compact_width >= 19 && max_height >= 5 + title_rows;
+        let vertical_pad = u16::from(bordered && max_height >= 12);
+        let panel_rows = 2 * (u16::from(bordered) + vertical_pad);
+        let notes = match &self.summary {
+            Summary::Pending | Summary::Loading(_) => "Loading review notes…",
+            Summary::Ready(Some(reply)) => reply,
+            Summary::Ready(None) => "No review notes available",
+        };
+        let paragraph = modal::wrapped_body(notes);
+        let height_at = |height| {
+            let pad = modal::shell_padding(width, height);
+            let content_width = shell_content_width(width, height);
+            let notes_width = if bordered {
+                content_width - 3 - panel_padding(content_width)
+            } else {
+                content_width
+            };
+            // The shell's top padding counts toward the gap above the title.
+            let fixed_rows =
+                3 + title_rows + title_pad.max(pad.top) + title_pad + panel_rows + pad.bottom;
+            paragraph
+                .line_count(notes_width)
+                .max(1)
+                .saturating_add(usize::from(fixed_rows))
+                .min(usize::from(max_height)) as u16
+        };
+        // The shared shell gains padding at larger sizes, changing the wrap width.
+        let compact_height = height_at(0);
+        let height =
+            if modal::shell_padding(width, compact_height) == modal::shell_padding(width, 0) {
+                compact_height
+            } else {
+                height_at(compact_height)
+            };
+        let inner = modal::shell(frame, heading, width, height);
+        let title_top_pad = title_pad.saturating_sub(modal::shell_padding(width, height).top);
+        let [_, title_area, _, reply, footer] = Layout::vertical([
+            Constraint::Length(title_top_pad),
+            Constraint::Length(title_rows),
+            Constraint::Length(title_pad),
+            Constraint::Min(1),
+            Constraint::Length(1),
+        ])
+        .areas(inner);
+
+        let title_area = Rect {
+            x: title_area.x.saturating_add(1),
+            width: title_area.width.saturating_sub(1),
+            ..title_area
+        };
+        frame.render_widget(Paragraph::new(crate::browser::safe_text(title)), title_area);
+        let reply = if bordered {
+            let panel = Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(Color::DarkGray))
+                .title(Span::styled(
+                    " What to review ",
+                    Style::default().fg(Color::Gray),
+                ))
+                .padding(Padding::new(
+                    panel_padding(reply.width),
+                    1,
+                    vertical_pad,
+                    vertical_pad,
+                ));
+            let body = panel.inner(reply);
+            frame.render_widget(panel, reply);
+            body
+        } else {
+            reply
+        };
+        if matches!(self.summary, Summary::Ready(Some(_))) {
+            self.summary_area.set(reply);
+            self.scroll_limit.set(crate::scrollbar::paragraph(
+                frame,
+                reply,
+                paragraph,
+                self.scroll,
+            ));
+        } else {
+            frame.render_widget(paragraph, reply);
+        }
+        modal::buttons(frame, footer, &[STOP], Some(0));
+        self.stop_area.set(Rect::new(
+            footer.right() - STOP_WIDTH,
+            footer.y,
+            STOP_WIDTH,
+            1,
+        ));
+    }
+}
+
+fn shell_content_width(width: u16, height: u16) -> u16 {
+    let pad = modal::shell_padding(width, height);
+    width.saturating_sub(pad.left + pad.right + 2)
+}
+
+fn panel_padding(width: u16) -> u16 {
+    if width >= 48 { 2 } else { 1 }
+}
+
+impl Drop for Review {
+    fn drop(&mut self) {
+        self.stop_loading();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyEvent, MouseEvent};
+    use ratatui::{Terminal, backend::TestBackend, buffer::Buffer, style::Modifier};
+
+    fn draw(terminal: &mut Terminal<TestBackend>, review: &Review, background: Option<[u8; 3]>) {
+        terminal
+            .draw(|frame| {
+                let bright = Style::default()
+                    .fg(Color::LightYellow)
+                    .bg(Color::Red)
+                    .add_modifier(Modifier::BOLD | Modifier::REVERSED);
+                frame.render_widget(Paragraph::new("Codex").style(bright), frame.area());
+                modal::draw_overlay(frame, background, None, |frame| {
+                    review.draw(frame, "Update review flow");
+                });
+            })
+            .unwrap();
+    }
+
+    fn rows(buffer: &Buffer) -> Vec<String> {
+        (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn popup_keeps_the_title_and_reply_above_the_highlighted_stop_button() {
+        for (width, height) in [(120, 40), (80, 24), (60, 20), (40, 16)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let mut review = Review::default();
+            review.summary = Summary::Ready(Some(
+                "First review line\n".to_owned() + &"Detail\n".repeat(30) + "Last review line",
+            ));
+            draw(&mut terminal, &review, Some([32, 35, 38]));
+            let buffer = terminal.backend().buffer();
+            let lines = rows(buffer);
+            let row = |value| lines.iter().position(|line| line.contains(value)).unwrap();
+            let heading = row("Preview running");
+            let session_title = row("Update review flow");
+            let reply_title = row("What to review");
+            let reply_text = row("First review line");
+            let stop = review.stop_area.get();
+
+            assert!(session_title < reply_title);
+            assert!(reply_title < reply_text && reply_text < usize::from(stop.y));
+            let screen = lines.join("\n");
+            assert_eq!(screen.matches("Update review flow").count(), 1);
+            for clutter in [
+                "Session details",
+                "Checkout",
+                "window switcher",
+                "Tab select",
+            ] {
+                assert!(!screen.contains(clutter));
+            }
+            assert_eq!(session_title, heading + 2);
+            assert_eq!(reply_title, session_title + 2);
+            let panel_left = lines[reply_title].chars().position(|c| c == '╭').unwrap() as u16;
+            assert_eq!(buffer[(panel_left, session_title as u16)].symbol(), " ");
+            assert_eq!(buffer[(panel_left + 1, session_title as u16)].symbol(), "U");
+            assert!(lines[session_title - 1].trim_matches([' ', '│']).is_empty());
+            assert!(lines[session_title + 1].trim_matches([' ', '│']).is_empty());
+            assert!(review.scroll_limit.get() > 0);
+            assert_eq!(buffer[(stop.x, stop.y)].symbol(), ">");
+            assert_eq!(buffer[(stop.x, stop.y)].bg, Color::Cyan);
+            for key in [
+                KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL),
+                KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Repeat),
+                KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Release),
+            ] {
+                assert!(!review.input(Event::Key(key)));
+            }
+            assert!(review.input(Event::Key(KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::NONE
+            ))));
+            let click = |x, y| {
+                Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: x,
+                    row: y,
+                    modifiers: KeyModifiers::NONE,
+                })
+            };
+            assert!(!review.input(click(stop.x - 1, stop.y)));
+            assert!(review.input(click(stop.x, stop.y)));
+
+            review.scroll = review.scroll_limit.get();
+            draw(&mut terminal, &review, Some([32, 35, 38]));
+            assert!(
+                rows(terminal.backend().buffer())
+                    .iter()
+                    .any(|line| line.contains("Last review line"))
+            );
+        }
+    }
+
+    #[test]
+    fn short_notes_use_only_the_rows_they_need() {
+        for (width, height, popup_rows) in [(120, 40, 11), (80, 24, 11), (40, 16, 11), (40, 12, 7)]
+        {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let mut review = Review::default();
+            for (summary, text) in [
+                (Summary::Pending, "Loading review notes"),
+                (Summary::Ready(None), "No review notes available"),
+                (
+                    Summary::Ready(Some("Check the Save button.".into())),
+                    "Check the Save button.",
+                ),
+            ] {
+                review.summary = summary;
+                draw(&mut terminal, &review, None);
+                let lines = rows(terminal.backend().buffer());
+                let title = lines
+                    .iter()
+                    .position(|line| line.contains("Preview running"))
+                    .unwrap();
+                assert_eq!(
+                    usize::from(review.stop_area.get().y) + 2 - title,
+                    popup_rows
+                );
+                let note = lines.iter().position(|line| line.contains(text)).unwrap();
+                if popup_rows == 11 {
+                    assert!(lines[note - 1].trim_matches([' ', '│']).is_empty());
+                    assert!(lines[note + 1].trim_matches([' ', '│']).is_empty());
+                }
+                assert_eq!(review.scroll_limit.get(), 0);
+            }
+
+            review.summary = Summary::Ready(Some(
+                "Check the Save button at the bottom of the preview. FINISH".into(),
+            ));
+            draw(&mut terminal, &review, None);
+            assert_eq!(
+                review.summary_area.get().height,
+                if width == 40 { 3 } else { 1 }
+            );
+            assert!(
+                rows(terminal.backend().buffer())
+                    .iter()
+                    .any(|line| line.contains("FINISH"))
+            );
+            assert_eq!(review.scroll_limit.get(), 0);
+        }
+    }
+
+    #[test]
+    fn backdrop_mutes_agent_cells_without_changing_popup_contrast() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let review = Review::default();
+        for (background, foreground, modifier) in [
+            (Some([0, 0, 0]), Color::Rgb(35, 35, 35), Modifier::empty()),
+            (
+                Some([255, 255, 255]),
+                Color::Rgb(219, 219, 219),
+                Modifier::empty(),
+            ),
+            (None, Color::DarkGray, Modifier::DIM),
+        ] {
+            draw(&mut terminal, &review, background);
+            let buffer = terminal.backend().buffer();
+            let agent = &buffer[(0, 0)];
+            assert_eq!(agent.symbol(), "C");
+            assert_eq!(
+                (agent.fg, agent.bg, agent.modifier),
+                (foreground, Color::Reset, modifier)
+            );
+            let stop = review.stop_area.get();
+            let button = &buffer[(stop.x + 2, stop.y)];
+            assert_eq!(button.bg, Color::Cyan);
+            assert_eq!(button.fg, Color::Black);
+            assert!(button.modifier.contains(Modifier::BOLD));
+            assert!(!button.modifier.contains(Modifier::DIM));
+        }
+    }
+
+    #[test]
+    fn small_dialogue_keeps_f5_available() {
+        let mut review = Review::default();
+        for (width, height, control) in [(28, 12, ">[ Stop preview ]"), (16, 8, "F5 stop")] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            draw(&mut terminal, &review, None);
+            let lines = rows(terminal.backend().buffer());
+            assert!(lines.iter().any(|line| line.contains(control)));
+            assert!(!lines.iter().any(|line| line.contains("Session details")));
+            assert!(review.input(Event::Key(KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE))));
+        }
+    }
+}

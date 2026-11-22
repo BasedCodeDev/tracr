@@ -1,4 +1,4 @@
-//! Shared presentation and keyboard primitives. Workflow actions stay with the caller.
+//! Shared backdrop, presentation, and keyboard primitives. Workflow actions stay with the caller.
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::{
     Frame,
@@ -8,6 +8,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Wrap},
 };
+use unicode_width::UnicodeWidthStr;
 
 pub struct Regions {
     pub body: Rect,
@@ -15,17 +16,53 @@ pub struct Regions {
     pub actions: Rect,
     pub hints: Rect,
 }
-pub fn shell(frame: &mut Frame<'_>, title: &str, width: u16, height: u16) -> Rect {
-    shell_with_animation(frame, title, width, height, None)
+pub(crate) fn draw_overlay(
+    frame: &mut Frame<'_>,
+    background: Option<[u8; 3]>,
+    animation: Option<&crate::activity_animation::ActivityAnimation>,
+    draw_modal: impl FnOnce(&mut Frame<'_>),
+) {
+    if let Some(animation) = animation {
+        animation.cover(frame.area());
+    }
+    let (foreground, dim) = background.map_or((Color::DarkGray, Modifier::DIM), |[r, g, b]| {
+        // Move a short distance away from the terminal background on both light and dark themes.
+        let light = u32::from(r) * 212 + u32::from(g) * 715 + u32::from(b) * 73 >= 128_000;
+        let [r, g, b] = [r, g, b].map(|channel| {
+            let channel = u16::from(channel);
+            if light {
+                (channel * 86 / 100) as u8
+            } else {
+                (channel + (255 - channel) * 14 / 100) as u8
+            }
+        });
+        (Color::Rgb(r, g, b), Modifier::empty())
+    });
+    for cell in &mut frame.buffer_mut().content {
+        cell.fg = foreground;
+        cell.bg = Color::Reset;
+        cell.modifier = (cell.modifier & Modifier::HIDDEN) | dim;
+    }
+    draw_modal(frame);
 }
 
-pub(crate) fn shell_with_animation(
-    frame: &mut Frame<'_>,
-    title: &str,
-    width: u16,
-    height: u16,
-    animation: Option<&crate::activity_animation::ActivityAnimation>,
-) -> Rect {
+pub(crate) fn clear_popup(frame: &mut Frame<'_>, popup: Rect) {
+    let area = frame.area();
+    let popup = popup.intersection(area);
+    if !popup.is_empty() && popup.x > area.x {
+        let buffer = frame.buffer_mut();
+        for y in popup.top()..popup.bottom() {
+            // A wide glyph immediately outside the popup can consume its first column.
+            let cell = &mut buffer[(popup.x - 1, y)];
+            if cell.symbol().width() > 1 {
+                cell.set_symbol(" ");
+            }
+        }
+    }
+    frame.render_widget(Clear, popup);
+}
+
+pub fn shell(frame: &mut Frame<'_>, title: &str, width: u16, height: u16) -> Rect {
     let area = frame.area();
     let margin_x = if area.width > width + 4 { 2 } else { 0 };
     let margin_y = if area.height > height + 2 { 1 } else { 0 };
@@ -37,17 +74,8 @@ pub(crate) fn shell_with_animation(
         width,
         height,
     );
-    if let Some(animation) = animation {
-        animation.cover(popup);
-    }
-    frame.render_widget(Clear, popup);
-    let padding = if width >= 60 && height >= 20 {
-        Padding::new(2, 2, 1, 1)
-    } else if width >= 24 {
-        Padding::horizontal(1)
-    } else {
-        Padding::ZERO
-    };
+    clear_popup(frame, popup);
+    let padding = shell_padding(width, height);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -58,6 +86,16 @@ pub(crate) fn shell_with_animation(
     frame.render_widget(block, popup);
     inner
 }
+pub(crate) fn shell_padding(width: u16, height: u16) -> Padding {
+    if width >= 60 && height >= 20 {
+        Padding::new(2, 2, 1, 1)
+    } else if width >= 24 {
+        Padding::horizontal(1)
+    } else {
+        Padding::ZERO
+    }
+}
+
 pub fn regions(inner: Rect) -> Regions {
     let parts = Layout::vertical([
         Constraint::Min(1),
@@ -241,17 +279,17 @@ fn body_text(text: impl Into<String>) -> String {
         .join("\n")
 }
 
+pub(crate) fn wrapped_body(text: impl Into<String>) -> Paragraph<'static> {
+    Paragraph::new(body_text(text)).wrap(Wrap { trim: false })
+}
+
 /// Fixed summaries have no navigation and must not advertise scrolling.
 pub(crate) fn static_body(frame: &mut Frame<'_>, area: Rect, text: impl Into<String>) {
-    frame.render_widget(
-        Paragraph::new(body_text(text)).wrap(Wrap { trim: false }),
-        area,
-    );
+    frame.render_widget(wrapped_body(text), area);
 }
 
 pub fn body(frame: &mut Frame<'_>, area: Rect, text: impl Into<String>, scroll: u16) -> u16 {
-    let paragraph = Paragraph::new(body_text(text)).wrap(Wrap { trim: false });
-    crate::scrollbar::paragraph(frame, area, paragraph, scroll)
+    crate::scrollbar::paragraph(frame, area, wrapped_body(text), scroll)
 }
 
 /// A fixed review body can be reused across edits to the surrounding form.
@@ -304,6 +342,25 @@ impl CachedBody {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn popup_border_clears_a_wide_glyph_crossing_its_left_edge() {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(24, 8)).unwrap();
+        terminal
+            .draw(|frame| {
+                frame.buffer_mut().set_string(5, 3, "界", Style::default());
+                draw_overlay(frame, None, None, |frame| {
+                    shell(frame, "Modal", 12, 6);
+                });
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(5, 3)].symbol(), " ");
+        assert_eq!(buffer[(6, 3)].symbol(), "│");
+        assert_eq!(buffer[(6, 3)].fg, Color::Cyan);
+    }
+
     #[test]
     fn scrolling_body_keeps_last_line_reachable_and_static_summary_has_no_bar() {
         let mut terminal =

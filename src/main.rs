@@ -52,6 +52,11 @@ enum Command {
         #[arg(long)]
         text: bool,
     },
+    /// Configure a checkout preview without opening the terminal interface.
+    Preview {
+        #[command(subcommand)]
+        command: PreviewCommand,
+    },
     /// Browse sessions in the terminal.
     Browse {
         #[arg(value_name = "PATH", value_parser = clap::builder::OsStringValueParser::new().try_map(parse_folder))]
@@ -71,6 +76,20 @@ enum Command {
         json: bool,
     },
 }
+
+#[derive(Subcommand)]
+enum PreviewCommand {
+    /// Save an executable and arguments for this worktree only (JSON output).
+    Set {
+        /// Select the checkout containing this directory (defaults to the current directory).
+        #[arg(long, value_parser = clap::builder::OsStringValueParser::new().try_map(parse_folder))]
+        worktree: Option<PathBuf>,
+        /// Pass the executable and its arguments after --.
+        #[arg(last = true, required = true, num_args = 1.., value_name = "COMMAND")]
+        arguments: Vec<String>,
+    },
+}
+
 fn parse_folder(value: std::ffi::OsString) -> Result<PathBuf, String> {
     let path = PathBuf::from(&value);
     if value.is_empty() {
@@ -113,12 +132,28 @@ async fn run(cli: Cli, launched: std::time::Instant) -> Result<u8, Box<dyn std::
     };
     trace.mark("launch", None);
     let env = Environment::capture()?;
-    let config = config::resolve(&env, cli.config.as_deref(), &cli.codex_home)?;
     let command = cli.command.unwrap_or(Command::Browse {
         path: cli.path,
         fixture: None,
         include_archived: false,
     });
+    if let Command::Preview {
+        command: PreviewCommand::Set {
+            worktree,
+            arguments,
+        },
+    } = command
+    {
+        let path = worktree.as_deref().unwrap_or(&env.cwd);
+        let config = env.config_path(cli.config.as_deref())?;
+        let root = tracr::checkout_preview::set_override(path, &config, arguments.clone()).await?;
+        println!(
+            "{}",
+            serde_json::json!({ "worktree": root, "command": arguments })
+        );
+        return Ok(0);
+    }
+    let config = config::resolve(&env, cli.config.as_deref(), &cli.codex_home)?;
     if let Command::MoveSession {
         session_id,
         destination,
@@ -160,7 +195,9 @@ async fn run(cli: Cli, launched: std::time::Instant) -> Result<u8, Box<dyn std::
         return Ok(if report.complete { 0 } else { 1 });
     }
     let (fixture, include_archived) = match &command {
-        Command::Worktrees { .. } | Command::MoveSession { .. } => unreachable!(),
+        Command::Worktrees { .. } | Command::MoveSession { .. } | Command::Preview { .. } => {
+            unreachable!()
+        }
         Command::Browse {
             fixture,
             include_archived,
@@ -232,10 +269,12 @@ async fn run(cli: Cli, launched: std::time::Instant) -> Result<u8, Box<dyn std::
         }
     }
     match command {
-        Command::Worktrees { .. } | Command::MoveSession { .. } => unreachable!(),
+        Command::Worktrees { .. } | Command::MoveSession { .. } | Command::Preview { .. } => {
+            unreachable!()
+        }
         Command::Browse { .. } => {
             trace.mark("browser_configured", Some(browser.specs.len()));
-            tracr::tui::run_with_startup_trace(browser, trace).await?;
+            tracr::tui::run_with_preview_config(browser, trace, Some(config.config_path)).await?;
             Ok(tracr::dev_reload::exit_code())
         }
         Command::List { json, .. } => {

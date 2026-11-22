@@ -617,6 +617,10 @@ impl Reader {
         })
     }
 
+    pub(crate) fn terminal_background(&self) -> Option<Rgb> {
+        self.decoder.palette_background
+    }
+
     /// Read a main-list navigation run without replaying stale held-key input.
     /// Other consumers (especially child terminals) must use `read` unchanged.
     pub fn read_navigation(&mut self) -> io::Result<Input> {
@@ -1090,6 +1094,7 @@ mod tests {
         let mut reader = Reader::default();
         reader.decoder.palette_query = true;
         reader.decoder.feed(b"\x1b]11;rgb:aa/bb/cc\x07");
+        assert_eq!(reader.terminal_background(), Some([0xaa, 0xbb, 0xcc]));
         assert_eq!(reader.activity_palette(), Some(Palette { green: None }));
         reader.decoder.feed(b"\x1b]4;2;rgb:00/cc/00\x07");
         assert_eq!(

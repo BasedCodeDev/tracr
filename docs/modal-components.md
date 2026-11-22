@@ -4,6 +4,10 @@ Use `crate::modal` for the frame and controls. Keep backend calls, validation,
 permission checks, and tasks in the workflow module. Do not copy a dialog's
 centering arithmetic or embed buttons in its scrolling paragraph.
 
+Register new dialogs in the TUI's modal selection and drawing functions. The
+TUI renders the current screen, then calls `modal::draw_overlay` to dim it and
+draw the active dialog. The dialog renderer draws its foreground only.
+
 `modal::shell` draws a centered frame and returns its padded interior. Preferred
 sizes describe the outer frame; padding shrinks on small terminals. `regions`
 reserves a scrollable body, two-line status area, action row, and keyboard hints.

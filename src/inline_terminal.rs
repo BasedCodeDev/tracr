@@ -13,9 +13,7 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::Span,
-    widgets::{
-        Block, BorderType, Borders, Cell, Clear, Padding, Paragraph, Row, Table, TableState, Wrap,
-    },
+    widgets::{Block, BorderType, Borders, Cell, Padding, Paragraph, Row, Table, TableState, Wrap},
 };
 use std::{
     io::{self, Read, Write},
@@ -1459,7 +1457,7 @@ impl Manager {
         Ok(Input::Consumed)
     }
     pub fn draw(&mut self, frame: &mut Frame<'_>, area: Rect, focused: bool, framed: bool) -> bool {
-        self.draw_with_worktree(frame, area, focused, framed, None)
+        self.draw_with_worktree(frame, area, focused, framed, None, None)
     }
 
     pub(crate) fn draw_with_worktree(
@@ -1469,6 +1467,7 @@ impl Manager {
         focused: bool,
         framed: bool,
         worktree: Option<&WorktreeLabel>,
+        preview_hint: Option<&str>,
     ) -> bool {
         const TITLE: &str = " Codex ";
         // One cell for the corner and one for the stroke after the title.
@@ -1609,6 +1608,18 @@ impl Manager {
                 Paragraph::new(label).style(Style::default().fg(Color::Yellow).bg(Color::Black)),
                 Rect::new(right.saturating_sub(width), top.y, width, 1),
             );
+        } else if let Some(hint) = preview_hint {
+            use unicode_width::UnicodeWidthStr;
+            let right = top
+                .right()
+                .saturating_sub(label_width + u16::from(label_width > 0));
+            let width = hint.width() as u16;
+            if right.saturating_sub(top.x) >= width + 20 {
+                frame.render_widget(
+                    Paragraph::new(hint).style(Style::default().fg(Color::Cyan).bg(Color::Black)),
+                    Rect::new(right - width, top.y, width, 1),
+                );
+            }
         }
         if focused
             && s.writable()
@@ -1675,10 +1686,7 @@ impl Manager {
             width,
             height,
         );
-        if let Some(animation) = animation {
-            animation.cover(area);
-        }
-        frame.render_widget(Clear, area);
+        crate::modal::clear_popup(frame, area);
         let block = Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Thick)
@@ -2346,7 +2354,14 @@ mod tests {
         for (framed, focused) in [(false, true), (true, true), (true, false)] {
             terminal
                 .draw(|frame| {
-                    manager.draw_with_worktree(frame, frame.area(), focused, framed, Some(&label));
+                    manager.draw_with_worktree(
+                        frame,
+                        frame.area(),
+                        focused,
+                        framed,
+                        Some(&label),
+                        None,
+                    );
                 })
                 .unwrap();
             let buffer = terminal.backend().buffer();
@@ -2379,7 +2394,7 @@ mod tests {
         manager.sessions[0].parser.set_scrollback(5);
         terminal
             .draw(|frame| {
-                manager.draw_with_worktree(frame, frame.area(), true, false, Some(&label));
+                manager.draw_with_worktree(frame, frame.area(), true, false, Some(&label), None);
             })
             .unwrap();
         let buffer = terminal.backend().buffer();
@@ -2389,7 +2404,14 @@ mod tests {
 
         terminal
             .draw(|frame| {
-                manager.draw_with_worktree(frame, Rect::new(5, 2, 10, 6), true, true, Some(&label));
+                manager.draw_with_worktree(
+                    frame,
+                    Rect::new(5, 2, 10, 6),
+                    true,
+                    true,
+                    Some(&label),
+                    None,
+                );
             })
             .unwrap();
         let buffer = terminal.backend().buffer();

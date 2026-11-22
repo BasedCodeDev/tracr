@@ -2,7 +2,7 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 use ratatui::{
     Frame,
-    widgets::{Paragraph, Wrap},
+    widgets::{Clear, Paragraph, Wrap},
 };
 use std::cell::Cell;
 
@@ -174,6 +174,7 @@ impl ErrorDialog {
     ) {
         let area = frame.area();
         if area.width < 12 || area.height < 4 {
+            frame.render_widget(Clear, area);
             frame.render_widget(Paragraph::new("tracr: enlarge terminal"), area);
             return;
         }

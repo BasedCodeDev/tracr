@@ -550,7 +550,11 @@ pub struct View {
     pub terminals: std::cell::RefCell<crate::inline_terminal::Manager>,
     #[doc(hidden)]
     pub activity_animation: ActivityAnimation,
+    #[doc(hidden)]
+    pub terminal_background: Option<[u8; 3]>,
     pub session_preview: std::cell::RefCell<crate::session_preview::Controller>,
+    #[doc(hidden)]
+    pub checkout_preview: crate::checkout_preview::Controller,
     pub terminal_recovery: Option<crate::terminal_recovery::Dialog>,
     pub history: crate::git_history::History,
     pub git_sessions: std::cell::RefCell<crate::git_sessions::Presentation>,
@@ -614,6 +618,7 @@ impl Default for View {
     fn default() -> Self {
         Self {
             folder_navigation: Default::default(),
+            checkout_preview: Default::default(),
             folder_rows_snapshot: Default::default(),
             selected_folder_terminal: None,
             selected_session_terminal: None,
@@ -625,6 +630,7 @@ impl Default for View {
             layout_mode: Default::default(),
             terminals: Default::default(),
             activity_animation: Default::default(),
+            terminal_background: None,
             session_preview: Default::default(),
             terminal_recovery: Default::default(),
             history: Default::default(),
@@ -930,24 +936,63 @@ impl View {
     }
 
     fn modal_open(&self) -> bool {
-        self.terminal_recovery.is_some()
-            || self.error_dialog.is_some()
-            || self.worktree_create.is_some()
-            || self.folder_move.is_some()
-            || self.discard.is_some()
-            || self.session_release.is_some()
-            || self.relink.is_some()
-            || self.info.is_some()
-            || self.commit_info.is_some()
-            || self.source_picker.is_some()
-            || self.worktree_picker.is_some()
-            || self.help
-            || self.editing
-            || self.preparing
+        self.preparing || self.workflow_modal().is_some()
+    }
+
+    fn workflow_modal(&self) -> Option<Modal<'_>> {
+        // Recovery and reports take precedence over the dialog that opened them.
+        if let Some(dialog) = &self.terminal_recovery {
+            Some(Modal::TerminalRecovery(dialog))
+        } else if let Some(dialog) = &self.error_dialog {
+            Some(Modal::Error(dialog))
+        } else if let Some(modal) = &self.session_release {
+            Some(Modal::SessionRelease(modal))
+        } else if let Some(modal) = &self.discard {
+            Some(Modal::Discard(modal))
+        } else if let Some(modal) = &self.worktree_create {
+            Some(Modal::WorktreeCreate(modal))
+        } else if let Some(modal) = &self.folder_move {
+            Some(Modal::FolderMove(modal))
+        } else if let Some(info) = &self.commit_info {
+            Some(Modal::CommitInfo(info))
+        } else if let Some(info) = &self.info {
+            Some(Modal::SessionInfo(info))
+        } else if let Some(modal) = &self.relink {
+            Some(Modal::Relink(modal))
+        } else if self.editing {
+            Some(Modal::Search)
+        } else if let Some(selected) = self.source_picker {
+            Some(Modal::Harness(selected))
+        } else if self.help {
+            Some(Modal::Help)
+        } else {
+            self.worktree_picker.as_ref().map(Modal::WorktreePicker)
+        }
     }
 
     fn terminal_focused(&self) -> bool {
         !self.drawer_open && self.context() == 1 && !self.modal_open()
+    }
+
+    fn review_captures_input(&self) -> bool {
+        self.terminal_focused()
+            && !self.terminals.borrow().has_overlay()
+            && self
+                .checkout_preview
+                .owns_review(self.terminals.borrow().active)
+    }
+
+    fn checkout_preview_owner(&self) -> Option<crate::checkout_preview::Owner> {
+        let terminals = self.terminals.borrow();
+        let id = terminals.active?;
+        let terminal = terminals
+            .open_terminals()
+            .find(|terminal| terminal.id == id)?;
+        (!terminal.is_closing()).then(|| crate::checkout_preview::Owner {
+            id,
+            key: terminal.key.clone(),
+            folder: terminal.folder.clone(),
+        })
     }
 
     fn context(&self) -> usize {
@@ -1751,72 +1796,104 @@ fn git_session_spans(
     spans
 }
 
+enum Modal<'a> {
+    Terminal,
+    CheckoutSetup,
+    CheckoutReview,
+    TerminalRecovery(&'a crate::terminal_recovery::Dialog),
+    Error(&'a crate::error_dialog::ErrorDialog),
+    SessionRelease(&'a crate::session_release_ui::Modal),
+    Discard(&'a crate::worktree_discard_ui::Modal),
+    WorktreeCreate(&'a crate::worktree_create_ui::Modal),
+    FolderMove(&'a crate::folder_move_ui::Modal),
+    CommitInfo(&'a crate::commit_info::Dialog),
+    SessionInfo(&'a InfoModal),
+    Relink(&'a RelinkModal),
+    Search,
+    Harness(usize),
+    Help,
+    WorktreePicker(&'a WorktreePicker),
+}
+
 pub fn draw(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
     let mut reminder = view.drawer_reminder.get();
     reminder.expire(std::time::Instant::now());
     view.drawer_reminder.set(reminder);
     view.terminals.borrow_mut().visible = false;
     view.session_preview.borrow_mut().terminals.visible = false;
-    if let Some(dialog) = &view.terminal_recovery {
-        dialog.draw(frame);
-        return;
-    }
-
-    if let Some(dialog) = &view.error_dialog {
-        dialog.draw(frame);
-        return;
-    }
-    if let Some(modal) = &view.session_release {
-        modal.draw(frame);
-        return;
-    }
-    if let Some(modal) = &view.discard {
-        modal.draw(frame);
-        return;
-    }
-    if let Some(modal) = &view.worktree_create {
-        modal.draw(frame);
-        return;
-    }
-    if let Some(modal) = &view.folder_move {
-        modal.draw(frame, browser);
-        return;
-    }
-    if let Some(info) = &view.commit_info {
-        info.draw(frame);
-        return;
-    }
-    if let Some(info) = &view.info {
-        info.dialog
-            .draw_with_animation(frame, Some(&view.activity_animation));
-        return;
-    }
     let area = frame.area();
     view.layout_mode
         .set(LayoutMode::for_size(area.width, area.height));
-    if !view.drawer_open && view.terminals.borrow().active.is_some() && !view.modal_open() {
-        let label =
-            view.terminals.borrow().active_folder().and_then(|folder| {
-                crate::inline_terminal::WorktreeLabel::for_folder(browser, &folder)
-            });
-        view.terminals
-            .borrow_mut()
-            .draw_with_worktree(frame, area, true, false, label.as_ref());
-        let mut reminder = view.drawer_reminder.get();
-        let visible = reminder.visible(
-            std::time::Instant::now(),
-            area.width >= 9 && area.height >= 3 && !view.terminals.borrow().has_overlay(),
-        );
-        view.drawer_reminder.set(reminder);
-        if visible {
-            frame.render_widget(
-                Paragraph::new("Alt+~")
-                    .style(Style::default().fg(Color::DarkGray).bg(Color::Black)),
-                Rect::new(area.x + 4, area.y + 2, 5, 1),
-            );
-        }
-        return;
+
+    let (fullscreen_terminal, modal) = {
+        let terminals = view.terminals.borrow();
+        let fullscreen_terminal =
+            !view.drawer_open && !view.preparing && terminals.active.is_some();
+        let modal = if terminals.has_overlay() {
+            Some(Modal::Terminal)
+        } else if let Some(modal) = view.workflow_modal() {
+            Some(modal)
+        } else if fullscreen_terminal && view.checkout_preview.has_dialog() {
+            Some(Modal::CheckoutSetup)
+        } else if fullscreen_terminal && view.checkout_preview.shows_review(terminals.active) {
+            Some(Modal::CheckoutReview)
+        } else {
+            None
+        };
+        (fullscreen_terminal, modal)
+    };
+
+    if fullscreen_terminal {
+        draw_fullscreen_terminal(frame, browser, view, modal.is_none());
+    } else {
+        draw_browser(frame, browser, view);
     }
+    if let Some(modal) = modal {
+        crate::modal::draw_overlay(
+            frame,
+            view.terminal_background,
+            Some(&view.activity_animation),
+            |frame| draw_modal(frame, browser, view, modal),
+        );
+    }
+}
+
+fn draw_fullscreen_terminal(frame: &mut Frame<'_>, browser: &Browser, view: &View, focused: bool) {
+    let area = frame.area();
+    let mut terminals = view.terminals.borrow_mut();
+    let reviewing = view.checkout_preview.owns_review(terminals.active);
+    let label = (!reviewing)
+        .then(|| terminals.active_folder())
+        .flatten()
+        .and_then(|folder| crate::inline_terminal::WorktreeLabel::for_folder(browser, &folder));
+    let preview_hint = terminals
+        .active
+        .filter(|_| focused)
+        .map(|id| view.checkout_preview.label(id));
+    terminals.draw_with_worktree(
+        frame,
+        area,
+        focused && !reviewing,
+        false,
+        label.as_ref(),
+        preview_hint,
+    );
+    let mut reminder = view.drawer_reminder.get();
+    let visible = reminder.visible(
+        std::time::Instant::now(),
+        focused && area.width >= 9 && area.height >= 3,
+    );
+    view.drawer_reminder.set(reminder);
+    if visible {
+        frame.render_widget(
+            Paragraph::new("Alt+~").style(Style::default().fg(Color::DarkGray).bg(Color::Black)),
+            Rect::new(area.x + 4, area.y + 2, 5, 1),
+        );
+    }
+}
+
+fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
+    let area = frame.area();
     if area.width < 12 || area.height < 4 {
         frame.render_widget(Paragraph::new("tracr: enlarge terminal"), area);
         return;
@@ -2098,183 +2175,213 @@ pub fn draw(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
     if footer_height > 0 {
         frame.render_widget(Paragraph::new(message), layout[1]);
     }
-    if let Some(picker) = &view.worktree_picker {
-        let popup = Rect::new(
-            area.x + 1,
-            area.y + 1,
-            area.width.saturating_sub(2),
-            area.height.saturating_sub(2).min(16),
-        );
-        picker
-            .page_size
-            .set(usize::from(popup.height.saturating_sub(2)) / 2);
-        let items: Vec<_> = picker
-            .matches
-            .iter()
-            .map(|w| {
-                let branch = w
-                    .branch
-                    .as_deref()
-                    .map(|b| b.trim_start_matches("refs/heads/"))
-                    .unwrap_or("detached");
-                ListItem::new(vec![
-                    Line::from(safe_text(branch)),
-                    Line::from(safe_text(&w.path.display().to_string())),
-                ])
-            })
-            .collect();
-        view.activity_animation.cover(popup);
-        frame.render_widget(Clear, popup);
-        let lines = scrollbar::ListLines::new(&items);
-        let mut state = ListState::default().with_selected(Some(picker.selected));
-        frame.render_stateful_widget(
-            List::new(items)
-                .block(
-                    block("Choose worktree — ↑/↓ · Enter selects · Esc cancels", true)
-                        .padding(ratatui::widgets::Padding::right(1)),
-                )
-                .highlight_symbol("> ")
-                .highlight_style(Style::default().add_modifier(Modifier::BOLD)),
-            popup,
-            &mut state,
-        );
-        let body = block("", true).inner(popup);
+}
+
+fn draw_modal(frame: &mut Frame<'_>, browser: &Browser, view: &View, modal: Modal<'_>) {
+    match modal {
+        Modal::Terminal => view.terminals.borrow().draw_activity_overlay(
+            frame,
+            browser,
+            Some(&view.activity_animation),
+        ),
+        Modal::CheckoutSetup => view.checkout_preview.draw_dialog(frame),
+        Modal::CheckoutReview => {
+            let terminals = view.terminals.borrow();
+            let title = terminals
+                .open_terminals()
+                .find(|terminal| Some(terminal.id) == terminals.active)
+                .map_or("", |terminal| terminal.title.as_str());
+            view.checkout_preview.draw_review(frame, title);
+        }
+        Modal::TerminalRecovery(dialog) => dialog.draw(frame),
+        Modal::Error(dialog) => dialog.draw(frame),
+        Modal::SessionRelease(modal) => modal.draw(frame),
+        Modal::Discard(modal) => modal.draw(frame),
+        Modal::WorktreeCreate(modal) => modal.draw(frame),
+        Modal::FolderMove(modal) => modal.draw(frame, browser),
+        Modal::CommitInfo(info) => info.draw(frame),
+        Modal::SessionInfo(info) => info
+            .dialog
+            .draw_with_animation(frame, Some(&view.activity_animation)),
+        Modal::Relink(modal) => draw_relink(frame, browser, view, modal),
+        Modal::Search => draw_search(frame, browser, view),
+        Modal::Harness(selected) => draw_source_picker(frame, browser, view, selected),
+        Modal::Help => draw_help(frame, browser, view),
+        Modal::WorktreePicker(picker) => draw_worktree_picker(frame, picker),
+    }
+}
+
+fn draw_worktree_picker(frame: &mut Frame<'_>, picker: &WorktreePicker) {
+    let area = frame.area();
+    if area.width < 12 || area.height < 4 {
+        picker.page_size.set(0);
+        frame.render_widget(Clear, area);
+        frame.render_widget(Paragraph::new("tracr: enlarge terminal"), area);
+        return;
+    }
+    let popup = Rect::new(
+        area.x + 1,
+        area.y + 1,
+        area.width.saturating_sub(2),
+        area.height.saturating_sub(2).min(16),
+    );
+    picker
+        .page_size
+        .set(usize::from(popup.height.saturating_sub(2)) / 2);
+    let items: Vec<_> = picker
+        .matches
+        .iter()
+        .map(|w| {
+            let branch = w
+                .branch
+                .as_deref()
+                .map(|b| b.trim_start_matches("refs/heads/"))
+                .unwrap_or("detached");
+            ListItem::new(vec![
+                Line::from(safe_text(branch)),
+                Line::from(safe_text(&w.path.display().to_string())),
+            ])
+        })
+        .collect();
+    crate::modal::clear_popup(frame, popup);
+    let lines = scrollbar::ListLines::new(&items);
+    let mut state = ListState::default().with_selected(Some(picker.selected));
+    frame.render_stateful_widget(
+        List::new(items)
+            .block(
+                block("Choose worktree — ↑/↓ · Enter selects · Esc cancels", true)
+                    .padding(ratatui::widgets::Padding::right(1)),
+            )
+            .highlight_symbol("> ")
+            .highlight_style(Style::default().add_modifier(Modifier::BOLD)),
+        popup,
+        &mut state,
+    );
+    let body = block("", true).inner(popup);
+    scrollbar::draw(
+        frame,
+        scrollbar::inside_border_track(popup, body),
+        lines.total(),
+        usize::from(body.height),
+        lines.top(state.offset()),
+    );
+}
+
+fn draw_source_picker(frame: &mut Frame<'_>, browser: &Browser, view: &View, selected: usize) {
+    let inner = crate::modal::shell(frame, "Choose harness", 76, 18);
+    let regions = crate::modal::regions(inner);
+    modal_actions(
+        frame,
+        regions.actions,
+        "Cancel",
+        "Create session",
+        view.source_control,
+        !creation_sources(browser).is_empty(),
+        true,
+    );
+    frame.render_widget(
+        Paragraph::new("↑/↓ select · Enter creates · Esc cancels"),
+        regions.hints,
+    );
+    view.source_page_size.set(usize::from(regions.body.height));
+    let items: Vec<_> = creation_sources(browser)
+        .iter()
+        .map(|&i| ListItem::new(safe_text(&browser.specs[i].label())))
+        .collect();
+    let total = items.len();
+    let body = scrollbar::content_area(regions.body, total);
+    let mut state = ListState::default().with_selected(Some(selected));
+    frame.render_stateful_widget(
+        List::new(items)
+            .highlight_symbol("> ")
+            .highlight_style(selection_style(view.source_control == 0)),
+        body,
+        &mut state,
+    );
+    if body.width < regions.body.width {
         scrollbar::draw(
             frame,
-            scrollbar::inside_border_track(popup, body),
-            lines.total(),
+            scrollbar::border_track(regions.body, body),
+            total,
             usize::from(body.height),
-            lines.top(state.offset()),
+            state.offset(),
         );
     }
-    if view.help {
-        draw_help(frame, browser, view);
+}
+
+fn draw_relink(frame: &mut Frame<'_>, browser: &Browser, view: &View, modal: &RelinkModal) {
+    if modal.preview.is_none() && modal.picker.is_some() {
+        draw_path_picker(frame, modal);
+        return;
     }
-    if let Some(selected) = view.source_picker {
-        let inner = crate::modal::shell_with_animation(
-            frame,
-            "Choose harness",
-            76,
-            18,
-            Some(&view.activity_animation),
-        );
-        let regions = crate::modal::regions(inner);
-        modal_actions(
-            frame,
-            regions.actions,
-            "Cancel",
-            "Create session",
-            view.source_control,
-            !creation_sources(browser).is_empty(),
-            true,
-        );
-        frame.render_widget(
-            Paragraph::new("↑/↓ select · Enter creates · Esc cancels"),
-            regions.hints,
-        );
-        view.source_page_size.set(usize::from(regions.body.height));
-        let items: Vec<_> = creation_sources(browser)
-            .iter()
-            .map(|&i| ListItem::new(safe_text(&browser.specs[i].label())))
-            .collect();
-        let total = items.len();
-        let body = scrollbar::content_area(regions.body, total);
-        let mut state = ListState::default().with_selected(Some(selected));
-        frame.render_stateful_widget(
-            List::new(items)
-                .highlight_symbol("> ")
-                .highlight_style(selection_style(view.source_control == 0)),
-            body,
-            &mut state,
-        );
-        if body.width < regions.body.width {
-            scrollbar::draw(
-                frame,
-                scrollbar::border_track(regions.body, body),
-                total,
-                usize::from(body.height),
-                state.offset(),
-            );
-        }
-    }
-    if view.editing {
-        draw_search(frame, browser, view);
-    }
-    if let Some(modal) = &view.relink {
-        if modal.preview.is_none() && modal.picker.is_some() {
-            draw_path_picker(frame, modal);
-            return;
-        }
-        let mut text = format!(
-            "{}\nSource: {}\nFrom: {}\nArchived: {}\n\nDestination: {}\n\n",
-            safe_text(&modal.session.title),
-            safe_text(&browser.specs.iter().find(|spec|matches!(spec,crate::browser::SourceSpec::Codex{source,..} if source.id==modal.session.key.source_id)).map(|spec|spec.label()).unwrap_or_else(||modal.session.key.source_id.0.clone())),
-            safe_text(
-                &modal
-                    .session
-                    .cwd
-                    .as_ref()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_default()
-            ),
-            modal.session.archived,
-            safe_text(&modal.input)
-        );
-        if let Some(preview) = &modal.preview {
-            text.push_str(&format!(
-                "Permissions: {}\nOther session settings are preserved.\nOnly this session changes folders. Project files stay where they are.\nDetached idle sessions are released automatically after confirmation.\nIdle describes agent activity; background commands may still block moving.\n\n",
-                preview.profile.label()
-            ));
-        }
-        let controls = if modal.busy {
-            modal
-                .error
-                .as_deref()
-                .unwrap_or("Checking native state… Please wait.")
-        } else if modal.preview.is_some() {
-            "Enter confirms • Esc cancels"
-        } else {
-            "Type an existing folder • Enter previews • Esc cancels"
-        };
-        if let Some(error) = modal.error.as_ref().filter(|_| !modal.busy) {
-            text.push_str(&format!("\n\n{}", safe_text(error)));
-        }
-        let inner = crate::modal::shell_with_animation(
-            frame,
-            if modal.recovery {
-                "Inspect/recover relocation"
-            } else {
-                "Move session"
-            },
-            84,
-            28,
-            Some(&view.activity_animation),
-        );
-        let regions = crate::modal::regions(inner);
-        view.relink_scroll_limit.set(crate::modal::body(
-            frame,
-            regions.body,
-            text,
-            view.relink_scroll,
+    let mut text = format!(
+        "{}\nSource: {}\nFrom: {}\nArchived: {}\n\nDestination: {}\n\n",
+        safe_text(&modal.session.title),
+        safe_text(&browser.specs.iter().find(|spec|matches!(spec,crate::browser::SourceSpec::Codex{source,..} if source.id==modal.session.key.source_id)).map(|spec|spec.label()).unwrap_or_else(||modal.session.key.source_id.0.clone())),
+        safe_text(
+            &modal
+                .session
+                .cwd
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default()
+        ),
+        modal.session.archived,
+        safe_text(&modal.input)
+    );
+    if let Some(preview) = &modal.preview {
+        text.push_str(&format!(
+            "Permissions: {}\nOther session settings are preserved.\nOnly this session changes folders. Project files stay where they are.\nDetached idle sessions are released automatically after confirmation.\nIdle describes agent activity; background commands may still block moving.\n\n",
+            preview.profile.label()
         ));
-        frame.render_widget(
-            Paragraph::new(controls).wrap(Wrap { trim: false }),
-            regions.status,
-        );
-        modal_actions(
-            frame,
-            regions.actions,
-            "Cancel",
-            if modal.recovery {
-                "Continue recovery"
-            } else {
-                "Move session"
-            },
-            if view.relink_back { 1 } else { 2 },
-            !modal.busy,
-            !modal.executing,
-        );
     }
+    let controls = if modal.busy {
+        modal
+            .error
+            .as_deref()
+            .unwrap_or("Checking native state… Please wait.")
+    } else if modal.preview.is_some() {
+        "Enter confirms • Esc cancels"
+    } else {
+        "Type an existing folder • Enter previews • Esc cancels"
+    };
+    if let Some(error) = modal.error.as_ref().filter(|_| !modal.busy) {
+        text.push_str(&format!("\n\n{}", safe_text(error)));
+    }
+    let inner = crate::modal::shell(
+        frame,
+        if modal.recovery {
+            "Inspect/recover relocation"
+        } else {
+            "Move session"
+        },
+        84,
+        28,
+    );
+    let regions = crate::modal::regions(inner);
+    view.relink_scroll_limit.set(crate::modal::body(
+        frame,
+        regions.body,
+        text,
+        view.relink_scroll,
+    ));
+    frame.render_widget(
+        Paragraph::new(controls).wrap(Wrap { trim: false }),
+        regions.status,
+    );
+    modal_actions(
+        frame,
+        regions.actions,
+        "Cancel",
+        if modal.recovery {
+            "Continue recovery"
+        } else {
+            "Move session"
+        },
+        if view.relink_back { 1 } else { 2 },
+        !modal.busy,
+        !modal.executing,
+    );
 }
 
 fn modal_actions(
@@ -3283,13 +3390,7 @@ fn filtered_menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
 }
 
 fn draw_help(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
-    let inner = crate::modal::shell_with_animation(
-        frame,
-        "Actions & shortcuts",
-        80,
-        28,
-        Some(&view.activity_animation),
-    );
+    let inner = crate::modal::shell(frame, "Actions & shortcuts", 80, 28);
     if inner.width < 26 || inner.height < 7 {
         view.help_page.borrow_mut().clear();
         frame.render_widget(
@@ -3532,7 +3633,7 @@ fn session_label(
 
 fn draw_search(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
     let area = frame.area();
-    let inner = crate::modal::shell_with_animation(
+    let inner = crate::modal::shell(
         frame,
         if browser.focus_root.is_some() {
             "Search within folder"
@@ -3543,7 +3644,6 @@ fn draw_search(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
             .saturating_sub(if area.width >= 28 { 4 } else { 0 }),
         area.height
             .saturating_sub(if area.height >= 12 { 2 } else { 0 }),
-        Some(&view.activity_animation),
     );
     let compact = inner.height < 18;
     let short = inner.height < 12;
@@ -4096,6 +4196,7 @@ fn draw_pane(frame: &mut Frame<'_>, area: Rect, pane: usize, browser: &Browser, 
                 view.terminal_focused(),
                 drawer_visible,
                 label.as_ref(),
+                None,
             ) {
                 if focused && !view.git_details_focused {
                     draw_action_hint(frame, area, view.terminal_focused(), false);
@@ -6014,14 +6115,33 @@ fn track_startup_wait(
     }
 }
 
+fn preview_runtime(
+    browser: &Browser,
+    owner: &crate::checkout_preview::Owner,
+) -> crate::domain::RuntimeStatus {
+    owner
+        .key
+        .as_ref()
+        .map_or(Default::default(), |key| browser.runtime_status(key))
+}
+
 pub async fn run(browser: Browser) -> Result<(), Box<dyn std::error::Error>> {
     run_with_startup_trace(browser, Default::default()).await
 }
 
 #[doc(hidden)]
 pub async fn run_with_startup_trace(
+    browser: Browser,
+    trace: crate::startup_trace::Trace,
+) -> Result<(), Box<dyn std::error::Error>> {
+    run_with_preview_config(browser, trace, Default::default()).await
+}
+
+#[doc(hidden)]
+pub async fn run_with_preview_config(
     mut browser: Browser,
     mut trace: crate::startup_trace::Trace,
+    config: Option<std::path::PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err("interactive browsing requires a terminal; use 'tracr list'".into());
@@ -6056,6 +6176,7 @@ pub async fn run_with_startup_trace(
         message: browser.state_warning.take(),
         ..View::default()
     };
+    view.checkout_preview.set_config(config);
     let host = match crate::terminal_host::Client::connect() {
         Ok(host) => host,
         Err(error) => {
@@ -6147,6 +6268,11 @@ pub async fn run_with_startup_trace(
             // A snapshot must never survive discovery, scope, or tree changes.
             view.folder_rows_snapshot = None;
             if view.activity_animation.set_palette(input_reader.activity_palette()) { idle.wake(); }
+            let background = input_reader.terminal_background();
+            if view.terminal_background != background {
+                view.terminal_background = background;
+                idle.wake();
+            }
             if let Some(notice) = browser.focus_notice.take() { view.message = Some(notice); idle.wake(); }
             // Terminal output and copy results belong to the coding surface even
             // when the drawer currently owns input.
@@ -6217,6 +6343,35 @@ pub async fn run_with_startup_trace(
                     Some((terminals.conversation_key(terminal)?.clone(), terminal.codex_activity?))
                 }).collect();
                 if browser.set_terminal_activity(activity) || context_changed { idle.wake(); }
+            }
+            if view.checkout_preview.needs_poll() {
+                let review_captures_input = view.review_captures_input();
+                let owner = view.checkout_preview_owner();
+                let interactive = view.terminal_focused() && !view.terminals.borrow().has_overlay();
+                if view.checkout_preview.update(
+                    owner.as_ref(),
+                    interactive,
+                    outer_focused,
+                    |owner| preview_runtime(&browser, owner),
+                    |owner, root| owner.key.as_ref().and_then(|key| browser.session_folder(key))
+                        .map(|folder| folder.starts_with(root)),
+                ).await {
+                    idle.wake();
+                }
+                if view.checkout_preview.poll_review(&browser).await {
+                    idle.wake();
+                }
+                // Drop input queued during review or cleanup before exposing the agent
+                // terminal again, but keep focus reports for the completion hint.
+                if review_captures_input && !view.review_captures_input() {
+                    while input_reader.poll(Duration::ZERO)? {
+                        match input_reader.read()?.event {
+                            Event::FocusGained => outer_focused = true,
+                            Event::FocusLost => outer_focused = false,
+                            _ => {}
+                        }
+                    }
+                }
             }
             let search_active = view.editing && browser.deep_search && !view.search_query.trim().is_empty();
             if content_search.tick(&mut browser, search_active) {
@@ -6524,7 +6679,14 @@ pub async fn run_with_startup_trace(
                     Ok(RelinkResult::Applied(crate::relocation::Outcome::Verified(p)))=>{
                         view.terminal_recovery=None;view.relink=None;view.focus=1;if p.archived {browser.include_archived=true;}browser.open_folder(p.target.clone());
                         browser.selected=Some(p.key.clone());relocated=Some(p);
-                        view.message=Some("Session relinked and verified.".into());browser.invalidate_git(); discovery.refresh(&mut browser);
+                        let mut message = "Session relinked and verified.".to_owned();
+                        if let Some(notice) = browser.focus_notice.take() {
+                            message.push(' ');
+                            message.push_str(&notice);
+                        }
+                        view.message = Some(message);
+                        browser.invalidate_git();
+                        discovery.refresh(&mut browser);
                     },
                     Ok(RelinkResult::Applied(crate::relocation::Outcome::Rejected(e)))=>{
                         show_relink_failure(&mut view,e,false);browser.invalidate_git(); discovery.refresh(&mut browser);
@@ -6625,7 +6787,6 @@ pub async fn run_with_startup_trace(
             let mut animation_deadline = None;
             terminal.draw(|frame| {
                 draw(frame, &browser, &view);
-                view.terminals.borrow().draw_activity_overlay(frame, &browser, Some(&view.activity_animation));
                 animation_deadline = view.activity_animation.finish(frame, std::time::Instant::now());
             })?;
             frame_timing.finish("ok", None);
@@ -6667,8 +6828,10 @@ pub async fn run_with_startup_trace(
                 }
             }
             guard.enhanced(input_reader.enhanced())?;
-            if let Err(error) = view.terminals.borrow_mut().sync_focus(outer_focused && view.terminal_focused()) { view.message = Some(error.to_string()); }
-            if view.terminals.borrow().input_backlogged() {tokio::time::sleep(wait).await;}
+            let review_captures_input = view.review_captures_input();
+            let terminal_focus = outer_focused && view.terminal_focused() && !view.checkout_preview.has_dialog() && !review_captures_input;
+            if let Err(error) = view.terminals.borrow_mut().sync_focus(terminal_focus) { view.message = Some(error.to_string()); }
+            if !review_captures_input && view.terminals.borrow().input_backlogged() {tokio::time::sleep(wait).await;}
             else if input_reader.poll(wait)? {
                 idle.wake();
                 let packet=if view.coalesce_navigation() { input_reader.read_navigation()? } else { input_reader.read()? };
@@ -6676,6 +6839,27 @@ pub async fn run_with_startup_trace(
                 if matches!(incoming, Event::FocusGained | Event::FocusLost) {
                     outer_focused = matches!(incoming, Event::FocusGained);
                     if view.folder_navigation.pending() { view.folder_navigation.deadline = Some(std::time::Instant::now()); }
+                    continue;
+                }
+                if view.checkout_preview.has_dialog() {
+                    view.checkout_preview.input(incoming, |owner| preview_runtime(&browser, owner));
+                    continue;
+                }
+                if review_captures_input
+                    && !matches!(&incoming, Event::Key(key) if drawer_shortcut(*key))
+                {
+                    view.checkout_preview.review_input(incoming);
+                    continue;
+                }
+                if let Event::Key(key) = &incoming
+                    && key.code == KeyCode::F(5)
+                    && matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT)
+                    && view.terminal_focused() && !view.terminals.borrow().has_overlay()
+                    && let Some(owner) = view.checkout_preview_owner()
+                {
+                    if key.kind == KeyEventKind::Press {
+                        view.checkout_preview.press(owner, key.modifiers == KeyModifiers::SHIFT);
+                    }
                     continue;
                 }
                 if let Event::Key(key) = &incoming {
@@ -7119,6 +7303,7 @@ pub async fn run_with_startup_trace(
         Ok(())
     }
     .await;
+    view.checkout_preview.shutdown().await;
     view.session_preview.get_mut().shutdown().await;
     view.terminals.get_mut().shutdown().await;
     git_watch.stop();
@@ -7146,6 +7331,158 @@ pub async fn run_with_startup_trace(
 mod cleanup_tests {
     use super::*;
     use crate::domain::RuntimeStatus;
+
+    #[test]
+    fn browser_modal_dims_the_current_drawer_and_restores_it_on_close() {
+        let mut browser = entry_fixture(3, 1);
+        let mut view = folder_view();
+        view.message = Some("Browser footer".into());
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+
+        for (width, height) in [(120, 40), (80, 24), (60, 20), (40, 16), (10, 3)] {
+            terminal.backend_mut().resize(width, height);
+            terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
+            let original = terminal.backend().buffer().clone();
+            view.error_dialog = Some(crate::error_dialog::ErrorDialog::new(
+                "Modal error",
+                "",
+                "The operation failed",
+            ));
+            terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
+            let buffer = terminal.backend().buffer();
+            let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+            if width >= 40 {
+                assert!(text.contains("Modal error"));
+                assert!(buffer.content.iter().any(|cell| cell.fg == Color::Cyan));
+            }
+            if width >= 80 {
+                let footer = &buffer[(0, height - 1)];
+                assert_eq!(footer.symbol(), "B");
+                assert_eq!(footer.fg, Color::DarkGray);
+                assert_eq!(footer.modifier, Modifier::DIM);
+            }
+            if width < 40 {
+                assert!(text.starts_with("tracr: enl"));
+                assert!(buffer[(0, 0)].modifier.is_empty());
+            }
+            press(&mut browser, &mut view, KeyCode::Esc);
+            terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
+            assert_eq!(terminal.backend().buffer(), &original);
+        }
+    }
+
+    #[test]
+    fn recovery_dialog_owns_the_foreground_during_relocation() {
+        let browser = entry_fixture(1, 1);
+        let view = View {
+            relink: Some(RelinkModal {
+                session: browser.visible()[0].clone(),
+                input: "/new".into(),
+                picker: None,
+                preview: None,
+                recovery: false,
+                busy: false,
+                executing: false,
+                error: None,
+            }),
+            terminal_recovery: Some(crate::terminal_recovery::Dialog::still_loaded(
+                "Session 0",
+                "/tmp",
+                "/new",
+            )),
+            message: Some("Browser footer".into()),
+            terminal_background: Some([255, 255, 255]),
+            ..View::default()
+        };
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+        terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+        assert!(text.contains("Session is still loaded"));
+        assert!(!text.contains("Move session"));
+        assert_eq!(buffer[(0, 39)].symbol(), "B");
+        assert_eq!(buffer[(0, 39)].fg, Color::Rgb(219, 219, 219));
+    }
+
+    #[test]
+    fn terminal_dialogs_dim_the_agent_and_leave_its_cursor_inactive() {
+        let folder = tempfile::tempdir().unwrap();
+        let browser = Browser::new(vec![]);
+        let view = View {
+            terminal_background: Some([0, 0, 0]),
+            ..View::default()
+        };
+        let area = Rect::new(0, 0, 120, 40);
+        let id = {
+            let mut terminals = view.terminals.borrow_mut();
+            terminals.area = area;
+            terminals
+                .launch(
+                    &crate::domain::LaunchCommand {
+                        executable: "/bin/sh".into(),
+                        args: vec![
+                            "-c".into(),
+                            "printf '\\033[31;44mAgent backdrop\\033[0m'; exec sleep 30".into(),
+                        ],
+                        cwd: folder.path().into(),
+                        env: vec![],
+                    },
+                    None,
+                    "Agent session".into(),
+                )
+                .unwrap();
+            terminals.active.unwrap()
+        };
+        let mut terminal =
+            Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height)).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            view.terminals.borrow_mut().poll();
+            terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
+            let text: String = terminal.backend().buffer().content[..usize::from(area.width)]
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect();
+            if text.starts_with("Agent backdrop") {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        terminal.backend_mut().assert_cursor_position((14, 0));
+        let original = terminal.backend().buffer()[(0, 0)].clone();
+        assert_eq!(
+            (original.fg, original.bg),
+            (Color::Indexed(1), Color::Indexed(4))
+        );
+
+        let mut assert_overlay = |title| {
+            terminal.set_cursor_position((1, 1)).unwrap();
+            terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
+            terminal.backend_mut().assert_cursor_position((1, 1));
+            assert_eq!(view.terminals.borrow().area, area);
+            let buffer = terminal.backend().buffer();
+            let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+            assert!(text.contains(title));
+            assert!(text.starts_with("Agent backdrop"));
+            assert_eq!(buffer[(0, 0)].fg, Color::Rgb(35, 35, 35));
+            assert_eq!(buffer[(0, 0)].bg, Color::Reset);
+            assert!(buffer.content.iter().any(|cell| cell.fg == Color::Cyan));
+        };
+        view.terminals.borrow_mut().open_picker();
+        assert_overlay("Open terminals");
+        view.terminals.borrow_mut().request_close_id(id);
+        assert_overlay("Close terminal");
+        for _ in 0..2 {
+            view.terminals
+                .borrow_mut()
+                .input(&Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)))
+                .unwrap();
+        }
+        terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
+        assert_eq!(terminal.backend().buffer()[(0, 0)], original);
+        terminal.backend_mut().assert_cursor_position((14, 0));
+    }
 
     #[test]
     fn browser_paging_uses_the_rendered_pane_height() {

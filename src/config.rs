@@ -19,6 +19,8 @@ pub enum ConfigError {
     MissingHome,
     #[error("path must not be empty")]
     EmptyPath,
+    #[error("preview override path must be absolute: {0:?}")]
+    RelativePreviewPath(PathBuf),
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -26,6 +28,16 @@ pub enum ConfigError {
 struct FileConfig {
     #[serde(default)]
     codex_homes: Vec<PathBuf>,
+    #[serde(default)]
+    preview_overrides: PreviewOverrides,
+}
+
+pub type PreviewOverrides = std::collections::BTreeMap<PathBuf, PreviewCommand>;
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreviewCommand {
+    pub command: Vec<String>,
 }
 
 /// Explicit environment snapshot keeps configuration tests independent of process globals.
@@ -56,6 +68,15 @@ impl Environment {
         })
     }
 
+    pub fn config_path(&self, explicit: Option<&Path>) -> Result<PathBuf, ConfigError> {
+        match explicit {
+            Some(path) => absolute_path(path, &self.cwd),
+            None => Ok(self
+                .xdg(&self.config_home, ".config")?
+                .join("tracr/config.toml")),
+        }
+    }
+
     fn xdg(&self, value: &Option<PathBuf>, fallback: &str) -> Result<PathBuf, ConfigError> {
         if let Some(path) = value.as_ref().filter(|p| p.is_absolute()) {
             return Ok(path.clone());
@@ -79,6 +100,25 @@ pub struct ResolvedConfig {
     pub codex_sources: Vec<SourceConfig>,
     pub state_dir: PathBuf,
     pub cache_dir: PathBuf,
+    pub config_path: PathBuf,
+}
+
+impl FileConfig {
+    fn validate_preview_paths(&self) -> Result<(), ConfigError> {
+        for path in self.preview_overrides.keys() {
+            if !path.is_absolute() {
+                return Err(ConfigError::RelativePreviewPath(path.clone()));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn preview_overrides(text: &str) -> Result<PreviewOverrides, String> {
+    let file: FileConfig = toml::from_str(text).map_err(|error| error.to_string())?;
+    file.validate_preview_paths()
+        .map_err(|error| error.to_string())?;
+    Ok(file.preview_overrides)
 }
 
 /// Lexical normalization deliberately does not resolve symlinks or require existence.
@@ -121,12 +161,7 @@ pub fn resolve(
     explicit: Option<&Path>,
     cli_homes: &[PathBuf],
 ) -> Result<ResolvedConfig, ConfigError> {
-    let config_path = match explicit {
-        Some(path) => absolute_path(path, &env.cwd)?,
-        None => env
-            .xdg(&env.config_home, ".config")?
-            .join("tracr/config.toml"),
-    };
+    let config_path = env.config_path(explicit)?;
     let file = match std::fs::read_to_string(&config_path) {
         Ok(text) => toml::from_str::<FileConfig>(&text).map_err(|source| ConfigError::Parse {
             path: config_path.clone(),
@@ -142,6 +177,7 @@ pub fn resolve(
             });
         }
     };
+    file.validate_preview_paths()?;
     let (homes, base) = if !cli_homes.is_empty() {
         (cli_homes.to_vec(), env.cwd.clone())
     } else if !file.codex_homes.is_empty() {
@@ -177,5 +213,6 @@ pub fn resolve(
         codex_sources,
         state_dir: env.xdg(&env.state_home, ".local/state")?.join("tracr"),
         cache_dir: env.xdg(&env.cache_home, ".cache")?.join("tracr"),
+        config_path,
     })
 }
