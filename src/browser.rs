@@ -116,6 +116,7 @@ pub enum Update {
         generation: u64,
         source: usize,
         statuses: BTreeMap<SessionKey, RuntimeStatus>,
+        sessions: BTreeMap<SessionKey, SessionSummary>,
         error: Option<String>,
     },
     Ready {
@@ -177,6 +178,7 @@ pub struct SourceState {
     pub live: BTreeMap<SessionKey, RuntimeStatus>,
     pub live_error: Option<String>,
     pub live_checked: bool,
+    live_sessions: BTreeMap<SessionKey, SessionSummary>,
     committed: BTreeMap<SessionKey, SessionSummary>,
     staging: BTreeMap<SessionKey, SessionSummary>,
     pub loading: bool,
@@ -186,7 +188,9 @@ pub struct SourceState {
 }
 impl SourceState {
     pub(crate) fn contains(&self, key: &SessionKey) -> bool {
-        self.committed.contains_key(key) || self.staging.contains_key(key)
+        self.committed.contains_key(key)
+            || self.staging.contains_key(key)
+            || self.live_sessions.contains_key(key)
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -594,6 +598,7 @@ impl Browser {
             // Preserve partial first-load observations through a cancelled refresh.
             source.committed.append(&mut source.staging);
             source.live.clear();
+            source.live_sessions.clear();
             source.live_checked = false;
             source.live_error = None;
             source.loading = true;
@@ -613,6 +618,7 @@ impl Browser {
             source.committed.remove(key);
             source.staging.remove(key);
             source.live.remove(key);
+            source.live_sessions.remove(key);
         }
         self.details.remove(key);
         self.search_cache.remove(key);
@@ -640,7 +646,7 @@ impl Browser {
         let source = self
             .sources
             .iter()
-            .find(|s| s.committed.contains_key(key) || s.staging.contains_key(key))
+            .find(|s| s.contains(key))
             .ok_or("Session is no longer in the inventory; refresh first.")?;
         if source.loading {
             return Err("Wait for this source to finish loading before resuming.".into());
@@ -718,7 +724,12 @@ impl Browser {
     pub fn all(&self) -> Vec<SessionSummary> {
         let mut records = BTreeMap::new();
         for source in &self.sources {
-            for session in source.committed.values().chain(source.staging.values()) {
+            for session in source
+                .live_sessions
+                .values()
+                .chain(source.committed.values())
+                .chain(source.staging.values())
+            {
                 records.insert(session.key.clone(), session.clone());
             }
         }
@@ -1055,6 +1066,7 @@ impl Browser {
             Update::Live {
                 source,
                 statuses,
+                sessions,
                 error,
                 ..
             } => {
@@ -1062,9 +1074,9 @@ impl Browser {
                 state.live_checked != error.is_none()
                     || state.live_error != *error
                     || if error.is_some() {
-                        !state.live.is_empty()
+                        !state.live.is_empty() || !state.live_sessions.is_empty()
                     } else {
-                        state.live != *statuses
+                        state.live != *statuses || state.live_sessions != *sessions
                     }
             }
             Update::Folder { path, status, .. } => self.folders.get(path) != Some(status),
@@ -1108,12 +1120,18 @@ impl Browser {
             Update::Live {
                 source,
                 statuses,
+                sessions,
                 error,
                 ..
             } => {
                 self.sources[source].live_checked = error.is_none();
                 self.sources[source].live = if error.is_none() {
                     statuses
+                } else {
+                    BTreeMap::new()
+                };
+                self.sources[source].live_sessions = if error.is_none() {
+                    sessions
                 } else {
                     BTreeMap::new()
                 };
@@ -1224,13 +1242,22 @@ impl Discovery {
                             .await
                             {
                                 Ok(mut client) => loop {
-                                    match client.snapshot().await {
-                                        Ok(statuses) => {
+                                    match client.session_snapshot().await {
+                                        Ok(snapshot) => {
+                                            let mut statuses = BTreeMap::new();
+                                            let mut sessions = BTreeMap::new();
+                                            for (key, thread) in snapshot {
+                                                if let Some(summary) = thread.summary {
+                                                    sessions.insert(key.clone(), summary);
+                                                }
+                                                statuses.insert(key, thread.status);
+                                            }
                                             if tx
                                                 .send(Update::Live {
                                                     generation,
                                                     source,
                                                     statuses,
+                                                    sessions,
                                                     error: None,
                                                 })
                                                 .is_err()
@@ -1250,6 +1277,7 @@ impl Discovery {
                                     generation,
                                     source,
                                     statuses: BTreeMap::new(),
+                                    sessions: BTreeMap::new(),
                                     error: Some(error),
                                 })
                                 .is_err()

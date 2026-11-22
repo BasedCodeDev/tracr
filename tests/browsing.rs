@@ -1305,6 +1305,7 @@ async fn linked_checkout_is_projected_under_repository_and_aggregates_sessions()
         generation: browser.generation,
         source: 0,
         statuses,
+        sessions: Default::default(),
         error: None,
     });
     let wt = |path: &str| tracr::git::Worktree {
@@ -1908,6 +1909,7 @@ async fn folder_pane_pins_attention_when_selection_and_width_change() {
         generation: browser.generation,
         source: 0,
         statuses: std::collections::BTreeMap::from([(key, RuntimeStatus::Error)]),
+        sessions: Default::default(),
         error: None,
     });
     let view = View {
@@ -2045,6 +2047,7 @@ async fn identical_provider_updates_do_not_invalidate_the_browser() {
         generation: 0,
         source: 0,
         statuses: std::collections::BTreeMap::new(),
+        sessions: Default::default(),
         error: None,
     };
     let generation = browser.generation;
@@ -2052,6 +2055,7 @@ async fn identical_provider_updates_do_not_invalidate_the_browser() {
         generation,
         source: 0,
         statuses,
+        sessions: Default::default(),
         error: None,
     };
     browser.apply(live(std::collections::BTreeMap::new()));

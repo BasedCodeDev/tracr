@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeSet, VecDeque},
+    os::unix::net::UnixStream,
     path::Path,
     process::Stdio,
     sync::{Arc, Mutex as StdMutex},
@@ -277,7 +278,11 @@ impl CodexProvider {
     pub async fn close(&self) {
         self.rpc.lock().await.close().await;
     }
-    fn summary(&self, value: Value, archived: bool) -> Result<SessionSummary, ProviderError> {
+    pub(super) fn summary(
+        source: &SourceConfig,
+        value: Value,
+        archived: bool,
+    ) -> Result<SessionSummary, ProviderError> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Thread {
@@ -309,7 +314,7 @@ impl CodexProvider {
         Ok(SessionSummary {
             key: SessionKey {
                 provider: ProviderId("codex".into()),
-                source_id: self.source.id.clone(),
+                source_id: source.id.clone(),
                 native_id: thread.id,
             },
             title,
@@ -534,7 +539,7 @@ impl SessionProvider for CodexProvider {
             if is_guardian(value) {
                 continue;
             }
-            match self.summary(value.clone(), position.archived) {
+            match Self::summary(&self.source, value.clone(), position.archived) {
                 Ok(mut summary) => {
                     if self
                         .listed
@@ -621,7 +626,7 @@ impl SessionProvider for CodexProvider {
         if is_guardian(&response["thread"]) {
             return Ok(None);
         }
-        self.summary(response["thread"].clone(), false).map(Some)
+        Self::summary(&self.source, response["thread"].clone(), false).map(Some)
     }
 }
 
@@ -637,13 +642,22 @@ pub fn prepare_new(
             cwd.display()
         )));
     }
+    let mut args = vec![
+        "--cd".into(),
+        cwd.as_os_str().to_owned(),
+        "--approve-for-me".into(),
+    ];
+    let control_socket = source
+        .home
+        .join("app-server-control/app-server-control.sock");
+    // Codex treats --approve-for-me as a config override and skips implicit
+    // daemon attachment. Resolve the socket alias before probing long home paths.
+    if std::fs::canonicalize(control_socket).is_ok_and(|path| UnixStream::connect(path).is_ok()) {
+        args.extend(["--remote".into(), "unix://".into()]);
+    }
     Ok(LaunchCommand {
         executable: binary.to_owned(),
-        args: vec![
-            "--cd".into(),
-            cwd.as_os_str().to_owned(),
-            "--approve-for-me".into(),
-        ],
+        args,
         cwd: cwd.to_owned(),
         env: vec![("CODEX_HOME".into(), source.home.as_os_str().to_owned())],
     })
