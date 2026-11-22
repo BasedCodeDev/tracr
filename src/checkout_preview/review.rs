@@ -149,6 +149,7 @@ impl Review {
 
         let title = title.trim();
         let title_rows = u16::from(!title.is_empty() && max_height >= 5);
+        let title_pad = title_rows * u16::from(max_height >= 14);
         let bordered = compact_width >= 19 && max_height >= 5 + title_rows;
         let vertical_pad = u16::from(bordered && max_height >= 12);
         let panel_rows = 2 * (u16::from(bordered) + vertical_pad);
@@ -166,7 +167,7 @@ impl Review {
             } else {
                 content_width
             };
-            let fixed_rows = 3 + title_rows + panel_rows + pad.top + pad.bottom;
+            let fixed_rows = 3 + title_rows + 2 * title_pad + panel_rows + pad.top + pad.bottom;
             paragraph
                 .line_count(notes_width)
                 .max(1)
@@ -182,15 +183,16 @@ impl Review {
                 height_at(compact_height)
             };
         let inner = modal::shell(frame, heading, width, height);
-        let rows = Layout::vertical([
+        let [_, title_area, _, reply, footer] = Layout::vertical([
+            Constraint::Length(title_pad),
             Constraint::Length(title_rows),
+            Constraint::Length(title_pad),
             Constraint::Min(1),
             Constraint::Length(1),
         ])
-        .split(inner);
+        .areas(inner);
 
-        frame.render_widget(Paragraph::new(crate::browser::safe_text(title)), rows[0]);
-        let reply = rows[1];
+        frame.render_widget(Paragraph::new(crate::browser::safe_text(title)), title_area);
         let reply = if bordered {
             let panel = Block::default()
                 .borders(Borders::ALL)
@@ -224,7 +226,6 @@ impl Review {
             frame.render_widget(paragraph, reply);
         }
         if !stopping {
-            let footer = rows[2];
             modal::buttons(frame, footer, &[STOP], Some(0));
             self.stop_area.set(Rect::new(
                 footer.right() - STOP_WIDTH,
@@ -316,7 +317,9 @@ mod tests {
             ] {
                 assert!(!screen.contains(clutter));
             }
-            assert_eq!(reply_title, session_title + 1);
+            assert_eq!(reply_title, session_title + 2);
+            assert!(lines[session_title - 1].trim_matches([' ', '│']).is_empty());
+            assert!(lines[session_title + 1].trim_matches([' ', '│']).is_empty());
             assert!(review.scroll_limit.get() > 0);
             assert_eq!(buffer[(stop.x, stop.y)].symbol(), ">");
             assert_eq!(buffer[(stop.x, stop.y)].bg, Color::Cyan);
@@ -361,7 +364,8 @@ mod tests {
 
     #[test]
     fn short_notes_use_only_the_rows_they_need() {
-        for (width, height, popup_rows) in [(120, 40, 9), (80, 24, 9), (40, 16, 9), (40, 12, 7)] {
+        for (width, height, popup_rows) in [(120, 40, 11), (80, 24, 11), (40, 16, 11), (40, 12, 7)]
+        {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             let mut review = Review::default();
             for (summary, text) in [
@@ -384,7 +388,7 @@ mod tests {
                     popup_rows
                 );
                 let note = lines.iter().position(|line| line.contains(text)).unwrap();
-                if popup_rows == 9 {
+                if popup_rows == 11 {
                     assert!(lines[note - 1].trim_matches([' ', '│']).is_empty());
                     assert!(lines[note + 1].trim_matches([' ', '│']).is_empty());
                 }
