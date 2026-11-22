@@ -195,8 +195,8 @@ fn sweep_color(green: Rgb, center: f64, width: f64, phase: Duration) -> Color {
     let position = progress * (width + 2.0 * half_width) - half_width;
     let distance = ((center - position).abs() / half_width).min(1.0);
     let intensity = (1.0 + (std::f64::consts::PI * distance).cos()) / 2.0;
-    let [r, g, b] = green;
-    Color::Rgb(r, interpolate_channel(g, u8::MAX, intensity), b)
+    let [r, g, b] = green.map(|channel| interpolate_channel(channel, u8::MAX, 0.25 * intensity));
+    Color::Rgb(r, g, b)
 }
 
 fn interpolate_channel(base: u8, peak: u8, amount: f64) -> u8 {
@@ -227,8 +227,8 @@ mod tests {
         for elapsed in [0, 599, 1600, 1699] {
             assert_eq!(color(0.5, at(elapsed)), Color::Rgb(20, 200, 40));
         }
-        assert_eq!(color(3.5, at(1100)), Color::Rgb(20, 255, 40));
-        assert_eq!(color(5.0, at(1100)), Color::Rgb(20, 228, 40));
+        assert_eq!(color(3.5, at(1100)), Color::Rgb(79, 214, 94));
+        assert_eq!(color(5.0, at(1100)), Color::Rgb(49, 207, 67));
         assert_ne!(color(0.5, at(850)), color(6.5, at(850)));
         assert_eq!(color(0.5, at(850)), color(6.5, at(1350)));
         assert_eq!(color(0.5, at(850)), color(0.5, at(1950)));
@@ -317,7 +317,7 @@ mod tests {
                 IDLE_COLOR
             )
         );
-        assert_eq!(draw(1100, true, true).1, Color::Rgb(0, 255, 0));
+        assert_eq!(draw(1100, true, true).1, Color::Rgb(64, 214, 64));
         assert_eq!(draw(1600, true, true).0, Some(FRAME));
         assert_eq!(draw(1600, true, false).0, Some(Duration::from_millis(100)));
         assert_eq!(draw(1600, true, true).2, IDLE_COLOR);
