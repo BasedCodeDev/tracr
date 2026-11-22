@@ -1356,7 +1356,7 @@ async fn linked_checkout_is_projected_under_repository_and_aggregates_sessions()
     assert_eq!(rows[group].status_counts.waiting, 1);
     assert_eq!(rows[group].status_counts.idle, 1);
     {
-        use ratatui::{Terminal, backend::TestBackend};
+        use ratatui::{Terminal, backend::TestBackend, style::Color};
         use tracr::tui::{View, draw};
         let view = View {
             drawer_open: true,
@@ -1366,9 +1366,8 @@ async fn linked_checkout_is_projected_under_repository_and_aggregates_sessions()
         };
         let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
         terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
-        let lines: Vec<String> = terminal
-            .backend()
-            .buffer()
+        let buffer = terminal.backend().buffer();
+        let lines: Vec<String> = buffer
             .content
             .chunks(100)
             .map(|row| row.iter().map(|cell| cell.symbol()).collect())
@@ -1384,6 +1383,19 @@ async fn linked_checkout_is_projected_under_repository_and_aggregates_sessions()
             line.trim_end_matches([' ', '┃', '│', '🮇'])
                 .ends_with("◇ main")
         }));
+        for label in [" app", "◇ main"] {
+            let (line, _) = lines
+                .iter()
+                .enumerate()
+                .find(|(_, line)| line.trim_end_matches([' ', '┃', '│', '🮇']).ends_with(label))
+                .unwrap();
+            let orange_text: String = buffer.content[line * 100..(line + 1) * 100]
+                .iter()
+                .filter(|cell| cell.fg == Color::Rgb(255, 165, 0))
+                .map(|cell| cell.symbol())
+                .collect();
+            assert_eq!(orange_text.trim(), label.trim_start_matches(['◇', ' ']));
+        }
     }
     browser.expanded.insert("/scratch/feature".into());
     let expanded_rows = browser.folder_rows();

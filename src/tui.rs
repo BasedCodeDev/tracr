@@ -3947,7 +3947,26 @@ fn folder_tree_labels(rows: &[FolderPaneRow]) -> Vec<String> {
         .collect()
 }
 
-fn folder_tree_name(row: &crate::browser::FolderRow, prefix: String) -> Line<'static> {
+fn folder_name_style(row: &FolderRow) -> Style {
+    use crate::domain::RuntimeStatus;
+
+    let counts = &row.status_counts;
+    let status = if counts.waiting > 0 {
+        RuntimeStatus::Waiting {
+            approval: false,
+            input: false,
+        }
+    } else if counts.running > 0 {
+        RuntimeStatus::Running
+    } else if counts.idle > 0 {
+        RuntimeStatus::Idle
+    } else {
+        RuntimeStatus::Unknown
+    };
+    activity_color(status).map_or_else(Style::default, |color| Style::default().fg(color))
+}
+
+fn folder_tree_name(row: &FolderRow, prefix: String, style: Style) -> Line<'static> {
     let mut spans = vec![Span::styled(prefix, Style::default().fg(Color::White))];
     let safe_label = safe_text(&row.label);
     let (name, dirty) = safe_label
@@ -3958,9 +3977,9 @@ fn folder_tree_name(row: &crate::browser::FolderRow, prefix: String) -> Line<'st
             "◇",
             Style::default().fg(crate::git_render::WORKTREE_COLOR),
         ));
-        spans.push(Span::raw(format!(" {name}")));
+        spans.push(Span::styled(format!(" {name}"), style));
     } else {
-        spans.push(Span::raw(name.to_owned()));
+        spans.push(Span::styled(name.to_owned(), style));
     }
     if dirty {
         spans.push(Span::raw(" "));
@@ -4099,8 +4118,9 @@ fn draw_pane(frame: &mut Frame<'_>, area: Rect, pane: usize, browser: &Browser, 
             let prefixes = folder_tree_prefixes(&folders);
             let folder_line = |row: &FolderPaneRow, prefix: &str| match row {
                 FolderPaneRow::Folder(row) => {
-                    let name = folder_tree_name(row, prefix.to_owned());
-                    clip_folder_line(name, width, Style::default())
+                    let style = folder_name_style(row);
+                    let name = folder_tree_name(row, prefix.to_owned(), style);
+                    clip_folder_line(name, width, style)
                 }
                 FolderPaneRow::Terminal {
                     marker,
@@ -4144,9 +4164,6 @@ fn draw_pane(frame: &mut Frame<'_>, area: Rect, pane: usize, browser: &Browser, 
                     .take(usize::from(list_area.height))
                     .enumerate()
                 {
-                    if !matches!(row, FolderPaneRow::Terminal { .. }) {
-                        continue;
-                    }
                     view.activity_animation.mark(
                         &folder_line(row, prefix),
                         Rect::new(list_area.x + 2, list_area.y + y as u16, width as u16, 1),
@@ -8796,7 +8813,10 @@ mod cleanup_tests {
         } else {
             label.to_owned()
         };
-        assert_eq!(render(&view, &browser, 0, elapsed), (String::new(), None));
+        render(&view, &browser, 0, 0);
+        let (folders, deadline) = render(&view, &browser, 0, elapsed);
+        assert!(folders.contains("tmp"), "{folders}");
+        assert!(deadline.is_some());
         render(&view, &browser, 1, 0);
         assert_eq!(render(&view, &browser, 1, elapsed).0, label);
         assert_eq!(render(&view, &browser, 2, elapsed).0, label);
@@ -11627,7 +11647,7 @@ mod folder_viewport_tests {
     }
 
     #[test]
-    fn folder_names_are_neutral_with_colored_tree_and_worktree_markers() {
+    fn folder_activity_colors_names_without_covering_tree_and_worktree_markers() {
         use crate::browser::{FolderFilter, FolderRow, FolderStatusCounts};
         use ratatui::style::Color;
         let row = FolderRow {
@@ -11644,7 +11664,8 @@ mod folder_viewport_tests {
                 error: 1,
             },
         };
-        let name = super::folder_tree_name(&row, "│  └─ ".into());
+        let style = super::folder_name_style(&row);
+        let name = super::folder_tree_name(&row, "│  └─ ".into(), style);
         assert_eq!(
             name.spans
                 .iter()
@@ -11653,11 +11674,15 @@ mod folder_viewport_tests {
             [
                 ("│  └─ ", Some(Color::White)),
                 ("◇", Some(crate::git_render::WORKTREE_COLOR)),
-                (" project", None),
+                (" project", Some(super::WAITING_COLOR)),
                 (" ", None),
                 ("*", Some(crate::git_render::DIRTY_COLOR)),
             ],
         );
+        let clipped = super::clip_folder_line(name, 11, style);
+        let ellipsis = clipped.spans.last().unwrap();
+        assert_eq!(ellipsis.content, "…");
+        assert_eq!(ellipsis.style.fg, Some(super::WAITING_COLOR));
     }
 
     #[test]
