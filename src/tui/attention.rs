@@ -135,9 +135,9 @@ impl Drop for SessionAttention {
 impl Attention {
     pub(super) async fn update(&mut self, browser: &Browser, terminals: &Manager) {
         let now = Instant::now();
-        let observed: BTreeMap<_, _> = codex_terminals(terminals)
+        let observed: BTreeMap<_, _> = codex_terminals(browser, terminals)
             .map(|(key, terminal)| {
-                let status = terminals.conversation_status(terminal, browser);
+                let status = browser.runtime_status(key);
                 let status = if status == RuntimeStatus::Idle && !eligible(browser, key, terminal) {
                     RuntimeStatus::Unknown
                 } else {
@@ -201,9 +201,12 @@ impl Attention {
     }
 }
 
-fn codex_terminals(terminals: &Manager) -> impl Iterator<Item = (&SessionKey, &Session)> {
+fn codex_terminals<'a>(
+    browser: &'a Browser,
+    terminals: &'a Manager,
+) -> impl Iterator<Item = (&'a SessionKey, &'a Session)> {
     terminals.open_terminals().filter_map(|terminal| {
-        let key = terminals.conversation_key(terminal)?;
+        let key = terminals.context_key(terminal, browser)?;
         (!terminal.is_closing() && key.provider.0 == "codex").then_some((key, terminal))
     })
 }
@@ -219,7 +222,7 @@ fn eligible_terminals<'a>(
     browser: &'a Browser,
     terminals: &'a Manager,
 ) -> impl Iterator<Item = (&'a SessionKey, &'a Session)> {
-    codex_terminals(terminals).filter(|(key, terminal)| eligible(browser, key, terminal))
+    codex_terminals(browser, terminals).filter(|(key, terminal)| eligible(browser, key, terminal))
 }
 
 fn linked_root<'a>(browser: &'a Browser, folder: &Path) -> Option<&'a Path> {
@@ -242,7 +245,7 @@ pub(super) fn next(browser: &mut Browser, view: &mut View) {
         let current = terminals
             .open_terminals()
             .find(|terminal| Some(terminal.id) == terminals.active)
-            .and_then(|terminal| terminals.conversation_key(terminal));
+            .and_then(|terminal| terminals.context_key(terminal, browser));
         let mut targets = Vec::new();
         let mut checking = false;
         for (key, terminal) in eligible_terminals(browser, &terminals) {
@@ -252,7 +255,7 @@ pub(super) fn next(browser: &mut Browser, view: &mut View) {
             {
                 continue;
             }
-            let status = terminals.conversation_status(terminal, browser);
+            let status = browser.runtime_status(key);
             if let Some(session) = view.attention.sessions.get(key) {
                 if session.status != status {
                     continue;
@@ -271,12 +274,13 @@ pub(super) fn next(browser: &mut Browser, view: &mut View) {
     };
 
     let attempted = !targets.is_empty();
-    for (priority, _, _, id) in targets {
+    for (priority, _, key, id) in targets {
         open_session_terminal(browser, view, id);
         if view.terminals.borrow().active == Some(id) {
             view.attention.notice = None;
             if priority == Priority::Review
-                && let Some(owner) = view.checkout_preview_owner()
+                && let Some(owner) = view.checkout_preview_owner(browser)
+                && owner.key.as_ref() == Some(&key)
             {
                 view.checkout_preview.start_approved(owner);
             }
@@ -390,6 +394,118 @@ mod tests {
         session.checked(None, now);
         assert!(matches!(session.lookup, Lookup::Settled));
         assert!(session.rank().is_none());
+    }
+
+    #[tokio::test]
+    async fn legacy_matches_recheck_live_identity_and_preserve_explicit_keys() {
+        use crate::{
+            browser::{SourceSpec, Update},
+            config::SourceConfig,
+            domain::{LaunchCommand, ProviderId, SessionSummary, SourceId},
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path();
+        let source_id = SourceId("codex-test".into());
+        let key = |id: &str| SessionKey {
+            provider: ProviderId("codex".into()),
+            source_id: source_id.clone(),
+            native_id: id.into(),
+        };
+        let first = key("first");
+        let second = key("second");
+        let mut browser = Browser::new(vec![SourceSpec::Codex {
+            binary: "/bin/false".into(),
+            source: SourceConfig {
+                id: source_id.clone(),
+                home: folder.into(),
+            },
+        }]);
+        let snapshot = |browser: &mut Browser, entries: &[(&SessionKey, bool)], error| {
+            browser.apply(Update::Live {
+                unsaved: Default::default(),
+                generation: browser.generation,
+                source: 0,
+                statuses: entries
+                    .iter()
+                    .map(|(key, _)| ((*key).clone(), RuntimeStatus::Idle))
+                    .collect(),
+                folders: entries
+                    .iter()
+                    .map(|(key, _)| ((*key).clone(), folder.into()))
+                    .collect(),
+                sessions: entries
+                    .iter()
+                    .map(|(key, archived)| {
+                        (
+                            (*key).clone(),
+                            SessionSummary {
+                                key: (*key).clone(),
+                                title: key.native_id.clone(),
+                                cwd: None,
+                                created_at: 0,
+                                updated_at: 0,
+                                archived: *archived,
+                                can_accept_direct_input: None,
+                                source_kind: None,
+                                git: None,
+                            },
+                        )
+                    })
+                    .collect(),
+                titles: BTreeMap::new(),
+                error,
+            });
+        };
+        let cmd = LaunchCommand {
+            executable: "/bin/sleep".into(),
+            args: vec!["60".into()],
+            cwd: folder.into(),
+            env: vec![],
+        };
+        let mut terminals = Manager::default();
+        terminals
+            .launch(&cmd, None, format!("New session · {}", folder.display()))
+            .unwrap();
+        let legacy_key = |manager: &Manager, browser: &Browser| {
+            manager
+                .context_key(manager.open_terminals().next().unwrap(), browser)
+                .cloned()
+        };
+
+        snapshot(&mut browser, &[(&first, false)], None);
+        assert_eq!(legacy_key(&terminals, &browser), Some(first.clone()));
+        let mut attention = Attention::default();
+        let mut session = SessionAttention::new(Instant::now());
+        let task = tokio::spawn(std::future::pending());
+        let handle = task.abort_handle();
+        session.lookup = Lookup::Checking(task);
+        attention.sessions.insert(first.clone(), session);
+
+        snapshot(&mut browser, &[(&first, false), (&second, false)], None);
+        assert!(legacy_key(&terminals, &browser).is_none());
+        attention.update(&browser, &terminals).await;
+        assert!(!attention.sessions.contains_key(&first));
+        tokio::task::yield_now().await;
+        assert!(handle.is_finished());
+
+        snapshot(&mut browser, &[(&first, true)], None);
+        assert!(legacy_key(&terminals, &browser).is_none());
+        snapshot(&mut browser, &[(&second, false)], None);
+        assert_eq!(legacy_key(&terminals, &browser), Some(second.clone()));
+        snapshot(&mut browser, &[], Some("Connection lost".into()));
+        assert!(legacy_key(&terminals, &browser).is_none());
+
+        snapshot(&mut browser, &[(&second, false)], None);
+        terminals
+            .launch(&cmd, Some(first.clone()), "Known session".into())
+            .unwrap();
+        assert!(legacy_key(&terminals, &browser).is_none());
+        assert_eq!(
+            terminals.context_key(terminals.open_terminals().nth(1).unwrap(), &browser),
+            Some(&first)
+        );
+        terminals.shutdown().await;
     }
 
     #[test]

@@ -294,6 +294,8 @@ Actions menu to jump to an open Codex worktree terminal. Tracr prioritizes
 sessions waiting for approval or input, then idle sessions whose latest turn
 is complete. For a completed turn, Tracr starts a preview if its command is
 already approved. Press **F5** to set up or approve a preview from the terminal.
+An older Codex terminal without a session ID can join the cycle when it and a
+live conversation are the only match in the same directory.
 
 At 120 columns and 12 rows or larger, the drawer opens on the left and the coding
 area resizes beside it. While browsing sessions, the drawer stays visible and

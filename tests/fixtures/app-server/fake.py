@@ -190,6 +190,9 @@ with (home / 'requests.jsonl').open('a', buffering=1) as log:
                     item['name'] = 'Guardian review'  # Ordinary sessions with this name must remain visible.
             if settings.get('malformed'):
                 result['data'].append({'id':'invalid'})
+            for row in result['data']:
+                if folder := settings.get('db_folders', {}).get(row.get('id')):
+                    row['cwd'] = folder
             if params.get('useStateDbOnly') and settings.get('db_empty'):
                 result={'data':[],'nextCursor':None}
             if params.get('useStateDbOnly') and settings.get('db_cwd'):

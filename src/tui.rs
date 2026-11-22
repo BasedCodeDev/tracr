@@ -936,7 +936,7 @@ impl View {
                 .owns_review(self.terminals.borrow().active)
     }
 
-    fn checkout_preview_owner(&self) -> Option<crate::checkout_preview::Owner> {
+    fn checkout_preview_owner(&self, browser: &Browser) -> Option<crate::checkout_preview::Owner> {
         let terminals = self.terminals.borrow();
         let id = terminals.active?;
         let terminal = terminals
@@ -944,10 +944,7 @@ impl View {
             .find(|terminal| terminal.id == id)?;
         (!terminal.is_closing()).then(|| crate::checkout_preview::Owner {
             id,
-            key: terminals
-                .conversation_key(terminal)
-                .cloned()
-                .or_else(|| terminal.key.clone()),
+            key: terminals.context_key(terminal, browser).cloned(),
             folder: terminal.folder.clone(),
         })
     }
@@ -2148,8 +2145,9 @@ fn draw_modal(frame: &mut Frame<'_>, browser: &Browser, view: &View, modal: Moda
             let title = terminals
                 .open_terminals()
                 .find(|terminal| Some(terminal.id) == terminals.active)
-                .map_or("", |terminal| terminal.title.as_str());
-            view.checkout_preview.draw_review(frame, title);
+                .map(|terminal| terminals.display_title(terminal, browser));
+            view.checkout_preview
+                .draw_review(frame, title.as_deref().unwrap_or(""));
         }
         Modal::TerminalRecovery(dialog) => dialog.draw(frame),
         Modal::Error(dialog) => dialog.draw(frame),
@@ -5337,7 +5335,6 @@ pub fn handle_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Acti
     if attention_shortcut(key) {
         if key.kind == KeyEventKind::Press
             && !view.modal_open()
-            && !view.terminals.borrow().has_overlay()
             && !view.checkout_preview.has_dialog()
             && !view.review_captures_input()
         {
@@ -6683,7 +6680,7 @@ pub async fn run_with_preview_config(
             view.attention.update(&browser, view.terminals.get_mut()).await;
             if view.checkout_preview.needs_poll() {
                 let review_captures_input = view.review_captures_input();
-                let owner = view.checkout_preview_owner();
+                let owner = view.checkout_preview_owner(&browser);
                 let interactive = view.terminal_focused();
                 if view.checkout_preview.update(
                     owner.as_ref(),
@@ -7206,7 +7203,7 @@ pub async fn run_with_preview_config(
                     && key.code == KeyCode::F(5)
                     && matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT)
                     && view.terminal_focused()
-                    && let Some(owner) = view.checkout_preview_owner()
+                    && let Some(owner) = view.checkout_preview_owner(&browser)
                 {
                     if key.kind == KeyEventKind::Press {
                         view.checkout_preview.press(owner, key.modifiers == KeyModifiers::SHIFT);
@@ -8737,6 +8734,7 @@ mod cleanup_tests {
         let snapshot = |status: RuntimeStatus, saved: bool| {
             let entry = (conversation.key.clone(), conversation.clone());
             Update::Live {
+                folders: Default::default(),
                 generation,
                 source: 0,
                 statuses: if status == RuntimeStatus::Unloaded {
@@ -8882,6 +8880,7 @@ mod cleanup_tests {
         statuses.insert(selected.clone(), RuntimeStatus::Running);
         let update = |browser: &mut Browser, statuses| {
             browser.apply(Update::Live {
+                folders: Default::default(),
                 generation: browser.generation,
                 source: 0,
                 titles: [(selected.clone(), "Renamed session".into())].into(),
@@ -9001,6 +9000,7 @@ mod cleanup_tests {
                 .iter()
                 .map(|session| (session.key.clone(), RuntimeStatus::Idle))
                 .collect(),
+            folders: Default::default(),
             sessions: Default::default(),
             titles: Default::default(),
             error: None,
@@ -12024,6 +12024,7 @@ mod cleanup_tests {
                 generation: 1,
                 source: 0,
                 statuses,
+                folders: Default::default(),
                 sessions: Default::default(),
                 error: (status == RuntimeStatus::Unknown).then(|| "offline".into()),
             });

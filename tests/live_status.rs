@@ -91,6 +91,7 @@ fn snapshots_are_source_and_generation_scoped() {
         generation: 0,
         source: 0,
         statuses: BTreeMap::from([(key.clone(), RuntimeStatus::Running)]),
+        folders: Default::default(),
         sessions: BTreeMap::from([(key.clone(), session.clone())]),
         error: None,
     });
@@ -102,6 +103,7 @@ fn snapshots_are_source_and_generation_scoped() {
         generation: 1,
         source: 0,
         statuses: BTreeMap::from([(key.clone(), RuntimeStatus::Running)]),
+        folders: Default::default(),
         sessions: BTreeMap::from([(key.clone(), session.clone())]),
         error: None,
     });
@@ -117,6 +119,7 @@ fn snapshots_are_source_and_generation_scoped() {
         generation: 1,
         source: 0,
         statuses: BTreeMap::from([(key.clone(), RuntimeStatus::Idle)]),
+        folders: Default::default(),
         sessions: BTreeMap::from([(key.clone(), session)]),
         error: None,
     });
@@ -127,6 +130,7 @@ fn snapshots_are_source_and_generation_scoped() {
         generation: 1,
         source: 0,
         statuses: BTreeMap::new(),
+        folders: Default::default(),
         sessions: Default::default(),
         error: None,
     });
@@ -141,6 +145,7 @@ fn snapshots_are_source_and_generation_scoped() {
         generation: 1,
         source: 0,
         statuses: BTreeMap::new(),
+        folders: Default::default(),
         sessions: Default::default(),
         error: Some("offline".into()),
     });
@@ -188,6 +193,7 @@ fn standalone_status_survives_daemon_failure_and_yields_to_loaded_threads() {
         generation: 1,
         source: 0,
         statuses,
+        folders: Default::default(),
         sessions: BTreeMap::new(),
         error,
     };
@@ -240,6 +246,7 @@ fn live_titles_override_inventory_and_survive_status_disconnect() {
         source: 0,
         titles: BTreeMap::from([(key.clone(), title.into())]),
         statuses: BTreeMap::from([(key.clone(), status)]),
+        folders: Default::default(),
         sessions: BTreeMap::new(),
         error,
     };
@@ -297,6 +304,7 @@ fn folder_activity_rolls_up_while_status_appears_in_sessions() {
             ),
             (archived.key.clone(), RuntimeStatus::Running),
         ]),
+        folders: Default::default(),
         sessions: Default::default(),
         error: None,
     });
@@ -372,6 +380,7 @@ fn folder_activity_rolls_up_while_status_appears_in_sessions() {
         generation: 1,
         source: 0,
         statuses: BTreeMap::new(),
+        folders: Default::default(),
         sessions: Default::default(),
         error: None,
     });
@@ -456,6 +465,7 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
         generation: 1,
         source: 0,
         statuses: statuses.clone(),
+        folders: Default::default(),
         sessions: Default::default(),
         error: None,
     });
@@ -598,6 +608,7 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
         generation: 1,
         source: 0,
         statuses: statuses.clone(),
+        folders: Default::default(),
         sessions: Default::default(),
         error: None,
     });
@@ -635,6 +646,7 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
         generation: 1,
         source: 0,
         statuses,
+        folders: Default::default(),
         sessions: Default::default(),
         error: None,
     });
@@ -645,6 +657,7 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
     browser.include_archived = false;
     assert!(has_color(&browser, "app", pale_yellow));
     browser.apply(Update::Live {
+        folders: Default::default(),
         unsaved: Default::default(),
         titles: BTreeMap::new(),
         generation: 1,
@@ -674,6 +687,7 @@ fn identical_native_ids_in_different_homes_keep_independent_status() {
         generation: 1,
         source: 0,
         statuses: BTreeMap::from([(key("one"), RuntimeStatus::Running)]),
+        folders: Default::default(),
         sessions: Default::default(),
         error: None,
     });
@@ -689,6 +703,7 @@ fn identical_native_ids_in_different_homes_keep_independent_status() {
                 input: true,
             },
         )]),
+        folders: Default::default(),
         sessions: Default::default(),
         error: None,
     });
@@ -698,6 +713,7 @@ fn identical_native_ids_in_different_homes_keep_independent_status() {
         generation: 1,
         source: 0,
         statuses: BTreeMap::new(),
+        folders: Default::default(),
         sessions: Default::default(),
         error: Some("disconnected".into()),
     });

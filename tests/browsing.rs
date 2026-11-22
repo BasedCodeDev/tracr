@@ -1300,6 +1300,7 @@ async fn linked_checkout_is_projected_under_repository_and_aggregates_sessions()
         generation: browser.generation,
         source: 0,
         statuses,
+        folders: Default::default(),
         sessions: Default::default(),
         error: None,
     });
@@ -1918,6 +1919,7 @@ async fn folder_names_use_the_available_width() {
         generation: browser.generation,
         source: 0,
         statuses: std::collections::BTreeMap::from([(key, RuntimeStatus::Error)]),
+        folders: Default::default(),
         sessions: Default::default(),
         error: None,
     });
@@ -2044,6 +2046,7 @@ async fn identical_provider_updates_do_not_invalidate_the_browser() {
         generation: 0,
         source: 0,
         statuses: std::collections::BTreeMap::new(),
+        folders: Default::default(),
         sessions: Default::default(),
         error: None,
     };
@@ -2054,6 +2057,7 @@ async fn identical_provider_updates_do_not_invalidate_the_browser() {
         generation,
         source: 0,
         statuses,
+        folders: Default::default(),
         sessions: Default::default(),
         error: None,
     };

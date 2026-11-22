@@ -1,5 +1,6 @@
 //! Terminal views and PTY management. Output is parsed before rendering.
 use crate::{
+    browser::Browser,
     domain::{LaunchCommand, RuntimeStatus, SessionKey},
     terminal_host::{self as host, Reply, Request},
 };
@@ -199,6 +200,18 @@ impl Session {
             || self.resume_key() == Some(key),
             |thread| thread.matches_key(key),
         )
+    }
+
+    fn has_legacy_codex_label(&self) -> bool {
+        self.key.is_none()
+            && !self.tracks_title
+            && self.title_thread.is_none()
+            && !self.switched_conversation
+            && (self.title == titles::untitled(&self.folder)
+                || self
+                    .title
+                    .strip_prefix("New session · ")
+                    .is_some_and(|path| path == self.folder.to_string_lossy()))
     }
 
     fn status_span(&self, runtime: RuntimeStatus) -> Span<'static> {
@@ -484,6 +497,26 @@ impl Manager {
             .map(|session| session.id)
     }
 
+    pub(crate) fn context_key<'a>(
+        &'a self,
+        session: &'a Session,
+        browser: &'a Browser,
+    ) -> Option<&'a SessionKey> {
+        if let Some(key) = self.conversation_key(session) {
+            return Some(key);
+        }
+        // Older hosts give new Codex terminals a folder label but lack ID tracking.
+        if !session.has_legacy_codex_label() || session.is_closing() {
+            return None;
+        }
+        let key = browser.sole_live_context_key(&session.folder)?;
+        let ambiguous = self.open_terminals().any(|other| {
+            other.id != session.id
+                && (other.folder == session.folder || self.conversation_key(other) == Some(key))
+        });
+        (!ambiguous).then_some(key)
+    }
+
     pub(crate) fn display_status(
         &self,
         session: &Session,
@@ -497,7 +530,7 @@ impl Manager {
         session: &Session,
         browser: &crate::browser::Browser,
     ) -> RuntimeStatus {
-        self.conversation_key(session).map_or_else(
+        self.context_key(session, browser).map_or_else(
             || {
                 if session.title_thread.is_none() && !session.switched_conversation {
                     session.codex_activity.unwrap_or_default()
@@ -515,7 +548,7 @@ impl Manager {
         browser: &crate::browser::Browser,
     ) -> String {
         use crate::browser::safe_text;
-        let key = self.conversation_key(session);
+        let key = self.context_key(session, browser);
         if let Some(key) = key {
             let title = browser
                 .live_context_title(key)
@@ -535,24 +568,8 @@ impl Manager {
         if session.switched_conversation || session.title_thread.is_some() {
             return safe_text(&titles::untitled(&session.folder));
         }
-        if session.key.is_none() && !session.tracks_title && session.title_thread.is_none() {
-            let fallback = titles::untitled(&session.folder);
-            let legacy_label = session
-                .title
-                .strip_prefix("New session · ")
-                .is_some_and(|path| path == session.folder.to_string_lossy());
-            if legacy_label || session.title == fallback {
-                // Protocol v2 hosts predating session-ID capture only know the folder.
-                // Use this association for labels and require a one-to-one match.
-                if !self
-                    .open_terminals()
-                    .any(|other| other.id != session.id && other.folder == session.folder)
-                    && let Some(title) = browser.sole_live_context_title(&session.folder)
-                {
-                    return safe_text(title);
-                }
-                return safe_text(&fallback);
-            }
+        if session.has_legacy_codex_label() {
+            return safe_text(&titles::untitled(&session.folder));
         }
         safe_text(&session.title)
     }
@@ -1779,6 +1796,7 @@ mod tests {
                         .iter()
                         .map(|(key, _, status)| ((*key).clone(), *status))
                         .collect(),
+                    folders: Default::default(),
                     sessions: BTreeMap::new(),
                     error,
                 });
