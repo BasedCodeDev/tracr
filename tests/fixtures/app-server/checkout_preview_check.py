@@ -73,11 +73,11 @@ while True:
     shutil.copyfile(Path(__file__).with_name('fake.py'), fake)
     fake.chmod(0o755)
 
-    def settings(status='idle', **options):
+    def settings(status='idle', *, live_threads=None, **options):
         path = home / 'fake.next.json'
         path.write_text(json.dumps(dict(
             db_cwd=str(nested), read_cwd=str(nested), scroll_fixture=True, review_mouse=True,
-            live_threads=dict(first=dict(type=status, activeFlags=[])),
+            live_threads=live_threads if live_threads is not None else dict(first=dict(type=status, activeFlags=[])),
             **options,
         )))
         path.replace(home / 'fake.json')
@@ -389,6 +389,59 @@ while True:
         terminal.send(b'\x1b[F\r')
         stopped(terminal, switched)
         terminal.expect('F5 Preview')
+
+        # Both terminals need attention. The picker shows their observed live
+        # status and marks the attached terminal without sending input to Codex.
+        approval = dict(type='active', activeFlags=['waitingOnApproval'])
+        user_input = dict(type='active', activeFlags=['waitingOnUserInput'])
+        titles = {session: {'name': f'Task {session}'} for session in ('first', 'second')}
+        settings(live_threads=dict(first=approval, second=user_input), live_metadata=titles)
+        terminal.resize(30, 120)
+
+        def expect_attached(session, waiting):
+            terminal.send(b'\x1b`o')
+            terminal.expect('Open terminals (2)')
+            terminal.wait(lambda: terminal.text().count('waiting') >= waiting)
+            terminal.expect(f'◆ Task {session}')
+
+        def close_picker():
+            terminal.send(b'\x1b')
+            terminal.wait(lambda: 'Open terminals (2)' not in terminal.text())
+
+        expect_attached('second', 2)
+        inputs = received()
+        terminal.send(b'\x1b~')
+        close_picker()
+        terminal.action('Next attention')
+        terminal.wait(lambda: 'Actions & shortcuts' not in terminal.text() and not terminal.drawer_focused())
+        terminal.expect('F5 Preview')
+        expect_attached('first', 2)
+        close_picker()
+        terminal.send(b'\x1b`')
+        terminal.expect('F5 Preview')
+        # Shifted backtick in CSI-u with a press, repeat, and release.
+        terminal.send(b'\x1b[96;4u\x1b[96;4:2u\x1b[96;4:3u')
+        expect_attached('second', 2)
+        close_picker()
+        terminal.send(b'\x1b~')
+        terminal.expect('F5 Preview')
+        expect_attached('first', 2)
+        close_picker()
+
+        # With only the current session waiting, there is nowhere to route.
+        settings(live_threads=dict(first=approval, second=dict(type='idle', activeFlags=[])),
+                 live_metadata=titles)
+        terminal.send(b'o')
+        terminal.expect('Open terminals (2)')
+        terminal.expect('idle')
+        close_picker()
+        terminal.send(b'\x1b`\x1b~')
+        terminal.expect('No other sessions need attention')
+        terminal.wait(lambda: 'No other sessions need attention' not in terminal.text(), timeout=4)
+        expect_attached('first', 1)
+        close_picker()
+        assert received() == inputs, received()[len(inputs):]
+        settings()
     finally:
         terminal.close()
 

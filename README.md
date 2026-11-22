@@ -286,8 +286,12 @@ unavailable. Creating or removing stashes refreshes the history automatically.
 
 Sessions is the main workspace. Tracr starts with the drawer expanded and Folders
 focused so the current location is visible. Press
-**Alt+backtick** (the key below Escape, no Shift needed) to toggle the drawer. Alt+tilde
-also works. The shortcut works while coding and over dialogs.
+**Alt+backtick** (the key below Escape, no Shift needed) to toggle the drawer.
+The drawer shortcut works while coding and over dialogs.
+
+Press **Alt+tilde** (Alt+Shift+backtick) or choose **Next attention** in the
+Actions menu to jump to the open Codex worktree terminal that has waited
+longest for approval or input.
 
 At 120 columns and 12 rows or larger, the drawer opens on the left and the coding
 area resizes beside it. While browsing sessions, the drawer stays visible and
@@ -533,9 +537,9 @@ Codex receives the selected source's `CODEX_HOME` and an explicit working direct
 Enter opens the selected session from the list or the **Open sessions** picker.
 With the drawer closed, coding fills the screen
 without Tracr borders or a footer. Until you use the drawer shortcut, a borderless
-`Alt+~` reminder appears for two seconds on the first coding screen of each launch,
-two rows down and four columns from the left. Using Alt+backtick or Alt+tilde
-retires this reminder across future launches. Opening the drawer shows the coding pane
+**Alt+backtick** reminder appears for two seconds on the first coding screen of each launch,
+two rows down and four columns from the left. Using Alt+backtick retires this
+reminder across future launches. Opening the drawer shows the coding pane
 beside it on wide terminals, or just the drawer on smaller terminals.
 **Ctrl+B** backgrounds the displayed session without stopping it. From the drawer,
 this keeps the drawer open and preserves its focus; from coding, it returns to

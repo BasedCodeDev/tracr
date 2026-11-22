@@ -80,7 +80,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-drawer-') as directory:
         t.send(b'n')
         t.wait(lambda: (root / 'launch.json').exists())
         t.expect('COMPOSER')
-        assert 'Alt+~' not in t.text()  # The earlier drawer shortcut retired the reminder.
+        assert 'Alt+`' not in t.text()  # The earlier drawer shortcut retired the reminder.
         launch = json.loads((root / 'launch.json').read_text())
         def size():
             return json.loads((root / 'terminal-size.json').read_text())
@@ -106,9 +106,12 @@ with tempfile.TemporaryDirectory(prefix='tracr-drawer-') as directory:
         assert 'Ctrl+B Browser' not in t.text() and 'Alt+`' not in t.text()
         t.send(toggle)
         t.expect_action('Background session')
-        assert 'Alt+~' not in t.text()
+        assert 'Alt+`' not in t.text()
         t.wait(lambda: size()['columns'] == 179)
         t.send(b'\x1b~')
+        t.expect('No other sessions need attention')
+        assert t.drawer_focused()
+        t.send(toggle)
         t.wait(lambda: size()['columns'] == 240)
         # Resize across the breakpoint while the drawer owns input.
         t.send(toggle)
@@ -134,7 +137,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-drawer-') as directory:
         assert 'Session exited' not in t.text()
         t.send(toggle)
         t.expect('Session exited')
-        assert 'Alt+~' not in t.text()
+        assert 'Alt+`' not in t.text()
         t.send(b'\x1b')
         t.wait(lambda: 'Session exited' not in t.text())
         t.send(toggle)

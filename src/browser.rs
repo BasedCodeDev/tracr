@@ -966,16 +966,18 @@ impl Browser {
         })
     }
 
+    pub(crate) fn session_record(&self, key: &SessionKey) -> Option<&SessionSummary> {
+        self.sources.iter().find_map(|source| {
+            source
+                .staging
+                .get(key)
+                .or_else(|| source.committed.get(key))
+                .or_else(|| source.live_sessions.get(key))
+        })
+    }
+
     pub(crate) fn session_folder(&self, key: &SessionKey) -> Option<&std::path::Path> {
-        self.sources
-            .iter()
-            .find_map(|source| {
-                source
-                    .staging
-                    .get(key)
-                    .or_else(|| source.committed.get(key))
-                    .or_else(|| source.live_sessions.get(key))
-            })
+        self.session_record(key)
             .and_then(|session| session.cwd.as_deref())
     }
 

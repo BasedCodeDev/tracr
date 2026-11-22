@@ -24,6 +24,8 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+mod attention;
+
 pub struct RelinkModal {
     pub session: crate::domain::SessionSummary,
     pub input: String,
@@ -506,6 +508,8 @@ pub struct View {
     #[doc(hidden)]
     pub selected_session_terminal: Option<u64>,
     pub drawer_reminder: std::cell::Cell<DrawerReminder>,
+    #[doc(hidden)]
+    pub attention: attention::Attention,
     // Keyboard focus / explicit opening; wide session browsing also pins visibility.
     pub drawer_open: bool,
     pub drawer_git: bool,
@@ -590,6 +594,7 @@ impl Default for View {
             folder_rows_snapshot: Default::default(),
             selected_session_terminal: None,
             drawer_reminder: Default::default(),
+            attention: Default::default(),
             drawer_open: Default::default(),
             drawer_git: Default::default(),
             dialog_area: Default::default(),
@@ -1615,6 +1620,8 @@ fn browser_footer(_area: Rect, browser: &Browser, view: &View) -> (String, u16) 
     }
     let message = if view.preparing {
         "Preparing resume… Esc cancels".into()
+    } else if let Some(notice) = view.attention.notice() {
+        notice.into()
     } else {
         view.message
             .as_ref()
@@ -1828,8 +1835,19 @@ fn draw_fullscreen_terminal(frame: &mut Frame<'_>, browser: &Browser, view: &Vie
     view.drawer_reminder.set(reminder);
     if visible {
         frame.render_widget(
-            Paragraph::new("Alt+~").style(Style::default().fg(Color::DarkGray).bg(Color::Black)),
+            Paragraph::new("Alt+`").style(Style::default().fg(Color::DarkGray).bg(Color::Black)),
             Rect::new(area.x + 4, area.y + 2, 5, 1),
+        );
+    }
+    if focused && let Some(notice) = view.attention.notice() {
+        frame.render_widget(
+            Paragraph::new(notice).style(Style::default().fg(Color::Cyan).bg(Color::Black)),
+            Rect::new(
+                area.x,
+                area.y,
+                area.width.min(notice.len() as u16),
+                area.height.min(1),
+            ),
         );
     }
 }
@@ -2703,6 +2721,7 @@ pub(crate) fn render_picker(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Command {
     ToggleDrawer,
+    NextAttention,
     OpenSessions,
     OpenFolderSession,
     CreateWorktree,
@@ -2765,6 +2784,7 @@ fn available_when_folders_hidden(command: Command) -> bool {
         command,
         Command::FolderToggle
             | Command::OpenSessions
+            | Command::NextAttention
             | Command::BackgroundTerminal
             | Command::Help
             | Command::Quit
@@ -3085,12 +3105,8 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
             entries.push((CommitDetailsKey(code), "Commit details", shortcut, label));
         }
     }
-    entries.push((
-        ToggleDrawer,
-        "Navigation",
-        "Alt+` / Alt+~",
-        "Toggle Tracr drawer",
-    ));
+    entries.push((ToggleDrawer, "Navigation", "Alt+`", "Toggle Tracr drawer"));
+    entries.push((NextAttention, "Navigation", "Alt+~", "Next attention"));
     if view.browser_drawer_pinned() {
         for entry in &mut entries {
             if entry.0 == ToggleDrawer || (entry.0 == GitReturn && !view.git_zoomed) {
@@ -5292,11 +5308,17 @@ fn resume_hint(browser: &Browser, session: &crate::domain::SessionSummary) -> St
 }
 
 fn drawer_shortcut(key: KeyEvent) -> bool {
-    matches!(key.code, KeyCode::Char('`' | '~'))
-        && key.modifiers.contains(KeyModifiers::ALT)
-        && !key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER)
+    key.code == KeyCode::Char('`') && key.modifiers == KeyModifiers::ALT
+}
+
+fn attention_shortcut(key: KeyEvent) -> bool {
+    let alt = KeyModifiers::ALT;
+    let alt_shift = alt | KeyModifiers::SHIFT;
+    match key.code {
+        KeyCode::Char('~') => key.modifiers == alt || key.modifiers == alt_shift,
+        KeyCode::Char('`') => key.modifiers == alt_shift,
+        _ => false,
+    }
 }
 
 fn stop_session_key(key: KeyEvent) -> bool {
@@ -5309,6 +5331,17 @@ fn stop_session_key(key: KeyEvent) -> bool {
 }
 
 pub fn handle_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Action {
+    if attention_shortcut(key) {
+        if key.kind == KeyEventKind::Press
+            && !view.modal_open()
+            && !view.terminals.borrow().has_overlay()
+            && !view.checkout_preview.has_dialog()
+            && !view.review_captures_input()
+        {
+            return execute_command(Command::NextAttention, browser, view);
+        }
+        return Action::Continue;
+    }
     if let Some(modal) = &mut view.session_release {
         return modal.key(key);
     }
@@ -6004,6 +6037,7 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
     let previous_context = view.context();
     match command {
         Command::ToggleDrawer => view.toggle_drawer(),
+        Command::NextAttention => attention::next(browser, view),
         Command::BackgroundTerminal => view.terminals.borrow_mut().background(),
         Command::GitSelectWorktree => {
             if view.git_hidden || view.git_size_limited {
@@ -6643,6 +6677,7 @@ pub async fn run_with_preview_config(
                     idle.wake();
                 }
             }
+            view.attention.update(&browser, view.terminals.get_mut());
             if view.checkout_preview.needs_poll() {
                 let review_captures_input = view.review_captures_input();
                 let owner = view.checkout_preview_owner();
@@ -7125,7 +7160,8 @@ pub async fn run_with_preview_config(
             }
             guard.mouse_capture(view.terminals.borrow().active.is_some() || view.session_preview.borrow().terminals.visible)?;
             idle.deadline = next_age_update(&browser, &view, size.height)
-                .into_iter().chain(view.drawer_reminder.get().deadline).chain(animation_deadline).min();
+                .into_iter().chain(view.drawer_reminder.get().deadline).chain(animation_deadline)
+                .chain(view.attention.notice_until.filter(|deadline| *deadline > now)).min();
             }
             let busy = view.session_preview.borrow().active() || terminal_copy.is_some() || !view.terminals.borrow().is_empty() || browser.loading() || git_discovery.pending() || view.history.loading() || pending.iter().any(Option::is_some) || relink_task.iter().any(Option::is_some) || folder_task.iter().any(Option::is_some)
                 || view.relink.is_some() || view.folder_move.is_some() || view.worktree_create.is_some() || view.discard.is_some() || view.session_release.is_some()
@@ -7175,6 +7211,10 @@ pub async fn run_with_preview_config(
                     continue;
                 }
                 if let Event::Key(key) = &incoming {
+                    if attention_shortcut(*key) {
+                        handle_key(&mut browser, &mut view, *key);
+                        continue;
+                    }
                     if drawer_shortcut(*key) {
                         let learned = view.drawer_reminder.get().learned;
                         handle_key(&mut browser, &mut view, *key);
@@ -11173,25 +11213,50 @@ mod cleanup_tests {
         let mut browser = Browser::new(vec![]);
         let mut view = View::default();
         assert_eq!(view.context(), 1);
-        for (code, modifiers) in [
-            (KeyCode::Char('`'), KeyModifiers::ALT),
-            (KeyCode::Char('~'), KeyModifiers::ALT | KeyModifiers::SHIFT),
-        ] {
-            let key = KeyEvent::new(code, modifiers);
-            handle_key(&mut browser, &mut view, key);
+        let key = KeyEvent::new(KeyCode::Char('`'), KeyModifiers::ALT);
+        handle_key(&mut browser, &mut view, key);
+        assert!(view.drawer_open);
+        assert_eq!(view.context(), 0);
+        for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+            handle_key(&mut browser, &mut view, KeyEvent { kind, ..key });
             assert!(view.drawer_open);
-            assert_eq!(view.context(), 0);
-            for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
-                handle_key(&mut browser, &mut view, KeyEvent { kind, ..key });
-                assert!(view.drawer_open);
-            }
-            handle_key(&mut browser, &mut view, key);
-            assert!(!view.drawer_open);
-            assert!(view.terminal_focused());
         }
+        handle_key(&mut browser, &mut view, key);
+        assert!(!view.drawer_open);
+        assert!(view.terminal_focused());
         assert!(!drawer_shortcut(KeyEvent::new(
             KeyCode::Char('`'),
             KeyModifiers::NONE
+        )));
+    }
+
+    #[test]
+    fn attention_shortcut_recognizes_shift_variants_and_respects_modals() {
+        let mut browser = Browser::new(vec![]);
+        for (code, modifiers) in [
+            (KeyCode::Char('~'), KeyModifiers::ALT),
+            (KeyCode::Char('~'), KeyModifiers::ALT | KeyModifiers::SHIFT),
+            (KeyCode::Char('`'), KeyModifiers::ALT | KeyModifiers::SHIFT),
+        ] {
+            let key = KeyEvent::new(code, modifiers);
+            assert!(!drawer_shortcut(key));
+            let mut view = View::default();
+            for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+                handle_key(&mut browser, &mut view, KeyEvent { kind, ..key });
+                assert!(view.attention.notice_until.is_none());
+            }
+            view.help = true;
+            handle_key(&mut browser, &mut view, key);
+            assert!(view.help && view.attention.notice_until.is_none());
+            view.help = false;
+            handle_key(&mut browser, &mut view, key);
+            assert!(!view.drawer_open);
+            assert!(!view.drawer_reminder.get().learned);
+            assert!(view.attention.notice_until.is_some());
+        }
+        assert!(!attention_shortcut(KeyEvent::new(
+            KeyCode::Char('~'),
+            KeyModifiers::SHIFT
         )));
     }
 
@@ -11520,7 +11585,7 @@ mod cleanup_tests {
             assert_eq!(view.terminals.borrow().area, Rect::new(0, 0, width, height));
             let buffer = terminal.backend().buffer();
             let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
-            assert_eq!(text.contains("Alt+~"), shown);
+            assert_eq!(text.contains("Alt+`"), shown);
             assert!(
                 buffer.content[..usize::from(width * 2)]
                     .iter()
@@ -11528,7 +11593,7 @@ mod cleanup_tests {
             );
             if shown {
                 let line: String = (4..9).map(|col| buffer[(col, 2)].symbol()).collect();
-                assert_eq!(line, "Alt+~");
+                assert_eq!(line, "Alt+`");
             }
         }
     }
@@ -11536,25 +11601,16 @@ mod cleanup_tests {
     #[test]
     fn only_shortcut_presses_teach_the_drawer_reminder() {
         let mut browser = Browser::new(vec![]);
-        for code in [KeyCode::Char('`'), KeyCode::Char('~')] {
-            let mut view = View::default();
-            view.toggle_drawer();
+        let mut view = View::default();
+        view.toggle_drawer();
+        assert!(!view.drawer_reminder.get().learned);
+        let key = KeyEvent::new(KeyCode::Char('`'), KeyModifiers::ALT);
+        for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+            handle_key(&mut browser, &mut view, KeyEvent { kind, ..key });
             assert!(!view.drawer_reminder.get().learned);
-            for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
-                handle_key(
-                    &mut browser,
-                    &mut view,
-                    KeyEvent::new_with_kind(code, KeyModifiers::ALT, kind),
-                );
-                assert!(!view.drawer_reminder.get().learned);
-            }
-            handle_key(
-                &mut browser,
-                &mut view,
-                KeyEvent::new(code, KeyModifiers::ALT),
-            );
-            assert!(view.drawer_reminder.get().learned);
         }
+        handle_key(&mut browser, &mut view, key);
+        assert!(view.drawer_reminder.get().learned);
     }
 
     #[test]
