@@ -6,7 +6,7 @@ use crate::modal::{self, Button};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::{
     Frame,
-    layout::{Constraint, Layout},
+    layout::{Constraint, Layout, Margin},
     style::{Color, Style},
     widgets::{Paragraph, Wrap},
 };
@@ -465,7 +465,14 @@ impl Scroll {
         None
     }
 
-    fn draw(&self, frame: &mut Frame<'_>, title: &str, text: String, buttons: &[Button<Choice>]) {
+    fn draw(
+        &self,
+        frame: &mut Frame<'_>,
+        title: &str,
+        text: String,
+        buttons: &[Button<Choice>],
+        pad_body: bool,
+    ) {
         let inner = modal::shell(frame, title, 68, 16);
         let fits = inner.width >= 28 && inner.height >= 7;
         self.fits.set(fits);
@@ -474,8 +481,12 @@ impl Scroll {
             return;
         }
         let regions = modal::regions(inner);
-        self.limit
-            .set(modal::body(frame, regions.body, text, self.value));
+        let body = if pad_body {
+            regions.body.union(regions.status).inner(Margin::new(1, 1))
+        } else {
+            regions.body
+        };
+        self.limit.set(modal::body(frame, body, text, self.value));
         if buttons.len() == 3 && inner.width < 43 {
             let row = ratatui::layout::Rect {
                 y: regions.actions.y - 1,
@@ -548,6 +559,7 @@ impl Confirmation {
                 shell_words::join(&self.recipe.command)
             ),
             &Self::BUTTONS,
+            true,
         );
     }
 }
@@ -576,8 +588,13 @@ impl Failure {
     }
 
     fn draw(&self, frame: &mut Frame<'_>) {
-        self.scroll
-            .draw(frame, "Preview failed", self.error.clone(), &Self::BUTTONS);
+        self.scroll.draw(
+            frame,
+            "Preview failed",
+            self.error.clone(),
+            &Self::BUTTONS,
+            false,
+        );
     }
 }
 

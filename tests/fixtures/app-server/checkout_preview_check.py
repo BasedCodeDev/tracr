@@ -207,6 +207,12 @@ while True:
         terminal.send(F5)
         terminal.expect('Launch checkout preview?')
         terminal.expect('>[ Launch ]')
+        lines = [terminal.line(i) for i in range(terminal.dimensions[0])]
+        heading_row = next(i for i, line in enumerate(lines) if 'Launch checkout preview?' in line)
+        checkout_row = next(i for i, line in enumerate(lines) if str(checkout)[:24] in line and i > heading_row)
+        border = lines[heading_row].index('╭')
+        assert checkout_row == heading_row + 2
+        assert lines[checkout_row].index(str(checkout)[:24]) == border + 3
         terminal.send(b'\t')
         terminal.expect('>[ Cancel ]')
         terminal.send(b'\x1b')
