@@ -290,8 +290,10 @@ focused so the current location is visible. Press
 The drawer shortcut works while coding and over dialogs.
 
 Press **Alt+tilde** (Alt+Shift+backtick) or choose **Next attention** in the
-Actions menu to jump to the open Codex worktree terminal that has waited
-longest for approval or input.
+Actions menu to jump to an open Codex worktree terminal. Tracr prioritizes
+sessions waiting for approval or input, then idle sessions whose latest turn
+is complete. For a completed turn, Tracr starts a preview if its command is
+already approved. Press **F5** to set up or approve a preview from the terminal.
 
 At 120 columns and 12 rows or larger, the drawer opens on the left and the coding
 area resizes beside it. While browsing sessions, the drawer stays visible and

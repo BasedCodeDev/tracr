@@ -95,7 +95,7 @@ pub struct Controller {
     approved: HashSet<Approval>,
     state: Option<State>,
     errors: HashMap<u64, (Owner, String)>,
-    next: Option<Owner>,
+    next: Option<(Owner, Start)>,
     completion: Option<Completion>,
 }
 
@@ -109,8 +109,15 @@ enum Outcome {
     Stopped,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Start {
+    Launch,
+    Edit,
+    ApprovedOnly,
+}
+
 enum State {
-    Resolving(Owner, bool, JoinHandle<Result<Settings, String>>),
+    Resolving(Owner, Start, JoinHandle<Result<Settings, String>>),
     Dialog(Owner, Dialog),
     Saving(
         Owner,
@@ -135,6 +142,14 @@ impl Controller {
     }
 
     pub(crate) fn press(&mut self, owner: Owner, edit: bool) {
+        self.request(owner, if edit { Start::Edit } else { Start::Launch });
+    }
+
+    pub(crate) fn start_approved(&mut self, owner: Owner) {
+        self.request(owner, Start::ApprovedOnly);
+    }
+
+    fn request(&mut self, owner: Owner, start: Start) {
         self.completion = None;
         match &mut self.state {
             Some(State::Running {
@@ -142,20 +157,26 @@ impl Controller {
                 stop,
                 review,
                 ..
-            }) if !edit => {
+            }) if start != Start::Edit => {
                 // Closing the sender wakes the worker. It retains the slot through cleanup.
                 stop.take();
                 review.stop_loading();
                 if *previous != owner {
-                    self.next = Some(owner);
+                    self.next = Some((owner, start));
                 }
             }
+            Some(State::Resolving(previous, Start::ApprovedOnly, task))
+                if *previous != owner || start != Start::ApprovedOnly =>
+            {
+                task.abort();
+                self.resolve(owner, start);
+            }
             Some(_) => {}
-            None => self.resolve(owner, edit),
+            None => self.resolve(owner, start),
         }
     }
 
-    fn resolve(&mut self, owner: Owner, edit: bool) {
+    fn resolve(&mut self, owner: Owner, start: Start) {
         self.errors.remove(&owner.id);
         let folder = owner.folder.clone();
         let config = self.config.clone();
@@ -165,7 +186,7 @@ impl Controller {
                 .await
                 .map_err(|error| error.to_string())
         });
-        self.state = Some(State::Resolving(owner, edit, task));
+        self.state = Some(State::Resolving(owner, start, task));
     }
 
     pub(crate) fn needs_poll(&self) -> bool {
@@ -257,8 +278,8 @@ impl Controller {
                 self.approved.insert(confirmation.recipe.approval.clone());
                 self.launch(owner, confirmation.recipe, runtime);
             }
-            (Action::Retry, _) => self.resolve(owner, false),
-            (Action::Edit, _) => self.resolve(owner, true),
+            (Action::Retry, _) => self.resolve(owner, Start::Launch),
+            (Action::Edit, _) => self.resolve(owner, Start::Edit),
             (Action::Save(change, launch), Dialog::Edit(editor)) => {
                 let settings = editor.settings.clone();
                 let requested = change.clone();
@@ -308,31 +329,39 @@ impl Controller {
         let now = Instant::now();
         let completion_changed = self.update_completion(active, visible, now);
         match &mut self.state {
-            Some(State::Resolving(owner, _, task)) if active != Some(owner) || !interactive => {
+            Some(State::Resolving(owner, start, task))
+                if active != Some(owner)
+                    || !interactive
+                    || (*start == Start::ApprovedOnly
+                        && (!focused || status_for(owner) != RuntimeStatus::Idle)) =>
+            {
                 task.abort();
                 self.state = None;
             }
             Some(State::Resolving(_, _, task)) if task.is_finished() => {
-                let Some(State::Resolving(owner, edit, task)) = self.state.take() else {
+                let Some(State::Resolving(owner, start, task)) = self.state.take() else {
                     unreachable!("finished resolution must own the task");
                 };
                 match task.await {
                     Ok(Ok(settings)) => {
-                        if let (false, Ok(Some((scope, command)))) = (edit, settings.effective()) {
+                        if start != Start::Edit
+                            && let Ok(Some((scope, command))) = settings.effective()
+                        {
                             let recipe = settings.checkout.recipe(scope, command);
                             if self.approved.contains(&recipe.approval) {
                                 let status = status_for(&owner);
                                 self.launch(owner, recipe, status);
-                            } else {
+                            } else if start != Start::ApprovedOnly {
                                 self.state = Some(State::Dialog(
                                     owner,
                                     Dialog::Confirm(Confirmation::new(recipe)),
                                 ));
                             }
-                        } else {
+                        } else if start != Start::ApprovedOnly {
                             self.configure(owner, settings);
                         }
                     }
+                    Err(_) | Ok(Err(_)) if start == Start::ApprovedOnly => {}
                     Ok(Err(error)) => self.record(owner, error),
                     Err(error) => self.record(owner, format!("Preview setup failed: {error}")),
                 }
@@ -397,11 +426,13 @@ impl Controller {
                     Ok(Err(error)) => self.record(owner, error),
                     Err(error) => self.record(owner, format!("Preview task failed: {error}")),
                 }
-                if let Some(next) = self.next.take()
+                if let Some((next, start)) = self.next.take()
                     && active == Some(&next)
                     && interactive
+                    && (start != Start::ApprovedOnly
+                        || (focused && status_for(&next) == RuntimeStatus::Idle))
                 {
-                    self.press(next, false);
+                    self.request(next, start);
                 }
             }
             Some(State::Running {
@@ -670,6 +701,33 @@ mod tests {
             .output()
             .unwrap();
         assert!(output.status.success(), "{:?}: {:?}", args, output);
+    }
+
+    #[tokio::test]
+    async fn automatic_preview_cancels_setup_on_focus_change_or_resumed_work() {
+        let owner = Owner {
+            id: 1,
+            key: None,
+            folder: PathBuf::from("/checkout"),
+        };
+        let mut controller = Controller::default();
+        for (active, focused, status) in [
+            (None, true, RuntimeStatus::Idle),
+            (Some(&owner), false, RuntimeStatus::Idle),
+            (Some(&owner), true, RuntimeStatus::Running),
+        ] {
+            let task = tokio::spawn(std::future::pending());
+            let pending = task.abort_handle();
+            controller.state = Some(State::Resolving(owner.clone(), Start::ApprovedOnly, task));
+            assert!(
+                controller
+                    .update(active, true, focused, |_| status, |_, _| None)
+                    .await
+            );
+            assert!(controller.state.is_none());
+            tokio::task::yield_now().await;
+            assert!(pending.is_finished());
+        }
     }
 
     #[tokio::test]

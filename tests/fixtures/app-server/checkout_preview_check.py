@@ -428,19 +428,84 @@ while True:
         expect_attached('first', 2)
         close_picker()
 
-        # With only the current session waiting, there is nowhere to route.
-        settings(live_threads=dict(first=approval, second=dict(type='idle', activeFlags=[])),
-                 live_metadata=titles)
+        # An idle terminal is eligible once its latest completed turn is verified.
+        idle = dict(type='idle', activeFlags=[])
+        completed = turn('already-completed', 'completed', 'Check the ready checkout.')
+        idle_preview = dict(live_threads=dict(first=approval, second=idle),
+                            live_metadata=titles, attention_turns=dict(second=[completed]))
+        settings(**idle_preview, attention_gate='initial')
+        terminal.wait((home / 'attention-initial.waiting').exists)
         terminal.send(b'o')
         terminal.expect('Open terminals (2)')
         terminal.expect('idle')
         close_picker()
         terminal.send(b'\x1b`\x1b~')
-        terminal.expect('No other sessions need attention')
-        terminal.wait(lambda: 'No other sessions need attention' not in terminal.text(), timeout=4)
+        terminal.expect('Checking for completed work')
+        record.unlink(missing_ok=True)
+        command_path.write_text('command = ["python3", "./preview.py", "live", "ready"]\n')
+        (home / 'attention-initial.release').touch()
+        terminal.wait(lambda: 'Checking for completed work' not in terminal.text(), timeout=4)
+        terminal.send(b'\x1b~')
+        expect_attached('second', 1)
+        assert 'Launch checkout preview?' not in terminal.text()
+        assert not record.exists()
+        close_picker()
+        terminal.send(b'\x1b`' + F5)
+        terminal.expect('Launch checkout preview?')
+        approve(terminal)
+        manual = preview_moment(terminal, 'live')
+        assert manual['args'] == ['ready']
+        terminal.expect('Preview running')
+        terminal.send(F5)
+        stopped(terminal, manual)
+        terminal.expect('F5 Preview')
+
+        # With both destinations available, a waiting session takes precedence.
+        terminal.send(b'\x02')
+        terminal.expect('Sessions')
+        terminal.action('Next attention')
+        terminal.wait(lambda: 'Actions & shortcuts' not in terminal.text() and not terminal.drawer_focused())
         expect_attached('first', 1)
         close_picker()
         assert received() == inputs, received()[len(inputs):]
+
+        # The completed turn stays eligible and the now-approved preview launches.
+        record.unlink()
+        terminal.send(b'\x1b~')
+        auto = preview_moment(terminal, 'live')
+        terminal.expect('Check the ready checkout.')
+        assert auto['args'] == ['ready']
+        terminal.send(F5)
+        stopped(terminal, auto)
+        terminal.expect('F5 Preview')
+
+        # Revisions followed by an interruption leave the session out of review.
+        active = dict(type='active', activeFlags=[])
+        settings(live_threads=dict(first=approval, second=active), live_metadata=titles)
+        expect_attached('second', 1)
+        terminal.expect('working')
+        close_picker()
+        terminal.send(b'\x1b~')
+        expect_attached('first', 1)
+        close_picker()
+        interrupted = turn('revision', 'interrupted', 'Stopped')
+        settings(**{**idle_preview, 'attention_turns': dict(second=[interrupted, completed])})
+        terminal.send(b'o')
+        terminal.expect('Open terminals (2)')
+        terminal.expect('idle')
+        close_picker()
+        terminal.send(b'\x1b`')
+        terminal.expect('F5 Preview')
+        terminal.send(b'\x1b~')
+        # If a request is still in flight, give it time to finish before retrying.
+        terminal.wait(lambda: 'Checking for completed work' in terminal.text()
+                      or 'No other sessions waiting or ready for review' in terminal.text())
+        if 'Checking for completed work' in terminal.text():
+            terminal.wait(lambda: 'Checking for completed work' not in terminal.text(), timeout=4)
+            terminal.send(b'\x1b~')
+        terminal.expect('No other sessions waiting or ready for review')
+        expect_attached('first', 1)
+        close_picker()
         settings()
     finally:
         terminal.close()

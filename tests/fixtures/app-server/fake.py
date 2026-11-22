@@ -195,6 +195,15 @@ with (home / 'requests.jsonl').open('a', buffering=1) as log:
             if params.get('useStateDbOnly') and settings.get('db_cwd'):
                 for row in result['data']: row['cwd']=settings['db_cwd']
             print(json.dumps({'method':'thread/status/changed','params':{}}), flush=True)
+        elif method == 'thread/turns/list' and request['params'].get('itemsView') == 'notLoaded':
+            params = request['params']
+            thread = params['threadId']
+            assert params == dict(threadId=thread, itemsView='notLoaded', limit=1, sortDirection='desc')
+            if thread == 'second' and (gate := settings.get('attention_gate')):
+                (home / f'attention-{gate}.waiting').write_text(str(os.getpid()))
+                while not (home / f'attention-{gate}.release').exists():
+                    time.sleep(.01)
+            result = {'data': settings.get('attention_turns', {}).get(thread, [])[:1], 'nextCursor': None}
         elif method == 'thread/turns/list' and 'review_turns' in settings:
             assert request['params'] == dict(threadId='first', itemsView='full', limit=5, sortDirection='desc')
             if gate := settings.get('review_gate'):
@@ -202,6 +211,10 @@ with (home / 'requests.jsonl').open('a', buffering=1) as log:
                 while not (home / f'review-{gate}.release').exists():
                     time.sleep(.01)
             result = {'data': settings['review_turns'], 'nextCursor': None}
+        elif method == 'thread/turns/list' and 'attention_turns' in settings:
+            thread = request['params']['threadId']
+            assert request['params'] == dict(threadId=thread, itemsView='full', limit=5, sortDirection='desc')
+            result = {'data': settings['attention_turns'].get(thread, []), 'nextCursor': None}
         elif method == 'thread/read':
             assert request['params']['includeTurns'] is False
             thread_id = request['params']['threadId']

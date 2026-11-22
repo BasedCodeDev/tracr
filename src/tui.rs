@@ -944,7 +944,10 @@ impl View {
             .find(|terminal| terminal.id == id)?;
         (!terminal.is_closing()).then(|| crate::checkout_preview::Owner {
             id,
-            key: terminal.key.clone(),
+            key: terminals
+                .conversation_key(terminal)
+                .cloned()
+                .or_else(|| terminal.key.clone()),
             folder: terminal.folder.clone(),
         })
     }
@@ -6677,7 +6680,7 @@ pub async fn run_with_preview_config(
                     idle.wake();
                 }
             }
-            view.attention.update(&browser, view.terminals.get_mut());
+            view.attention.update(&browser, view.terminals.get_mut()).await;
             if view.checkout_preview.needs_poll() {
                 let review_captures_input = view.review_captures_input();
                 let owner = view.checkout_preview_owner();
@@ -7161,7 +7164,7 @@ pub async fn run_with_preview_config(
             guard.mouse_capture(view.terminals.borrow().active.is_some() || view.session_preview.borrow().terminals.visible)?;
             idle.deadline = next_age_update(&browser, &view, size.height)
                 .into_iter().chain(view.drawer_reminder.get().deadline).chain(animation_deadline)
-                .chain(view.attention.notice_until.filter(|deadline| *deadline > now)).min();
+                .chain(view.attention.deadline().filter(|deadline| *deadline > now)).min();
             }
             let busy = view.session_preview.borrow().active() || terminal_copy.is_some() || !view.terminals.borrow().is_empty() || browser.loading() || git_discovery.pending() || view.history.loading() || pending.iter().any(Option::is_some) || relink_task.iter().any(Option::is_some) || folder_task.iter().any(Option::is_some)
                 || view.relink.is_some() || view.folder_move.is_some() || view.worktree_create.is_some() || view.discard.is_some() || view.session_release.is_some()
@@ -11243,16 +11246,16 @@ mod cleanup_tests {
             let mut view = View::default();
             for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
                 handle_key(&mut browser, &mut view, KeyEvent { kind, ..key });
-                assert!(view.attention.notice_until.is_none());
+                assert!(view.attention.deadline().is_none());
             }
             view.help = true;
             handle_key(&mut browser, &mut view, key);
-            assert!(view.help && view.attention.notice_until.is_none());
+            assert!(view.help && view.attention.deadline().is_none());
             view.help = false;
             handle_key(&mut browser, &mut view, key);
             assert!(!view.drawer_open);
             assert!(!view.drawer_reminder.get().learned);
-            assert!(view.attention.notice_until.is_some());
+            assert!(view.attention.deadline().is_some());
         }
         assert!(!attention_shortcut(KeyEvent::new(
             KeyCode::Char('~'),
