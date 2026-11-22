@@ -442,16 +442,14 @@ supported.
 
 
 Live activity appears to the right of session titles. **Running** is green and
-**Waiting for approval/input** is orange. In Folders, the dots on the right
-show which states are present in each folder and its descendants. Orange means
-waiting, red means error, pale yellow means idle, and green means running.
-Open terminal titles in the tree use the status color. Selection markers and
-focus borders remain visible independently of those colors.
+**Waiting for approval/input** is orange. In Folders, open terminal titles use
+the status color. Selection markers and focus borders remain visible
+independently of those colors.
 
 Status is polled every two seconds from each configured Codex home's existing
 daemon, without resuming sessions or answering approvals. **Idle** means Codex
 still has the session loaded. **Unloaded** means the latest successful check found
-it released. Unloaded and unknown sessions contribute no folder dot.
+it released.
 Closing a Codex window may leave a session idle briefly before Codex releases it;
 tracr tries to release detached idle sessions while the folder-move dialog is
 open and after you confirm an individual relink. Sessions still attached to another client remain protected;
@@ -464,8 +462,7 @@ interface may have unknown status. Metadata browsing and `tracr list` still work
 
 Missing directories appear under Unlinked folders. Permission errors remain
 inaccessible rather than unlinked. Folder matching uses exact paths; select a child
-folder to see its sessions. Archive visibility affects folder activity dots
-and search.
+folder to see its sessions. Archive visibility affects search.
 
 Refresh retains old results while new pages load; failed sources remain visibly
 incomplete. A successful refresh removes records no longer listed by that source.

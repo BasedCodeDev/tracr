@@ -3865,32 +3865,6 @@ fn folder_tree_name(row: &crate::browser::FolderRow, prefix: String) -> Line<'st
     Line::from(spans)
 }
 
-fn folder_attention_line(row: &crate::browser::FolderRow, width: usize) -> Line<'static> {
-    use crate::domain::RuntimeStatus;
-
-    let counts = &row.status_counts;
-    let groups = [
-        (
-            counts.waiting,
-            RuntimeStatus::Waiting {
-                approval: true,
-                input: false,
-            },
-        ),
-        (counts.error, RuntimeStatus::Error),
-        (counts.idle, RuntimeStatus::Idle),
-        (counts.running, RuntimeStatus::Running),
-    ];
-    Line::from(
-        groups
-            .into_iter()
-            .filter(|(count, _)| *count > 0)
-            .take(width)
-            .map(|(_, status)| Span::styled("●", Style::default().fg(session_status_color(status))))
-            .collect::<Vec<_>>(),
-    )
-}
-
 fn clip_folder_line(mut line: Line<'static>, width: usize, ellipsis_style: Style) -> Line<'static> {
     if width == 0 {
         return Line::default();
@@ -3900,24 +3874,6 @@ fn clip_folder_line(mut line: Line<'static>, width: usize, ellipsis_style: Style
         line.spans.push(Span::styled("…", ellipsis_style));
     }
     line
-}
-
-fn folder_row_line(
-    name: Line<'static>,
-    row: &crate::browser::FolderRow,
-    width: usize,
-) -> Line<'static> {
-    // Leave one label column and a gap before the dots.
-    let cue = folder_attention_line(row, width.saturating_sub(2));
-    let cue_width = cue.width();
-    let name_width = width - cue_width - usize::from(cue_width > 0);
-    let mut name = clip_folder_line(name, name_width, Style::default());
-    if cue_width > 0 {
-        let gap = width - name.width() - cue_width;
-        name.spans.push(Span::raw(" ".repeat(gap)));
-        name.spans.extend(cue.spans);
-    }
-    name
 }
 
 fn terminal_tree_line(
@@ -4037,7 +3993,7 @@ fn draw_pane(frame: &mut Frame<'_>, area: Rect, pane: usize, browser: &Browser, 
             let folder_line = |row: &FolderPaneRow, prefix: &str| match row {
                 FolderPaneRow::Folder(row) => {
                     let name = folder_tree_name(row, prefix.to_owned());
-                    folder_row_line(name, row, width)
+                    clip_folder_line(name, width, Style::default())
                 }
                 FolderPaneRow::Terminal {
                     marker,
@@ -4081,6 +4037,9 @@ fn draw_pane(frame: &mut Frame<'_>, area: Rect, pane: usize, browser: &Browser, 
                     .take(usize::from(list_area.height))
                     .enumerate()
                 {
+                    if !matches!(row, FolderPaneRow::Terminal { .. }) {
+                        continue;
+                    }
                     view.activity_animation.mark(
                         &folder_line(row, prefix),
                         Rect::new(list_area.x + 2, list_area.y + y as u16, width as u16, 1),
@@ -8184,13 +8143,8 @@ mod cleanup_tests {
         } else {
             label.to_owned()
         };
-        render(&view, &browser, 0, 0);
-        let (folders, deadline) = render(&view, &browser, 0, elapsed);
-        assert!(
-            !folders.is_empty() && folders.chars().all(|c| c == '●'),
-            "{folders}"
-        );
-        assert!(deadline.is_some());
+        assert_eq!(render(&view, &browser, 0, elapsed), (String::new(), None));
+        render(&view, &browser, 1, 0);
         assert_eq!(render(&view, &browser, 1, elapsed).0, label);
         assert_eq!(render(&view, &browser, 2, elapsed).0, label);
         browser.selected = Some(browser.visible().last().unwrap().key.clone());
@@ -11049,7 +11003,7 @@ mod folder_viewport_tests {
     }
 
     #[test]
-    fn folder_names_stay_neutral_and_dots_show_each_activity_color() {
+    fn folder_names_are_neutral_with_colored_tree_and_worktree_markers() {
         use crate::browser::{FolderFilter, FolderRow, FolderStatusCounts};
         use ratatui::style::Color;
         let row = FolderRow {
@@ -11078,20 +11032,6 @@ mod folder_viewport_tests {
                 (" project", None),
                 (" ", None),
                 ("*", Some(crate::git_render::DIRTY_COLOR)),
-            ],
-        );
-        let line = super::folder_row_line(name, &row, 40);
-        assert_eq!(line.width(), 40);
-        assert_eq!(
-            line.spans[line.spans.len() - 4..]
-                .iter()
-                .map(|span| (span.content.as_ref(), span.style.fg))
-                .collect::<Vec<_>>(),
-            [
-                ("●", Some(super::WAITING_COLOR)),
-                ("●", Some(Color::Red)),
-                ("●", Some(super::IDLE_COLOR)),
-                ("●", Some(Color::Green)),
             ],
         );
     }
@@ -11129,99 +11069,6 @@ mod folder_viewport_tests {
             super::folder_tree_prefixes(&rows),
             ["", "├─ ", "└─ ", "   └─ "]
         );
-        let super::FolderPaneRow::Folder(row) = &rows[0] else {
-            unreachable!();
-        };
-        assert!(super::folder_attention_line(row, 10).spans.is_empty());
-    }
-
-    #[test]
-    fn narrow_folder_rows_keep_the_highest_priority_dots() {
-        use crate::browser::{FolderFilter, FolderRow, FolderStatusCounts};
-        let row = FolderRow {
-            filter: FolderFilter::Unlinked,
-            label: "Unlinked folders".into(),
-            depth: 0,
-            count: 180,
-            status_counts: FolderStatusCounts {
-                waiting: 123,
-                error: 45,
-                idle: 2,
-                running: 10,
-                ..Default::default()
-            },
-        };
-        use ratatui::{style::Color, text::Line};
-        for (width, expected, dot_colors) in [
-            (0, "", &[][..]),
-            (1, "…", &[][..]),
-            (2, "U…", &[][..]),
-            (3, "… ●", &[super::WAITING_COLOR][..]),
-            (
-                5,
-                "… ●●●",
-                &[super::WAITING_COLOR, Color::Red, super::IDLE_COLOR][..],
-            ),
-            (
-                7,
-                "U… ●●●●",
-                &[
-                    super::WAITING_COLOR,
-                    Color::Red,
-                    super::IDLE_COLOR,
-                    Color::Green,
-                ][..],
-            ),
-        ] {
-            let line = super::folder_row_line(Line::raw("Unlinked folders"), &row, width);
-            assert_eq!(line.to_string(), expected);
-            assert_eq!(
-                line.spans
-                    .iter()
-                    .filter(|span| span.content == "●")
-                    .map(|span| span.style.fg.unwrap())
-                    .collect::<Vec<_>>(),
-                dot_colors
-            );
-        }
-    }
-
-    #[test]
-    fn cues_share_the_right_edge_and_clean_names_use_the_available_width() {
-        use crate::browser::{FolderFilter, FolderRow, FolderStatusCounts};
-        use ratatui::text::Line;
-        let row = |count, status_counts| FolderRow {
-            filter: FolderFilter::Unknown,
-            label: String::new(),
-            depth: 0,
-            count,
-            status_counts,
-        };
-        let running = row(
-            1,
-            FolderStatusCounts {
-                running: 1,
-                ..Default::default()
-            },
-        );
-        let mixed = row(
-            2,
-            FolderStatusCounts {
-                waiting: 1,
-                error: 1,
-                ..Default::default()
-            },
-        );
-        let short = super::folder_row_line(Line::raw("a"), &running, 15);
-        let long = super::folder_row_line(Line::raw("└─ ◇ 界界"), &mixed, 15);
-        let clean = super::folder_row_line(Line::raw("└─ ◇ 界界"), &row(0, Default::default()), 15);
-        assert_eq!(short.to_string(), "a             ●");
-        assert_eq!(
-            short.spans.last().unwrap().style.fg,
-            Some(ratatui::style::Color::Green)
-        );
-        assert_eq!(long.to_string(), "└─ ◇ 界界    ●●");
-        assert_eq!(clean.to_string(), "└─ ◇ 界界");
     }
 
     #[test]

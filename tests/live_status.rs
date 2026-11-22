@@ -142,7 +142,7 @@ fn snapshots_are_source_and_generation_scoped() {
 }
 
 #[test]
-fn folder_colors_follow_visible_descendants_and_waiting_wins() {
+fn folder_activity_rolls_up_while_status_appears_in_sessions() {
     use ratatui::{Terminal, backend::TestBackend, style::Color};
     let mut browser = Browser::new(vec![SourceSpec::Fixture("fixture".into())]);
     browser.open_folder("/work/app".into());
@@ -216,19 +216,13 @@ fn folder_colors_follow_visible_descendants_and_waiting_wins() {
     let buffer = terminal.backend().buffer();
     assert!(buffer.content.chunks(140).any(|row| {
         let text: String = row.iter().map(|cell| cell.symbol()).collect();
-        text.contains(" app ") && text.trim_end_matches([' ', '┃', '│']).ends_with("●●")
+        text.trim_end_matches([' ', '┃', '│']).ends_with(" app")
     }));
     assert!(
         buffer
             .content
             .iter()
             .any(|c| c.symbol() == "R" && c.fg == Color::Green)
-    );
-    assert!(
-        buffer
-            .content
-            .iter()
-            .any(|c| c.fg == Color::Rgb(255, 165, 0))
     );
     browser.open_folder("/work/app/child".into());
     view.drawer_open = false;
@@ -245,6 +239,14 @@ fn folder_colors_follow_visible_descendants_and_waiting_wins() {
         .map(|c| c.symbol())
         .collect();
     assert!(text.contains("Waiting"));
+    assert!(
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .any(|cell| cell.symbol() == "W" && cell.fg == Color::Rgb(255, 165, 0))
+    );
     browser.apply(Update::Live {
         generation: 1,
         source: 0,
@@ -403,34 +405,34 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
             .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
             .collect::<Vec<_>>()
     };
-    let has_cue = |row: &str, label: &str, cue: &str| {
-        row.split_once(label).is_some_and(|(_, after)| {
-            after.trim_end_matches([' ', '┃', '│', '🮇']).trim_start() == cue
-        })
-    };
+    let has_folder_label =
+        |row: &str, label: &str| row.trim_end_matches([' ', '┃', '│', '🮇']).ends_with(label);
     let rows = render(&browser, 100, 20);
     assert!(rows[2].contains("Unlinked folders"));
-    assert!(rows.iter().any(|row| has_cue(row, " app ", "●●●●")));
-    assert!(rows.iter().any(|row| has_cue(row, " work ", "●●●●")));
+    assert!(rows.iter().any(|row| has_folder_label(row, " app")));
+    assert!(rows.iter().any(|row| has_folder_label(row, " work")));
     assert!(!rows.iter().any(|row| row.contains(" child ")));
     assert!(
         rows.iter()
-            .any(|row| has_cue(row, "Unlinked folders ", "●"))
+            .any(|row| has_folder_label(row, "Unlinked folders"))
     );
-    assert!(rows.iter().any(|row| has_cue(row, "Unknown folders", "●")));
+    assert!(
+        rows.iter()
+            .any(|row| has_folder_label(row, "Unknown folders"))
+    );
 
     browser.expanded.insert("/work/app".into());
     let rows = render(&browser, 100, 20);
-    assert!(rows.iter().any(|row| has_cue(row, " child ", "●●●")));
+    assert!(rows.iter().any(|row| has_folder_label(row, " child")));
     assert!(!rows.iter().any(|row| row.contains(" leaf ")));
     browser.folder = FolderFilter::Path("/work/app/child".into());
     let rows = render(&browser, 100, 20);
-    assert!(rows.iter().any(|row| has_cue(row, " child ", "●●●")));
-    assert!(rows.iter().any(|row| has_cue(row, " app ", "●●●●")));
+    assert!(rows.iter().any(|row| has_folder_label(row, " child")));
+    assert!(rows.iter().any(|row| has_folder_label(row, " app")));
     browser.folder = app.clone();
     browser.expanded.insert("/work/app/child".into());
     let rows = render(&browser, 100, 20);
-    assert!(rows.iter().any(|row| has_cue(row, " leaf ", "●●●")));
+    assert!(rows.iter().any(|row| has_folder_label(row, " leaf")));
 
     let narrow = render(&browser, 38, 18);
     assert!(narrow[2].contains("Unlinked folders"));
@@ -440,9 +442,9 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
     assert!(
         narrow
             .iter()
-            .any(|row| has_cue(row, "Unknown folders", "●"))
+            .any(|row| has_folder_label(row, "Unknown folders"))
     );
-    assert!(narrow.iter().any(|row| has_cue(row, " app ", "●●●●")));
+    assert!(narrow.iter().any(|row| has_folder_label(row, " app")));
     assert_eq!(view.folder_page_size.get(), page_size);
     browser.folder = app.clone();
 
@@ -461,7 +463,7 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
     };
     assert_eq!(counts(&browser, app.clone()), (8, updated.clone()));
     let rows = render(&browser, 100, 20);
-    assert!(rows.iter().any(|row| has_cue(row, " app ", "●●●")));
+    assert!(rows.iter().any(|row| has_folder_label(row, " app")));
     browser.include_archived = true;
     assert_eq!(
         counts(&browser, app),
@@ -474,8 +476,8 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
         )
     );
     let rows = render(&browser, 100, 20);
-    assert!(rows.iter().any(|row| has_cue(row, " quiet ", "●")));
-    assert!(rows.iter().any(|row| has_cue(row, " app ", "●●●●")));
+    assert!(rows.iter().any(|row| has_folder_label(row, " quiet")));
+    assert!(rows.iter().any(|row| has_folder_label(row, " app")));
     for status in statuses.values_mut() {
         if matches!(status, Waiting { .. } | Error) {
             *status = Idle;
@@ -489,8 +491,8 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
         error: None,
     });
     let rows = render(&browser, 100, 20);
-    assert!(rows.iter().any(|row| has_cue(row, " app ", "●●")));
-    assert!(rows.iter().any(|row| has_cue(row, " quiet ", "●")));
+    assert!(rows.iter().any(|row| has_folder_label(row, " app")));
+    assert!(rows.iter().any(|row| has_folder_label(row, " quiet")));
 }
 
 #[test]
