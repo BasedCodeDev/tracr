@@ -441,16 +441,17 @@ the current run and defaults to off on launch. Claude content search is not yet
 supported.
 
 
-Live activity appears to the right of session titles: **Running** is green;
-**Waiting for approval/input** is orange. Folder colors include activity in
-subfolders, with orange taking priority when work is waiting. Selection markers
-and focus borders remain visible independently of those colors.
+Live activity appears to the right of session titles. **Running** is green and
+**Waiting for approval/input** is orange. In Folders, the dots on the right
+show which states are present in each folder and its descendants. Orange means
+waiting, red means error, pale yellow means idle, and green means running.
+Open terminal titles in the tree use the status color. Selection markers and
+focus borders remain visible independently of those colors.
 
 Status is polled every two seconds from each configured Codex home's existing
 daemon, without resuming sessions or answering approvals. **Idle** means Codex
-still has the session loaded; **Unloaded** means the latest successful check found
-it released. Idle uses pale yellow, including folders containing idle sessions;
-Unloaded stays neutral. Waiting and running take priority over idle folder colors.
+still has the session loaded. **Unloaded** means the latest successful check found
+it released. Unloaded and unknown sessions contribute no folder dot.
 Closing a Codex window may leave a session idle briefly before Codex releases it;
 tracr tries to release detached idle sessions while the folder-move dialog is
 open and after you confirm an individual relink. Sessions still attached to another client remain protected;
@@ -463,9 +464,8 @@ interface may have unknown status. Metadata browsing and `tracr list` still work
 
 Missing directories appear under Unlinked folders. Permission errors remain
 inaccessible rather than unlinked. Folder matching uses exact paths; select a child
-folder to see its sessions. Folder-tree counts include sessions in that folder and
-all its descendants, while the session pane shows only direct matches. Archive
-visibility affects folder counts and search.
+folder to see its sessions. Archive visibility affects folder activity dots
+and search.
 
 Refresh retains old results while new pages load; failed sources remain visibly
 incomplete. A successful refresh removes records no longer listed by that source.

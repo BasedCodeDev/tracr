@@ -1218,7 +1218,7 @@ async fn idle_color_is_shared_by_sessions_search_info_and_folder_ancestors() {
                 buffer
                     .content
                     .iter()
-                    .any(|cell| cell.symbol() == "p" && cell.fg == pale)
+                    .any(|cell| cell.symbol() == "●" && cell.fg == pale)
             );
         }
     }
@@ -1382,13 +1382,13 @@ async fn linked_checkout_is_projected_under_repository_and_aggregates_sessions()
             .collect();
         assert!(
             lines.iter().any(|line| line.contains(" app ")
-                && line.trim_end_matches([' ', '┃', '│', '🮇']).ends_with("1 1")),
+                && line.trim_end_matches([' ', '┃', '│', '🮇']).ends_with("●●")),
             "{}",
             lines.join("\n")
         );
         assert!(lines.iter().any(|line| {
-            line.split_once("◇ main ").is_some_and(|(_, counts)| {
-                counts.trim_end_matches([' ', '┃', '│', '🮇']).trim_start() == "1"
+            line.split_once("◇ main ").is_some_and(|(_, dots)| {
+                dots.trim_end_matches([' ', '┃', '│', '🮇']).trim_start() == "●"
             })
         }));
     }
@@ -1957,15 +1957,15 @@ async fn folder_pane_pins_attention_when_selection_and_width_change() {
             .unwrap();
         assert!(selected.contains("feature-with-界"), "{selected}");
         assert!(selected.contains('…'), "{selected}");
-        let (_, counts) = selected.split_once('…').unwrap();
+        let (_, dots) = selected.split_once('…').unwrap();
         assert_eq!(
-            counts.trim_end_matches([' ', '┃', '│', '🮇']).trim_start(),
-            "1",
+            dots.trim_end_matches([' ', '┃', '│', '🮇']).trim_start(),
+            "●",
             "{selected}"
         );
         assert!(before[0].contains("Folders"));
         let end = |line: &str| {
-            let start = line.rfind('1').unwrap();
+            let start = line.rfind('●').unwrap();
             line[..start].chars().count()
         };
         let parent = before

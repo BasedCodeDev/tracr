@@ -216,7 +216,7 @@ fn folder_colors_follow_visible_descendants_and_waiting_wins() {
     let buffer = terminal.backend().buffer();
     assert!(buffer.content.chunks(140).any(|row| {
         let text: String = row.iter().map(|cell| cell.symbol()).collect();
-        text.contains(" app ") && text.trim_end_matches([' ', '┃', '│']).ends_with("1 1")
+        text.contains(" app ") && text.trim_end_matches([' ', '┃', '│']).ends_with("●●")
     }));
     assert!(
         buffer
@@ -410,41 +410,39 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
     };
     let rows = render(&browser, 100, 20);
     assert!(rows[2].contains("Unlinked folders"));
-    assert!(!rows.iter().any(|row| row.contains("1 unloaded")));
-    assert!(rows.iter().any(|row| has_cue(row, " app ", "3 1 1 1")));
-    assert!(rows.iter().any(|row| has_cue(row, " work ", "3 1 1 1")));
+    assert!(rows.iter().any(|row| has_cue(row, " app ", "●●●●")));
+    assert!(rows.iter().any(|row| has_cue(row, " work ", "●●●●")));
     assert!(!rows.iter().any(|row| row.contains(" child ")));
     assert!(
         rows.iter()
-            .any(|row| has_cue(row, "Unlinked folders ", "1"))
+            .any(|row| has_cue(row, "Unlinked folders ", "●"))
     );
-    assert!(rows.iter().any(|row| has_cue(row, "Unknown folders", "1")));
+    assert!(rows.iter().any(|row| has_cue(row, "Unknown folders", "●")));
 
     browser.expanded.insert("/work/app".into());
     let rows = render(&browser, 100, 20);
-    assert!(rows.iter().any(|row| has_cue(row, " child ", "3 1 1")));
+    assert!(rows.iter().any(|row| has_cue(row, " child ", "●●●")));
     assert!(!rows.iter().any(|row| row.contains(" leaf ")));
     browser.folder = FolderFilter::Path("/work/app/child".into());
     let rows = render(&browser, 100, 20);
-    assert!(rows.iter().any(|row| has_cue(row, " child ", "3 1 1")));
-    assert!(rows.iter().any(|row| has_cue(row, " app ", "3 1 1 1")));
+    assert!(rows.iter().any(|row| has_cue(row, " child ", "●●●")));
+    assert!(rows.iter().any(|row| has_cue(row, " app ", "●●●●")));
     browser.folder = app.clone();
     browser.expanded.insert("/work/app/child".into());
     let rows = render(&browser, 100, 20);
-    assert!(rows.iter().any(|row| has_cue(row, " leaf ", "3 1 1")));
+    assert!(rows.iter().any(|row| has_cue(row, " leaf ", "●●●")));
 
     let narrow = render(&browser, 38, 18);
     assert!(narrow[2].contains("Unlinked folders"));
-    assert!(!narrow.iter().any(|row| row.contains("1 unloaded")));
     let page_size = view.folder_page_size.get();
     browser.folder = FolderFilter::Unknown;
     let narrow = render(&browser, 38, 18);
     assert!(
         narrow
             .iter()
-            .any(|row| has_cue(row, "Unknown folders", "1"))
+            .any(|row| has_cue(row, "Unknown folders", "●"))
     );
-    assert!(narrow.iter().any(|row| has_cue(row, " app ", "3 1 1 1")));
+    assert!(narrow.iter().any(|row| has_cue(row, " app ", "●●●●")));
     assert_eq!(view.folder_page_size.get(), page_size);
     browser.folder = app.clone();
 
@@ -463,7 +461,7 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
     };
     assert_eq!(counts(&browser, app.clone()), (8, updated.clone()));
     let rows = render(&browser, 100, 20);
-    assert!(rows.iter().any(|row| has_cue(row, " app ", "3 1 2")));
+    assert!(rows.iter().any(|row| has_cue(row, " app ", "●●●")));
     browser.include_archived = true;
     assert_eq!(
         counts(&browser, app),
@@ -476,8 +474,8 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
         )
     );
     let rows = render(&browser, 100, 20);
-    assert!(rows.iter().any(|row| has_cue(row, " quiet ", "1")));
-    assert!(rows.iter().any(|row| has_cue(row, " app ", "3 1 2 1")));
+    assert!(rows.iter().any(|row| has_cue(row, " quiet ", "●")));
+    assert!(rows.iter().any(|row| has_cue(row, " app ", "●●●●")));
     for status in statuses.values_mut() {
         if matches!(status, Waiting { .. } | Error) {
             *status = Idle;
@@ -491,8 +489,8 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
         error: None,
     });
     let rows = render(&browser, 100, 20);
-    assert!(rows.iter().any(|row| has_cue(row, " app ", "6 1")));
-    assert!(rows.iter().any(|row| has_cue(row, " quiet ", "1")));
+    assert!(rows.iter().any(|row| has_cue(row, " app ", "●●")));
+    assert!(rows.iter().any(|row| has_cue(row, " quiet ", "●")));
 }
 
 #[test]
