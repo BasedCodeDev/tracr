@@ -49,10 +49,7 @@ impl From<Feedback> for Failure {
 }
 
 fn rpc_failure(error: ProviderError, id: &str) -> Failure {
-    if let ProviderError::CodexRpc { packet, .. } = &error
-        && packet["code"].as_i64() == Some(-32600)
-        && packet["message"].as_str() == Some(&format!("thread {id} already has an active writer"))
-    {
+    if error.is_active_writer(id) {
         return Failure::Writer(error);
     }
     Feedback::failure(

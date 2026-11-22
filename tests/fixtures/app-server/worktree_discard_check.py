@@ -144,7 +144,13 @@ def fake():
                 chats[tid]['archived'] = True
             save_state(store, state)
         elif method == 'thread/delete':
-            if state.get('fail') == tid:
+            if state.get('writer_on_delete') == tid:
+                error = f'thread {tid} already has an active writer'
+                if 'writer_load' in state:
+                    state['shared'] = state.pop('writer_load')
+                    del state['writer_on_delete']
+                    save_state(store, state)
+            elif state.get('fail') == tid:
                 error = 'injected delete failure'
             else:
                 assert tid in chats
@@ -152,6 +158,8 @@ def fake():
                 assert not any(t.get('parentThreadId') == tid for t in chats.values())
                 assert Path(state['worktree']).is_dir(), 'Git cleanup ran before Codex deletion'
                 state['deleted'].append(tid)
+                if state.get('delete_rollouts'):
+                    (store.parent / 'sessions' / f'rollout-writer-{tid}.jsonl').unlink()
                 del chats[tid]
                 save_state(store, state)
         elif method != 'initialize':
@@ -298,6 +306,105 @@ def check_local_terminals(root, binary):
         t.close()
 
 
+def check_writer_recovery(root, binary, scenario):
+    root.mkdir()
+    env = {**os.environ, 'XDG_STATE_HOME': str(root / 'state'), 'TMPDIR': str(root),
+           'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_CONFIG_NOSYSTEM': '1'}
+    env.pop('TRACR_DEV_CONTROL', None)
+    main, worktree, git = setup(root, env)
+    home = root / 'codex'
+    home.mkdir()
+    store = home / 'threads.json'
+    sessions = home / 'sessions'
+    sessions.mkdir()
+    first, blocked = (str(UUID(int=n)) for n in (31, 32))
+    chats = {}
+    for n, tid in enumerate((first, blocked), 31):
+        rollout = sessions / f'rollout-writer-{tid}.jsonl'
+        rollout.write_text(json.dumps({'type': 'session_meta', 'payload': {'id': tid}}) + '\n'
+                           + json.dumps({'type': 'turn_context', 'payload': {
+                               'active_permission_profile': None}}) + '\n')
+        chats[tid] = dict(id=tid, cwd=str(worktree), name=f'Conversation {n}',
+                          createdAt=n, updatedAt=n, archived=False,
+                          status={'type': 'notLoaded'}, source='cli', path=str(rollout))
+    state = dict(chats=chats, deleted=[], worktree=str(worktree),
+                 writer_on_delete=blocked, delete_rollouts=True)
+    if scenario == 'release':
+        state['writer_load'] = {'loaded': {blocked: {'type': 'idle'}}, 'attached': True}
+    save_state(store, state)
+
+    def retry():
+        t.send(b'\t')
+        t.expect('>[ Retry ]')
+        t.send(b'\r')
+
+    def still_paused():
+        assert worktree.is_dir()
+        assert git('branch', '--list', 'feature')
+        assert json.loads(store.read_text())['deleted'] == [first]
+
+    t = Terminal([binary, '--codex-home', str(home), '--codex-bin',
+                  str(Path(__file__).resolve()), str(worktree)], env, start_in_sessions=False)
+    try:
+        t.expect('[◇ feature *]')
+        t.expect_focus('Folders')
+        t.expect_action('Discard worktree')
+        t.send(b'\x1b[3~')
+        t.expect('2 Codex conversations remaining')
+        confirm(t)
+        t.expect('Codex reports an active writer')
+        t.expect('1 conversation deletions verified')
+        t.expect('Conversation 32')
+        t.expect('Copy message')
+        t.expect('>[ Cancel ]')
+        still_paused()
+
+        if scenario == 'release':
+            def release():
+                t.send(b'\t\t')
+                t.expect('>[ Release idle conversations ]')
+                t.send(b'\r')
+
+            release()
+            t.expect('Still loaded. Close any Codex client')
+            still_paused()
+            saved = json.loads(store.read_text())
+            saved['shared']['attached'] = False
+            save_state(store, saved)
+            release()
+            t.expect('Choose Retry to continue discard')
+            assert (home / 'release.log').read_text().splitlines() == [
+                'thread/resume', 'thread/unsubscribe',
+            ] * 2
+            still_paused()
+        else:
+            assert 'Release idle conversations' not in t.text()
+            retry()
+            t.expect('>[ Cancel ]')
+            t.expect('Codex reports an active writer')
+            still_paused()
+            saved = json.loads(store.read_text())
+            del saved['writer_on_delete']
+            save_state(store, saved)
+            if scenario == 'changed':
+                (worktree / 'new-file.txt').write_text('Created while discard was paused.\n')
+
+        retry()
+        if scenario == 'changed':
+            t.expect('Type the branch name')
+            t.expect('changed.')
+            still_paused()
+            confirm(t)
+        t.expect('Worktree, local branch, and conversations discarded')
+        assert json.loads(store.read_text())['deleted'] == [first, blocked]
+        verify_git(main, worktree, git)
+        t.finish()
+    except Exception as error:
+        raise AssertionError(t.text()) from error
+    finally:
+        t.close()
+
+
 def check_fake(root, binary):
     env = {**os.environ, 'XDG_STATE_HOME': str(root / 'state'),
            'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_CONFIG_NOSYSTEM': '1'}
@@ -439,7 +546,7 @@ def check_fake(root, binary):
         t.expect('Feature conversation · Running')
         assert worktree.exists() and not json.loads(store.read_text())['deleted']
         t.send(b'\x1b')
-        t.wait(lambda: 'Discard stopped' not in t.text())
+        t.wait(lambda: 'Codex still has these conversations loaded.' not in t.text())
         store.write_text(json.dumps(state))
 
         bare = worktree / '.tmp/real3/paginated/codex/.tmp/git-fixture'
@@ -1083,4 +1190,6 @@ if __name__ == '__main__':
                 check_archive(root / 'archive-sessions', binary)
                 check_archive_recovery(root / 'archive-recovery', binary)
                 check_fake(root, binary)
+                for scenario in ('resume', 'changed', 'release'):
+                    check_writer_recovery(root / ('writer-' + scenario), binary, scenario)
         print('worktree discard: passed')

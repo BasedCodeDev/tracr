@@ -34,6 +34,18 @@ pub enum ProviderError {
     Io(#[from] std::io::Error),
 }
 
+impl ProviderError {
+    pub(crate) fn is_active_writer(&self, id: &str) -> bool {
+        matches!(
+            self,
+            Self::CodexRpc { packet, .. }
+                if packet["code"].as_i64() == Some(-32600)
+                    && packet["message"].as_str()
+                        == Some(&format!("thread {id} already has an active writer"))
+        )
+    }
+}
+
 pub trait SessionProvider: Send + Sync {
     fn search_content(
         &self,

@@ -4096,7 +4096,7 @@ pub enum Action {
     RetryDiscard,
     ReleaseDiscardIdle,
     ReviewArchiveRelease,
-    CopyArchiveReport,
+    CopyDiscardReport,
     ReviewDiscardTerminals,
     ConfirmDiscardTerminals,
     CloseDiscard,
@@ -5686,6 +5686,8 @@ pub async fn run_with_startup_trace(
                         candidates_dirty = true;
                     }
                     discovery.refresh(&mut browser);
+                } else if modal.has_pending_recovery() {
+                    view.discard_recovery_available = true;
                 } else if refreshing_archive {
                     discovery.refresh(&mut browser);
                 }
@@ -6018,9 +6020,9 @@ pub async fn run_with_startup_trace(
                             }
                         }
                         Action::ReviewArchiveRelease => {}
-                        Action::CopyArchiveReport => {
+                        Action::CopyDiscardReport => {
                             if let Some(modal) = &mut view.discard {
-                                modal.copy_archive_report();
+                                modal.copy_report();
                             }
                         }
                         Action::OpenSessionDelete => {
