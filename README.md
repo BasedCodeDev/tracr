@@ -296,7 +296,8 @@ panel. Starting a coding session hides the drawer; returning to the session list
 restores it. The drawer uses 40% of the width, capped at 60 columns.
 Smaller terminals show the drawer full-screen. Opening and closing is immediate.
 Folders appears above the existing Git Worktrees graph, which is available only
-in a repository. Folders uses one-third of the drawer height when Git is present.
+in a repository. When both panels are visible, Folders fits its visible rows up to
+one-third of the drawer height, and Git Worktrees uses the remaining space.
 With fewer than 12 content rows, only the focused drawer panel is shown.
 
 - Input belongs to the focused area. **Tab / Shift+Tab** switch between
