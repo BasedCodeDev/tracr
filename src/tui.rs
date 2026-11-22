@@ -1015,9 +1015,11 @@ impl Drop for TerminalGuard {
     }
 }
 fn block(title: &str, focused: bool) -> Block<'_> {
+    styled_block(focused).borders(Borders::ALL).title(title)
+}
+
+fn styled_block<'a>(focused: bool) -> Block<'a> {
     Block::default()
-        .borders(Borders::ALL)
-        .title(title)
         .border_type(if focused {
             BorderType::Thick
         } else {
@@ -1723,7 +1725,7 @@ pub fn draw(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
         0 => panels.folders,
         2 if view.git_details_focused => panels.details,
         2 => panels.git,
-        _ => panels.sessions,
+        _ => None,
     };
     if let Some(hint_area) = focused_area.filter(|_| !view.git_details_focused) {
         draw_action_hint(
@@ -3529,6 +3531,55 @@ fn folder_title(browser: &Browser, width: u16) -> String {
     format!("{prefix}…{suffix}")
 }
 
+fn draw_session_frame(frame: &mut Frame<'_>, area: Rect, title: &str, focused: bool) -> Rect {
+    use unicode_width::UnicodeWidthStr;
+
+    let full_hint = "? Actions";
+    let hint = if !focused || area.width < 12 {
+        ""
+    } else if usize::from(area.width) >= title.width() + full_hint.len() + 3 {
+        full_hint
+    } else {
+        "?"
+    };
+    let title_width =
+        usize::from(area.width).saturating_sub(2 + hint.len() + usize::from(!hint.is_empty()));
+    let title = if title.width() > title_width {
+        let mut clipped = graph_viewport(
+            vec![Span::raw(title.to_owned())],
+            0,
+            title_width.saturating_sub(1),
+        );
+        if title_width > 0 {
+            clipped.spans.push(Span::raw("…"));
+        }
+        clipped
+    } else {
+        Line::from(title)
+    };
+    let frame_width = area.width.min(title.width() as u16 + 2);
+    let border = styled_block(focused)
+        .borders(Borders::LEFT | Borders::TOP)
+        .title(title)
+        .padding(ratatui::widgets::Padding::new(0, 0, 1, 0));
+    let inner = border.inner(area);
+    frame.render_widget(
+        border,
+        Rect {
+            width: frame_width,
+            ..area
+        },
+    );
+    if !hint.is_empty() && area.height > 0 {
+        let width = hint.len() as u16;
+        frame.render_widget(
+            Paragraph::new(hint).style(Style::default().fg(Color::Cyan)),
+            Rect::new(area.right() - width, area.y, width, 1),
+        );
+    }
+    inner
+}
+
 fn draw_pane(frame: &mut Frame<'_>, area: Rect, pane: usize, browser: &Browser, view: &View) {
     match pane {
         0 => {
@@ -3586,6 +3637,7 @@ fn draw_pane(frame: &mut Frame<'_>, area: Rect, pane: usize, browser: &Browser, 
         }
         1 => {
             let drawer_visible = view.drawer_visible();
+            let focused = view.context() == 1;
             let label = view.terminals.borrow().active_folder().and_then(|folder| {
                 crate::inline_terminal::WorktreeLabel::for_folder(browser, &folder)
             });
@@ -3596,6 +3648,9 @@ fn draw_pane(frame: &mut Frame<'_>, area: Rect, pane: usize, browser: &Browser, 
                 drawer_visible,
                 label.as_ref(),
             ) {
+                if focused && !view.git_details_focused {
+                    draw_action_hint(frame, area, view.terminal_focused(), false);
+                }
                 return;
             }
             let preview = preview_session(browser, view);
@@ -3607,6 +3662,9 @@ fn draw_pane(frame: &mut Frame<'_>, area: Rect, pane: usize, browser: &Browser, 
                     preview_state.terminals.area = inner;
                     if preview_state.terminals.draw(frame, inner, false, false) {
                         frame.render_widget(border, area);
+                        if focused && !view.git_details_focused {
+                            draw_action_hint(frame, area, false, false);
+                        }
                         return;
                     }
                 }
@@ -3654,19 +3712,28 @@ fn draw_pane(frame: &mut Frame<'_>, area: Rect, pane: usize, browser: &Browser, 
                     )
                 })
                 .unwrap_or_else(|| browser.scope_label());
+            let body = draw_session_frame(frame, area, &scope, focused);
+            if sessions.is_empty() {
+                draw_empty_sessions(frame, body, browser, focused);
+                return;
+            }
+            let total_rows = sessions.len() * 3;
+            let visible_rows = usize::from(body.height);
             // Preserve eight columns for essential status labels in tiny panes.
-            let right_padding = area.width.saturating_sub(12).min(2).max(u16::from(
-                sessions.len() * 3 > usize::from(pane_block("", false).inner(area).height),
-            ));
+            let right_padding = area
+                .width
+                .saturating_sub(12)
+                .min(2)
+                .max(u16::from(total_rows > visible_rows));
+            let inner = Rect {
+                width: body.width.saturating_sub(right_padding),
+                ..body
+            };
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs()
                 .min(i64::MAX as u64) as i64;
-            if sessions.is_empty() {
-                draw_empty_sessions(frame, area, browser, view.context() == 1);
-                return;
-            }
             let items: Vec<_> = sessions
                 .iter()
                 .map(|s| {
@@ -3674,7 +3741,7 @@ fn draw_pane(frame: &mut Frame<'_>, area: Rect, pane: usize, browser: &Browser, 
                         session_title(
                             s,
                             browser.runtime_status(&s.key),
-                            area.width.saturating_sub(4 + right_padding),
+                            inner.width.saturating_sub(2),
                         ),
                         if view.terminals.borrow().owns(&s.key) {
                             Line::from("Open here · Enter Open · x Close terminal")
@@ -3687,25 +3754,21 @@ fn draw_pane(frame: &mut Frame<'_>, area: Rect, pane: usize, browser: &Browser, 
                 .collect();
             let mut state = ListState::default()
                 .with_selected(sessions.iter().position(|s| Some(&s.key) == selected));
-            let block = pane_block(&scope, view.context() == 1)
-                .padding(ratatui::widgets::Padding::new(0, right_padding, 1, 0));
-            let inner = block.inner(area);
             view.session_rows_drawn
                 .set(inner.height > 0 && inner.width > 0);
-            view.session_page_size.set(usize::from(inner.height) / 3);
+            view.session_page_size.set(visible_rows / 3);
             frame.render_stateful_widget(
                 List::new(items)
-                    .block(block)
-                    .highlight_style(selection_style(view.context() == pane))
+                    .highlight_style(selection_style(focused))
                     .highlight_symbol("> "),
-                area,
+                inner,
                 &mut state,
             );
             scrollbar::draw(
                 frame,
-                scrollbar::inside_border_track(area, pane_block("", false).inner(area)),
-                sessions.len() * 3,
-                usize::from(pane_block("", false).inner(area).height),
+                scrollbar::border_track(body, body),
+                total_rows,
+                visible_rows,
                 state.offset() * 3,
             );
         }
@@ -3713,13 +3776,13 @@ fn draw_pane(frame: &mut Frame<'_>, area: Rect, pane: usize, browser: &Browser, 
     }
 }
 
-fn draw_empty_sessions(frame: &mut Frame, area: Rect, browser: &Browser, focused: bool) {
-    let title = browser.scope_label();
-    let margin = area.width.saturating_sub(10).min(4) / 2;
-    let border =
-        pane_block(&title, focused).padding(ratatui::widgets::Padding::new(margin, margin, 1, 0));
-    let inner = border.inner(area);
-    frame.render_widget(border, area);
+fn draw_empty_sessions(frame: &mut Frame, body: Rect, browser: &Browser, focused: bool) {
+    let margin = body.width.saturating_sub(9).min(4) / 2;
+    let inner = Rect {
+        x: body.x + margin,
+        width: body.width - margin * 2,
+        ..body
+    };
     if inner.width == 0 || inner.height == 0 {
         return;
     }
@@ -6274,7 +6337,7 @@ mod cleanup_tests {
             .iter()
             .map(|session| session.key.clone())
             .collect();
-        for (height, step) in [(9, 2), (15, 4)] {
+        for (height, step) in [(9, 2), (11, 3), (15, 4)] {
             terminal.backend_mut().resize(100, height);
             terminal.resize(Rect::new(0, 0, 100, height)).unwrap();
             terminal
@@ -7141,6 +7204,11 @@ mod cleanup_tests {
         assert!(text.contains("REMOTE_PREVIEW_TARGET"));
         assert!(text.contains("/worktree/src"));
         assert!(text.contains("> "));
+        let heading: String = (0..90)
+            .map(|x| terminal.backend().buffer()[(x, 0)].symbol())
+            .collect();
+        assert!(heading.starts_with("┌Sessions · /worktree/src"));
+        assert!(heading.trim_end().ends_with('─'));
         assert_eq!(
             (
                 browser.folder.clone(),
@@ -9122,18 +9190,21 @@ mod cleanup_tests {
                 .draw(|frame| draw_pane(frame, frame.area(), 1, &browser, &view))
                 .unwrap();
             let buffer = terminal.backend().buffer();
-            let thumb: Vec<_> = (2..11)
-                .filter(|y| buffer[(78, *y)].fg == Color::Rgb(112, 112, 112))
+            let heading: String = (0..80).map(|x| buffer[(x, 0)].symbol()).collect();
+            assert!(heading.starts_with("┏Sessions━ "));
+            assert!(heading.ends_with("? Actions"));
+            let thumb: Vec<_> = (2..12)
+                .filter(|y| buffer[(79, *y)].fg == Color::Rgb(112, 112, 112))
                 .collect();
             assert!(!thumb.is_empty());
-            for y in 2..11 {
-                assert_eq!(buffer[(78, y)].symbol(), "🮇");
+            for y in 2..12 {
+                assert_eq!(buffer[(79, y)].symbol(), "🮇");
             }
             if index == 0 {
                 assert_eq!(thumb.first(), Some(&2));
             }
             if index == 29 {
-                assert_eq!(thumb.last(), Some(&10));
+                assert_eq!(thumb.last(), Some(&11));
             }
             let text: String = buffer.content.iter().map(|c| c.symbol()).collect();
             let selected = browser
@@ -9148,7 +9219,10 @@ mod cleanup_tests {
         terminal
             .draw(|frame| draw_pane(frame, frame.area(), 1, &browser, &view))
             .unwrap();
-        assert!((2..99).all(|y| terminal.backend().buffer()[(79, y)].symbol() == "┃"));
+        let buffer = terminal.backend().buffer();
+        assert!((2..100).all(|y| buffer[(79, y)].symbol() == " "));
+        assert_eq!(buffer[(0, 99)].symbol(), "┃");
+        assert_eq!(buffer[(1, 99)].symbol(), " ");
     }
 
     #[test]
@@ -9274,7 +9348,11 @@ mod cleanup_tests {
         view.toggle_drawer();
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(99, 20)).unwrap();
         terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
-        assert_eq!(terminal.backend().buffer()[(98, 0)].symbol(), "┓");
+        let heading: String = (0..99)
+            .map(|x| terminal.backend().buffer()[(x, 0)].symbol())
+            .collect();
+        assert!(heading.starts_with("┏Sessions━ "));
+        assert!(heading.ends_with("? Actions"));
     }
 
     #[test]
@@ -9787,7 +9865,7 @@ mod empty_sessions_tests {
         let render = |browser: &Browser, width, height| {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             terminal
-                .draw(|frame| draw_empty_sessions(frame, frame.area(), browser, true))
+                .draw(|frame| draw_pane(frame, frame.area(), 1, browser, &View::default()))
                 .unwrap();
             (0..height)
                 .map(|y| {
@@ -9798,6 +9876,8 @@ mod empty_sessions_tests {
                 .collect::<Vec<_>>()
         };
         let lines = render(&browser, 60, 20);
+        assert!(lines[0].starts_with("┏Sessions━ "));
+        assert_eq!(render(&browser, 12, 4)[0], "┏Sessions━ ?");
         assert!(lines[5].contains("No sessions currently shown"));
         assert!(lines[7].contains("Create new session"));
         assert!(lines[8].contains("Press Enter"));
@@ -9810,7 +9890,7 @@ mod empty_sessions_tests {
         }
         let status = &lines[5];
         let left = status.chars().position(|c| c == 'N').unwrap();
-        let right = 59 - (left + "No sessions currently shown".len());
+        let right = 60 - (left + "No sessions currently shown".len());
         assert!(left.abs_diff(right + 1) <= 1);
         assert!(
             lines
@@ -9823,7 +9903,12 @@ mod empty_sessions_tests {
                 .join("\n")
                 .contains("Show archived")
         );
-        let short = render(&browser, 60, 6).join("\n");
+        assert!(
+            render(&browser, 60, 6)
+                .join("\n")
+                .contains("Search all sessions")
+        );
+        let short = render(&browser, 60, 5).join("\n");
         assert!(short.contains("No sessions currently shown"));
         assert!(short.contains("Press Enter"));
         assert!(!short.contains("Search all sessions"));
@@ -10115,7 +10200,12 @@ mod action_discovery_tests {
                 }
                 .unwrap();
                 let rows = lines(&terminal);
-                assert!(rows[usize::from(area.bottom() - 1)].contains('?'));
+                let hint_y = if focus == 1 {
+                    area.y
+                } else {
+                    area.bottom() - 1
+                };
+                assert!(rows[usize::from(hint_y)].contains('?'));
                 assert_eq!(
                     rows.iter()
                         .map(|line| line.matches('?').count())

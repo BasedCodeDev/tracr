@@ -956,7 +956,7 @@ async fn unlinked_rows_use_explicit_undimmed_labels_and_footer_preserves_primary
                         .map(|col| buffer[(col, row)].symbol())
                         .collect::<String>()
                 };
-                assert!(line(22).contains('?'));
+                assert!(line(0).contains('?'));
                 assert!(line(23).contains("Test message"));
                 let mut labels = 0;
                 for row in 1..21 {
@@ -1097,11 +1097,12 @@ async fn border_hint_and_searchable_menu_follow_focus() {
                 view.drawer_open = true;
             }
             terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
-            let bottom: String = (0..width)
-                .map(|col| terminal.backend().buffer()[(col, 29)].symbol())
+            let hint_row = if focus == 0 { 29 } else { 0 };
+            let hint: String = (0..width)
+                .map(|col| terminal.backend().buffer()[(col, hint_row)].symbol())
                 .collect();
-            assert_eq!(bottom.matches('?').count(), 1);
-            assert!(!bottom.contains("Quit") && !bottom.contains("Move"));
+            assert_eq!(hint.matches('?').count(), 1);
+            assert!(!hint.contains("Quit") && !hint.contains("Move"));
             if width >= 80 {
                 view.help = true;
                 view.help_query = "Move".into();
@@ -1248,7 +1249,13 @@ async fn status_uses_one_row_only_when_needed_without_displacing_hint() {
                     view.drawer_open = true;
                 }
                 terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
-                let hint_row = if message.is_empty() { 29 } else { 28 };
+                let hint_row = if focus == 1 {
+                    0
+                } else if message.is_empty() {
+                    29
+                } else {
+                    28
+                };
                 let line: String = (0..width)
                     .map(|col| terminal.backend().buffer()[(col, hint_row)].symbol())
                     .collect();
@@ -2024,8 +2031,8 @@ async fn sessions_have_two_columns_of_right_padding() {
                 .unwrap();
             let buffer = terminal.backend().buffer();
             for y in 1..37 {
+                assert_eq!(buffer[(width - 1, y)].symbol(), " ");
                 assert_eq!(buffer[(width - 2, y)].symbol(), " ");
-                assert_eq!(buffer[(width - 3, y)].symbol(), " ");
             }
         }
     }
