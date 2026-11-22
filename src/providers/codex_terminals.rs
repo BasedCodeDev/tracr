@@ -154,6 +154,48 @@ pub async fn inspect(
     .unwrap_or_else(|_| Err(Blocker::Unavailable("Terminal inspection timed out".into()).failure()))
 }
 
+/// Recheck the exact command and its peers, then verify the result with Codex.
+pub(crate) async fn stop_one_reviewed(
+    client: &mut OperationalClient,
+    id: &str,
+    terminal: &Terminal,
+    reviewed: &[Terminal],
+) -> Result<(), Blocker> {
+    let current = list(client, id).await.map_err(Blocker::Unavailable)?;
+    if current.iter().any(|item| !reviewed.contains(item)) {
+        return Err(Blocker::Commands(current));
+    }
+    if !current.contains(terminal) {
+        return Ok(());
+    }
+    let response = client
+        .call(
+            "thread/backgroundTerminals/terminate",
+            json!({"threadId":id,"processId":terminal.process_id}),
+        )
+        .await;
+    let remaining = list(client, id).await.map_err(|error| {
+        Blocker::Unavailable(format!("Some commands may have stopped. {error}"))
+    })?;
+    if response
+        .as_ref()
+        .ok()
+        .and_then(|result| result["terminated"].as_bool())
+        .is_none()
+    {
+        return Err(Blocker::Unavailable(
+            "Termination could not be verified; some commands may have stopped. Refresh to inspect the remaining commands.".into(),
+        ));
+    }
+    if remaining
+        .iter()
+        .any(|item| item.process_id == terminal.process_id || !reviewed.contains(item))
+    {
+        return Err(Blocker::Commands(remaining));
+    }
+    Ok(())
+}
+
 /// Stops only the reviewed identities. Never invokes bulk cleanup or OS signals.
 pub async fn stop_reviewed(
     binary: &Path,
@@ -162,26 +204,31 @@ pub async fn stop_reviewed(
     reviewed: &[Terminal],
 ) -> Result<(), Failure> {
     let outcome = tokio::time::timeout(Duration::from_secs(30), async {
-        let mut client = OperationalClient::connect(binary,source.clone()).await.map_err(|e|Blocker::Unavailable(e).failure())?;
+        let mut client = OperationalClient::connect(binary, source.clone())
+            .await
+            .map_err(|e| Blocker::Unavailable(e).failure())?;
         for terminal in reviewed {
-            validate(binary,source,p,&mut client).await?;
-            let current = list(&mut client,&p.key.native_id).await.map_err(|e|Blocker::Unavailable(e).failure())?;
-            if current.iter().any(|item| !reviewed.contains(item)) { return Err(Blocker::Commands(current).failure()); }
-            if !current.contains(terminal) { continue; }
-            let result = client.call("thread/backgroundTerminals/terminate",json!({"threadId":p.key.native_id,"processId":terminal.process_id})).await;
-            let remaining = list(&mut client,&p.key.native_id).await.map_err(|e|Blocker::Unavailable(format!("Some commands may have stopped. {e}")).failure())?;
-            if result.as_ref().ok().and_then(|r|r.get("terminated")).and_then(Value::as_bool).is_none() {
-                return Err(Blocker::Unavailable("Termination could not be verified; some commands may have stopped. Refresh to inspect the remaining commands.".into()).failure());
-            }
-            if remaining.iter().any(|item|item.process_id == terminal.process_id) || remaining.iter().any(|item|!reviewed.contains(item)) {
-                return Err(Blocker::Commands(remaining).failure());
-            }
+            validate(binary, source, p, &mut client).await?;
+            stop_one_reviewed(&mut client, &p.key.native_id, terminal, reviewed)
+                .await
+                .map_err(|blocker| blocker.failure())?;
         }
-        validate(binary,source,p,&mut client).await?;
-        let remaining = list(&mut client,&p.key.native_id).await.map_err(|e|Blocker::Unavailable(e).failure())?;
-        if !remaining.is_empty() { return Err(Blocker::Commands(remaining).failure()); }
+        validate(binary, source, p, &mut client).await?;
+        let remaining = list(&mut client, &p.key.native_id)
+            .await
+            .map_err(|e| Blocker::Unavailable(e).failure())?;
+        if !remaining.is_empty() {
+            return Err(Blocker::Commands(remaining).failure());
+        }
         Ok(())
-    }).await.unwrap_or_else(|_|Err(Blocker::Unavailable("Stopping commands timed out; some may have stopped. Refresh to inspect them.".into()).failure()));
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Err(Blocker::Unavailable(
+            "Stopping commands timed out; some may have stopped. Refresh to inspect them.".into(),
+        )
+        .failure())
+    });
     outcome.map_err(|mut failure| {
         failure.detail.push_str(" Some commands may already have stopped; the session folder was not changed by cleanup.");
         failure

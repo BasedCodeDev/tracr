@@ -248,7 +248,7 @@ pub(crate) async fn release(
         );
     }
     use codex_release::ReleaseOutcome;
-    match codex_release::release_discard_idle(
+    match codex_release::release_reviewed_idle(
         &target.source.binary,
         &source_config(target),
         reviewed,
@@ -262,6 +262,9 @@ pub(crate) async fn release(
             "The session is still loaded. Close the attached Codex client, then choose Retry.",
         ),
         Ok(ReleaseOutcome::Busy) => Feedback::new(ACTIVE_TURN),
+        Ok(ReleaseOutcome::SideChat(_) | ReleaseOutcome::Spawned) => {
+            Feedback::new("This session depends on another conversation. Close it in Codex.")
+        }
         Ok(ReleaseOutcome::Terminals(codex_terminals::Blocker::Commands(_))) => Feedback::new(
             "Background terminals are still running. Close them in Codex, then choose Retry.",
         ),

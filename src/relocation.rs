@@ -175,11 +175,25 @@ pub(crate) async fn version(binary: &Path) -> String {
     "unknown".into()
 }
 pub(crate) async fn listed(rpc: &mut Rpc, id: &str) -> Result<(Value, bool), String> {
+    listed_with_parent(rpc, id, None).await
+}
+
+pub(crate) async fn listed_with_parent(
+    rpc: &mut Rpc,
+    id: &str,
+    attached_to: Option<&str>,
+) -> Result<(Value, bool), String> {
     for archived in [false, true] {
         let mut cursor = Value::Null;
         let mut seen = std::collections::BTreeSet::new();
         loop {
-            let page=rpc.call("thread/list",json!({"useStateDbOnly":true,"limit":100,"archived":archived,"cursor":cursor,"modelProviders":[],"sourceKinds":[]})).await.map_err(err)?;
+            let mut params = json!({"useStateDbOnly":true,"limit":100,"archived":archived,"cursor":cursor,"modelProviders":[]});
+            if let Some(parent) = attached_to {
+                params["attachedToThreadId"] = json!(parent);
+            } else {
+                params["sourceKinds"] = json!([]);
+            }
+            let page = rpc.call("thread/list", params).await.map_err(err)?;
             for thread in page["data"]
                 .as_array()
                 .ok_or("Invalid directory inventory")?
