@@ -126,6 +126,8 @@ pub(crate) struct Terminal {
     pub title_thread: Option<crate::inline_terminal::titles::Thread>,
     #[serde(default)]
     pub tracks_title: bool,
+    #[serde(default)]
+    pub switched_conversation: bool,
     pub folder: OsPath,
     pub preview: bool,
     pub closing: bool,

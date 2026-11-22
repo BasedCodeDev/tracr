@@ -75,7 +75,8 @@ for action in ('normal', 'nonzero', 'ctrl-c', 'sigterm', 'kill-timeout', 'reload
             launch = json.loads((home / 'launch.json').read_text())
             assert launch['foreground'], launch
             assert launch['cwd'] == str(home / 'resume'), launch
-            assert launch['args'] == ['resume', '--cd', str(home / 'resume'), '--', session_id], launch
+            assert launch['args'] == ['resume', '--cd', str(home / 'resume'), '-c',
+                                      'tui.terminal_title=["session-id"]', '--', session_id], launch
             assert launch['home'] == directory
             if action == 'reload':
                 (home / 'request').touch()

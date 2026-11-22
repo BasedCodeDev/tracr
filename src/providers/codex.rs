@@ -42,6 +42,12 @@ pub(crate) fn is_guardian(thread: &Value) -> bool {
 const DEADLINE: Duration = Duration::from_secs(20);
 pub(crate) const SESSION_ID_TITLE: &str = r#"tui.terminal_title=["session-id"]"#;
 
+pub(super) fn context_title(thread: &Value) -> Option<&str> {
+    ["name", "preview"]
+        .into_iter()
+        .find_map(|field| thread[field].as_str().filter(|s| !s.trim().is_empty()))
+}
+
 pub(crate) fn is_thread_id(id: &str) -> bool {
     id.len() == 36 && is_thread_id_prefix(id)
 }
@@ -244,10 +250,7 @@ impl Rpc {
                 "Session identity mismatch".into(),
             ));
         }
-        Ok(["name", "preview"]
-            .into_iter()
-            .find_map(|field| thread[field].as_str().filter(|s| !s.trim().is_empty()))
-            .map(str::to_owned))
+        Ok(context_title(thread).map(str::to_owned))
     }
 
     pub(crate) async fn recent_thread_ids(&mut self) -> Result<Vec<String>, ProviderError> {
@@ -511,16 +514,19 @@ impl SessionProvider for CodexProvider {
                 ));
             }
         }
+        let mut args = vec![
+            "resume".into(),
+            "--cd".into(),
+            cwd.clone().into_os_string(),
+            "-c".into(),
+            SESSION_ID_TITLE.into(),
+        ];
+        attach_shared_daemon(&mut args, &self.source);
+        args.extend(["--".into(), fresh.key.native_id.clone().into()]);
         Ok(ResumeCommand {
             launch: LaunchCommand {
                 executable: self.binary.clone(),
-                args: vec![
-                    "resume".into(),
-                    "--cd".into(),
-                    cwd.clone().into_os_string(),
-                    "--".into(),
-                    fresh.key.native_id.clone().into(),
-                ],
+                args,
                 cwd,
                 env: vec![(
                     "CODEX_HOME".into(),
@@ -716,18 +722,22 @@ pub fn prepare_new(
         "-c".into(),
         SESSION_ID_TITLE.into(),
     ];
-    let control_socket = source
-        .home
-        .join("app-server-control/app-server-control.sock");
-    // Codex treats --approve-for-me as a config override and skips implicit
-    // daemon attachment. Resolve the socket alias before probing long home paths.
-    if std::fs::canonicalize(control_socket).is_ok_and(|path| UnixStream::connect(path).is_ok()) {
-        args.extend(["--remote".into(), "unix://".into()]);
-    }
+    attach_shared_daemon(&mut args, source);
     Ok(LaunchCommand {
         executable: binary.to_owned(),
         args,
         cwd: cwd.to_owned(),
         env: vec![("CODEX_HOME".into(), source.home.as_os_str().to_owned())],
     })
+}
+
+fn attach_shared_daemon(args: &mut Vec<std::ffi::OsString>, source: &SourceConfig) {
+    let control_socket = source
+        .home
+        .join("app-server-control/app-server-control.sock");
+    // Codex skips implicit daemon attachment with config overrides.
+    // Resolve the socket alias before probing long home paths.
+    if std::fs::canonicalize(control_socket).is_ok_and(|path| UnixStream::connect(path).is_ok()) {
+        args.extend(["--remote".into(), "unix://".into()]);
+    }
 }

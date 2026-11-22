@@ -17,6 +17,7 @@ impl Session {
             title: terminal.title,
             title_thread: terminal.title_thread,
             tracks_title: terminal.tracks_title,
+            switched_conversation: terminal.switched_conversation,
             folder: terminal.folder.path(),
             ownership: if terminal.preview {
                 Ownership::Preview
@@ -57,6 +58,7 @@ impl Session {
             title: self.title.clone(),
             title_thread: self.title_thread.clone(),
             tracks_title: self.tracks_title,
+            switched_conversation: self.switched_conversation,
             folder: self.folder.as_path().into(),
             preview: self.preview_owner.is_some(),
             closing: self.stopping.is_some(),
@@ -75,9 +77,11 @@ impl Session {
             || self.stopping.is_some() != terminal.closing
             || self.codex_activity != terminal.codex_activity
             || self.title_thread != terminal.title_thread
-            || self.tracks_title != terminal.tracks_title;
+            || self.tracks_title != terminal.tracks_title
+            || self.switched_conversation != terminal.switched_conversation;
         self.title_thread = terminal.title_thread;
         self.tracks_title = terminal.tracks_title;
+        self.switched_conversation = terminal.switched_conversation;
         if remote.control != terminal.control {
             remote.viewport_top = (terminal.control.is_none()
                 && self.parser.screen().scrollback() > 0)
@@ -378,7 +382,7 @@ impl Manager {
         only_if_empty: bool,
     ) -> io::Result<Option<host::Terminal>> {
         let mut matches = self.sessions.iter().filter(|session| {
-            (key.is_some() && session.key.as_ref() == key)
+            (key.is_some() && session.resume_key() == key)
                 || (only_if_empty && session.folder == folder)
         });
         let Some(session) = matches.next() else {

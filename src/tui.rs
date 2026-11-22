@@ -481,12 +481,12 @@ fn session_terminal_rows(
             browser.folder_matches_path(folder, &terminal.folder)
                 && !sessions
                     .iter()
-                    .any(|session| terminal.key.as_ref() == Some(&session.key))
+                    .any(|session| terminal.resume_key() == Some(&session.key))
         })
         .map(|terminal| SessionTerminalRow {
             id: terminal.id,
             title: terminals.display_title(terminal, browser),
-            status: terminal.status_span(browser),
+            status: terminals.display_status(terminal, browser),
         })
         .collect()
 }
@@ -721,7 +721,7 @@ impl View {
                             marker,
                             title: terminals.display_title(terminal, browser),
                             depth,
-                            title_style: terminal.status_span(browser).style,
+                            title_style: terminals.display_status(terminal, browser).style,
                         }
                     }));
                 }
@@ -3489,12 +3489,17 @@ fn session_title(
     status: crate::domain::RuntimeStatus,
     width: u16,
 ) -> Line<'static> {
+    session_label(&safe_text(&session.title), session.archived, status, width)
+}
+
+fn session_label(
+    title: &str,
+    archived: bool,
+    status: crate::domain::RuntimeStatus,
+    width: u16,
+) -> Line<'static> {
     use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
-    let title = format!(
-        "{}{}",
-        if session.archived { "[archived] " } else { "" },
-        safe_text(&session.title)
-    );
+    let title = format!("{}{}", if archived { "[archived] " } else { "" }, title);
     let Some(label) = status.label() else {
         return Line::styled(title, Style::default().add_modifier(Modifier::BOLD));
     };
@@ -4197,16 +4202,30 @@ fn draw_pane(frame: &mut Frame<'_>, area: Rect, pane: usize, browser: &Browser, 
                 .unwrap_or_default()
                 .as_secs()
                 .min(i64::MAX as u64) as i64;
+            let manager = view.terminals.borrow();
+            let title_line = |session: &crate::domain::SessionSummary| {
+                let width = inner.width.saturating_sub(2);
+                if let Some(terminal) = manager
+                    .open_terminals()
+                    .find(|terminal| terminal.resume_key() == Some(&session.key))
+                {
+                    let status = manager.conversation_status(terminal, browser);
+                    let title = manager.display_title(terminal, browser);
+                    (
+                        session_label(&title, session.archived, status, width),
+                        status,
+                    )
+                } else {
+                    let status = browser.runtime_status(&session.key);
+                    (session_title(session, status, width), status)
+                }
+            };
             let items: Vec<_> = sessions
                 .iter()
                 .map(|s| {
                     ListItem::new(vec![
-                        session_title(
-                            s,
-                            browser.runtime_status(&s.key),
-                            inner.width.saturating_sub(2),
-                        ),
-                        if view.terminals.borrow().owns(&s.key) {
+                        title_line(s).0,
+                        if manager.owns(&s.key) {
                             Line::from("Open here · Enter Open · x Close terminal")
                         } else {
                             session_metadata(browser, s, now)
@@ -4250,9 +4269,8 @@ fn draw_pane(frame: &mut Frame<'_>, area: Rect, pane: usize, browser: &Browser, 
                 .take(visible_rows / 3)
                 .enumerate()
             {
-                let status = browser.runtime_status(&session.key);
+                let (title, status) = title_line(session);
                 if view.activity_animation.supports(status) {
-                    let title = session_title(session, status, inner.width.saturating_sub(2));
                     view.activity_animation.mark(
                         &title,
                         Rect::new(
@@ -4906,7 +4924,7 @@ fn reusable_terminal(view: &mut View, key: &crate::domain::SessionKey) -> bool {
         .terminals
         .borrow()
         .open_terminals()
-        .find(|terminal| terminal.key.as_ref() == Some(key))
+        .find(|terminal| terminal.resume_key() == Some(key))
         .map(|terminal| terminal.id);
     if let Some(id) = owned {
         open_terminal(view, id);
@@ -6160,14 +6178,6 @@ pub async fn run_with_startup_trace(
             if tick_session_preview(&browser, &view) { idle.wake(); }
             let (terminal_changed, terminal_exits) = view.terminals.borrow_mut().poll();
             candidates_dirty |= view.sync_terminal_folders(&mut browser);
-            if terminal_changed {
-                let terminals = view.terminals.borrow();
-                let activity = terminals.open_terminals().filter_map(|terminal| {
-                    if terminal.is_closing() { return None; }
-                    Some((terminal.key.clone()?, terminal.codex_activity?))
-                }).collect();
-                if browser.set_terminal_activity(activity) { idle.wake(); }
-            }
             let unexpected_terminal_failure = terminal_exits.iter().find(|notice| {
                 notice.failed && notice.was_active
                     && !view.discard.as_ref().is_some_and(|modal| modal.tracks_terminal(notice.id))
@@ -6216,7 +6226,15 @@ pub async fn run_with_startup_trace(
                     Err(_) => break,
                 }
             }
-            if view.terminals.get_mut().tick_titles(&browser).await { idle.wake(); }
+            let context_changed = view.terminals.get_mut().tick_titles(&browser).await;
+            if terminal_changed || context_changed {
+                let terminals = view.terminals.borrow();
+                let activity = terminals.open_terminals().filter_map(|terminal| {
+                    if terminal.is_closing() { return None; }
+                    Some((terminals.conversation_key(terminal)?.clone(), terminal.codex_activity?))
+                }).collect();
+                if browser.set_terminal_activity(activity) || context_changed { idle.wake(); }
+            }
             let search_active = view.editing && browser.deep_search && !view.search_query.trim().is_empty();
             if content_search.tick(&mut browser, search_active) {
                 if view.editing && view.search_selected.is_none() {
@@ -8076,6 +8094,10 @@ mod cleanup_tests {
         };
         let publish = |browser: &mut Browser, sessions: Vec<crate::domain::SessionSummary>| {
             browser.apply(Update::Live {
+                titles: sessions
+                    .iter()
+                    .map(|s| (s.key.clone(), s.title.clone()))
+                    .collect(),
                 generation: browser.generation,
                 source: 0,
                 statuses: sessions
@@ -8217,6 +8239,7 @@ mod cleanup_tests {
                 _ => BTreeMap::from([(key.clone(), runtime)]),
             };
             browser.apply(Update::Live {
+                titles: BTreeMap::new(),
                 generation: browser.generation,
                 source: 0,
                 statuses,
@@ -11232,6 +11255,7 @@ mod cleanup_tests {
                 BTreeMap::from([(session.key.clone(), status)])
             };
             browser.apply(Update::Live {
+                titles: BTreeMap::new(),
                 generation: 1,
                 source: 0,
                 statuses,

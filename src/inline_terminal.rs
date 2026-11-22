@@ -159,6 +159,7 @@ pub(crate) struct Session {
     pub(crate) title: String,
     title_thread: Option<titles::Thread>,
     tracks_title: bool,
+    switched_conversation: bool,
     pub(crate) folder: std::path::PathBuf,
     modes: crate::terminal_input::Modes,
     focused: Option<bool>,
@@ -192,16 +193,14 @@ impl Session {
         self.stopping.is_some()
     }
 
-    pub(crate) fn status_span(&self, browser: &crate::browser::Browser) -> Span<'static> {
+    pub(crate) fn resume_key(&self) -> Option<&SessionKey> {
+        self.key.as_ref().filter(|_| !self.switched_conversation)
+    }
+
+    fn status_span(&self, runtime: RuntimeStatus) -> Span<'static> {
         if self.stopping.is_some() {
             return Span::styled("closing", Style::default().fg(Color::DarkGray));
         }
-        let runtime = self
-            .key
-            .as_ref()
-            .map_or(self.codex_activity.unwrap_or_default(), |key| {
-                browser.runtime_status(key)
-            });
         let label = match runtime {
             RuntimeStatus::Idle => "idle",
             RuntimeStatus::Running => "working",
@@ -446,24 +445,63 @@ fn tick_selection(s: &mut Session, visible: bool, height: u16) -> bool {
 }
 
 impl Manager {
+    pub(crate) fn conversation_key<'a>(&'a self, session: &'a Session) -> Option<&'a SessionKey> {
+        match &session.title_thread {
+            Some(thread) => self.titles.context(thread).map(|context| &context.key),
+            None => session.resume_key(),
+        }
+    }
+
+    pub(crate) fn display_status(
+        &self,
+        session: &Session,
+        browser: &crate::browser::Browser,
+    ) -> Span<'static> {
+        session.status_span(self.conversation_status(session, browser))
+    }
+
+    pub(crate) fn conversation_status(
+        &self,
+        session: &Session,
+        browser: &crate::browser::Browser,
+    ) -> RuntimeStatus {
+        self.conversation_key(session).map_or_else(
+            || {
+                if session.title_thread.is_none() && !session.switched_conversation {
+                    session.codex_activity.unwrap_or_default()
+                } else {
+                    RuntimeStatus::Unknown
+                }
+            },
+            |key| browser.runtime_status(key),
+        )
+    }
+
     pub(crate) fn display_title(
         &self,
         session: &Session,
         browser: &crate::browser::Browser,
     ) -> String {
         use crate::browser::safe_text;
-        if let Some(title) = session
-            .title_thread
-            .as_ref()
-            .and_then(|thread| self.titles.title(thread))
-            .or_else(|| {
-                session
-                    .key
-                    .as_ref()
-                    .and_then(|key| browser.live_context_title(key))
-            })
-        {
-            return safe_text(title);
+        let key = self.conversation_key(session);
+        if let Some(key) = key {
+            let title = browser
+                .live_context_title(key)
+                .or_else(|| {
+                    session
+                        .title_thread
+                        .as_ref()
+                        .and_then(|thread| self.titles.context(thread))
+                        .and_then(|context| context.title.as_deref())
+                })
+                .or_else(|| (Some(key) == session.key.as_ref()).then_some(session.title.as_str()))
+                .or_else(|| browser.inventory_context_title(key));
+            if let Some(title) = title {
+                return safe_text(title);
+            }
+        }
+        if session.switched_conversation || session.title_thread.is_some() {
+            return safe_text(&titles::untitled(&session.folder));
         }
         if session.key.is_none() && !session.tracks_title && session.title_thread.is_none() {
             let fallback = titles::untitled(&session.folder);
@@ -589,7 +627,7 @@ impl Manager {
     pub fn owns(&self, key: &SessionKey) -> bool {
         self.sessions
             .iter()
-            .any(|s| self.is_known(s.id) && s.key.as_ref() == Some(key))
+            .any(|s| self.is_known(s.id) && s.resume_key() == Some(key))
     }
     /// Restore a folder's view without moving keyboard focus or restarting its PTY.
     pub fn sync_folder(&mut self, folder: Option<&std::path::Path>) {
@@ -601,7 +639,7 @@ impl Manager {
             .and_then(|key| {
                 self.sessions
                     .iter()
-                    .find(|s| self.is_known(s.id) && s.key.as_ref() == Some(key))
+                    .find(|s| self.is_known(s.id) && s.resume_key() == Some(key))
             })
             .map(|session| session.id)
             .or_else(|| folder.and_then(|path| self.folder_views.get(path)).copied());
@@ -640,7 +678,7 @@ impl Manager {
     /// Transfer the same PTY into normal ownership; no resume or restart occurs.
     pub(crate) fn promote_into(&mut self, owned: &mut Self, key: &SessionKey) -> bool {
         let Some(index) = self.sessions.iter().position(|s| {
-            s.ownership == Ownership::Preview && s.key.as_ref() == Some(key) && s.stopping.is_none()
+            s.ownership == Ownership::Preview && s.resume_key() == Some(key) && s.stopping.is_none()
         }) else {
             return false;
         };
@@ -712,7 +750,7 @@ impl Manager {
         if let Some(s) = self
             .sessions
             .iter()
-            .find(|s| self.is_known(s.id) && s.key.as_ref() == Some(key))
+            .find(|s| self.is_known(s.id) && s.resume_key() == Some(key))
         {
             self.activate(s.id);
             true
@@ -859,6 +897,7 @@ impl Manager {
             title,
             title_thread: None,
             tracks_title: title_source.is_some(),
+            switched_conversation: false,
             folder: command.cwd.clone(),
             pty: Some(Pty {
                 master: pair.master,
@@ -945,6 +984,31 @@ impl Manager {
                 received_output = true;
                 for byte in bytes {
                     s.parser.process(&[byte]);
+                    if matches!(byte, 0x07 | 0x1b)
+                        && let Some(source) = &pty.title_source
+                    {
+                        let title = s.parser.screen().title();
+                        if !s
+                            .title_thread
+                            .as_ref()
+                            .is_some_and(|thread| thread.matches_title(title))
+                        {
+                            let observed = source.thread(title);
+                            let leaves_launch = s.key.as_ref().is_some_and(|key| match &observed {
+                                Some(thread) => !thread.matches_key(key),
+                                None => s.title_thread.is_some(),
+                            });
+                            if s.title_thread != observed
+                                && (s.title_thread.is_some() || leaves_launch)
+                            {
+                                // Activity emitted before the identity changed belongs to the old thread.
+                                s.codex_activity = None;
+                            }
+                            // After an in-terminal switch, attach through the terminal ID.
+                            s.switched_conversation |= leaves_launch;
+                            s.title_thread = observed;
+                        }
+                    }
                     let mut queries = Queries {
                         cursor: s.parser.screen().cursor_position(),
                         replies: Vec::new(),
@@ -974,16 +1038,6 @@ impl Manager {
             }
             if received_output {
                 s.revision += 1;
-                if let Some(source) = &pty.title_source {
-                    let title = s.parser.screen().title();
-                    if !s
-                        .title_thread
-                        .as_ref()
-                        .is_some_and(|thread| thread.matches_title(title))
-                    {
-                        s.title_thread = source.thread(title);
-                    }
-                }
             }
             if let Some(selection) = s.selection.as_ref().filter(|_| received_output) {
                 let mut current = selection.clone();
@@ -1082,7 +1136,7 @@ impl Manager {
         if let Some(s) = key.and_then(|key| {
             self.sessions
                 .iter()
-                .find(|s| self.is_known(s.id) && s.key.as_ref() == Some(key))
+                .find(|s| self.is_known(s.id) && s.resume_key() == Some(key))
         }) {
             self.request_close_id(s.id);
         } else {
@@ -1699,7 +1753,7 @@ impl Manager {
                     format!("{branch} {marker} {}", self.display_title(s, browser)),
                     title_width,
                 );
-                let provider = s.key.as_ref().map_or_else(
+                let provider = self.conversation_key(s).map_or_else(
                     || {
                         if s.codex_activity.is_some() {
                             "codex"
@@ -1709,7 +1763,7 @@ impl Manager {
                     },
                     |key| key.provider.0.as_str(),
                 );
-                let status = s.status_span(browser);
+                let status = self.display_status(s, browser);
                 let title = if show_details {
                     Span::raw(title)
                 } else {
@@ -1752,7 +1806,7 @@ impl Manager {
                     .take(usize::from(rows_area.height))
                     .enumerate()
                 {
-                    let label = ratatui::text::Line::from(session.status_span(browser));
+                    let label = ratatui::text::Line::from(self.display_status(session, browser));
                     animation.mark(
                         &label,
                         Rect::new(status_area.x, rows_area.y + y as u16, status_area.width, 1),
@@ -1972,6 +2026,142 @@ impl vte::Perform for Queries {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn terminal_title_and_activity_share_the_reported_identity() {
+        use crate::{
+            browser::{Browser, SourceSpec, Update},
+            config::{SourceConfig, source_id},
+            domain::ProviderId,
+            providers::codex::SESSION_ID_TITLE,
+        };
+        use std::collections::BTreeMap;
+
+        let home = tempfile::tempdir().unwrap();
+        let provider = ProviderId("codex".into());
+        let source = source_id(&provider, home.path());
+        let key = |id: &str| SessionKey {
+            provider: provider.clone(),
+            source_id: source.clone(),
+            native_id: id.into(),
+        };
+        let original = key("01a20206-cc1c-7902-b7de-aaaaa1234567");
+        let switched = key("01a20206-cc1c-7902-b7de-bbbbb1234567");
+        let ambiguous = key("01a20206-cc1c-7902-b7de-bbbbb1234568");
+        let script = format!(
+            "import os, tty\ntty.setraw(0)\n\
+             print('\\033]0;{}...\\007\\033]7501;state=working:app=codex\\033\\\\', end='', flush=True)\n\
+             os.read(0, 1)\nprint('\\033]0;{}...\\007', end='', flush=True)\nos.read(0, 1)",
+            &original.native_id[..29],
+            &switched.native_id[..29],
+        );
+        let mut launch = command(&script);
+        launch.args.extend(["-c".into(), SESSION_ID_TITLE.into()]);
+        launch
+            .env
+            .push(("CODEX_HOME".into(), home.path().as_os_str().into()));
+        let mut browser = Browser::new(vec![SourceSpec::Codex {
+            binary: launch.executable.clone(),
+            source: SourceConfig {
+                id: source.clone(),
+                home: home.path().into(),
+            },
+        }]);
+        let update =
+            |browser: &mut Browser, entries: &[(&SessionKey, &str, RuntimeStatus)], error| {
+                browser.apply(Update::Live {
+                    generation: browser.generation,
+                    source: 0,
+                    titles: entries
+                        .iter()
+                        .map(|(key, title, _)| ((*key).clone(), (*title).into()))
+                        .collect(),
+                    statuses: entries
+                        .iter()
+                        .map(|(key, _, status)| ((*key).clone(), *status))
+                        .collect(),
+                    sessions: BTreeMap::new(),
+                    error,
+                });
+            };
+        let original_live = (&original, "Original live title", RuntimeStatus::Running);
+        let switched_live = (&switched, "Switched live title", RuntimeStatus::Idle);
+        update(&mut browser, &[original_live, switched_live], None);
+
+        let mut manager = Manager::default();
+        manager
+            .launch(&launch, Some(original.clone()), "Stale launch title".into())
+            .unwrap();
+        let untitled = titles::untitled(&launch.cwd);
+        manager
+            .launch(
+                &command("import sys; sys.stdin.read()"),
+                None,
+                untitled.clone(),
+            )
+            .unwrap();
+        let assert_row = |manager: &Manager, browser: &Browser, title: &str, status: &str| {
+            let session = &manager.sessions[0];
+            assert_eq!(manager.display_title(session, browser), title);
+            assert_eq!(manager.display_status(session, browser).content, status);
+            let other = &manager.sessions[1];
+            assert_eq!(manager.display_title(other, browser), untitled);
+            assert_eq!(manager.display_status(other, browser).content, "open");
+        };
+        wait(&mut manager, |manager| {
+            manager.sessions[0].title_thread.is_some()
+                && manager.sessions[0].codex_activity == Some(RuntimeStatus::Running)
+        });
+        manager.tick_titles(&browser).await;
+        assert!(manager.owns(&original));
+        assert_row(&manager, &browser, "Original live title", "working");
+
+        manager.sessions[0]
+            .pty
+            .as_ref()
+            .unwrap()
+            .write(vec![b'n'])
+            .unwrap();
+        wait(&mut manager, |manager| {
+            manager.sessions[0].switched_conversation
+        });
+        assert_eq!(manager.sessions[0].codex_activity, None);
+        manager.tick_titles(&browser).await;
+        assert!(!manager.owns(&original));
+        assert!(
+            manager
+                .host_reuse_launch(1, Some(&original), &launch.cwd, false, false)
+                .unwrap()
+                .is_none()
+        );
+        assert_row(&manager, &browser, "Switched live title", "idle");
+
+        update(&mut browser, &[], Some("proxy disconnected".into()));
+        manager.tick_titles(&browser).await;
+        assert_row(&manager, &browser, "Switched live title", "open");
+        update(
+            &mut browser,
+            &[
+                original_live,
+                (&switched, "Renamed after reconnect", RuntimeStatus::Running),
+            ],
+            None,
+        );
+        manager.tick_titles(&browser).await;
+        assert_row(&manager, &browser, "Renamed after reconnect", "working");
+
+        update(
+            &mut browser,
+            &[
+                switched_live,
+                (&ambiguous, "Different session", RuntimeStatus::Running),
+            ],
+            None,
+        );
+        manager.tick_titles(&browser).await;
+        assert_row(&manager, &browser, &titles::untitled(&launch.cwd), "open");
+        manager.shutdown().await;
+    }
 
     #[test]
     fn navigator_animates_only_running_visible_status_cells() {

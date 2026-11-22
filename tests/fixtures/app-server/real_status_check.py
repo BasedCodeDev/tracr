@@ -210,8 +210,10 @@ def main():
 
         release.clear()
         received.clear()
-        terminal = Terminal([binary, '--codex-home', str(home / 'codex'),
-                             '--codex-bin', codex, str(launch_project)], env)
+        finish.set()
+        launch_command = [binary, '--codex-home', str(home / 'codex'),
+                          '--codex-bin', codex, str(launch_project)]
+        terminal = Terminal(launch_command, env)
         terminal.expect('Create new session')
         terminal.send(b'\x1b`')
         terminal.expect_focus('Folders')
@@ -246,22 +248,92 @@ def main():
         assert settings['approval_policy'] == 'on-request'
         assert settings['approvals_reviewer'] == 'auto_review'
         results.append('new session visible live with automatic approval review')
-        terminal.expect('○ Synthetic Tracr launch status test.')
-        results.append('open terminal label uses the exact live conversation')
+        def rendered_rows(window):
+            window.text()
+            rows, cols = window.dimensions
+            return (''.join(window.cells.get((row, col), ' ') for col in range(cols))
+                    for row in range(rows))
+
+        def expect_row(window, title, status):
+            def matches():
+                for line in rendered_rows(window):
+                    _, match, after = line.rpartition(title)
+                    if match and (status is None or status in after.split('┃', 1)[0].split()):
+                        return True
+                return False
+            window.wait(matches)
+
+        expect_row(terminal, '○ Synthetic Tracr launch status test.', 'working')
+        expect_row(observer, '○ Synthetic Tracr launch status test.', 'working')
+        observer.send(b'O')
+        observer.wait(lambda: 'Open terminals' not in observer.text())
+        observer.send(b'\x1b`')
+        observer.expect_focus('Folders')
+        expect_row(observer, '○ Synthetic Tracr launch status test.', None)
+        expect_row(observer, 'Synthetic Tracr launch status test.', 'Running')
+
+        name = 'Renamed live session'
+        owner.call('thread/name/set', {'threadId': launched['id'], 'name': name})
+        expect_row(terminal, f'○ {name}', 'working')
+        expect_row(observer, f'○ {name}', None)
+        expect_row(observer, name, 'Running')
+        results.append('first-prompt title, rename and activity match across windows')
+
         release.set()
-        for window in (terminal, observer):
-            window.wait(lambda:'Open terminals' in window.text() and 'idle' in window.text())
-            window.send(b'O')
-            window.wait(lambda:'Open terminals' not in window.text() and 'Idle' in window.text())
-        results.append('folder and picker follow working and idle for a shared terminal in two windows')
+        expect_row(terminal, f'○ {name}', 'idle')
+        terminal.send(b'\x1b[3~')
+        terminal.expect('Close this terminal?')
+        terminal.send(b'\r')
+        terminal.expect('No open terminals')
+        terminal.send(b'g')
+        terminal.wait(lambda: 'Open terminals' not in terminal.text())
+        terminal.inspect(f"ID: {launched['id']}")
+        terminal.send(b'\r')
+        terminal.expect('OpenAI Codex')
+        terminal.expect('Finished.')
+        expect_row(observer, f'○ {name}', None)
+
+        # The same resumed PTY switches to a different Codex thread. Its
+        # previous conversation is now an inventory row and can resume anew.
+        slash = ''
+        for letter in '/new':
+            slash += letter
+            terminal.send(letter.encode())
+            terminal.wait(lambda: any(line.strip() == '› ' + slash for line in rendered_rows(terminal)))
+        terminal.send(b'\r')
+        location_prompt = 'Where should the new conversation run?'
+        terminal.wait(lambda: location_prompt in terminal.text()
+                      or 'Finished.' not in terminal.text())
+        if location_prompt in terminal.text():
+            terminal.send(b'\r')
+            terminal.wait(lambda: location_prompt not in terminal.text()
+                          and 'Finished.' not in terminal.text())
+        expect_row(observer, '○ Untitled · new-session-project', None)
+        received.clear()
+        release.clear()
+        terminal.send(b'Switched Codex conversation.')
+        terminal.expect('› Switched Codex conversation.')
+        terminal.send(b'\r')
+        terminal.wait(received.is_set)
+        expect_row(observer, '○ Switched Codex conversation.', None)
+        expect_row(observer, 'Switched Codex conversation.', 'Running')
+        terminal.send(b'\x02')
+        terminal.expect('working · Enter Open · x Close terminal')
+        assert 'Open here · Enter Open' not in terminal.text()
+        terminal.send(b'g')
+        terminal.expect('Open terminals (1)')
+        expect_row(terminal, '○ Switched Codex conversation.', 'working')
+        assert f'○ {name}' not in terminal.text()
+        results.append('resumed terminal title and activity follow an in-terminal switch')
         result={'status':'passed','checks':results,'evidence':str(home)}
         (home/'results.json').write_text(json.dumps(result,indent=2)+'\n')
         print(json.dumps(result))
     finally:
         release.set()
+        if observer:
+            (home/'observer.bin').write_bytes(observer.output);observer.close()
         if terminal:
             (home/'terminal.bin').write_bytes(terminal.output);terminal.close()
-        if observer:observer.close()
         if standalone:standalone.close()
         if owner:owner.close()
         daemon.terminate()

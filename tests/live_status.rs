@@ -86,6 +86,7 @@ fn snapshots_are_source_and_generation_scoped() {
     let mut browser = Browser::new(vec![SourceSpec::Codex { binary, source }]);
     browser.begin_refresh();
     browser.apply(Update::Live {
+        titles: BTreeMap::new(),
         generation: 0,
         source: 0,
         statuses: BTreeMap::from([(key.clone(), RuntimeStatus::Running)]),
@@ -95,6 +96,7 @@ fn snapshots_are_source_and_generation_scoped() {
     assert_eq!(browser.runtime_status(&key), RuntimeStatus::Unknown);
     assert!(browser.all().is_empty());
     browser.apply(Update::Live {
+        titles: BTreeMap::new(),
         generation: 1,
         source: 0,
         statuses: BTreeMap::from([(key.clone(), RuntimeStatus::Running)]),
@@ -108,6 +110,7 @@ fn snapshots_are_source_and_generation_scoped() {
         RuntimeStatus::Running
     );
     browser.apply(Update::Live {
+        titles: BTreeMap::new(),
         generation: 1,
         source: 0,
         statuses: BTreeMap::from([(key.clone(), RuntimeStatus::Idle)]),
@@ -116,6 +119,7 @@ fn snapshots_are_source_and_generation_scoped() {
     });
     assert_eq!(browser.runtime_status(&key), RuntimeStatus::Idle);
     browser.apply(Update::Live {
+        titles: BTreeMap::new(),
         generation: 1,
         source: 0,
         statuses: BTreeMap::new(),
@@ -128,6 +132,7 @@ fn snapshots_are_source_and_generation_scoped() {
     other.source_id = tracr::domain::SourceId("other-home".into());
     assert_eq!(browser.runtime_status(&other), RuntimeStatus::Unknown);
     browser.apply(Update::Live {
+        titles: BTreeMap::new(),
         generation: 1,
         source: 0,
         statuses: BTreeMap::new(),
@@ -173,6 +178,7 @@ fn standalone_status_survives_daemon_failure_and_yields_to_loaded_threads() {
     });
     assert_eq!(browser.runtime_status(&key), waiting);
     let update_daemon = |statuses, error| Update::Live {
+        titles: BTreeMap::new(),
         generation: 1,
         source: 0,
         statuses,
@@ -193,6 +199,56 @@ fn standalone_status_survives_daemon_failure_and_yields_to_loaded_threads() {
         threads: BTreeMap::new(),
     });
     assert_eq!(browser.runtime_status(&key), RuntimeStatus::Unknown);
+}
+
+#[test]
+fn live_titles_override_inventory_and_survive_status_disconnect() {
+    let (_, binary, source) = setup(json!({}));
+    let key = SessionKey {
+        provider: ProviderId("codex".into()),
+        source_id: source.id.clone(),
+        native_id: "inventory-thread".into(),
+    };
+    let mut browser = Browser::new(vec![SourceSpec::Codex { binary, source }]);
+    browser.begin_refresh();
+    let session = SessionSummary {
+        key: key.clone(),
+        title: "Stale inventory title".into(),
+        cwd: Some("/work/live".into()),
+        created_at: 1,
+        updated_at: 1,
+        archived: false,
+        can_accept_direct_input: None,
+        source_kind: Some("cli".into()),
+        git: None,
+    };
+    browser.apply(Update::Page {
+        generation: browser.generation,
+        source: 0,
+        sessions: vec![session],
+        warnings: vec![],
+    });
+    let live = |title: &str, status, error| Update::Live {
+        generation: 1,
+        source: 0,
+        titles: BTreeMap::from([(key.clone(), title.into())]),
+        statuses: BTreeMap::from([(key.clone(), status)]),
+        sessions: BTreeMap::new(),
+        error,
+    };
+    browser.apply(live("Live rename", RuntimeStatus::Running, None));
+    assert_eq!(browser.visible()[0].title, "Live rename");
+    assert_eq!(browser.runtime_status(&key), RuntimeStatus::Running);
+    browser.apply(live(
+        "Ignored during failure",
+        RuntimeStatus::Running,
+        Some("offline".into()),
+    ));
+    assert_eq!(browser.visible()[0].title, "Live rename");
+    assert_eq!(browser.runtime_status(&key), RuntimeStatus::Unknown);
+    browser.apply(live("Name after reconnect", RuntimeStatus::Idle, None));
+    assert_eq!(browser.visible()[0].title, "Name after reconnect");
+    assert_eq!(browser.runtime_status(&key), RuntimeStatus::Idle);
 }
 
 #[test]
@@ -219,6 +275,7 @@ fn folder_activity_rolls_up_while_status_appears_in_sessions() {
         error: None,
     });
     browser.apply(Update::Live {
+        titles: BTreeMap::new(),
         generation: 1,
         source: 0,
         statuses: BTreeMap::from([
@@ -302,6 +359,7 @@ fn folder_activity_rolls_up_while_status_appears_in_sessions() {
             .any(|cell| cell.symbol() == "W" && cell.fg == Color::Rgb(255, 165, 0))
     );
     browser.apply(Update::Live {
+        titles: BTreeMap::new(),
         generation: 1,
         source: 0,
         statuses: BTreeMap::new(),
@@ -384,6 +442,7 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
         status: FolderStatus::Unlinked,
     });
     browser.apply(Update::Live {
+        titles: BTreeMap::new(),
         generation: 1,
         source: 0,
         statuses: statuses.clone(),
@@ -504,6 +563,7 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
 
     statuses.insert(running_key, Idle);
     browser.apply(Update::Live {
+        titles: BTreeMap::new(),
         generation: 1,
         source: 0,
         statuses: statuses.clone(),
@@ -538,6 +598,7 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
         }
     }
     browser.apply(Update::Live {
+        titles: BTreeMap::new(),
         generation: 1,
         source: 0,
         statuses,
@@ -562,6 +623,7 @@ fn identical_native_ids_in_different_homes_keep_independent_status() {
         native_id: "same".into(),
     };
     browser.apply(Update::Live {
+        titles: BTreeMap::new(),
         generation: 1,
         source: 0,
         statuses: BTreeMap::from([(key("one"), RuntimeStatus::Running)]),
@@ -569,6 +631,7 @@ fn identical_native_ids_in_different_homes_keep_independent_status() {
         error: None,
     });
     browser.apply(Update::Live {
+        titles: BTreeMap::new(),
         generation: 1,
         source: 1,
         statuses: BTreeMap::from([(
@@ -582,6 +645,7 @@ fn identical_native_ids_in_different_homes_keep_independent_status() {
         error: None,
     });
     browser.apply(Update::Live {
+        titles: BTreeMap::new(),
         generation: 1,
         source: 0,
         statuses: BTreeMap::new(),

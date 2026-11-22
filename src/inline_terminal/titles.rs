@@ -76,6 +76,12 @@ impl Thread {
         shortened.is_some() == (self.prefix.native_id.len() < 36)
             && self.prefix.native_id == shortened.unwrap_or(title)
     }
+
+    pub(super) fn matches_key(&self, key: &SessionKey) -> bool {
+        key.provider == self.prefix.provider
+            && key.source_id == self.prefix.source_id
+            && key.native_id.starts_with(&self.prefix.native_id)
+    }
 }
 
 pub(crate) fn untitled(folder: &Path) -> String {
@@ -87,9 +93,9 @@ type Connections = BTreeMap<Source, Rpc>;
 type Titles = BTreeMap<Thread, Context>;
 type Requests = BTreeMap<Source, Vec<(Thread, Option<SessionKey>)>>;
 
-struct Context {
-    key: SessionKey,
-    title: String,
+pub(super) struct Context {
+    pub(super) key: SessionKey,
+    pub(super) title: Option<String>,
 }
 
 #[derive(Default)]
@@ -101,10 +107,8 @@ pub(super) struct Controller {
 }
 
 impl Controller {
-    pub(super) fn title(&self, thread: &Thread) -> Option<&str> {
-        self.titles
-            .get(thread)
-            .map(|context| context.title.as_str())
+    pub(super) fn context(&self, thread: &Thread) -> Option<&Context> {
+        self.titles.get(thread)
     }
 
     pub(super) async fn tick(
@@ -148,7 +152,8 @@ impl Controller {
                         .is_some_and(|key| key.is_none_or(|key| *key == context.key))
                         && browser.live_context_title(&context.key).is_none()
                     {
-                        changed |= self.update_title(&thread, &context.key, &context.title);
+                        changed |=
+                            self.update_context(&thread, &context.key, context.title.as_deref());
                     }
                 }
             }
@@ -159,18 +164,18 @@ impl Controller {
             self.reading.is_none() && self.next_poll.is_none_or(|next| Instant::now() >= next);
         let mut requests = Requests::new();
         for (thread, known_key) in active {
-            let key = known_key.or_else(|| self.titles.get(thread).map(|context| &context.key));
-            if let Some((key, title)) = key.and_then(|key| {
-                browser
-                    .live_context_title(key)
-                    .map(|title| (key.clone(), title))
-            }) {
-                changed |= self.update_title(thread, &key, title);
-            } else if should_poll {
+            let key = known_key
+                .or_else(|| self.context(thread).map(|context| &context.key))
+                .cloned();
+            let live_title = key.as_ref().and_then(|key| browser.live_context_title(key));
+            if let Some(key) = &key {
+                changed |= self.update_context(thread, key, live_title);
+            }
+            if live_title.is_none() && should_poll {
                 requests
                     .entry(thread.source.clone())
                     .or_default()
-                    .push((thread.clone(), key.cloned()));
+                    .push((thread.clone(), key));
             }
         }
         if should_poll {
@@ -186,19 +191,17 @@ impl Controller {
         changed
     }
 
-    fn update_title(&mut self, thread: &Thread, key: &SessionKey, title: &str) -> bool {
-        if self
-            .titles
-            .get(thread)
-            .is_some_and(|context| context.key == *key && context.title == title)
-        {
+    fn update_context(&mut self, thread: &Thread, key: &SessionKey, title: Option<&str>) -> bool {
+        if self.titles.get(thread).is_some_and(|context| {
+            context.key == *key && title.is_none_or(|title| context.title.as_deref() == Some(title))
+        }) {
             return false;
         }
         self.titles.insert(
             thread.clone(),
             Context {
                 key: key.clone(),
-                title: title.to_owned(),
+                title: title.map(str::to_owned),
             },
         );
         true
@@ -262,7 +265,13 @@ async fn read_titles(mut connections: Connections, requests: Requests) -> (Conne
             let Some(key) = key else { continue };
             match rpc.thread_title(&key.native_id).await {
                 Ok(Some(title)) => {
-                    titles.insert(thread, Context { key, title });
+                    titles.insert(
+                        thread,
+                        Context {
+                            key,
+                            title: Some(title),
+                        },
+                    );
                 }
                 Ok(None) => {}
                 // A broken transport may have a partial reply. Reconnect on the next poll.

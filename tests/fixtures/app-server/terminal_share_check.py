@@ -79,6 +79,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
             window.wait(window.drawer_focused)
             window.send(b'\x1b')
             window.wait(lambda: not window.drawer_focused())
+        first.inspect('ID: first')
         first.send(b'n')
         first.expect('COMPOSER')
 
@@ -232,6 +233,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         owner = Terminal(command)
         witness = Terminal([*other_command[:-1], str(root)], start_in_sessions=False)
         windows.extend([owner, witness])
+        owner.inspect('ID: first')
         owner.send(b'n')
         owner.expect('COMPOSER')
         owner.send(b'?1')

@@ -338,6 +338,8 @@ async fn resume_preparation_uses_fresh_directory_and_rejects_unsafe_targets() {
             std::ffi::OsString::from("resume"),
             "--cd".into(),
             cwd.into_os_string(),
+            "-c".into(),
+            r#"tui.terminal_title=["session-id"]"#.into(),
             "--".into(),
             session.key.native_id.clone().into()
         ]
@@ -1293,6 +1295,7 @@ async fn linked_checkout_is_projected_under_repository_and_aggregates_sessions()
         error: None,
     });
     browser.apply(Update::Live {
+        titles: Default::default(),
         generation: browser.generation,
         source: 0,
         statuses,
@@ -1897,6 +1900,7 @@ async fn folder_names_use_the_available_width() {
         error: None,
     });
     browser.apply(Update::Live {
+        titles: Default::default(),
         generation: browser.generation,
         source: 0,
         statuses: std::collections::BTreeMap::from([(key, RuntimeStatus::Error)]),
@@ -2021,6 +2025,7 @@ async fn sessions_have_two_columns_of_right_padding() {
 async fn identical_provider_updates_do_not_invalidate_the_browser() {
     let mut browser = loaded().await;
     let update = || Update::Live {
+        titles: Default::default(),
         generation: 0,
         source: 0,
         statuses: std::collections::BTreeMap::new(),
@@ -2029,6 +2034,7 @@ async fn identical_provider_updates_do_not_invalidate_the_browser() {
     };
     let generation = browser.generation;
     let live = |statuses| Update::Live {
+        titles: Default::default(),
         generation,
         source: 0,
         statuses,

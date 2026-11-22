@@ -117,6 +117,7 @@ pub enum Update {
         source: usize,
         statuses: BTreeMap<SessionKey, RuntimeStatus>,
         sessions: BTreeMap<SessionKey, SessionSummary>,
+        titles: BTreeMap<SessionKey, String>,
         error: Option<String>,
     },
     StandaloneLive {
@@ -193,6 +194,7 @@ pub struct SourceState {
     pub live_checked: bool,
     live_sessions: BTreeMap<SessionKey, SessionSummary>,
     standalone: BTreeMap<SessionKey, (RuntimeStatus, Option<SessionSummary>)>,
+    live_titles: BTreeMap<SessionKey, String>,
     committed: BTreeMap<SessionKey, SessionSummary>,
     staging: BTreeMap<SessionKey, SessionSummary>,
     pub loading: bool,
@@ -643,6 +645,7 @@ impl Browser {
             source.live.remove(key);
             source.live_sessions.remove(key);
             source.standalone.remove(key);
+            source.live_titles.remove(key);
         }
         self.details.remove(key);
         self.search_cache.remove(key);
@@ -773,7 +776,11 @@ impl Browser {
                 .chain(source.committed.values())
                 .chain(source.staging.values())
             {
-                records.insert(session.key.clone(), session.clone());
+                let mut session = session.clone();
+                if let Some(title) = source.live_titles.get(&session.key) {
+                    session.title.clone_from(title);
+                }
+                records.insert(session.key.clone(), session);
             }
         }
         records.into_values().collect()
@@ -782,7 +789,18 @@ impl Browser {
     pub(crate) fn live_context_title(&self, key: &SessionKey) -> Option<&str> {
         self.sources
             .iter()
-            .find_map(|source| source.live_sessions.get(key))?
+            .find_map(|source| source.live_titles.get(key).map(String::as_str))
+    }
+
+    pub(crate) fn inventory_context_title(&self, key: &SessionKey) -> Option<&str> {
+        self.sources
+            .iter()
+            .find_map(|source| {
+                source
+                    .staging
+                    .get(key)
+                    .or_else(|| source.committed.get(key))
+            })?
             .context_title()
     }
 
@@ -796,7 +814,7 @@ impl Browser {
         if matches.next().is_some() || session.archived {
             return None;
         }
-        session.context_title()
+        self.live_context_title(&session.key)
     }
 
     pub(crate) fn keys_with_prefix<'a>(
@@ -804,18 +822,33 @@ impl Browser {
         prefix: &'a SessionKey,
     ) -> impl Iterator<Item = &'a SessionKey> + 'a {
         self.sources.iter().flat_map(move |source| {
+            let same_prefix = move |key: &&SessionKey| {
+                key.provider == prefix.provider
+                    && key.source_id == prefix.source_id
+                    && key.native_id.starts_with(&prefix.native_id)
+            };
             [&source.live_sessions, &source.staging, &source.committed]
                 .into_iter()
                 .flat_map(move |sessions| {
                     sessions
                         .range(prefix.clone()..)
                         .map(|(key, _)| key)
-                        .take_while(move |key| {
-                            key.provider == prefix.provider
-                                && key.source_id == prefix.source_id
-                                && key.native_id.starts_with(&prefix.native_id)
-                        })
+                        .take_while(same_prefix)
                 })
+                .chain(
+                    source
+                        .live
+                        .range(prefix.clone()..)
+                        .map(|(key, _)| key)
+                        .take_while(same_prefix),
+                )
+                .chain(
+                    source
+                        .standalone
+                        .range(prefix.clone()..)
+                        .map(|(key, _)| key)
+                        .take_while(same_prefix),
+                )
         })
     }
 
@@ -1189,6 +1222,7 @@ impl Browser {
                 source,
                 statuses,
                 sessions,
+                titles,
                 error,
                 ..
             } => {
@@ -1198,7 +1232,9 @@ impl Browser {
                     || if error.is_some() {
                         !state.live.is_empty() || !state.live_sessions.is_empty()
                     } else {
-                        state.live != *statuses || state.live_sessions != *sessions
+                        state.live != *statuses
+                            || state.live_sessions != *sessions
+                            || state.live_titles != *titles
                     }
             }
             Update::Folder { path, status, .. } => self.folders.get(path) != Some(status),
@@ -1248,6 +1284,7 @@ impl Browser {
                 source,
                 statuses,
                 sessions,
+                titles,
                 error,
                 ..
             } => {
@@ -1262,6 +1299,9 @@ impl Browser {
                 } else {
                     BTreeMap::new()
                 };
+                if error.is_none() {
+                    self.sources[source].live_titles = titles;
+                }
                 self.sources[source].live_error = error;
             }
             Update::Ready {
@@ -1380,7 +1420,11 @@ impl Discovery {
                                         Ok(snapshot) => {
                                             let mut statuses = BTreeMap::new();
                                             let mut sessions = BTreeMap::new();
+                                            let mut titles = BTreeMap::new();
                                             for (key, thread) in snapshot {
+                                                if thread.title != key.native_id {
+                                                    titles.insert(key.clone(), thread.title);
+                                                }
                                                 if let Some(summary) = thread.summary {
                                                     sessions.insert(key.clone(), summary);
                                                 }
@@ -1392,6 +1436,7 @@ impl Discovery {
                                                     source,
                                                     statuses,
                                                     sessions,
+                                                    titles,
                                                     error: None,
                                                 })
                                                 .is_err()
@@ -1412,6 +1457,7 @@ impl Discovery {
                                     source,
                                     statuses: BTreeMap::new(),
                                     sessions: BTreeMap::new(),
+                                    titles: BTreeMap::new(),
                                     error: Some(error),
                                 })
                                 .is_err()
