@@ -186,6 +186,11 @@ impl Review {
         ])
         .areas(inner);
 
+        let title_area = Rect {
+            x: title_area.x.saturating_add(1),
+            width: title_area.width.saturating_sub(1),
+            ..title_area
+        };
         frame.render_widget(Paragraph::new(crate::browser::safe_text(title)), title_area);
         let reply = if bordered {
             let panel = Block::default()
@@ -305,6 +310,9 @@ mod tests {
                 assert!(!screen.contains(clutter));
             }
             assert_eq!(reply_title, session_title + 2);
+            let panel_left = lines[reply_title].chars().position(|c| c == '╭').unwrap() as u16;
+            assert_eq!(buffer[(panel_left, session_title as u16)].symbol(), " ");
+            assert_eq!(buffer[(panel_left + 1, session_title as u16)].symbol(), "U");
             assert!(lines[session_title - 1].trim_matches([' ', '│']).is_empty());
             assert!(lines[session_title + 1].trim_matches([' ', '│']).is_empty());
             assert!(review.scroll_limit.get() > 0);
