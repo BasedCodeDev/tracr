@@ -181,7 +181,7 @@ async fn release(target: &SessionTarget) -> String {
         Ok(ReleaseOutcome::Released) => "Released.".into(),
         Ok(ReleaseOutcome::AlreadyUnloaded) => "Already unloaded.".into(),
         Ok(ReleaseOutcome::StillLoaded) => {
-            "Still loaded. Close any Codex client using this session and try again.".into()
+            "Still loaded in Codex. If the session is open in a client, close it and retry.".into()
         }
         Ok(ReleaseOutcome::Busy) => "Active or live status could not be verified.".into(),
         Ok(ReleaseOutcome::Terminals(Blocker::Commands(_))) => {

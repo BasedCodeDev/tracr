@@ -49,6 +49,12 @@ if sys.argv[1:]==['app-server','proxy']:
                 result = {'data':['session'] if settings.get('loaded') else [], 'nextCursor':None}
             elif method == 'thread/read':
                 result = {'thread':dict(id='session', createdAt=100, cwd=settings['cwd'], path=str(home/'sessions/fixture.jsonl'), status=settings.get('status',{'type':'idle'}))}
+                if 'attached_to' in settings:
+                    result['thread'].update(
+                        attachedToThreadId=settings['attached_to'],
+                        name=settings['title'],
+                        updatedAt=settings.get('updated_at', 200),
+                    )
             elif method == 'thread/backgroundTerminals/list':
                 entries=settings.get('terminals', [])
                 if entries is True: entries=[dict(processId='p1',itemId='i1',command='sleep 300',cwd=settings['cwd'])]

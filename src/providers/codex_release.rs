@@ -1,4 +1,4 @@
-//! Explicit, bounded release for confirmed relocations. Never used by passive monitoring.
+//! Bounded release for explicit operations. Never used by passive monitoring.
 use super::{codex::Rpc, codex_live::OperationalClient};
 use crate::{config::SourceConfig, domain::RuntimeStatus, relocation as r};
 use serde_json::{Value, json};
@@ -43,21 +43,30 @@ async fn release_idle_checked(
     binary: &Path,
     source: &SourceConfig,
     session: &crate::domain::SessionSummary,
-    discard: bool,
+    reviewed: bool,
 ) -> Result<ReleaseOutcome, String> {
     timeout(Duration::from_secs(30), async {
         let mut rpc = Rpc::start(binary, &source.home)
             .await
             .map_err(|e| e.to_string())?;
-        let (thread, archived) = r::listed(&mut rpc, &session.key.native_id).await?;
         let old = session.cwd.clone().ok_or("Missing session directory")?;
+        let detail = r::read(&mut rpc, &session.key.native_id).await?;
+        if reviewed {
+            if detail["id"].as_str() != Some(&session.key.native_id)
+                || detail["cwd"].as_str() != old.to_str()
+                || detail["createdAt"].as_i64() != Some(session.created_at)
+            {
+                return Err("Session changed before release".into());
+            }
+            verify_top_level(&detail)?;
+        }
+        let (thread, archived) = r::listed(&mut rpc, &session.key.native_id).await?;
         if thread["cwd"].as_str() != old.to_str()
             || thread["createdAt"].as_i64() != Some(session.created_at)
-            || (discard && (archived || thread["updatedAt"].as_i64() != Some(session.updated_at)))
+            || (reviewed && (archived || thread["updatedAt"].as_i64() != Some(session.updated_at)))
         {
             return Err("Session changed before release".into());
         }
-        let detail = r::read(&mut rpc, &session.key.native_id).await?;
         let context = ReleaseContext {
             key: session.key.clone(),
             old,
@@ -68,10 +77,23 @@ async fn release_idle_checked(
             profile: r::recorded_profile(source, &detail).await?,
         };
         rpc.close().await;
-        release_inner(binary, source, &context, discard).await
+        release_inner(binary, source, &context, reviewed).await
     })
     .await
     .map_err(|_| "Idle release check timed out".to_owned())?
+}
+
+fn verify_top_level(thread: &Value) -> Result<(), String> {
+    if !thread["attachedToThreadId"].is_null() {
+        return Err("This session is a side chat. Close it in its parent Codex session.".into());
+    }
+    if !thread["parentThreadId"].is_null() {
+        return Err(
+            "This session was spawned by another conversation. Close its parent Codex session."
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -190,6 +212,9 @@ async fn release_inner(
     if !p.matches(thread) {
         return Err("Release session identity changed".into());
     }
+    if verify_home {
+        verify_top_level(thread)?;
+    }
     match RuntimeStatus::from_codex(thread.get("status")) {
         RuntimeStatus::Unloaded => return Ok(ReleaseOutcome::AlreadyUnloaded),
         RuntimeStatus::Idle => (),
@@ -208,6 +233,9 @@ async fn release_inner(
         .await
         .map_err(|e| e.to_string())?;
     let (before, archived) = r::listed(&mut metadata, id).await?;
+    if verify_home {
+        verify_top_level(&before)?;
+    }
     if archived || p.archived {
         return Err("Automatic release of loaded archived sessions is not yet verified. Close the session and retry once it is unloaded.".into());
     }

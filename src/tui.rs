@@ -773,6 +773,14 @@ impl View {
         })
     }
 
+    fn folder_terminal_session_key(&self, id: u64) -> Option<crate::domain::SessionKey> {
+        self.terminals
+            .borrow()
+            .open_terminals()
+            .find(|terminal| terminal.id == id)
+            .and_then(|terminal| terminal.key.clone())
+    }
+
     fn select_folder_row(&mut self, browser: &mut Browser, row: &FolderPaneRow) {
         self.selected_session_terminal = None;
         match row {
@@ -2789,10 +2797,16 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
         entries.push((Info, "Folders", "i", "Worktree information"));
     }
     if view.context() == 0 {
-        if matches!(browser.folder, FolderFilter::Path(_))
-            && view.selected_folder_terminal(browser).is_none()
-        {
-            entries.push((ReleaseIdle, "Folders", "Shift+U", "Release idle sessions…"));
+        if matches!(browser.folder, FolderFilter::Path(_)) {
+            match view.selected_folder_terminal(browser) {
+                Some(id) if view.folder_terminal_session_key(id).is_some() => {
+                    entries.push((ReleaseIdle, "Folders", "Shift+U", "Release idle session…"));
+                }
+                None => {
+                    entries.push((ReleaseIdle, "Folders", "Shift+U", "Release idle sessions…"));
+                }
+                _ => {}
+            }
         }
         entries.push((CreateWorktree, "Folders", "w", "Create worktree"));
         if let Some(selected) = crate::worktree_discard_ui::selected(browser)
@@ -4655,13 +4669,15 @@ fn idle_release_targets(
             && session.cwd.is_some()
             && browser.runtime_status(&session.key) == RuntimeStatus::Idle
     };
-    if view.context() == 0 {
+    let folder_terminal = if view.context() == 0 {
+        view.selected_folder_terminal(browser)
+    } else {
+        None
+    };
+    if view.context() == 0 && folder_terminal.is_none() {
         let FolderFilter::Path(root) = &browser.folder else {
             return Err("Select a concrete folder first.".into());
         };
-        if view.selected_folder_terminal(browser).is_some() {
-            return Err("Select a folder row first.".into());
-        }
         let targets: Vec<_> = browser
             .all()
             .into_iter()
@@ -4680,6 +4696,12 @@ fn idle_release_targets(
         return Ok(targets);
     }
     let session = match view.context() {
+        0 => {
+            let key = folder_terminal
+                .and_then(|id| view.folder_terminal_session_key(id))
+                .ok_or("This terminal has no saved session to release.")?;
+            browser.all().into_iter().find(|session| session.key == key)
+        }
         1 if view.selected_session_terminal(browser).is_none() => selected_session(browser),
         2 if !view.git_details_focused && !view.git_hidden && !view.git_size_limited => {
             selected_git_session(browser, view).map(|row| row.session)
@@ -6732,8 +6754,9 @@ pub async fn run_with_startup_trace(
                             match idle_release_targets(&browser, &view) {
                                 Ok(targets) => {
                                     let Some(state) = relocation_state.clone() else { continue };
+                                    let folder = view.context() == 0 && view.selected_folder_terminal(&browser).is_none();
                                     view.session_release = Some(crate::session_release_ui::Modal::new(
-                                        state, targets, view.context() == 0,
+                                        state, targets, folder,
                                     ));
                                 }
                                 Err(reason) => view.message = Some(reason),
@@ -7909,6 +7932,93 @@ mod cleanup_tests {
         assert!(view.sync_terminal_folders(&mut browser));
         assert_eq!(browser.folder, FolderFilter::Path(temp.path().to_owned()));
         assert!(view.terminals.borrow().is_empty());
+    }
+
+    #[test]
+    fn folder_terminal_release_targets_the_highlighted_session() {
+        use crate::{browser::Update, domain::RuntimeStatus};
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut browser = entry_fixture(2, 1);
+        let mut sessions = browser.all();
+        for session in &mut sessions {
+            session.cwd = Some(temp.path().into());
+        }
+        browser.state_path = Some(temp.path().join("state"));
+        browser.begin_refresh();
+        browser.apply(Update::Page {
+            generation: 2,
+            source: 0,
+            sessions: sessions.clone(),
+            warnings: vec![],
+        });
+        browser.apply(Update::Finished {
+            generation: 2,
+            source: 0,
+            error: None,
+        });
+        browser.apply(Update::Live {
+            generation: 2,
+            source: 0,
+            statuses: sessions
+                .iter()
+                .map(|session| (session.key.clone(), RuntimeStatus::Idle))
+                .collect(),
+            sessions: Default::default(),
+            error: None,
+        });
+        browser.open_folder(temp.path().into());
+        browser.toggle_folder_focus();
+        let mut view = folder_view();
+        for session in &sessions {
+            view.terminals
+                .borrow_mut()
+                .launch(
+                    &crate::domain::LaunchCommand {
+                        executable: "/bin/sh".into(),
+                        args: vec!["-c".into(), "exec sleep 30".into()],
+                        cwd: temp.path().into(),
+                        env: vec![],
+                    },
+                    Some(session.key.clone()),
+                    session.title.clone(),
+                )
+                .unwrap();
+        }
+        view.sync_terminal_folders(&mut browser);
+        press(&mut browser, &mut view, KeyCode::End);
+        browser.selected = Some(sessions[0].key.clone());
+        assert_eq!(
+            idle_release_targets(&browser, &view).unwrap()[0]
+                .session
+                .key,
+            sessions[1].key,
+        );
+
+        open_help(&browser, &mut view);
+        view.help_query = "release idle".into();
+        let entries = filtered_menu_entries(&browser, &view);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].label, "Release idle session…");
+        view.help_selected = 0;
+        assert_eq!(enter(&mut browser, &mut view), Action::OpenIdleRelease);
+        assert_eq!(
+            handle_key(
+                &mut browser,
+                &mut view,
+                KeyEvent::new(KeyCode::Char('U'), KeyModifiers::SHIFT)
+            ),
+            Action::OpenIdleRelease,
+        );
+        press(&mut browser, &mut view, KeyCode::Left);
+        assert_eq!(view.selected_folder_terminal(&browser), None);
+        assert_eq!(idle_release_targets(&browser, &view).unwrap().len(), 2);
+        assert!(
+            menu_entries(&browser, &view)
+                .iter()
+                .any(|entry| entry.label == "Release idle sessions…")
+        );
+        assert_eq!(view.terminals.borrow().open_terminals().count(), 2);
     }
 
     #[test]

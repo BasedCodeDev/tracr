@@ -151,9 +151,11 @@ with tempfile.TemporaryDirectory(prefix='tracr-folder-release-') as tmp:
     running = fixture(root, child, 'Already running', status=active)
     wrong_home = fixture(root, child, 'Wrong server home', server_home=str(unrelated))
     changed = fixture(root, child, 'Stale metadata')
+    side_chat = fixture(root, child, 'Side chat', attached_to='parent-session')
     locations = {
         direct: project, descendant: child, worktree: linked, busy: child, terminals: child,
         archived: project, unrelated: outside, running: child, wrong_home: child, changed: child,
+        side_chat: child,
     }
     t = terminal(root, project, locations)
     try:
@@ -166,10 +168,16 @@ with tempfile.TemporaryDirectory(prefix='tracr-folder-release-') as tmp:
         t.action('Release idle sessions…')
         t.expect('Esc cancels')
         review = t.text()
+        t.send(b'\x1b[6~')
+        t.expect('Has background commands')
+        review += t.text()
+        t.send(b'\x1b[6~')
+        t.expect('Linked idle')
+        review += t.text()
         t.send(b'\x1b[F')
         t.expect('Wrong server home')
         review += t.text()
-        for title in ('Linked idle', 'Child idle', 'Direct idle', 'Became active'):
+        for title in ('Linked idle', 'Child idle', 'Direct idle', 'Became active', 'Side chat'):
             assert title in review, review
         for title in ('Hidden archived', 'Outside scope', 'Already running'):
             assert title not in review, review
@@ -187,15 +195,17 @@ with tempfile.TemporaryDirectory(prefix='tracr-folder-release-') as tmp:
         t.expect('Shared daemon belongs to a different Codex home')
         report += t.text()
         for outcome in (
-            'Still loaded.', 'Active or live status could not be verified.',
+            'Still loaded in Codex.', 'Active or live status could not be verified.',
             'Background commands are running.', 'Shared daemon belongs to a different Codex home',
-            'Session changed before release',
+            'Session changed before release', 'This session is a side chat.',
         ):
             assert outcome in report, report
+        assert 'Session no longer appears' not in report, report
         assert resumes(direct) == resumes(descendant) == resumes(worktree) == 1
-        assert all(resumes(home) == 0 for home in (busy, terminals, archived, unrelated, running, wrong_home, changed))
+        blocked = (busy, terminals, archived, unrelated, running, wrong_home, changed, side_chat)
+        assert all(resumes(home) == 0 for home in blocked)
         assert not state(descendant)['loaded'] and not state(worktree)['loaded']
-        assert all(state(home)['loaded'] for home in (direct, busy, terminals, archived, unrelated, running, wrong_home, changed))
+        assert all(state(home)['loaded'] for home in (direct, *blocked))
         verify_conversations(saved, locations)
         t.send(b'\r')
         t.wait(lambda: 'Idle release results' not in t.text())
