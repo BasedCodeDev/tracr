@@ -590,8 +590,8 @@ terminal row to return to its folder.
 
 Attaching from either view opens the same live terminal and scrollback. The latest
 attachment controls keyboard input, mouse reporting to the child, and terminal size.
-Earlier attachments can still watch, scroll, and select text. Attach again to take
-control back.
+Earlier attachments can still watch, scroll, and select text. With the read-only
+terminal focused, press **Enter** to take control. Tracr consumes that press.
 
 Quitting Tracr leaves terminals running in a per-user background process. Open a
 new Tracr window and use the Folders drawer or **g** to return to them. Use **x**

@@ -27,6 +27,7 @@ impl Session {
                 cursor: None,
                 backlogged: terminal.backlogged,
                 viewport_top: None,
+                suppress_enter_tail: false,
             }),
             preview_owner: None,
             controller: None,

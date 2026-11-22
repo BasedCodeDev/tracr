@@ -145,6 +145,7 @@ struct Remote {
     backlogged: bool,
     // A reader's absolute top row. None follows the live edge.
     viewport_top: Option<u64>,
+    suppress_enter_tail: bool,
 }
 
 pub(crate) struct Session {
@@ -1267,7 +1268,8 @@ impl Manager {
             }
             return Ok(Input::Consumed);
         }
-        if let Some(s) = self.sessions.iter_mut().find(|s| s.id == id) {
+        if let Some(index) = self.sessions.iter().position(|s| s.id == id) {
+            let s = &mut self.sessions[index];
             if matches!(event, Event::Key(key) if matches!(key.code,KeyCode::Char('c'|'C')) && (key.modifiers==KeyModifiers::ALT || key.modifiers==KeyModifiers::CONTROL|KeyModifiers::SHIFT))
             {
                 if let Some(selection) = &s.selection {
@@ -1277,7 +1279,28 @@ impl Manager {
                     return Ok(Input::Consumed);
                 }
             }
+            if let Event::Key(key) = event
+                && key.code == KeyCode::Enter
+                && let Some(remote) = &mut s.remote
+                && remote.suppress_enter_tail
+            {
+                if key.kind != KeyEventKind::Repeat {
+                    remote.suppress_enter_tail = false;
+                }
+                if key.kind != KeyEventKind::Press {
+                    return Ok(Input::Consumed);
+                }
+            }
             if !s.writable() {
+                if matches!(event, Event::Key(key) if key.code == KeyCode::Enter && key.kind == KeyEventKind::Press && key.modifiers == KeyModifiers::NONE)
+                    && self.activate_checked(id)?
+                {
+                    self.sessions[index]
+                        .remote
+                        .as_mut()
+                        .unwrap()
+                        .suppress_enter_tail = true;
+                }
                 return Ok(Input::Consumed);
             }
             let bytes = match event {
@@ -1444,8 +1467,8 @@ impl Manager {
         );
         if lines_back > 0 || !s.writable() {
             let label = match (lines_back, s.writable()) {
-                (0, false) => " Read-only · reattach to take control ".into(),
-                (lines, false) => format!(" Read-only · ↑ {lines} lines "),
+                (0, false) => " Read-only · Enter to take control ".into(),
+                (lines, false) => format!(" Read-only · ↑ {lines} lines · Enter to take control "),
                 (lines, true) => format!(" ↑ {lines} lines · type to return "),
             };
             let right = top

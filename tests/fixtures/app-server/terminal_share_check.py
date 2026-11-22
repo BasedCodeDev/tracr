@@ -142,25 +142,30 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         assert 'HISTORY-0100' not in second.text()
         first.send(b'\x1b[<65;20;10M' * 50)
         first.expect('SHARED-UPDATE-2')
-        first.expect('Read-only · reattach to take control')
-        first.send(b'u')
+        first.expect('Read-only · Enter to take control')
+        first.send(b'u\x1b[13;2u\x1b[13;1:2u\x1b[13;1:3u')
         second.send(b'r')
         inputs = root / 'terminal-input.bin'
         second.wait(lambda: inputs.exists() and inputs.read_bytes().endswith(b'r'))
         assert b'u' not in inputs.read_bytes()
         assert (size()['rows'], size()['columns']) == (80, 145)
 
-        # Explicit attachment takes control back from another still-connected viewer.
+        # Report all key events so even a leaked Enter release would reach the child.
+        second.send(b'e')
+        first.expect('KEY-EVENTS')
+        before = inputs.read_bytes()
+        assert before.endswith(b're')
         first.resize(80, 180)
-        first.send(b'\x02')
-        picker(first)
-        first.expect('New session')
-        first.expect('○ Task')
-        first.send(b'\x1b[H\r')
+        first.send(b'\r')
         second.expect('Read-only')
+        first.wait(lambda: 'Read-only' not in first.text())
         first.wait(lambda: size()['columns'] == 180 and size()['rows'] == 80)
+        assert inputs.read_bytes() == before
+        first.send(b'\x1b[13;1:2u\x1b[13;1:3u\r')
+        first.expect('KEY-EVENTS-DONE')
+        assert inputs.read_bytes() == before + b'\x1b[13;1u'
         first.send(b's')
-        first.wait(lambda: inputs.read_bytes().endswith(b'rs'))
+        first.wait(lambda: inputs.read_bytes().endswith(b'us'))
 
         for window in windows:
             window.send(b'\x02q')
@@ -178,7 +183,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         reopened.send(b'\x1b[H\r')
         reopened.expect('HISTORY-0199')
         reopened.send(b't')
-        reopened.wait(lambda: inputs.read_bytes().endswith(b'rst'))
+        reopened.wait(lambda: inputs.read_bytes().endswith(b'ust'))
 
         observer.expect_focus('Folders')
         observer.expect('○ New session')
@@ -189,7 +194,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         observer.expect('HISTORY-0199')
         reopened.expect('Read-only')
         observer.send(b'b')
-        observer.wait(lambda: inputs.read_bytes().endswith(b'rstb'))
+        observer.wait(lambda: inputs.read_bytes().endswith(b'ustb'))
         assert len(list(root.rglob('launch-*.json'))) == 2
 
         observer.send(b'\x1b`')

@@ -18,10 +18,9 @@ from diagnostics import run_cli, scratch_dir
 
 
 def take_control(client):
-    client.send(b'\x02g')
-    client.expect('Open terminals (1)')
+    client.expect('Read-only')
     client.send(b'\r')
-    client.wait(lambda: 'Open terminals' not in client.text() and 'Read-only' not in client.text())
+    client.wait(lambda: 'Read-only' not in client.text())
 
 
 def main():
@@ -146,12 +145,15 @@ def main():
         joining.inspect('ID: ' + tid)
         joining.send(b'\r')
         joining.expect('Allow the disposable shared-session approval check?')
-        joining.send(b'\r')
+        take_control(first)
+        joining.expect('Read-only')
+        first.expect('Allow the disposable shared-session approval check?')
+        first.send(b'\r')
         for client in [first, joining]:
             client.expect('SHARED_APPROVAL_DONE')
         turns = owner.call('thread/read', {'threadId': tid, 'includeTurns': True})['thread']['turns']
         assert len(turns) == 5
-        result['checks'].append('newly attached UI resolves an existing approval for both views')
+        result['checks'].append('Enter takes control before a second Enter resolves the approval')
         joining.send(b'\x02g')
         joining.expect('Open terminals (1)')
         joining.send(b'\x1b[3~')

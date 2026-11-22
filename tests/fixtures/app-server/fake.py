@@ -102,6 +102,7 @@ if len(sys.argv) > 1 and sys.argv[1] in ('resume', '--cd'):
             os.write(1, f'\r\n\x1b[31mHISTORY-{index:04}\x1b[0m'.encode())
         os.write(1, f'\x1b[r\x1b[{height-1};9H'.encode())
     updates = 0
+    report_key_events = False
     while True:
         key = os.read(0, 1)
         if settings.get('scroll_fixture'):
@@ -113,6 +114,12 @@ if len(sys.argv) > 1 and sys.argv[1] in ('resume', '--cd'):
             if updates == 2:
                 os.write(1, f'\x1b[{height};1H\r\n'.encode())
             os.write(1, f'\x1b[{height-1};9H\x1b[K SHARED-UPDATE-{updates}'.encode())
+        if settings.get('shared_update') and key == b'e':
+            report_key_events = True
+            os.write(1, b'\x1b[>10u KEY-EVENTS')
+        if report_key_events and key == b'u':
+            report_key_events = False
+            os.write(1, b'\x1b[<u KEY-EVENTS-DONE')
         if key == b'\x03':
             os.kill(os.getpid(), signal.SIGINT)
         if key == b'x':
