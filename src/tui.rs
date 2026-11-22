@@ -1,4 +1,4 @@
-use crate::activity_animation::{ActivityAnimation, IDLE_COLOR};
+use crate::activity_animation::{ActivityAnimation, IDLE_COLOR, WAITING_COLOR};
 use crate::browser::{Browser, Discovery, FolderFilter, FolderRow, safe_text};
 use crate::scrollbar;
 use crossterm::{
@@ -1926,7 +1926,13 @@ pub fn draw(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
                     };
                     // References carry the activity style assigned by branch status.
                     let animated = match row {
-                        Row::References { .. } => view.activity_animation.enabled(),
+                        Row::References { line, .. } => {
+                            view.activity_animation.enabled()
+                                || line
+                                    .spans
+                                    .iter()
+                                    .any(|span| span.style.fg == Some(WAITING_COLOR))
+                        }
                         Row::Session { annotation, .. } => view
                             .activity_animation
                             .supports(presentation.annotations[*annotation].status),
@@ -3422,7 +3428,7 @@ pub(crate) fn session_status_color(status: crate::domain::RuntimeStatus) -> Colo
     match status {
         Running => Color::Green,
         Idle => IDLE_COLOR,
-        Waiting { .. } => Color::Rgb(255, 165, 0),
+        Waiting { .. } => WAITING_COLOR,
         Unloaded => Color::Cyan,
         Unknown => Color::Magenta,
         Error => Color::Red,
@@ -3681,28 +3687,26 @@ fn draw_search(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
         sections[3],
         &mut state,
     );
-    if view.activity_animation.enabled() {
-        let top = lines.top(state.offset());
-        for (i, session) in results.iter().enumerate().skip(state.offset()) {
-            let y = lines.top(i) - top;
-            if lines.top(i + 1) - top > usize::from(body.height) {
-                break;
-            }
-            let status = browser.runtime_status(&session.key);
-            if view.activity_animation.supports(status) {
-                let title = session_title(session, status, sections[3].width.saturating_sub(6));
-                view.activity_animation.mark(
-                    &title,
-                    Rect::new(
-                        body.x + 2,
-                        body.y + y as u16,
-                        body.width.saturating_sub(2),
-                        1,
-                    ),
-                    0,
-                    lines.top(i),
-                );
-            }
+    let top = lines.top(state.offset());
+    for (i, session) in results.iter().enumerate().skip(state.offset()) {
+        let y = lines.top(i) - top;
+        if lines.top(i + 1) - top > usize::from(body.height) {
+            break;
+        }
+        let status = browser.runtime_status(&session.key);
+        if view.activity_animation.supports(status) {
+            let title = session_title(session, status, sections[3].width.saturating_sub(6));
+            view.activity_animation.mark(
+                &title,
+                Rect::new(
+                    body.x + 2,
+                    body.y + y as u16,
+                    body.width.saturating_sub(2),
+                    1,
+                ),
+                0,
+                lines.top(i),
+            );
         }
     }
     scrollbar::draw(
@@ -4079,7 +4083,7 @@ fn draw_pane(frame: &mut Frame<'_>, area: Rect, pane: usize, browser: &Browser, 
                 list_area,
                 &mut state,
             );
-            if view.activity_animation.enabled() && width > 0 {
+            if width > 0 {
                 for (y, (row, prefix)) in folders
                     .iter()
                     .zip(&prefixes)
@@ -4087,6 +4091,16 @@ fn draw_pane(frame: &mut Frame<'_>, area: Rect, pane: usize, browser: &Browser, 
                     .take(usize::from(list_area.height))
                     .enumerate()
                 {
+                    if !view.activity_animation.enabled()
+                        && !match row {
+                            FolderPaneRow::Folder(row) => row.status_counts.waiting > 0,
+                            FolderPaneRow::Terminal { status, .. } => {
+                                status.style.fg == Some(WAITING_COLOR)
+                            }
+                        }
+                    {
+                        continue;
+                    }
                     view.activity_animation.mark(
                         &folder_line(row, prefix),
                         Rect::new(list_area.x + 2, list_area.y + y as u16, width as u16, 1),
@@ -4254,29 +4268,27 @@ fn draw_pane(frame: &mut Frame<'_>, area: Rect, pane: usize, browser: &Browser, 
                 inner,
                 &mut state,
             );
-            if view.activity_animation.enabled() {
-                let marker = if state.selected().is_some() { 2 } else { 0 };
-                for (i, session) in sessions
-                    .iter()
-                    .skip(state.offset())
-                    .take(visible_rows / 3)
-                    .enumerate()
-                {
-                    let status = browser.runtime_status(&session.key);
-                    if view.activity_animation.supports(status) {
-                        let title = session_title(session, status, inner.width.saturating_sub(2));
-                        view.activity_animation.mark(
-                            &title,
-                            Rect::new(
-                                inner.x + marker,
-                                inner.y + (i * 3) as u16,
-                                inner.width.saturating_sub(marker),
-                                1,
-                            ),
-                            0,
-                            (state.offset() + i) * 3,
-                        );
-                    }
+            let marker = if state.selected().is_some() { 2 } else { 0 };
+            for (i, session) in sessions
+                .iter()
+                .skip(state.offset())
+                .take(visible_rows / 3)
+                .enumerate()
+            {
+                let status = browser.runtime_status(&session.key);
+                if view.activity_animation.supports(status) {
+                    let title = session_title(session, status, inner.width.saturating_sub(2));
+                    view.activity_animation.mark(
+                        &title,
+                        Rect::new(
+                            inner.x + marker,
+                            inner.y + (i * 3) as u16,
+                            inner.width.saturating_sub(marker),
+                            1,
+                        ),
+                        0,
+                        (state.offset() + i) * 3,
+                    );
                 }
             }
             scrollbar::draw(
@@ -4469,7 +4481,10 @@ fn session_information(
         },
     );
     status.color = Some(session_status_color(runtime));
-    status.animated_activity = matches!(runtime, RuntimeStatus::Running | RuntimeStatus::Idle);
+    status.animated_activity = matches!(
+        runtime,
+        RuntimeStatus::Running | RuntimeStatus::Idle | RuntimeStatus::Waiting { .. }
+    );
     status.note = Some(
         match runtime {
             RuntimeStatus::Idle => "Cached by Codex; release is attempted when moving.",
@@ -8012,16 +8027,24 @@ mod cleanup_tests {
     }
 
     #[test]
-    fn running_and_idle_activity_animate_in_lists_search_and_session_information() {
+    fn activity_animates_in_lists_search_and_session_information() {
         assert_browser_activity_animation(RuntimeStatus::Running);
         assert_browser_activity_animation(RuntimeStatus::Idle);
+        assert_browser_activity_animation(RuntimeStatus::Waiting {
+            approval: false,
+            input: true,
+        });
+        assert_browser_activity_animation(RuntimeStatus::Waiting {
+            approval: true,
+            input: false,
+        });
     }
 
-    fn is_animated_activity_color(status: RuntimeStatus, color: Color) -> bool {
-        if status == RuntimeStatus::Idle {
-            matches!(color, Color::Rgb(255, 255, 171..=194))
-        } else {
-            color == Color::Rgb(20, 200, 40)
+    fn is_animated_activity(status: RuntimeStatus, cell: &ratatui::buffer::Cell) -> bool {
+        match status {
+            RuntimeStatus::Idle => matches!(cell.fg, Color::Rgb(255, 255, 171..=194)),
+            RuntimeStatus::Waiting { .. } => cell.fg == Color::Rgb(255, 184, 36),
+            _ => cell.fg == Color::Rgb(20, 200, 40),
         }
     }
 
@@ -8078,6 +8101,14 @@ mod cleanup_tests {
         browser.sources[0].live.insert(session.key.clone(), status);
         browser.deep_search = true;
         let mut view = folder_view();
+        let waiting = matches!(status, RuntimeStatus::Waiting { .. });
+        if waiting {
+            let mut detail = session.clone();
+            detail.cwd = Some("/different-folder".into());
+            browser
+                .details
+                .insert(session.key.clone(), Ok(Some(detail)));
+        }
         view.activity_animation
             .set_palette(Some(crate::activity_animation::Palette {
                 green: Some([20, 200, 40]),
@@ -8101,7 +8132,7 @@ mod cleanup_tests {
             let cells = &terminal.backend().buffer().content;
             let animated = cells
                 .iter()
-                .filter(|c| is_animated_activity_color(status, c.fg))
+                .filter(|c| is_animated_activity(status, c))
                 .map(|c| c.symbol())
                 .collect::<String>();
             if surface == 2 {
@@ -8110,14 +8141,27 @@ mod cleanup_tests {
                     "deep search stays green"
                 );
             }
+            if waiting && surface == 1 && browser.selected.as_ref() == Some(&session.key) {
+                let steady = cells
+                    .iter()
+                    .filter(|c| c.fg == WAITING_COLOR)
+                    .map(|c| c.symbol())
+                    .collect::<String>();
+                assert!(steady.contains("Folder changed"), "{steady}");
+            }
             (animated, deadline)
         };
-        let elapsed = if status == RuntimeStatus::Idle {
-            300
-        } else {
-            0
+        let elapsed = match status {
+            RuntimeStatus::Idle => 300,
+            RuntimeStatus::Waiting { .. } => 800,
+            _ => 0,
         };
         let label = status.label().unwrap();
+        let label = if waiting {
+            label.replace(' ', "")
+        } else {
+            label.to_owned()
+        };
         render(&view, &browser, 0, 0);
         let (folders, deadline) = render(&view, &browser, 0, elapsed);
         assert!(folders.contains("tmp"), "{folders}");
@@ -8131,13 +8175,10 @@ mod cleanup_tests {
         view.info = Some(InfoModal::new(&browser, session.clone()));
         render(&view, &browser, 3, elapsed);
         assert_eq!(render(&view, &browser, 3, elapsed * 2).0, label);
-        browser.sources[0].live.insert(
-            session.key,
-            RuntimeStatus::Waiting {
-                approval: true,
-                input: false,
-            },
-        );
+        browser.sources[0]
+            .live
+            .insert(session.key.clone(), RuntimeStatus::Idle);
+        view.activity_animation.set_palette(None);
         view.info.as_mut().unwrap().refresh(&browser);
         assert_eq!(
             render(&view, &browser, 3, elapsed * 2),
@@ -8146,9 +8187,14 @@ mod cleanup_tests {
     }
 
     #[tokio::test]
-    async fn git_running_and_idle_annotations_and_branches_animate() {
+    async fn git_activity_annotations_and_branches_animate() {
         assert_git_activity_animation(RuntimeStatus::Running).await;
         assert_git_activity_animation(RuntimeStatus::Idle).await;
+        assert_git_activity_animation(RuntimeStatus::Waiting {
+            approval: true,
+            input: false,
+        })
+        .await;
     }
 
     async fn assert_git_activity_animation(status: RuntimeStatus) {
@@ -8190,10 +8236,10 @@ mod cleanup_tests {
             }));
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 26)).unwrap();
         let now = std::time::Instant::now();
-        let elapsed = if status == RuntimeStatus::Idle {
-            300
-        } else {
-            0
+        let elapsed = match status {
+            RuntimeStatus::Idle => 300,
+            RuntimeStatus::Waiting { .. } => 800,
+            _ => 0,
         };
         for ms in [0, elapsed] {
             terminal
@@ -8210,11 +8256,11 @@ mod cleanup_tests {
         let cells = &terminal.backend().buffer().content;
         let animated = cells
             .iter()
-            .filter(|c| is_animated_activity_color(status, c.fg))
+            .filter(|c| is_animated_activity(status, c))
             .map(|c| c.symbol())
             .collect::<String>();
         assert!(animated.contains("[feature]"), "{animated}");
-        assert!(animated.contains(status.label().unwrap()), "{animated}");
+        assert!(animated.contains(git_session_status(status)), "{animated}");
         assert!(!animated.contains("unattached"), "{animated}");
         let steady = cells
             .iter()

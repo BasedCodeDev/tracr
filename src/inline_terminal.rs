@@ -1647,15 +1647,15 @@ impl Manager {
                 .row_highlight_style(Style::default().add_modifier(Modifier::BOLD));
             let mut state = TableState::default().with_selected(selected);
             frame.render_stateful_widget(table, rows_area, &mut state);
-            if let Some(animation) =
-                animation.filter(|a| a.enabled() && show_details && selected.is_some())
-            {
+            if let Some(animation) = animation.filter(|_| show_details && selected.is_some()) {
                 let columns_area = Layout::horizontal([
                     Constraint::Length(highlight.len() as u16),
                     Constraint::Fill(0),
                 ])
                 .split(rows_area)[1];
-                let columns = Layout::horizontal(widths).spacing(spacing).split(columns_area);
+                let columns = Layout::horizontal(widths)
+                    .spacing(spacing)
+                    .split(columns_area);
                 let status_area = columns[columns.len() - 1];
                 for (y, session) in sessions
                     .iter()
