@@ -22,7 +22,7 @@ pub(crate) struct Palette {
 
 const DELAY: Duration = Duration::from_millis(600);
 const SWEEP: Duration = Duration::from_secs(1);
-const PERIOD: Duration = Duration::from_secs(4);
+const PERIOD: Duration = Duration::from_millis(1100);
 const FRAME: Duration = Duration::from_millis(32);
 
 #[derive(Default)]
@@ -171,14 +171,14 @@ mod tests {
         let background = [200, 200, 200];
         let color = |center, elapsed| sweep_color(green, background, center, 7.0, phase(elapsed));
         let at = Duration::from_millis;
-        for elapsed in [0, 599, 1600, 4599] {
+        for elapsed in [0, 599, 1600, 1699] {
             assert_eq!(color(0.5, at(elapsed)), Color::Rgb(100, 200, 100));
         }
         assert_eq!(color(3.5, at(1100)), Color::Rgb(0, 200, 0));
         assert_eq!(color(5.0, at(1100)), Color::Rgb(50, 200, 50));
         assert_ne!(color(0.5, at(850)), color(6.5, at(850)));
         assert_eq!(color(0.5, at(850)), color(6.5, at(1350)));
-        assert_eq!(color(0.5, at(850)), color(0.5, at(4850)));
+        assert_eq!(color(0.5, at(850)), color(0.5, at(1950)));
     }
 
     #[test]
@@ -227,8 +227,15 @@ mod tests {
         assert_eq!(wide.symbol(), "界");
         assert_eq!(first.fg, Color::Rgb(0, 100, 0));
         assert_eq!(draw(600, 0, false).0, Some(start + DELAY + FRAME));
-        assert_eq!(draw(1600, 0, false).0, Some(start + DELAY + PERIOD));
-        assert_eq!(draw(1700, 2, false).0, None);
+        assert_eq!(
+            draw(1600, 0, false).0,
+            Some(start + Duration::from_millis(1700))
+        );
+        assert_eq!(
+            draw(1700, 0, false).0,
+            Some(start + Duration::from_millis(1700) + FRAME)
+        );
+        assert_eq!(draw(1701, 2, false).0, None);
         assert_eq!(
             draw(1800, 0, false).0,
             Some(start + Duration::from_millis(2400))
