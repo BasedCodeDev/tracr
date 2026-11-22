@@ -161,7 +161,7 @@ class Terminal:
         self.expect(label if present else 'No matching actions')
         if present:
             self.wait(lambda: self.text().count(label) >= 2)
-        self.send(b'\x1b')
+        self.send(b'?')
         self.wait(lambda: 'Actions & shortcuts' not in self.text())
     def action(self, label):
         self.send(b'?')

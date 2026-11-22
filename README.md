@@ -490,9 +490,10 @@ ones. A divider separates these from **Global** actions such as switching panels
 terminal management, search, refresh, and quit. Type to filter by action name,
 section, or shortcut. All typed terms must match. Backspace edits the query and
 Ctrl+U clears it. Use arrows, Page Up/Down, or Home/End to select an action.
-Enter runs an available action. Escape or **?** closes the menu. Unavailable
-actions explain why they cannot run. Each opening starts unfiltered, and the
-drawer preserves its own search state when you switch areas.
+Enter runs an available action. Escape clears the filter when it contains text
+and closes the menu when it is empty. Press **?** to close the menu at any time.
+Unavailable actions explain why they cannot run. Each opening starts unfiltered,
+and the drawer preserves its own search state when you switch areas.
 
 Normal browsing reserves no shortcut footer rows. Feedback, diagnostics, and
 focused-folder status use one row when needed. Full-screen coding retains the drawer

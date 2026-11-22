@@ -3293,7 +3293,12 @@ fn draw_help(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
     if inner.width < 26 || inner.height < 7 {
         view.help_page.borrow_mut().clear();
         frame.render_widget(
-            Paragraph::new("Enlarge terminal. Esc closes.").wrap(Wrap { trim: false }),
+            Paragraph::new(if view.help_query.is_empty() {
+                "Enlarge terminal. Esc closes."
+            } else {
+                "Enlarge terminal. Esc clears the filter."
+            })
+            .wrap(Wrap { trim: false }),
             inner,
         );
         return;
@@ -3431,12 +3436,18 @@ fn draw_help(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
             sections[1],
         );
     }
+    let controls = if inner.width >= 51 {
+        "Type to filter · ↑/↓ select · Enter run"
+    } else {
+        "↑↓ · Enter run"
+    };
+    let escape = if view.help_query.is_empty() {
+        "Esc close"
+    } else {
+        "Esc clear"
+    };
     frame.render_widget(
-        Paragraph::new(if inner.width >= 51 {
-            "Type to filter · ↑/↓ select · Enter run · Esc close"
-        } else {
-            "↑↓ · Enter run · Esc close"
-        }),
+        Paragraph::new(format!("{controls} · {escape}")),
         sections[2],
     );
 }
@@ -5225,6 +5236,10 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
         let edited = match key.code {
+            KeyCode::Esc if key.kind == KeyEventKind::Press && !view.help_query.is_empty() => {
+                view.help_query.clear();
+                true
+            }
             KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
                 view.help_query.clear();
                 true
@@ -5256,7 +5271,7 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
                 &[true, true, action_enabled],
                 key.code == KeyCode::BackTab,
             ),
-            KeyCode::Esc => view.help = false,
+            KeyCode::Esc if key.kind == KeyEventKind::Press => view.help = false,
             KeyCode::Char('?') if plain_char => view.help = false,
             KeyCode::Up => view.help_selected = view.help_selected.saturating_sub(1),
             KeyCode::Down => {
@@ -11844,6 +11859,20 @@ mod action_discovery_tests {
         );
         press(&mut browser, &mut view, KeyCode::Backspace);
         assert_eq!(view.help_query, "Shift-Ta");
+        press(&mut browser, &mut view, KeyCode::Esc);
+        assert!(view.help);
+        assert!(view.help_query.is_empty());
+        assert_eq!(view.help_selected, 0);
+        assert_eq!(
+            filtered_menu_entries(&browser, &view).len(),
+            menu_entries(&browser, &view).len()
+        );
+        handle_key(
+            &mut browser,
+            &mut view,
+            KeyEvent::new_with_kind(KeyCode::Esc, KeyModifiers::NONE, KeyEventKind::Repeat),
+        );
+        assert!(view.help);
         press(&mut browser, &mut view, KeyCode::Esc);
         assert!(!view.help);
     }
