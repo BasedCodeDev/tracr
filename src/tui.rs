@@ -2196,7 +2196,7 @@ impl OpenSessionPicker {
         }
         if footer > 0 {
             frame.render_widget(
-                Paragraph::new("Enter Open   x / Delete Stop   Esc Close"),
+                Paragraph::new("Enter → Open  │  x / Del → Stop  │  Esc → Close"),
                 Rect {
                     y: body.bottom() - 1,
                     height: 1,
