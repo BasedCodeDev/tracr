@@ -1977,6 +1977,7 @@ pub fn draw(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
                         &line,
                         Rect::new(inner.x + 2, inner.y + y as u16, width as u16, 1),
                         offset,
+                        range.start + index,
                     );
                 }
             }
@@ -3699,6 +3700,7 @@ fn draw_search(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
                         1,
                     ),
                     0,
+                    lines.top(i),
                 );
             }
         }
@@ -4089,6 +4091,7 @@ fn draw_pane(frame: &mut Frame<'_>, area: Rect, pane: usize, browser: &Browser, 
                         &folder_line(row, prefix),
                         Rect::new(list_area.x + 2, list_area.y + y as u16, width as u16, 1),
                         0,
+                        state.offset() + y,
                     );
                 }
             }
@@ -4271,6 +4274,7 @@ fn draw_pane(frame: &mut Frame<'_>, area: Rect, pane: usize, browser: &Browser, 
                                 1,
                             ),
                             0,
+                            (state.offset() + i) * 3,
                         );
                     }
                 }
@@ -8009,11 +8013,65 @@ mod cleanup_tests {
 
     #[test]
     fn running_and_idle_activity_animate_in_lists_search_and_session_information() {
-        assert_browser_activity_animation(RuntimeStatus::Running, Color::Rgb(20, 200, 40));
-        assert_browser_activity_animation(RuntimeStatus::Idle, Color::Rgb(255, 255, 194));
+        assert_browser_activity_animation(RuntimeStatus::Running);
+        assert_browser_activity_animation(RuntimeStatus::Idle);
     }
 
-    fn assert_browser_activity_animation(status: RuntimeStatus, color: Color) {
+    fn is_animated_activity_color(status: RuntimeStatus, color: Color) -> bool {
+        if status == RuntimeStatus::Idle {
+            matches!(color, Color::Rgb(255, 255, 171..=194))
+        } else {
+            color == Color::Rgb(20, 200, 40)
+        }
+    }
+
+    #[test]
+    fn session_list_activity_keeps_its_pulse_phase_when_scrolled() {
+        let mut browser = entry_fixture(10, 1);
+        let sessions = browser.visible();
+        browser.selected = Some(sessions[0].key.clone());
+        browser.sources[0]
+            .live
+            .insert(sessions[2].key.clone(), RuntimeStatus::Idle);
+        let view = folder_view();
+        view.activity_animation
+            .set_palette(Some(crate::activity_animation::Palette { green: None }));
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 16)).unwrap();
+        let start = std::time::Instant::now();
+        let mut render = |browser: &Browser, elapsed| {
+            terminal
+                .draw(|frame| {
+                    draw_pane(frame, frame.area(), 1, browser, &view);
+                    view.activity_animation
+                        .finish(frame, start + Duration::from_millis(elapsed));
+                })
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            buffer
+                .content
+                .chunks_exact(usize::from(buffer.area.width))
+                .enumerate()
+                .find_map(|(y, row)| {
+                    row.windows(4)
+                        .find(|cells| cells.iter().map(|c| c.symbol()).eq(["I", "d", "l", "e"]))
+                        .map(|cells| {
+                            assert!(cells.iter().all(|c| c.fg == cells[0].fg));
+                            (y, cells[0].fg)
+                        })
+                })
+                .unwrap()
+        };
+        render(&browser, 0);
+        // Third entry: six content rows at 35 ms each, plus the 300 ms rise.
+        let (original_y, original_color) = render(&browser, 510);
+        assert_eq!(original_color, Color::Rgb(255, 255, 194));
+        browser.selected = Some(sessions[view.session_page_size.get() + 1].key.clone());
+        let (scrolled_y, scrolled_color) = render(&browser, 510);
+        assert!(scrolled_y < original_y);
+        assert_eq!(scrolled_color, original_color);
+    }
+
+    fn assert_browser_activity_animation(status: RuntimeStatus) {
         let mut browser = entry_fixture(10, 1);
         let session = browser.visible()[0].clone();
         browser.selected = Some(session.key.clone());
@@ -8043,7 +8101,7 @@ mod cleanup_tests {
             let cells = &terminal.backend().buffer().content;
             let animated = cells
                 .iter()
-                .filter(|c| c.fg == color)
+                .filter(|c| is_animated_activity_color(status, c.fg))
                 .map(|c| c.symbol())
                 .collect::<String>();
             if surface == 2 {
@@ -8055,7 +8113,7 @@ mod cleanup_tests {
             (animated, deadline)
         };
         let elapsed = if status == RuntimeStatus::Idle {
-            500
+            300
         } else {
             0
         };
@@ -8089,11 +8147,11 @@ mod cleanup_tests {
 
     #[tokio::test]
     async fn git_running_and_idle_annotations_and_branches_animate() {
-        assert_git_activity_animation(RuntimeStatus::Running, Color::Rgb(20, 200, 40)).await;
-        assert_git_activity_animation(RuntimeStatus::Idle, Color::Rgb(255, 255, 194)).await;
+        assert_git_activity_animation(RuntimeStatus::Running).await;
+        assert_git_activity_animation(RuntimeStatus::Idle).await;
     }
 
-    async fn assert_git_activity_animation(status: RuntimeStatus, color: Color) {
+    async fn assert_git_activity_animation(status: RuntimeStatus) {
         use crate::git::{RefKind, RefLabel};
         use crate::git_sessions::tests::{add_session, fixture};
         let (mut browser, mut history) = fixture().await;
@@ -8133,7 +8191,7 @@ mod cleanup_tests {
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 26)).unwrap();
         let now = std::time::Instant::now();
         let elapsed = if status == RuntimeStatus::Idle {
-            500
+            300
         } else {
             0
         };
@@ -8152,7 +8210,7 @@ mod cleanup_tests {
         let cells = &terminal.backend().buffer().content;
         let animated = cells
             .iter()
-            .filter(|c| c.fg == color)
+            .filter(|c| is_animated_activity_color(status, c.fg))
             .map(|c| c.symbol())
             .collect::<String>();
         assert!(animated.contains("[feature]"), "{animated}");

@@ -25,7 +25,8 @@ pub(crate) const IDLE_COLOR: Color = Color::Rgb(IDLE_YELLOW[0], IDLE_YELLOW[1], 
 const DELAY: Duration = Duration::from_millis(600);
 const SWEEP: Duration = Duration::from_secs(1);
 const PERIOD: Duration = Duration::from_millis(1100);
-const PULSE_PERIOD: Duration = Duration::from_secs(1);
+const PULSE_PERIOD: Duration = Duration::from_millis(600);
+const PULSE_ROW_DELAY: Duration = Duration::from_millis(35);
 const FRAME: Duration = Duration::from_millis(32);
 
 #[derive(Default)]
@@ -43,7 +44,7 @@ struct Glyph {
 
 enum Effect {
     Shimmer { center: f64, width: f64 },
-    Pulse,
+    Pulse { content_row: usize },
 }
 
 impl ActivityAnimation {
@@ -64,8 +65,9 @@ impl ActivityAnimation {
     }
 
     /// Within activity renderers, only green and pale-yellow spans carry animated status.
-    /// Offset and width describe the source columns actually visible in this row.
-    pub(crate) fn mark(&self, line: &Line<'_>, row: Rect, offset: usize) {
+    /// Offset and width describe the visible source columns. The unscrolled
+    /// content row keeps the pulse phase attached to the cue as it moves.
+    pub(crate) fn mark(&self, line: &Line<'_>, row: Rect, offset: usize, content_row: usize) {
         let Some(palette) = self.palette.get().filter(|_| !row.is_empty()) else {
             return;
         };
@@ -95,7 +97,7 @@ impl ActivityAnimation {
                     glyphs.push(Glyph {
                         position: Position::new(row.x + (column - offset) as u16, row.y),
                         effect: if pulses {
-                            Effect::Pulse
+                            Effect::Pulse { content_row }
                         } else {
                             Effect::Shimmer {
                                 center: (column - start) as f64 + glyph_width as f64 / 2.0,
@@ -129,7 +131,8 @@ impl ActivityAnimation {
         let pulse_start = self.pulse_started.get().unwrap_or(now);
         let shimmer_elapsed = now.saturating_duration_since(shimmer_start);
         let shimmer_phase = phase(shimmer_elapsed);
-        let pulse_color = pulse_color(now.saturating_duration_since(pulse_start));
+        let pulse_elapsed = now.saturating_duration_since(pulse_start);
+        let mut pulse_row_color = None;
         let mut has_shimmer = false;
         let mut has_pulse = false;
         let buffer = frame.buffer_mut();
@@ -147,9 +150,16 @@ impl ActivityAnimation {
                         cell.fg = sweep_color(green, center, width, shimmer_phase);
                     }
                 }
-                Effect::Pulse if cell.fg == IDLE_COLOR => {
+                Effect::Pulse { content_row } if cell.fg == IDLE_COLOR => {
                     has_pulse = true;
-                    cell.fg = pulse_color;
+                    cell.fg = match pulse_row_color {
+                        Some((row, color)) if row == content_row => color,
+                        _ => {
+                            let color = pulse_color(pulse_elapsed, content_row);
+                            pulse_row_color = Some((content_row, color));
+                            color
+                        }
+                    };
                 }
                 _ => {}
             }
@@ -176,10 +186,11 @@ fn shimmer_wait(elapsed: Duration, phase: Duration) -> Duration {
     }
 }
 
-fn pulse_color(elapsed: Duration) -> Color {
-    let phase = elapsed.as_secs_f64() % PULSE_PERIOD.as_secs_f64();
-    let intensity =
-        (1.0 - (std::f64::consts::TAU * phase / PULSE_PERIOD.as_secs_f64()).cos()) / 2.0;
+fn pulse_color(elapsed: Duration, content_row: usize) -> Color {
+    let period = PULSE_PERIOD.as_nanos();
+    let delay = (content_row as u128 * PULSE_ROW_DELAY.as_nanos()) % period;
+    let phase = ((elapsed.as_nanos() + period - delay) % period) as f64 / period as f64;
+    let intensity = (1.0 - (std::f64::consts::TAU * phase).cos()) / 2.0;
     let [r, g, b] = IDLE_YELLOW;
     Color::Rgb(r, g, interpolate_channel(b, 194, intensity))
 }
@@ -250,8 +261,8 @@ mod tests {
                     let row = Rect::new(0, 0, 4, 1);
                     frame.render_widget(Paragraph::new(idle.clone()), row);
                     frame.render_widget(Paragraph::new(other.clone()), Rect::new(0, 1, 4, 1));
-                    animation.mark(&idle, row, 0);
-                    animation.mark(&other, Rect::new(0, 1, 4, 1), 0);
+                    animation.mark(&idle, row, 0, 0);
+                    animation.mark(&other, Rect::new(0, 1, 4, 1), 0, 1);
                     if covered {
                         animation.cover(row);
                     }
@@ -267,12 +278,53 @@ mod tests {
         assert_eq!(draw(0, false), (IDLE_COLOR, None));
         animation.set_palette(Some(Palette { green: None }));
         assert_eq!(draw(0, false), (IDLE_COLOR, Some(FRAME)));
-        assert_eq!(draw(250, false), (Color::Rgb(255, 255, 182), Some(FRAME)));
-        assert_eq!(draw(500, false), (Color::Rgb(255, 255, 194), Some(FRAME)));
-        assert_eq!(draw(750, false), (Color::Rgb(255, 255, 182), Some(FRAME)));
-        assert_eq!(draw(1000, false), (IDLE_COLOR, Some(FRAME)));
+        assert_eq!(draw(150, false), (Color::Rgb(255, 255, 182), Some(FRAME)));
+        assert_eq!(draw(300, false), (Color::Rgb(255, 255, 194), Some(FRAME)));
+        assert_eq!(draw(450, false), (Color::Rgb(255, 255, 182), Some(FRAME)));
+        assert_eq!(draw(600, false), (IDLE_COLOR, Some(FRAME)));
         assert_eq!(draw(4500, true), (IDLE_COLOR, None));
         assert_eq!(draw(4501, false), (IDLE_COLOR, Some(FRAME)));
+    }
+
+    #[test]
+    fn idle_rows_peak_at_different_times_and_retain_phase_on_scroll() {
+        let animation = ActivityAnimation::default();
+        animation.set_palette(Some(Palette { green: None }));
+        let idle = Line::styled("Idle", Style::default().fg(IDLE_COLOR));
+        let mut terminal = Terminal::new(TestBackend::new(4, 2)).unwrap();
+        let start = Instant::now();
+        let mut draw = |elapsed, top| {
+            terminal
+                .draw(|frame| {
+                    for y in 0..2 {
+                        let row = Rect::new(0, y, 4, 1);
+                        animation.mark(&idle, row, 0, top + usize::from(y));
+                        frame.render_widget(Paragraph::new(idle.clone()), row);
+                    }
+                    assert!(
+                        animation
+                            .finish(frame, start + Duration::from_millis(elapsed))
+                            .is_some()
+                    );
+                })
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            [0, 1].map(|y| {
+                let color = buffer[(0, y)].fg;
+                assert!((0..4).all(|x| buffer[(x, y)].fg == color));
+                color
+            })
+        };
+        let peak = Color::Rgb(255, 255, 194);
+        draw(0, 0);
+        let [first, second] = draw(300, 0);
+        assert_eq!(first, peak);
+        assert_ne!(second, peak);
+        assert_eq!(draw(300, 1)[0], second);
+        let [first, second] = draw(335, 0);
+        assert_ne!(first, peak);
+        assert_eq!(second, peak);
+        assert_eq!(draw(935, 0)[1], peak);
     }
 
     #[test]
@@ -294,7 +346,7 @@ mod tests {
                     ] {
                         if visible {
                             let line = Line::styled(text, Style::default().fg(color));
-                            animation.mark(&line, row, 0);
+                            animation.mark(&line, row, 0, 0);
                             frame.render_widget(Paragraph::new(line), row);
                         }
                     }
@@ -346,8 +398,8 @@ mod tests {
                         Paragraph::new(Line::styled("ref", green)),
                         Rect::new(7, 0, 3, 1),
                     );
-                    animation.mark(&label, row, offset);
-                    animation.mark(&rtl, Rect::new(3, 0, 4, 1), 0);
+                    animation.mark(&label, row, offset, 0);
+                    animation.mark(&rtl, Rect::new(3, 0, 4, 1), 0, 0);
                     if covered {
                         animation.cover(row);
                     }

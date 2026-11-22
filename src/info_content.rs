@@ -176,6 +176,7 @@ impl Information {
                         &lines[index],
                         Rect::new(body.x, body.y + (index - top) as u16, body.width, 1),
                         0,
+                        index,
                     );
                 }
             }

@@ -1668,6 +1668,7 @@ impl Manager {
                         &label,
                         Rect::new(status_area.x, rows_area.y + y as u16, status_area.width, 1),
                         0,
+                        state.offset() + y,
                     );
                 }
             }
