@@ -16,6 +16,16 @@ pub struct Regions {
     pub hints: Rect,
 }
 pub fn shell(frame: &mut Frame<'_>, title: &str, width: u16, height: u16) -> Rect {
+    shell_with_animation(frame, title, width, height, None)
+}
+
+pub(crate) fn shell_with_animation(
+    frame: &mut Frame<'_>,
+    title: &str,
+    width: u16,
+    height: u16,
+    animation: Option<&crate::activity_animation::ActivityAnimation>,
+) -> Rect {
     let area = frame.area();
     let margin_x = if area.width > width + 4 { 2 } else { 0 };
     let margin_y = if area.height > height + 2 { 1 } else { 0 };
@@ -27,6 +37,9 @@ pub fn shell(frame: &mut Frame<'_>, title: &str, width: u16, height: u16) -> Rec
         width,
         height,
     );
+    if let Some(animation) = animation {
+        animation.cover(popup);
+    }
     frame.render_widget(Clear, popup);
     let padding = if width >= 60 && height >= 20 {
         Padding::new(2, 2, 1, 1)

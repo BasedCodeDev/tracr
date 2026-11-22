@@ -1,4 +1,5 @@
 //! Terminal views and PTY management. Output is parsed before rendering.
+use crate::activity_animation::ActivityAnimation;
 use crate::{
     domain::{LaunchCommand, RuntimeStatus, SessionKey},
     terminal_host::{self as host, Reply, Request},
@@ -9,7 +10,7 @@ use crossterm::event::{
 use portable_pty::{CommandBuilder, MasterPty, PtySize};
 use ratatui::{
     Frame,
-    layout::{Constraint, Rect},
+    layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::Span,
     widgets::{
@@ -1491,7 +1492,12 @@ impl Manager {
         }
         true
     }
-    fn draw_terminal_dialog(&self, frame: &mut Frame<'_>, browser: &crate::browser::Browser) {
+    fn draw_terminal_dialog(
+        &self,
+        frame: &mut Frame<'_>,
+        browser: &crate::browser::Browser,
+        animation: Option<&ActivityAnimation>,
+    ) {
         let screen = frame.area();
         let width = screen
             .width
@@ -1540,6 +1546,9 @@ impl Manager {
             width,
             height,
         );
+        if let Some(animation) = animation {
+            animation.cover(area);
+        }
         frame.render_widget(Clear, area);
         let block = Block::default()
             .borders(Borders::ALL)
@@ -1632,12 +1641,39 @@ impl Manager {
                 }
                 Row::new(cells)
             });
-            let table = Table::new(rows, widths)
+            let table = Table::new(rows, widths.iter().copied())
                 .column_spacing(spacing)
                 .highlight_symbol(highlight)
                 .row_highlight_style(Style::default().add_modifier(Modifier::BOLD));
             let mut state = TableState::default().with_selected(selected);
             frame.render_stateful_widget(table, rows_area, &mut state);
+            if let Some(animation) =
+                animation.filter(|a| a.enabled() && show_details && selected.is_some())
+            {
+                let columns_area = Layout::horizontal([
+                    Constraint::Length(highlight.len() as u16),
+                    Constraint::Fill(0),
+                ])
+                .split(rows_area)[1];
+                let columns = Layout::horizontal(widths)
+                    .spacing(spacing)
+                    .split(columns_area);
+                let status_area = columns[columns.len() - 1];
+                for (y, session) in sessions
+                    .iter()
+                    .skip(state.offset())
+                    .take(usize::from(rows_area.height))
+                    .enumerate()
+                {
+                    let label = ratatui::text::Line::from(session.status_span(browser));
+                    animation.mark(
+                        &label,
+                        Rect::new(status_area.x, rows_area.y + y as u16, status_area.width, 1),
+                        0,
+                        state.offset() + y,
+                    );
+                }
+            }
             crate::scrollbar::draw(
                 frame,
                 crate::scrollbar::inside_border_track(area, rows_area),
@@ -1659,10 +1695,19 @@ impl Manager {
     }
 
     pub fn draw_overlay(&self, frame: &mut Frame<'_>, browser: &crate::browser::Browser) {
+        self.draw_activity_overlay(frame, browser, None);
+    }
+
+    pub(crate) fn draw_activity_overlay(
+        &self,
+        frame: &mut Frame<'_>,
+        browser: &crate::browser::Browser,
+        animation: Option<&ActivityAnimation>,
+    ) {
         if !self.picker && self.confirmation.is_none() {
             return;
         }
-        self.draw_terminal_dialog(frame, browser);
+        self.draw_terminal_dialog(frame, browser, animation);
     }
 }
 fn color(c: vt100::Color) -> Color {
@@ -1814,6 +1859,71 @@ impl vte::Perform for Queries {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn navigator_animates_only_running_visible_status_cells() {
+        use crate::{
+            browser::{Browser, SourceSpec},
+            config::SourceConfig,
+            domain::{ProviderId, SourceId},
+        };
+        let source = SourceId("test".into());
+        let key = SessionKey {
+            provider: ProviderId("codex".into()),
+            source_id: source.clone(),
+            native_id: "one".into(),
+        };
+        let mut browser = Browser::new(vec![SourceSpec::Codex {
+            binary: "codex".into(),
+            source: SourceConfig {
+                id: source,
+                home: "/tmp".into(),
+            },
+        }]);
+        browser.sources[0]
+            .live
+            .insert(key.clone(), RuntimeStatus::Running);
+        let mut manager = Manager {
+            picker: true,
+            ..Manager::default()
+        };
+        manager
+            .launch(
+                &command("import time; time.sleep(30)"),
+                Some(key),
+                "Agent".into(),
+            )
+            .unwrap();
+        let animation = ActivityAnimation::default();
+        animation.set_palette(Some(crate::activity_animation::Palette {
+            green: Some([20, 200, 40]),
+        }));
+        let render = |manager: &Manager, width| {
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 12)).unwrap();
+            let mut deadline = None;
+            terminal
+                .draw(|frame| {
+                    manager.draw_activity_overlay(frame, &browser, Some(&animation));
+                    deadline = animation.finish(frame, Instant::now());
+                })
+                .unwrap();
+            let animated = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .filter(|c| c.fg == Color::Rgb(20, 200, 40))
+                .map(|c| c.symbol())
+                .collect::<String>();
+            (animated, deadline)
+        };
+        assert_eq!(render(&manager, 100).0, "working");
+        assert_eq!(render(&manager, 35), (String::new(), None));
+        manager.sessions[0].stop();
+        assert_eq!(render(&manager, 100), (String::new(), None));
+    }
+
     #[test]
     fn worktree_label_resolves_launch_directory_and_cached_status() {
         use crate::git_discovery::{Outcome, Ownership};

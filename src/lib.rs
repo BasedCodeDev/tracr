@@ -1,3 +1,5 @@
+#[doc(hidden)]
+pub mod activity_animation;
 pub mod app;
 pub mod config;
 pub mod domain;
