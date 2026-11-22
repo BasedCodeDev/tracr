@@ -237,9 +237,18 @@ impl Blocker {
         if !blockers.iter().any(Self::can_release) {
             text.push_str("No loaded conversation can be released from Tracr right now.\n");
         }
-        text.push_str("Close the client or finish the active turn, then choose Retry. Codex may keep idle conversations loaded briefly after closing.\n");
+        if blockers.iter().any(|blocker| {
+            matches!(
+                blocker.status,
+                RuntimeStatus::Running | RuntimeStatus::Waiting { .. }
+            )
+        }) {
+            text.push_str("Finish active turns or close their Codex clients, then choose Retry.\n");
+        } else {
+            text.push_str("Close any Codex client using these conversations, then choose Retry once Codex unloads them.\n");
+        }
         for blocker in blockers {
-            let label = blocker.status.label().unwrap_or("Status unknown");
+            let label = blocker.status.compact_label();
             let archive = if blocker.archive { " · Archived" } else { "" };
             let _ = writeln!(
                 text,
@@ -1081,7 +1090,7 @@ fn release_candidate<'a>(
         }
         _ => return Err("Tracr could not verify that this conversation is idle."),
     }
-    let chat = saved.ok_or("This conversation has no saved record to verify.")?;
+    let chat = saved.ok_or("This unsaved conversation must unload before discard can continue.")?;
     if chat.archived {
         return Err("Tracr can release only unarchived conversations.");
     }
@@ -1154,10 +1163,13 @@ async fn source_chats(
         crate::providers::codex_live::LiveClient::connect(&source.binary, config).await
     {
         for (key, session) in live.session_snapshot().await? {
+            let saved = selected.iter().find(|chat| chat.id == key.native_id);
+            let title = session
+                .display_title(saved.map(|chat| chat.title.as_str()))
+                .to_owned();
             let cwd = session
                 .cwd
                 .ok_or("A loaded Codex conversation has no reported worktree.")?;
-            let saved = selected.iter().find(|chat| chat.id == key.native_id);
             if !under(&cwd, root)? && saved.is_none() {
                 continue;
             }
@@ -1185,7 +1197,7 @@ async fn source_chats(
                     source: source.clone(),
                     home_identity,
                     id: key.native_id,
-                    title: session.title,
+                    title,
                     cwd: Some(cwd),
                     status,
                     archive: saved.is_some_and(|chat| chat.archived),

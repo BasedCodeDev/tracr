@@ -1295,6 +1295,7 @@ async fn linked_checkout_is_projected_under_repository_and_aggregates_sessions()
         error: None,
     });
     browser.apply(Update::Live {
+        unsaved: Default::default(),
         titles: Default::default(),
         generation: browser.generation,
         source: 0,
@@ -1912,6 +1913,7 @@ async fn folder_names_use_the_available_width() {
         error: None,
     });
     browser.apply(Update::Live {
+        unsaved: Default::default(),
         titles: Default::default(),
         generation: browser.generation,
         source: 0,
@@ -2037,6 +2039,7 @@ async fn sessions_have_two_columns_of_right_padding() {
 async fn identical_provider_updates_do_not_invalidate_the_browser() {
     let mut browser = loaded().await;
     let update = || Update::Live {
+        unsaved: Default::default(),
         titles: Default::default(),
         generation: 0,
         source: 0,
@@ -2046,6 +2049,7 @@ async fn identical_provider_updates_do_not_invalidate_the_browser() {
     };
     let generation = browser.generation;
     let live = |statuses| Update::Live {
+        unsaved: Default::default(),
         titles: Default::default(),
         generation,
         source: 0,

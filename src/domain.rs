@@ -175,6 +175,21 @@ pub enum RuntimeStatus {
     Error,
 }
 impl RuntimeStatus {
+    pub(crate) fn compact_label(self) -> &'static str {
+        match self {
+            Self::Waiting {
+                approval: true,
+                input: false,
+            } => "Approval",
+            Self::Waiting {
+                approval: false,
+                input: true,
+            } => "Input",
+            Self::Waiting { .. } => "Waiting",
+            _ => self.label().unwrap_or_default(),
+        }
+    }
+
     pub fn from_codex(status: Option<&serde_json::Value>) -> Self {
         use serde_json::Value;
         match status.and_then(|s| s.get("type")).and_then(Value::as_str) {

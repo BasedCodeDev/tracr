@@ -2078,6 +2078,7 @@ mod tests {
         let update =
             |browser: &mut Browser, entries: &[(&SessionKey, &str, RuntimeStatus)], error| {
                 browser.apply(Update::Live {
+                    unsaved: Default::default(),
                     generation: browser.generation,
                     source: 0,
                     titles: entries

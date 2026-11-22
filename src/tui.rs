@@ -387,11 +387,17 @@ pub(crate) fn list_index(code: KeyCode, index: usize, len: usize, page: usize) -
 #[doc(hidden)]
 pub enum FolderPaneRow {
     Folder(FolderRow),
+    Conversation {
+        title: String,
+        status: crate::domain::RuntimeStatus,
+        depth: usize,
+    },
     Terminal {
         id: u64,
         folder: PathBuf,
         marker: &'static str,
         title: String,
+        status: Option<crate::domain::RuntimeStatus>,
         depth: usize,
         title_style: Style,
     },
@@ -401,7 +407,7 @@ impl FolderPaneRow {
     fn depth(&self) -> usize {
         match self {
             Self::Folder(row) => row.depth,
-            Self::Terminal { depth, .. } => *depth,
+            Self::Terminal { depth, .. } | Self::Conversation { depth, .. } => *depth,
         }
     }
 
@@ -409,6 +415,9 @@ impl FolderPaneRow {
     fn text(&self) -> String {
         match self {
             Self::Folder(row) => safe_text(&row.label),
+            Self::Conversation { title, status, .. } => {
+                format!("{} · {title}", status.compact_label())
+            }
             Self::Terminal { marker, title, .. } => format!("{marker} {title}"),
         }
     }
@@ -418,7 +427,9 @@ fn folder_navigation_stops(rows: &[FolderPaneRow]) -> impl DoubleEndedIterator<I
     // A folder's terminal rows are consecutive and sit immediately after it.
     let is_terminal = move |index| matches!(rows.get(index), Some(FolderPaneRow::Terminal { .. }));
     (0..rows.len()).filter(move |&index| {
-        if is_terminal(index) {
+        if matches!(rows[index], FolderPaneRow::Conversation { .. }) {
+            false
+        } else if is_terminal(index) {
             is_terminal(index + 1) || (index > 0 && is_terminal(index - 1))
         } else {
             !(is_terminal(index + 1) && is_terminal(index + 2))
@@ -701,8 +712,30 @@ impl View {
                     .or_default()
                     .push(terminal);
             }
+            let visible_terminals: BTreeMap<_, _> = folders
+                .iter()
+                .filter_map(|row| match &row.filter {
+                    FolderFilter::Path(path) => by_folder.get(path.as_path()),
+                    _ => None,
+                })
+                .flatten()
+                .filter_map(|terminal| Some((terminals.conversation_key(terminal)?, terminal.id)))
+                .collect();
+            let mut terminal_conversations = BTreeMap::new();
+            let mut by_worktree: BTreeMap<_, Vec<_>> = BTreeMap::new();
+            for row in crate::git_sessions::worktree_conversations(browser) {
+                if let Some(id) = visible_terminals.get(&row.session.key) {
+                    terminal_conversations.insert(*id, row);
+                } else {
+                    by_worktree.entry(row.root.clone()).or_default().push(row);
+                }
+            }
             let mut rows = Vec::with_capacity(folders.len());
             for row in folders {
+                let conversations = match &row.filter {
+                    FolderFilter::Path(path) => by_worktree.remove(path),
+                    _ => None,
+                };
                 let children = match &row.filter {
                     FolderFilter::Path(path) => by_folder
                         .remove(path.as_path())
@@ -718,15 +751,33 @@ impl View {
                         } else {
                             "○"
                         };
+                        let conversation = terminal_conversations.get(&terminal.id);
                         FolderPaneRow::Terminal {
                             id: terminal.id,
                             folder: folder.clone(),
                             marker,
-                            title: terminals.display_title(terminal, browser),
+                            title: conversation.map_or_else(
+                                || terminals.display_title(terminal, browser),
+                                |row| safe_text(&row.session.title),
+                            ),
+                            status: conversation
+                                .filter(|_| !terminal.is_closing())
+                                .map(|row| row.status),
                             depth,
                             title_style: terminals.display_status(terminal, browser).style,
                         }
                     }));
+                }
+                if let Some(conversations) = conversations {
+                    rows.extend(
+                        conversations
+                            .into_iter()
+                            .map(|row| FolderPaneRow::Conversation {
+                                title: safe_text(&row.session.title),
+                                status: row.status,
+                                depth,
+                            }),
+                    );
                 }
             }
             std::rc::Rc::new(rows)
@@ -797,6 +848,7 @@ impl View {
                     browser.select_folder(FolderFilter::Path(folder.clone()));
                 }
             }
+            FolderPaneRow::Conversation { .. } => {}
         }
     }
 
@@ -1674,6 +1726,7 @@ fn preview_session(browser: &Browser, view: &View) -> Option<crate::domain::Sess
     (view.drawer_open && view.git_focus && !view.git_hidden && !view.git_size_limited)
         .then(|| selected_git_session(browser, view))
         .flatten()
+        .filter(|a| !browser.is_unsaved_live_session(&a.session.key))
         .map(|a| a.session)
 }
 
@@ -1700,23 +1753,11 @@ fn tick_session_preview(browser: &Browser, view: &View) -> bool {
     view.session_preview.borrow_mut().tick(target, browser)
 }
 
-fn git_session_status(status: crate::domain::RuntimeStatus) -> &'static str {
-    use crate::domain::RuntimeStatus;
-    match status {
-        RuntimeStatus::Idle => "Idle",
-        RuntimeStatus::Running => "Running",
-        RuntimeStatus::Error => "Error",
-        RuntimeStatus::Waiting {
-            approval: true,
-            input: false,
-        } => "Approval",
-        RuntimeStatus::Waiting {
-            approval: false,
-            input: true,
-        } => "Input",
-        RuntimeStatus::Waiting { .. } => "Waiting",
-        _ => "",
-    }
+fn git_session_status_span(status: crate::domain::RuntimeStatus) -> Span<'static> {
+    Span::styled(
+        status.compact_label(),
+        Style::default().fg(session_status_color(status)),
+    )
 }
 
 fn git_session_status_width(presentation: &crate::git_sessions::Presentation) -> usize {
@@ -1726,7 +1767,7 @@ fn git_session_status_width(presentation: &crate::git_sessions::Presentation) ->
         .iter()
         .filter_map(|row| match row {
             crate::git_sessions::Row::Session { annotation, .. } => {
-                Some(git_session_status(presentation.annotations[*annotation].status).width())
+                Some(presentation.annotations[*annotation].status.compact_label().width())
             }
             _ => None,
         })
@@ -1744,7 +1785,7 @@ fn git_session_spans(
     status_width: usize,
 ) -> Vec<Span<'static>> {
     let mut spans = view.history.session_spans(anchor, connector);
-    let status = git_session_status(annotation.status);
+    let status = annotation.status.compact_label();
     let connector = if last { " └─ " } else { " ├─ " };
     let connector_style = Style::default().fg(Color::White);
     if grouped {
@@ -2929,11 +2970,17 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
                     "Commit information"
                 },
             ));
+            let git_conversation = selected_git_session(browser, view);
+            let unsaved = git_conversation
+                .as_ref()
+                .is_some_and(|row| browser.is_unsaved_live_session(&row.session.key));
             entries.push((
                 GitSelectWorktree,
                 "Git",
                 "Enter",
-                if selected_git_session(browser, view).is_some() {
+                if unsaved {
+                    "Select worktree folder"
+                } else if git_conversation.is_some() {
                     "Resume session"
                 } else if view
                     .history
@@ -2952,7 +2999,7 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
                 "w",
                 "Create worktree from selected commit",
             ));
-            if !view.git_details_focused && selected_git_session(browser, view).is_some() {
+            if !view.git_details_focused && git_conversation.is_some() && !unsaved {
                 entries.push((ReleaseSession, "Git", "Shift+U", "Release session…"));
             }
             entries.extend([
@@ -4019,6 +4066,23 @@ fn terminal_tree_line(
     )
 }
 
+fn folder_conversation_line(
+    prefix: String,
+    status: crate::domain::RuntimeStatus,
+    title: &str,
+    width: usize,
+) -> Line<'static> {
+    clip_folder_line(
+        Line::from(vec![
+            Span::raw(prefix),
+            git_session_status_span(status),
+            Span::raw(format!(" · {title}")),
+        ]),
+        width,
+        Style::default(),
+    )
+}
+
 fn folder_title(browser: &Browser, width: u16) -> String {
     use unicode_width::UnicodeWidthStr;
     let prefix = "Folders · ";
@@ -4125,9 +4189,19 @@ fn draw_pane(frame: &mut Frame<'_>, area: Rect, pane: usize, browser: &Browser, 
                 FolderPaneRow::Terminal {
                     marker,
                     title,
+                    status: Some(status),
+                    ..
+                } => folder_conversation_line(format!("{prefix}{marker} "), *status, title, width),
+                FolderPaneRow::Terminal {
+                    marker,
+                    title,
+                    status: None,
                     title_style,
                     ..
                 } => terminal_tree_line(prefix, marker, title, *title_style, width),
+                FolderPaneRow::Conversation { title, status, .. } => {
+                    folder_conversation_line(prefix.to_owned(), *status, title, width)
+                }
             };
             let items: Vec<_> = folders
                 .iter()
@@ -4814,7 +4888,9 @@ fn release_targets(
             }
         }
         2 if !view.git_details_focused && !view.git_hidden && !view.git_size_limited => {
-            selected_git_session(browser, view).map(|row| row.session)
+            selected_git_session(browser, view)
+                .filter(|row| !browser.is_unsaved_live_session(&row.session.key))
+                .map(|row| row.session)
         }
         _ => None,
     }
@@ -5702,6 +5778,13 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
                 return Action::Continue;
             }
             if let Some(annotation) = selected_git_session(browser, view) {
+                if browser.is_unsaved_live_session(&annotation.session.key) {
+                    browser.open_folder(annotation.root);
+                    view.git_focus = false;
+                    view.focus = 0;
+                    view.message = None;
+                    return Action::Continue;
+                }
                 let session = annotation.session;
                 view.session_preview
                     .borrow_mut()
@@ -6437,6 +6520,7 @@ pub async fn run_with_preview_config(
                 candidates.extend(browser.folder_rows().into_iter().filter_map(|r| match r.filter { FolderFilter::Path(p) => Some(p), _ => None }));
                 candidates.extend(browser.terminal_folders().cloned());
                 candidates.extend(browser.all().into_iter().filter_map(|s| s.cwd));
+                candidates.extend(browser.unsaved_live_sessions().filter_map(|s| s.cwd.clone()));
                 candidates.extend(browser.repositories.values().flat_map(|r| r.worktrees.iter().map(|w| w.path.clone())));
                 git_discovery.set_candidates(candidates);
                 candidate_context = Some((browser.git_generation, browser.folder.clone(), browser.expanded.clone(), browser.include_archived));
@@ -8137,7 +8221,7 @@ mod cleanup_tests {
             locked: false,
             prunable: false,
         };
-        let mut browser = Browser::new(vec![]);
+        let mut browser = Browser::new(vec![crate::browser::SourceSpec::Fixture(main.clone())]);
         browser.open_folder(main.clone());
         browser.install_repository(crate::git::Repository {
             common_dir: main.join(".git"),
@@ -8165,11 +8249,138 @@ mod cleanup_tests {
                 "      └─ ○ Nested process",
             ]
         );
+        let key = crate::git_sessions::tests::add_session(
+            &mut browser,
+            "Linked conversation",
+            linked.to_str().unwrap(),
+            linked.to_str().unwrap(),
+            main.join(".git").to_str().unwrap(),
+            crate::domain::RuntimeStatus::Running,
+            1,
+        );
+        view.terminals
+            .borrow_mut()
+            .launch(
+                &crate::domain::LaunchCommand {
+                    executable: "/bin/sh".into(),
+                    args: vec!["-c".into(), "exec sleep 30".into()],
+                    cwd: linked.clone(),
+                    env: vec![],
+                },
+                Some(key),
+                "Old terminal title".into(),
+            )
+            .unwrap();
+        let rows = view.folder_rows(&browser);
+        assert!(rows.iter().any(|row| matches!(row,
+            FolderPaneRow::Terminal { title, status: Some(crate::domain::RuntimeStatus::Running), .. }
+            if title == "Linked conversation")));
+        assert!(
+            !rows
+                .iter()
+                .any(|row| matches!(row, FolderPaneRow::Conversation { .. }))
+        );
         browser.expanded.remove(&main);
         assert_eq!(
             folder_tree_labels(&view.folder_rows(&browser)),
             ["main", "└─ ○ Main process"]
         );
+    }
+
+    #[tokio::test]
+    async fn worktree_views_share_unsaved_conversations_until_they_unload() {
+        use crate::{browser::Update, domain::RuntimeStatus, git_sessions};
+
+        let (mut browser, history) = git_sessions::tests::fixture().await;
+        browser.open_folder("/worktree".into());
+        browser.expanded.insert("/repo".into());
+        let key = git_sessions::tests::add_session(
+            &mut browser,
+            "Separate saved session",
+            "/worktree/src",
+            "/worktree",
+            "/repo/.git",
+            RuntimeStatus::Unloaded,
+            1,
+        );
+        let mut conversation = browser.all().pop().unwrap();
+        conversation.key.native_id = "unsaved".into();
+        conversation.title = crate::providers::codex_live::UNSAVED_TITLE.into();
+        let view = folder_view();
+        let generation = browser.generation;
+        let snapshot = |status: RuntimeStatus, saved: bool| {
+            let entry = (conversation.key.clone(), conversation.clone());
+            Update::Live {
+                generation,
+                source: 0,
+                statuses: if status == RuntimeStatus::Unloaded {
+                    [(key.clone(), RuntimeStatus::Unloaded)].into()
+                } else {
+                    [
+                        (conversation.key.clone(), status),
+                        (key.clone(), RuntimeStatus::Unloaded),
+                    ]
+                    .into()
+                },
+                sessions: if saved {
+                    [entry.clone()].into()
+                } else {
+                    Default::default()
+                },
+                unsaved: if !saved && status != RuntimeStatus::Unloaded {
+                    [entry].into()
+                } else {
+                    Default::default()
+                },
+                titles: Default::default(),
+                error: None,
+            }
+        };
+        for (status, saved) in [
+            (RuntimeStatus::Idle, false),
+            (
+                RuntimeStatus::Waiting {
+                    approval: true,
+                    input: false,
+                },
+                false,
+            ),
+            (RuntimeStatus::Running, true),
+            (RuntimeStatus::Unloaded, false),
+        ] {
+            browser.apply(snapshot(status, saved));
+            let rows = view.folder_rows(&browser);
+            let linked = rows
+                .iter()
+                .position(|row| {
+                    matches!(row, FolderPaneRow::Folder(row)
+                    if row.filter == FolderFilter::Path("/worktree".into()))
+                })
+                .unwrap();
+            let annotations = git_sessions::annotations(&browser, &history);
+            if status == RuntimeStatus::Unloaded {
+                assert!(annotations.is_empty());
+                assert!(
+                    !rows
+                        .iter()
+                        .any(|row| matches!(row, FolderPaneRow::Conversation { .. }))
+                );
+            } else {
+                assert_eq!(annotations.len(), 1);
+                assert_eq!(annotations[0].root, Path::new("/worktree"));
+                assert_eq!(annotations[0].session.key, conversation.key);
+                assert_eq!(annotations[0].status, status);
+                assert!(matches!(&rows[linked + 1], FolderPaneRow::Conversation {
+                    title, status: row_status, depth,
+                } if title == &annotations[0].session.title
+                    && *row_status == status && *depth == rows[linked].depth() + 1));
+                assert!(!folder_navigation_stops(&rows).any(|index| index == linked + 1));
+            }
+            assert_eq!(
+                browser.all().iter().any(|s| s.key == conversation.key),
+                saved
+            );
+        }
     }
 
     #[test]
@@ -8323,6 +8534,7 @@ mod cleanup_tests {
             error: None,
         });
         browser.apply(Update::Live {
+            unsaved: Default::default(),
             generation: 2,
             source: 0,
             statuses: sessions
@@ -8411,6 +8623,7 @@ mod cleanup_tests {
         };
         let publish = |browser: &mut Browser, sessions: Vec<crate::domain::SessionSummary>| {
             browser.apply(Update::Live {
+                unsaved: Default::default(),
                 titles: sessions
                     .iter()
                     .map(|s| (s.key.clone(), s.title.clone()))
@@ -8556,6 +8769,7 @@ mod cleanup_tests {
                 _ => BTreeMap::from([(key.clone(), runtime)]),
             };
             browser.apply(Update::Live {
+                unsaved: Default::default(),
                 titles: BTreeMap::new(),
                 generation: browser.generation,
                 source: 0,
@@ -8911,7 +9125,7 @@ mod cleanup_tests {
             .map(|c| c.symbol())
             .collect::<String>();
         assert!(animated.contains("[feature]"), "{animated}");
-        assert!(animated.contains(git_session_status(status)), "{animated}");
+        assert!(animated.contains(status.compact_label()), "{animated}");
         assert!(!animated.contains("unattached"), "{animated}");
         let steady = cells
             .iter()
@@ -9667,6 +9881,7 @@ mod cleanup_tests {
             history,
             git_focus: true,
             drawer_git: true,
+            folders_hidden: true,
             ..folder_view()
         };
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(119, 40)).unwrap();
@@ -11544,6 +11759,7 @@ mod cleanup_tests {
                 BTreeMap::from([(session.key.clone(), status)])
             };
             browser.apply(Update::Live {
+                unsaved: Default::default(),
                 titles: BTreeMap::new(),
                 generation: 1,
                 source: 0,

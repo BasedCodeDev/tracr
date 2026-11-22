@@ -24,12 +24,25 @@ use tokio_tungstenite::{
 
 type Socket = WebSocketStream<Join<ChildStdout, ChildStdin>>;
 
+pub(crate) const UNSAVED_TITLE: &str = "Unsaved Codex conversation";
+
 #[derive(Clone, Debug)]
 pub struct LiveSession {
-    pub title: String,
+    pub title: Option<String>,
     pub cwd: Option<PathBuf>,
     pub status: RuntimeStatus,
     pub(crate) summary: Option<SessionSummary>,
+    pub(crate) unsaved: Option<SessionSummary>,
+}
+
+impl LiveSession {
+    pub(crate) fn display_title<'a>(&'a self, saved_title: Option<&'a str>) -> &'a str {
+        self.title
+            .as_deref()
+            .or(saved_title)
+            .or_else(|| self.summary.as_ref().map(|summary| summary.title.as_str()))
+            .unwrap_or(UNSAVED_TITLE)
+    }
 }
 
 pub struct LiveClient {
@@ -196,6 +209,24 @@ impl LiveClient {
             if status == RuntimeStatus::Unloaded {
                 continue;
             }
+            let title = super::codex::context_title(thread).map(str::to_owned);
+            let path = thread.get("path").and_then(Value::as_str);
+            let archived = path.is_some_and(|path| {
+                Path::new(path).starts_with(self.source.home.join("archived_sessions"))
+            });
+            let summary =
+                super::codex::CodexProvider::summary(&self.source, thread.clone(), archived).ok();
+            let (summary, unsaved) = if path.is_some() {
+                (summary, None)
+            } else {
+                (
+                    None,
+                    summary.map(|mut summary| {
+                        summary.title = title.as_deref().unwrap_or(UNSAVED_TITLE).into();
+                        summary
+                    }),
+                )
+            };
             result.insert(
                 SessionKey {
                     provider: ProviderId("codex".into()),
@@ -203,17 +234,11 @@ impl LiveClient {
                     native_id: id.clone(),
                 },
                 LiveSession {
-                    title: super::codex::context_title(thread)
-                        .unwrap_or(&id)
-                        .to_owned(),
+                    title,
                     cwd: thread.get("cwd").and_then(Value::as_str).map(PathBuf::from),
                     status,
-                    summary: thread.get("path").and_then(Value::as_str).and_then(|path| {
-                        let archived =
-                            Path::new(path).starts_with(self.source.home.join("archived_sessions"));
-                        super::codex::CodexProvider::summary(&self.source, thread.clone(), archived)
-                            .ok()
-                    }),
+                    summary,
+                    unsaved,
                 },
             );
         }
