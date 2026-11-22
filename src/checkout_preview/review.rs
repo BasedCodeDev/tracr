@@ -161,7 +161,9 @@ impl Review {
             } else {
                 content_width
             };
-            let fixed_rows = 3 + title_rows + 2 * title_pad + panel_rows + pad.top + pad.bottom;
+            // The shell's top padding counts toward the gap above the title.
+            let fixed_rows =
+                3 + title_rows + title_pad.max(pad.top) + title_pad + panel_rows + pad.bottom;
             paragraph
                 .line_count(notes_width)
                 .max(1)
@@ -177,8 +179,9 @@ impl Review {
                 height_at(compact_height)
             };
         let inner = modal::shell(frame, heading, width, height);
+        let title_top_pad = title_pad.saturating_sub(modal::shell_padding(width, height).top);
         let [_, title_area, _, reply, footer] = Layout::vertical([
-            Constraint::Length(title_pad),
+            Constraint::Length(title_top_pad),
             Constraint::Length(title_rows),
             Constraint::Length(title_pad),
             Constraint::Min(1),
@@ -292,6 +295,7 @@ mod tests {
             let buffer = terminal.backend().buffer();
             let lines = rows(buffer);
             let row = |value| lines.iter().position(|line| line.contains(value)).unwrap();
+            let heading = row("Preview running");
             let session_title = row("Update review flow");
             let reply_title = row("What to review");
             let reply_text = row("First review line");
@@ -309,6 +313,7 @@ mod tests {
             ] {
                 assert!(!screen.contains(clutter));
             }
+            assert_eq!(session_title, heading + 2);
             assert_eq!(reply_title, session_title + 2);
             let panel_left = lines[reply_title].chars().position(|c| c == '╭').unwrap() as u16;
             assert_eq!(buffer[(panel_left, session_title as u16)].symbol(), " ");
