@@ -7793,6 +7793,7 @@ mod cleanup_tests {
                 generation: browser.generation,
                 source: 0,
                 statuses,
+                sessions: BTreeMap::new(),
                 error: (runtime == RuntimeStatus::Unknown).then(|| "offline".into()),
             });
             view.selected_folder_terminal = Some(other);
