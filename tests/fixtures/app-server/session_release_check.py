@@ -1,4 +1,4 @@
-"""Standalone idle release through Sessions, Folders, and Git."""
+"""Standalone idle release through Open sessions, Sessions, Folders, and Git."""
 import json
 import os
 from pathlib import Path
@@ -100,6 +100,42 @@ def repo(root):
 def git(project, *args):
     subprocess.run(['git', '-C', str(project), *args], check=True, capture_output=True,
                    env=environment(project.parent))
+
+
+with tempfile.TemporaryDirectory(prefix='tracr-picker-stop-') as tmp:
+    root = Path(tmp)
+    project = repo(root)
+    home = fixture(root, project, 'Picker idle conversation')
+    state_dir = root / 'state' / 'tracr'
+    state_dir.mkdir(parents=True)
+    browser_state = state_dir / 'browser-state.json'
+    browser_state.write_text(json.dumps({'folder': str(project)}))
+    t = terminal(root, project, [home])
+    try:
+        t.inspect('ID: session')
+        t.expect('Idle')
+        saved = snapshots([home])
+        t.send(b'O')
+        t.expect('Open sessions (1)')
+        t.send(b'\x1b[3~')
+        t.expect('Stop the selected Codex sessions?')
+        t.send(b'\t\r')
+        t.wait(lambda: 'Stop results' in t.text() or 'Could not stop session' in t.text())
+        assert 'Stopped.' in t.text(), t.text()
+        assert (state_dir / 'relocation.lock').is_file()
+        assert browser_state.is_file()
+        t.send(b'\r')
+        t.wait(lambda: 'Stop results' not in t.text())
+        t.expect('No open sessions')
+        t.send(b'\x1b')
+        t.wait(lambda: 'Open sessions' not in t.text())
+        t.expect('Unloaded')
+        t.inspect('ID: session')
+        assert not state(home)['loaded'] and resumes(home) == 1
+        verify_conversations(saved, {home: project})
+        t.finish()
+    finally:
+        t.close()
 
 
 with tempfile.TemporaryDirectory(prefix='tracr-session-release-') as tmp:

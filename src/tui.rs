@@ -4789,13 +4789,15 @@ fn codex_target(
     Some(crate::worktree_discard::SessionTarget { source, session })
 }
 
+fn coordination_state_dir(browser: &Browser) -> Option<&Path> {
+    browser.state_path.as_deref().and_then(Path::parent)
+}
+
 fn stop_target(
     browser: &Browser,
     session: crate::domain::SessionSummary,
-) -> Result<(PathBuf, crate::worktree_discard::SessionTarget), String> {
-    let state = browser
-        .state_path
-        .clone()
+) -> Result<(&Path, crate::worktree_discard::SessionTarget), String> {
+    let state = coordination_state_dir(browser)
         .ok_or("Persistent state is required to coordinate stopping a session.")?;
     let target =
         codex_target(browser, session).ok_or("Stopping requires a configured Codex session.")?;
@@ -4806,7 +4808,7 @@ fn release_targets(
     browser: &Browser,
     view: &View,
 ) -> Result<Vec<crate::worktree_discard::SessionTarget>, String> {
-    if browser.state_path.is_none() {
+    if coordination_state_dir(browser).is_none() {
         return Err("Persistent state is required to coordinate stopping sessions.".into());
     }
     let sessions = browser.open_sessions();
@@ -5271,7 +5273,7 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
                     match stop_target(browser, session) {
                         Ok((state, target)) => {
                             view.session_release = Some(crate::session_release_ui::Modal::new(
-                                state,
+                                state.to_path_buf(),
                                 vec![target],
                                 false,
                             ));
@@ -6411,11 +6413,7 @@ pub async fn run_with_preview_config(
     let mut folder_relocated: Option<(std::path::PathBuf, Option<crate::domain::SessionKey>)> =
         None;
     let launch_dir = std::env::current_dir()?;
-    let relocation_state = browser
-        .state_path
-        .as_ref()
-        .and_then(|p| p.parent())
-        .map(|p| p.to_path_buf());
+    let relocation_state = coordination_state_dir(&browser).map(Path::to_path_buf);
     let recovery = trace.span("ui_recovery_check");
     if let Some((count, folder)) = refresh_recovery(relocation_state.as_deref(), &mut view) {
         if folder {
