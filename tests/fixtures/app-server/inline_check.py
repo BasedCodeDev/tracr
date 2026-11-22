@@ -1,4 +1,4 @@
-"""Inline PTYs, background/reattach, multiple owners and explicit shutdown."""
+"""Inline PTYs, background/reattach, independent launches and explicit shutdown."""
 import json
 import os
 from pathlib import Path
@@ -72,28 +72,18 @@ with tempfile.TemporaryDirectory(prefix='tracr-inline-') as directory:
         other.inspect('ID: first')
         other.send(b'\r')
         other.expect('FAKE CODING SESSION')
-        other.wait(lambda: json.loads((home/'launch.json').read_text())['pid'] != first['pid'])
-        shared = json.loads((home/'launch.json').read_text())
-        assert shared['args'] == first['args']
-        assert shared['home'] == first['home']
-        assert len(list(home.glob('launch-*.json'))) == 2
+        assert json.loads((home/'launch.json').read_text())['pid'] == first['pid']
+        assert len(list(home.glob('launch-*.json'))) == 1
         other.resize(35, 120)
-        other.wait(lambda: size(shared['pid'])['columns'] == 120)
-        assert size()['columns'] == initial_columns
+        other.wait(lambda: size()['columns'] == 120)
         other.send(b'\x02')
         other.expect('Open here')
         other.send(b'\r')
         other.expect('FAKE CODING SESSION')
-        assert len(list(home.glob('launch-*.json'))) == 2
-        other.send(b'\x02')
-        other.expect('Open here')
-        other.send(b'q')
-        other.expect('Close all owned terminals and quit?')
-        other.send(b'y')
+        assert len(list(home.glob('launch-*.json'))) == 1
+        other.send(b'\x02q')
         other.wait(lambda: other.child.poll() is not None)
-        try: os.kill(shared['pid'], 0)
-        except ProcessLookupError: pass
-        else: raise AssertionError('second instance terminal survived quit')
+        assert other.child.returncode == 0
         os.kill(first['pid'], 0)
         terminal.send(b'\r')
         terminal.expect('FAKE CODING SESSION')
@@ -108,16 +98,15 @@ with tempfile.TemporaryDirectory(prefix='tracr-inline-') as directory:
         terminal.expect('> Task second')
         terminal.inspect('ID: second')
         terminal.send(b'\r')
-        terminal.wait(lambda: json.loads((home/'launch.json').read_text())['pid'] not in (first['pid'], shared['pid']))
+        terminal.wait(lambda: json.loads((home/'launch.json').read_text())['pid'] != first['pid'])
         second = json.loads((home/'launch.json').read_text())
         terminal.wait(lambda: size(second['pid'])['pid'] == second['pid'] and size(second['pid'])['columns'] == initial_columns)
         terminal.expect('FAKE CODING SESSION')
         terminal.send(b'\x02')
         terminal.expect('Open here')
         terminal.send(b'\x1b`g')
-        terminal.expect('Open terminals')
-        terminal.expect('#1 Task')
-        terminal.expect('#2 Task')
+        terminal.expect('Open terminals (2)')
+        terminal.expect('○ Task')
         terminal.send(b'\r')
         terminal.wait(lambda: 'Open terminals' not in terminal.text() and 'FAKE CODING SESSION' in terminal.text())
         terminal.wait(lambda: not terminal.drawer_focused())
@@ -129,32 +118,24 @@ with tempfile.TemporaryDirectory(prefix='tracr-inline-') as directory:
         terminal.expect('Open here')
         terminal.send(b'g')
         terminal.expect('Open terminals (2)')
-        terminal.send(b'\x1b[B\x1b[3~')
+        terminal.send(b'\x1b[F\x1b[3~')
         terminal.expect('Close this terminal?')
-        terminal.expect('#2 Task')
-        assert '#1 Task' not in terminal.text()
+        terminal.send(b'\x1b')
+        terminal.wait(lambda: 'Close this terminal?' not in terminal.text())
+        terminal.send(b'\x1b[3~')
+        terminal.expect('Enter Close')
         for launch in (first, second): os.kill(launch['pid'], 0)
         terminal.send(b'\r')
         terminal.expect('Open terminals (1)')
-        terminal.expect('#1 Task')
         try: os.kill(second['pid'], 0)
         except ProcessLookupError: pass
         else: raise AssertionError('selected terminal survived close')
         terminal.send(b'\x1b')
         terminal.wait(lambda: 'Open terminals' not in terminal.text())
         terminal.send(b'q')
-        terminal.expect('Close all owned terminals and quit?')
-        terminal.send(b'\x1b')
-        terminal.wait(lambda: 'Close all owned terminals and quit?' not in terminal.text())
-        os.kill(first['pid'], 0)
-        terminal.send(b'q')
-        terminal.expect('Close all owned terminals and quit?')
-        terminal.send(b'y')
         terminal.wait(lambda: terminal.child.poll() is not None)
         assert terminal.child.returncode == 0
-        try: os.kill(first['pid'], 0)
-        except ProcessLookupError: pass
-        else: raise AssertionError('owned terminal survived quit')
+        os.kill(first['pid'], 0)
         print('inline terminals: passed')
     finally:
         terminal.close()

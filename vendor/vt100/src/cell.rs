@@ -3,7 +3,7 @@ use unicode_width::UnicodeWidthChar as _;
 const CODEPOINTS_IN_CELL: usize = 6;
 
 /// Represents a single terminal cell.
-#[derive(Clone, Debug, Default, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, Eq)]
 pub struct Cell {
     contents: [char; CODEPOINTS_IN_CELL],
     len: u8,

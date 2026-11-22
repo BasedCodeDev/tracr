@@ -1,0 +1,641 @@
+use super::*;
+
+fn missing() -> io::Error {
+    io::Error::other("The terminal has closed")
+}
+
+pub(super) fn host_size((rows, cols): (u16, u16)) -> (u16, u16) {
+    (rows.clamp(1, 256), cols.clamp(1, 512))
+}
+
+impl Session {
+    fn from_host(client: host::Shared, terminal: host::Terminal) -> Self {
+        Self {
+            id: terminal.id,
+            key: terminal.key,
+            title: terminal.title,
+            folder: terminal.folder.path(),
+            ownership: if terminal.preview {
+                Ownership::Preview
+            } else {
+                Ownership::Owned
+            },
+            pty: None,
+            remote: Some(Remote {
+                client,
+                control: terminal.control,
+                cursor: None,
+                backlogged: terminal.backlogged,
+                viewport_top: None,
+                suppress_enter_tail: false,
+            }),
+            preview_owner: None,
+            controller: None,
+            parser: vt100::Parser::new(1, 1, 2000),
+            queries: vte::Parser::new(),
+            modes: Default::default(),
+            focused: None,
+            selection: None,
+            click: None,
+            mouse_down: false,
+            alternate_scroll: true,
+            pid: None,
+            size: (0, 0),
+            stopping: terminal.closing.then(Instant::now),
+            revision: 0,
+            reset: 0,
+        }
+    }
+
+    fn catalog_entry(&self, client: u64) -> host::Terminal {
+        host::Terminal {
+            id: self.id,
+            key: self.key.clone(),
+            title: self.title.clone(),
+            folder: self.folder.as_path().into(),
+            preview: self.preview_owner.is_some(),
+            closing: self.stopping.is_some(),
+            control: self
+                .controller
+                .filter(|(owner, _)| *owner == client)
+                .map(|(_, token)| token),
+            backlogged: self.pty.as_ref().is_some_and(Pty::backlogged),
+        }
+    }
+
+    fn update_catalog(&mut self, terminal: host::Terminal) -> bool {
+        let remote = self.remote.as_mut().expect("remote terminal");
+        let changed =
+            remote.control != terminal.control || self.stopping.is_some() != terminal.closing;
+        if remote.control != terminal.control {
+            remote.viewport_top = (terminal.control.is_none()
+                && self.parser.screen().scrollback() > 0)
+                .then(|| self.parser.screen().viewport_start());
+            self.parser.set_scrollback(0);
+            remote.control = terminal.control;
+            self.focused = None;
+            self.mouse_down = false;
+            // This window may have a different size from the outgoing controller.
+            self.size = (0, 0);
+        }
+        remote.backlogged = terminal.backlogged;
+        self.stopping = terminal.closing.then(Instant::now);
+        changed
+    }
+
+    fn apply_display(&mut self, display: host::Display) {
+        let remote = self.remote.as_mut().expect("remote terminal");
+        let old_screen = self.parser.screen();
+        let old_size = old_screen.size();
+        let was_alternate = old_screen.alternate_screen();
+        let reset = remote
+            .cursor
+            .is_some_and(|cursor| cursor.reset != display.cursor.reset);
+        if self.modes.focus != display.modes.focus {
+            self.focused = None;
+        }
+        self.parser.apply_view(display.screen);
+        self.modes = display.modes;
+        self.alternate_scroll = display.alternate_scroll;
+        let screen = self.parser.screen();
+        remote.cursor = Some(host::ViewCursor {
+            history: screen.history_cursor(),
+            ..display.cursor
+        });
+        if reset || was_alternate != screen.alternate_screen() {
+            remote.viewport_top = None;
+        }
+        if reset || old_size != screen.size() || was_alternate != screen.alternate_screen() {
+            self.selection = None;
+        } else if let Some(selection) = &self.selection {
+            let mut current = selection.clone();
+            current.update(screen, selection.head);
+            if !selection.valid(screen) || current.text != selection.text {
+                self.selection = None;
+            }
+        }
+    }
+
+    fn set_controller(&mut self, controller: Option<(u64, u64)>) {
+        if self.focused == Some(true) {
+            let _ = self.focus_child(false);
+        }
+        self.focused = None;
+        self.controller = controller;
+    }
+}
+
+impl Manager {
+    pub(crate) fn connected(client: host::Shared, preview: bool) -> Self {
+        Self {
+            remote: Some(client),
+            preview,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn is_known(&self, id: u64) -> bool {
+        self.remote.is_none() || self.known.contains(&id)
+    }
+
+    pub(crate) fn has_known_terminals(&self) -> bool {
+        self.sessions
+            .iter()
+            .any(|session| self.is_known(session.id))
+    }
+
+    pub(crate) fn reserve(&mut self, target: host::Target) -> io::Result<()> {
+        if let Some(client) = &self.remote {
+            if let Err(error) = client.borrow_mut().ok(Request::Reserve(target)) {
+                self.last_poll = None;
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn release(&self) {
+        if let Some(client) = &self.remote {
+            let _ = client.borrow_mut().ok(Request::Release);
+        }
+    }
+
+    pub(super) fn close_remote(
+        &mut self,
+        target: host::Target,
+        reviewed: &[DiscardTerminal],
+    ) -> Option<std::result::Result<Vec<DiscardTerminal>, Vec<DiscardTerminal>>> {
+        let client = self.remote.as_ref()?;
+        // Keep this window's exit cursor even if the terminal exits immediately after the reply.
+        self.last_poll = None;
+        let ids = reviewed.iter().map(|terminal| terminal.id).collect();
+        Some(
+            match client
+                .borrow_mut()
+                .call(Request::CloseReviewed(target, ids))
+            {
+                Ok(Reply::Reviewed {
+                    changed: false,
+                    terminals,
+                }) => Ok(terminals),
+                Ok(Reply::Reviewed {
+                    changed: true,
+                    terminals,
+                }) => Err(terminals),
+                result => {
+                    self.input_error = Some(match result {
+                        Err(error) => error.to_string(),
+                        _ => "Unexpected terminal close reply".into(),
+                    });
+                    Err(reviewed.to_vec())
+                }
+            },
+        )
+    }
+
+    pub(super) fn launch_remote(
+        &mut self,
+        command: &LaunchCommand,
+        key: Option<SessionKey>,
+        title: String,
+        only_if_empty: bool,
+    ) -> io::Result<()> {
+        self.last_poll = None;
+        let client = self.remote.as_ref().expect("remote manager");
+        let reply = client.borrow_mut().call(Request::Launch {
+            command: Box::new(command.into()),
+            key,
+            title,
+            size: host_size((self.area.height, self.area.width)),
+            preview: self.preview,
+            only_if_empty,
+        })?;
+        let Reply::Launched(terminal) = reply else {
+            return Err(io::Error::other("Unexpected terminal launch reply"));
+        };
+        let id = terminal.id;
+        let folder = terminal.folder.path();
+        let session = Session::from_host(client.clone(), terminal);
+        if let Some(existing) = self.sessions.iter_mut().find(|session| session.id == id) {
+            *existing = session;
+        } else {
+            self.sessions.push(session);
+        }
+        self.known.insert(id);
+        self.active = Some(id);
+        if !self.preview {
+            self.folder_views.insert(folder, id);
+        }
+        Ok(())
+    }
+
+    pub(super) fn stop_remote_preview(&mut self) {
+        if !self.preview {
+            return;
+        }
+        for s in &mut self.sessions {
+            if s.stopping.is_none() {
+                let remote = s.remote.as_ref().expect("remote preview");
+                if let Err(error) = remote.client.borrow_mut().ok(Request::Stop(s.id)) {
+                    self.input_error = Some(error.to_string());
+                }
+                s.stopping = Some(Instant::now());
+            }
+        }
+        self.last_poll = None;
+    }
+
+    pub(super) fn poll_remote(&mut self) -> (bool, Vec<ExitNotice>) {
+        let client = self.remote.as_ref().expect("remote manager");
+        if !client.borrow().online() {
+            return (self.clear_remote(), Vec::new());
+        }
+        let mut changed = self.sessions.iter_mut().any(|s| {
+            tick_selection(
+                s,
+                self.visible && self.active == Some(s.id),
+                self.area.height,
+            )
+        });
+        let displaying = self.active.is_some();
+        let period = Duration::from_millis(if displaying || self.picker { 30 } else { 180 });
+        if (self.preview && self.sessions.is_empty())
+            || self.last_poll.is_some_and(|last| last.elapsed() < period)
+        {
+            return (changed, Vec::new());
+        }
+        self.last_poll = Some(Instant::now());
+        let previous = self.sessions.iter().find(|s| Some(s.id) == self.active);
+        let request = Request::Poll {
+            preview: self.preview,
+            active: self.active,
+            cursor: previous.and_then(|s| s.remote.as_ref()?.cursor),
+            exits: self.exit_cursor,
+        };
+        let client = client.clone();
+        let reply = client.borrow_mut().call(request);
+        let (terminals, display, exits, exit_cursor) = match reply {
+            Ok(Reply::Poll {
+                terminals,
+                display,
+                exits,
+                exit_cursor,
+            }) => (terminals, display, exits, exit_cursor),
+            Err(error) => {
+                self.input_error = Some(error.to_string());
+                self.clear_remote();
+                return (true, Vec::new());
+            }
+            _ => {
+                self.input_error = Some("Unexpected terminal host poll reply".into());
+                return (true, Vec::new());
+            }
+        };
+        let active = self.active;
+        let selection = self.sessions.get(self.selected).map(|s| s.id);
+        let mut previous: std::collections::BTreeMap<_, _> =
+            self.sessions.drain(..).map(|s| (s.id, s)).collect();
+        for terminal in terminals {
+            let session = if let Some(mut session) = previous.remove(&terminal.id) {
+                changed |= session.update_catalog(terminal);
+                session
+            } else {
+                changed = true;
+                Session::from_host(client.clone(), terminal)
+            };
+            self.sessions.push(session);
+        }
+        changed |= !previous.is_empty();
+        self.folder_views
+            .retain(|_, id| self.sessions.iter().any(|session| session.id == *id));
+        self.known
+            .retain(|id| self.sessions.iter().any(|session| session.id == *id));
+        if let Some(session) = self
+            .sessions
+            .iter_mut()
+            .find(|session| Some(session.id) == active)
+        {
+            if let Some(display) = display {
+                session.apply_display(*display);
+                changed = true;
+            }
+        } else {
+            self.active = None;
+        }
+        self.selected = selection
+            .and_then(|id| self.sessions.iter().position(|session| session.id == id))
+            .unwrap_or_else(|| self.selected.min(self.sessions.len().saturating_sub(1)));
+        // Do not surface exits that happened before this window joined the host,
+        // or output from unrelated terminals that this window never displayed.
+        let exits: Vec<_> = exits
+            .into_iter()
+            .filter(|exit| previous.contains_key(&exit.id))
+            .map(|mut exit| {
+                exit.was_active = Some(exit.id) == active;
+                exit
+            })
+            .collect();
+        self.exit_cursor = exit_cursor;
+        (changed || !exits.is_empty(), exits)
+    }
+
+    fn clear_remote(&mut self) -> bool {
+        let changed = !self.sessions.is_empty();
+        self.sessions.clear();
+        self.active = None;
+        self.folder_views.clear();
+        self.known.clear();
+        changed
+    }
+
+    pub(crate) fn host_can_launch(&self, client: u64, preview: bool) -> bool {
+        self.sessions.len() < 128
+            && (!preview
+                || !self
+                    .sessions
+                    .iter()
+                    .any(|s| s.preview_owner == Some(client) && s.stopping.is_none()))
+    }
+
+    pub(crate) fn host_reuse_launch(
+        &mut self,
+        client: u64,
+        key: Option<&SessionKey>,
+        folder: &std::path::Path,
+        preview: bool,
+        only_if_empty: bool,
+    ) -> io::Result<Option<host::Terminal>> {
+        let mut matches = self.sessions.iter().filter(|session| {
+            (key.is_some() && session.key.as_ref() == key)
+                || (only_if_empty && session.folder == folder)
+        });
+        let Some(session) = matches.next() else {
+            return Ok(None);
+        };
+        if matches.next().is_some() {
+            return Err(io::Error::other(
+                "Open terminals already exist. Choose one from Sessions.",
+            ));
+        }
+        if session.is_closing() {
+            return Err(io::Error::other(
+                "The existing terminal is closing. Wait for it to exit.",
+            ));
+        }
+        if preview || session.preview_owner.is_some() {
+            return Err(io::Error::other(
+                "The session already has an open terminal.",
+            ));
+        }
+        let id = session.id;
+        self.host_attach(client, id)?;
+        Ok(self
+            .sessions
+            .iter()
+            .find(|session| session.id == id)
+            .map(|session| session.catalog_entry(client)))
+    }
+
+    pub(crate) fn host_launch(
+        &mut self,
+        client: u64,
+        command: &LaunchCommand,
+        key: Option<SessionKey>,
+        title: String,
+        size: (u16, u16),
+        preview: bool,
+    ) -> io::Result<host::Terminal> {
+        let (rows, cols) = host_size(size);
+        self.area = Rect::new(0, 0, cols, rows);
+        self.launch_local(command, key, title, true)
+            .map_err(io::Error::other)?;
+        self.active = None;
+        self.folder_views.clear();
+        let session = self.sessions.last_mut().expect("launched terminal");
+        if preview {
+            session.ownership = Ownership::Preview;
+            session.preview_owner = Some(client);
+        }
+        session.controller = Some((client, 1));
+        Ok(session.catalog_entry(client))
+    }
+
+    pub(crate) fn host_catalog(&self, client: u64, preview: bool) -> Vec<host::Terminal> {
+        self.sessions
+            .iter()
+            .filter(|s| {
+                if preview {
+                    s.preview_owner == Some(client)
+                } else {
+                    s.preview_owner.is_none()
+                }
+            })
+            .map(|s| s.catalog_entry(client))
+            .collect()
+    }
+
+    pub(crate) fn host_display(
+        &self,
+        client: u64,
+        preview: bool,
+        id: u64,
+        known: Option<host::ViewCursor>,
+    ) -> Option<host::Display> {
+        let s = self
+            .sessions
+            .iter()
+            .find(|s| s.id == id && s.preview_owner == preview.then_some(client))?;
+        let screen = s.parser.screen();
+        let known = known.filter(|cursor| cursor.id == id && cursor.reset == s.reset);
+        if known.is_some_and(|cursor| cursor.revision == s.revision) {
+            return None;
+        }
+        Some(host::Display {
+            cursor: host::ViewCursor {
+                id,
+                revision: s.revision,
+                reset: s.reset,
+                history: screen.history_cursor(),
+            },
+            screen: screen.view(known.map(|cursor| cursor.history)),
+            modes: s.modes.clone(),
+            alternate_scroll: s.alternate_scroll,
+        })
+    }
+
+    pub(crate) fn host_attach(&mut self, client: u64, id: u64) -> io::Result<u64> {
+        let session = self
+            .sessions
+            .iter_mut()
+            .find(|s| s.id == id && s.preview_owner.is_none() && s.stopping.is_none())
+            .ok_or_else(missing)?;
+        let token = session
+            .controller
+            .map_or(session.revision, |(_, token)| token)
+            .max(session.revision)
+            + 1;
+        session.set_controller(Some((client, token)));
+        // Keep tokens increasing even across disconnects.
+        session.revision = token;
+        Ok(token)
+    }
+
+    pub(crate) fn host_promote(&mut self, client: u64, id: u64) -> io::Result<()> {
+        let session = self
+            .sessions
+            .iter_mut()
+            .find(|s| s.id == id && s.preview_owner == Some(client) && s.stopping.is_none())
+            .ok_or_else(missing)?;
+        session.preview_owner = None;
+        session.ownership = Ownership::Owned;
+        Ok(())
+    }
+
+    pub(crate) fn host_disconnect(&mut self, client: u64) {
+        for s in &mut self.sessions {
+            if s.preview_owner == Some(client) {
+                s.stop();
+            }
+            if s.controller.is_some_and(|(owner, _)| owner == client) {
+                s.set_controller(None);
+            }
+        }
+    }
+
+    pub(crate) fn host_stop(&mut self, client: u64, id: u64) -> io::Result<()> {
+        let session = self
+            .sessions
+            .iter_mut()
+            .find(|s| s.id == id && s.preview_owner.is_none_or(|owner| owner == client))
+            .ok_or_else(missing)?;
+        session.stop();
+        Ok(())
+    }
+
+    fn controlled(&mut self, client: u64, id: u64, token: u64) -> Option<&mut Session> {
+        self.sessions
+            .iter_mut()
+            .find(|s| s.id == id && s.controller == Some((client, token)) && s.stopping.is_none())
+    }
+
+    pub(crate) fn host_input(
+        &mut self,
+        client: u64,
+        id: u64,
+        token: u64,
+        bytes: Vec<u8>,
+    ) -> io::Result<()> {
+        if let Some(s) = self.controlled(client, id, token) {
+            if s.pty.as_ref().is_some_and(|pty| {
+                pty.queued_bytes.load(std::sync::atomic::Ordering::Relaxed) > 16 * 1024 * 1024
+            }) {
+                return Err(io::Error::other("Terminal input queue is full"));
+            }
+            s.write(bytes)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn host_focus(
+        &mut self,
+        client: u64,
+        id: u64,
+        token: u64,
+        focus: bool,
+    ) -> io::Result<()> {
+        if let Some(s) = self.controlled(client, id, token) {
+            s.focus_child(focus)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn host_resize(
+        &mut self,
+        client: u64,
+        id: u64,
+        token: u64,
+        size: (u16, u16),
+    ) -> io::Result<()> {
+        if let Some(s) = self.controlled(client, id, token) {
+            let size = host_size(size);
+            if s.size != size {
+                s.resize(size)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn host_matching(&self, target: &host::Target) -> Vec<DiscardTerminal> {
+        self.discard_terminals(|s| {
+            s.preview_owner.is_none() && target.matches(s.key.as_ref(), &s.folder)
+        })
+    }
+
+    pub(crate) fn host_stop_matching_previews(&mut self, target: &host::Target) -> bool {
+        let mut found = false;
+        for s in &mut self.sessions {
+            if s.preview_owner.is_some() && target.matches(s.key.as_ref(), &s.folder) {
+                s.stop();
+                found = true;
+            }
+        }
+        found
+    }
+
+    pub(crate) fn host_close_reviewed(
+        &mut self,
+        target: &host::Target,
+        reviewed: &[u64],
+    ) -> (bool, Vec<DiscardTerminal>) {
+        let current = self.host_matching(target);
+        if current
+            .iter()
+            .any(|terminal| !reviewed.contains(&terminal.id))
+        {
+            return (true, current);
+        }
+        for s in &mut self.sessions {
+            if current.iter().any(|terminal| terminal.id == s.id) {
+                s.stop();
+            }
+        }
+        (false, current)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    fn update(host: &vt100::Parser, viewer: &mut vt100::Parser, incremental: bool) {
+        let known = incremental.then(|| viewer.screen().history_cursor());
+        let bytes = serde_json::to_vec(&host.screen().view(known)).unwrap();
+        viewer.apply_view(serde_json::from_slice(&bytes).unwrap());
+    }
+
+    #[test]
+    fn remote_views_preserve_styled_history_and_independent_scrollback() {
+        let mut host = vt100::Parser::new(3, 12, 10);
+        let mut viewer = vt100::Parser::new(1, 1, 10);
+        host.process("\x1b[31m界\x1b[0m\r\ntwo\r\nthree\r\nfour".as_bytes());
+        update(&host, &mut viewer, false);
+        viewer.set_scrollback(1);
+        let cell = viewer.screen().cell(0, 0).unwrap();
+        assert_eq!(cell.contents(), "界");
+        assert_eq!(cell.fgcolor(), vt100::Color::Idx(1));
+        assert!(viewer.screen().cell(0, 1).unwrap().is_wide_continuation());
+
+        host.process(b"\r\nfive\x1b[?1049hAlternate");
+        update(&host, &mut viewer, true);
+        assert_eq!(viewer.screen().contents(), "Alternate");
+        host.process(b"\x1b[?1049l");
+        update(&host, &mut viewer, true);
+        assert_eq!(viewer.screen().scrollback(), 2);
+        assert_eq!(viewer.screen().viewport_start(), 0);
+        assert_eq!(viewer.screen().cell(0, 0).unwrap().contents(), "界");
+        assert_eq!(host.screen().scrollback(), 0);
+
+        host.process(b"\x1bcFresh");
+        update(&host, &mut viewer, false);
+        assert_eq!(viewer.screen().scrollback(), 0);
+        assert_eq!(viewer.screen().contents(), "Fresh");
+    }
+}

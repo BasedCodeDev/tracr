@@ -5,7 +5,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
-from pty_support import Terminal
+from pty_support import Terminal, terminal_runtime
 import pty
 import select
 import signal
@@ -34,9 +34,10 @@ for action in ('normal', 'nonzero', 'ctrl-c', 'sigterm', 'kill-timeout', 'reload
         def setup():
             os.setsid()
             fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
-        child = subprocess.Popen([binary, '--codex-home', directory, '--codex-bin', str(executable), str(home / 'listed')],
+        command = [binary, '--codex-home', directory, '--codex-bin', str(executable), str(home / 'listed')]
+        child = subprocess.Popen(command,
                                  stdin=slave, stdout=slave, stderr=slave, preexec_fn=setup,
-                                 env={**os.environ, 'XDG_STATE_HOME': str(home/'state'), 'TERM': 'xterm-256color', **({'TRACR_DEV_CONTROL': directory} if action == 'reload' else {})})
+                                 env={**os.environ, 'XDG_STATE_HOME': str(home/'state'), 'XDG_RUNTIME_DIR': terminal_runtime(), 'TERM': 'xterm-256color', **({'TRACR_DEV_CONTROL': directory} if action == 'reload' else {})})
         output = bytearray()
         screen = Terminal.__new__(Terminal)
         screen.output = output
@@ -112,11 +113,23 @@ for action in ('normal', 'nonzero', 'ctrl-c', 'sigterm', 'kill-timeout', 'reload
             if action == 'reload':
                 assert (home / 'ack').exists()
             assert termios.tcgetattr(slave) == original, 'terminal attributes not restored'
-            try:
+            if action in ('sigterm', 'kill-timeout'):
                 os.kill(launch['pid'], 0)
-                raise AssertionError('resume child survived')
-            except ProcessLookupError:
-                pass
+                reopened = Terminal(command)
+                try:
+                    reopened.send(b'g')
+                    reopened.expect('Open terminals')
+                    reopened.expect('Task')
+                    reopened.send(b'\x1b[3~')
+                    reopened.expect('Close this terminal?')
+                    reopened.send(b'\r')
+                    reopened.expect('No open terminals')
+                    reopened.send(b'g')
+                    reopened.wait(lambda: 'Open terminals' not in reopened.text())
+                    reopened.finish()
+                finally:
+                    reopened.close()
+            assert not Path(f"/proc/{launch['pid']}").exists(), 'resume child survived explicit close'
             print(action + ': passed')
         finally:
             if child.poll() is None:

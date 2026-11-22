@@ -2,7 +2,7 @@
 """Optional real-Codex input/scroll smoke test; synthetic fixture, no submitted prompt.
 Run from the repository root: python tests/fixtures/app-server/input_check.py /path/to/codex
 """
-import json, sys, tempfile, importlib.util, time
+import json, sys, tempfile, importlib.util
 from pathlib import Path
 from unittest.mock import patch
 root = Path.cwd()
@@ -52,16 +52,19 @@ with tempfile.TemporaryDirectory(prefix='tracr-real-input-') as temp:
         terminal.send(b'\x1b[<64;200;10M'*40)
         terminal.expect('HISTORY-0100')
         assert 'HISTORY-0249' not in terminal.text()
-        for _ in range(30):
-            terminal.send(b'\x1b[<65;200;10M'*8)
-            until=time.monotonic()+0.1
-            terminal.wait(lambda: time.monotonic()>until)
-            if 'HISTORY-0249' in terminal.text(): break
-        terminal.expect('HISTORY-0249')
-        terminal.send(b'\x02')
+        terminal.send(b'\x1b[<65;200;10M'*40)
+        terminal.wait(lambda: 'HISTORY-0249' in terminal.text() and 'type to return' not in terminal.text())
+        terminal.send(b'\x1b`')
+        terminal.wait(terminal.drawer_focused)
+        terminal.send(b'g')
+        terminal.expect('Open terminals')
+        terminal.send(b'\x1b[3~')
+        terminal.expect('Close this terminal?')
+        terminal.send(b'\r')
+        terminal.expect('No open terminals')
+        terminal.send(b'g')
+        terminal.wait(lambda: 'Open terminals' not in terminal.text())
         terminal.send(b'q')
-        terminal.expect('Close all owned terminals and quit?')
-        terminal.send(b'y')
         terminal.wait(lambda: terminal.child.poll() is not None)
         assert b'\x1b[<u' in terminal.output
         print('Real Codex: enhanced negotiation, Ctrl+Backspace deletes a word, Ctrl+U, wheel up/down and protocol cleanup passed; no prompt submitted')

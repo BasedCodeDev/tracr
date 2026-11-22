@@ -1,0 +1,253 @@
+"""Two Tracr windows share the same PTY, including across a window restart."""
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import sys
+import tempfile
+import time
+
+from pty_support import Terminal, terminal_runtime
+
+
+def exited(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
+
+
+def picker(window):
+    window.send(b'g')
+    window.expect('Open terminals')
+
+
+def close_selected(window, pid, *, from_picker=True):
+    window.send(b'\x1b[3~' if from_picker else b'x')
+    window.expect('Close this terminal?')
+    window.send(b'\r')
+    window.wait(lambda: exited(pid))
+
+
+binary = str(Path(sys.argv[1]).resolve())
+with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
+    root = Path(directory)
+    project = root / 'listed'
+    project.mkdir()
+    fake = root / 'fake'
+    shutil.copyfile(Path(__file__).with_name('fake.py'), fake)
+    fake.chmod(0o755)
+    other_home = root / 'other'
+    other_project = other_home / 'listed'
+    other_project.mkdir(parents=True)
+    for home, folder in ((root, project), (other_home, other_project)):
+        (home / 'fake.json').write_text(json.dumps({
+            'report_size': True, 'scroll_fixture': True, 'shared_update': True, 'read_cwd': str(folder),
+        }))
+    command = [binary, '--codex-home', directory, '--codex-bin', str(fake), str(project)]
+    other_command = [binary, '--codex-home', str(other_home), '--codex-bin', str(fake), str(other_project)]
+    clipboard = root / 'clipboard.txt'
+    copy = root / 'wl-copy'
+    copy.write_text('#!/bin/sh\ncat > "$TRACR_FIXTURE_CLIPBOARD"\n')
+    copy.chmod(0o755)
+
+    # Recover a socket left by a previous host, including in a long runtime path.
+    host_dir = Path(terminal_runtime()) / 'tracr'
+    host_dir.mkdir(mode=0o700)
+    fd = os.open(host_dir, os.O_DIRECTORY)
+    try:
+        with socket.socket(socket.AF_UNIX) as stale:
+            stale.bind(f'/proc/self/fd/{fd}/terminals.sock')
+    finally:
+        os.close(fd)
+
+    windows = []
+    try:
+        # Both clients start while neither has waited for the host to come up.
+        first = Terminal(command, {**os.environ, 'TRACR_FIXTURE_LAUNCH_TOKEN': 'first',
+                                   'PATH': str(root) + os.pathsep + os.environ['PATH'],
+                                   'WAYLAND_DISPLAY': 'test-clipboard',
+                                   'TRACR_FIXTURE_CLIPBOARD': str(clipboard)},
+                         start_in_sessions=False)
+        windows.append(first)
+        second = Terminal(other_command, {**os.environ, 'TRACR_FIXTURE_LAUNCH_TOKEN': 'second'},
+                          start_in_sessions=False)
+        windows.append(second)
+        for window in windows:
+            window.wait(window.drawer_focused)
+            window.send(b'\x1b')
+            window.wait(lambda: not window.drawer_focused())
+        first.send(b'n')
+        first.expect('COMPOSER')
+
+        def launch():
+            return json.loads((root / 'launch.json').read_text())
+
+        new_pid = launch()['pid']
+        assert launch()['args'][0] == '--cd'
+        assert launch()['launch_token'] == 'first'
+
+        second.inspect('ID: first')
+        second.send(b'\r')
+        other_launch = other_home / 'launch.json'
+        second.wait(other_launch.exists)
+        independent = json.loads(other_launch.read_text())
+        independent_pid = independent['pid']
+        assert independent['launch_token'] == 'second'
+        assert independent['cwd'] == str(other_project)
+        second.expect('COMPOSER')
+
+        second.send(b'\x02')
+        picker(second)
+        second.expect('New session')
+        second.expect('○ Task')
+        second.expect('other/listed')
+        second.resize(80, 145)
+        second.send(b'\x1b[H\r')
+        second.expect('HISTORY-0199')
+        first.expect('Read-only')
+
+        def size():
+            return json.loads((root / f'terminal-size-{new_pid}.json').read_text())
+
+        second.wait(lambda: size()['columns'] == 145 and size()['rows'] == 80)
+        assert not exited(new_pid)
+        assert len(list(root.rglob('launch-*.json'))) == 2
+
+        first.resize(40, 180)
+        second.send(b'b')
+        second.expect('SHARED-UPDATE-1')
+        marker = 'SHARED-UPDATE-1'
+        first.expect(marker)
+        row = next(row for row in range(first.dimensions[0]) if marker in first.line(row))
+        start = first.line(row).index(marker) + 1
+        end = start + len(marker) - 1
+        first.send(f'\x1b[<0;{start};{row+1}M\x1b[<32;{end};{row+1}M'
+                   f'\x1b[<0;{end};{row+1}m\x1bc'.encode())
+        first.wait(lambda: clipboard.exists() and clipboard.read_text() == marker)
+        first.send(b'\x1b[<64;20;10M' * 3)
+        first.expect('↑ 9 lines')
+        first.wait(lambda: 'SHARED-UPDATE-1' not in first.text())
+        top = first.line(1)
+        assert 'HISTORY-' in top
+        second.send(b'b')
+        second.expect('SHARED-UPDATE-2')
+        first.expect('↑ 10 lines')
+        assert first.line(1) == top
+        assert 'SHARED-UPDATE-2' not in first.text()
+        first.send(b'\x1b[<64;20;10M' * 25)
+        first.expect('HISTORY-0100')
+        assert 'HISTORY-0100' not in second.text()
+        first.send(b'\x1b[<65;20;10M' * 50)
+        first.expect('SHARED-UPDATE-2')
+        first.expect('Read-only · Enter to take control')
+        first.send(b'u\x1b[13;2u\x1b[13;1:2u\x1b[13;1:3u')
+        second.send(b'r')
+        inputs = root / 'terminal-input.bin'
+        second.wait(lambda: inputs.exists() and inputs.read_bytes().endswith(b'r'))
+        assert b'u' not in inputs.read_bytes()
+        assert (size()['rows'], size()['columns']) == (80, 145)
+
+        # Report all key events so even a leaked Enter release would reach the child.
+        second.send(b'e')
+        first.expect('KEY-EVENTS')
+        before = inputs.read_bytes()
+        assert before.endswith(b're')
+        first.resize(80, 180)
+        first.send(b'\r')
+        second.expect('Read-only')
+        first.wait(lambda: 'Read-only' not in first.text())
+        first.wait(lambda: size()['columns'] == 180 and size()['rows'] == 80)
+        assert inputs.read_bytes() == before
+        first.send(b'\x1b[13;1:2u\x1b[13;1:3u\r')
+        first.expect('KEY-EVENTS-DONE')
+        assert inputs.read_bytes() == before + b'\x1b[13;1u'
+        first.send(b's')
+        first.wait(lambda: inputs.read_bytes().endswith(b'us'))
+
+        for window in windows:
+            window.send(b'\x02q')
+            window.wait(lambda: window.child.poll() is not None)
+            assert window.child.returncode == 0
+        assert not exited(new_pid) and not exited(independent_pid)
+
+        reopened = Terminal(command)
+        # A drawer focused on the common parent shows folders from both profiles.
+        observer = Terminal([*command[:-1], str(root)], start_in_sessions=False)
+        windows.extend([reopened, observer])
+        picker(reopened)
+        reopened.expect('Open terminals (2)')
+        reopened.expect('○ New session')
+        reopened.send(b'\x1b[H\r')
+        reopened.expect('HISTORY-0199')
+        reopened.send(b't')
+        reopened.wait(lambda: inputs.read_bytes().endswith(b'ust'))
+
+        observer.expect_focus('Folders')
+        observer.expect('○ New session')
+        observer.send(b'\x1b[B')
+        observer.wait(lambda: any('>' in line and '○ New session' in line
+                                  for line in observer.text().splitlines()))
+        observer.send(b'\r')
+        observer.expect('HISTORY-0199')
+        reopened.expect('Read-only')
+        observer.send(b'b')
+        observer.wait(lambda: inputs.read_bytes().endswith(b'ustb'))
+        assert len(list(root.rglob('launch-*.json'))) == 2
+
+        observer.send(b'\x1b`')
+        observer.expect_focus('Folders')
+        observer.expect('◆ New session')
+        close_selected(observer, new_pid, from_picker=False)
+        observer.wait(lambda: '◆ New session' not in observer.text()
+                      and '○ New session' not in observer.text())
+        reopened.wait(lambda: 'HISTORY-0199' not in reopened.text())
+        picker(reopened)
+        reopened.expect('Open terminals (1)')
+        reopened.expect('○ Task')
+        close_selected(reopened, independent_pid)
+        reopened.expect('No open terminals')
+        reopened.send(b'g')
+        reopened.wait(lambda: 'Open terminals' not in reopened.text())
+        reopened.finish()
+        observer.finish()
+
+        # Both windows see an empty folder and press Enter before either can
+        # depend on the next shared-terminal inventory poll.
+        empty = root / 'empty'
+        empty.mkdir()
+        race_command = [*command[:-1], str(empty)]
+        race = [Terminal(race_command, start_in_sessions=False) for _ in range(2)]
+        windows.extend(race)
+        for window in race:
+            window.expect_focus('Folders')
+            window.expect('No sessions currently shown')
+        for window in race:
+            window.send(b'\r')
+        for window in race:
+            window.expect('COMPOSER')
+        launches = [json.loads(path.read_text()) for path in root.glob('launch-*.json')]
+        created = [launch for launch in launches if launch['cwd'] == str(empty)]
+        assert len(created) == 1, created
+        race[1].send(b'\x02')
+        picker(race[1])
+        race[1].expect('Open terminals (1)')
+        close_selected(race[1], created[0]['pid'])
+        race[1].expect('No open terminals')
+        race[1].send(b'g')
+        race[1].wait(lambda: 'Open terminals' not in race[1].text())
+        race[0].wait(lambda: 'COMPOSER' not in race[0].text())
+        for window in race:
+            window.finish()
+
+        # The host removes its socket once both the terminals and clients are gone.
+        deadline = time.monotonic() + 5
+        while (host_dir / 'terminals.sock').exists() and time.monotonic() < deadline:
+            time.sleep(.05)
+        assert not (host_dir / 'terminals.sock').exists()
+        print('shared terminals: passed')
+    finally:
+        for window in windows:
+            window.close()

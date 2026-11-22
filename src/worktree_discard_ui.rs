@@ -338,6 +338,26 @@ impl Modal {
         }
     }
 
+    pub(crate) fn terminal_target(&self) -> Option<crate::terminal_host::Target> {
+        use crate::terminal_host::Target as TerminalTarget;
+        match &self.target {
+            Target::Session(target) | Target::Archive(target) => {
+                Some(TerminalTarget::Session(target.session.key.clone()))
+            }
+            Target::Worktree {
+                selected, previous, ..
+            } => previous
+                .as_deref()
+                .map(Journal::root)
+                .or(selected.as_deref())
+                .map(TerminalTarget::worktree),
+        }
+    }
+
+    pub(crate) fn terminal_error(&mut self, error: String) {
+        self.error = Some(error);
+    }
+
     pub(crate) fn terminals(&self, manager: &Manager) -> Vec<DiscardTerminal> {
         match &self.target {
             Target::Session(target) | Target::Archive(target) => {
@@ -498,6 +518,11 @@ impl Modal {
                 self.show_archive_feedback(session_archive::Feedback::new(
                     "The Tracr terminal closed. Choose Retry to archive the session.",
                 ));
+            } else if current.is_empty() && self.resuming_worktree() {
+                self.show_blocked(
+                    Vec::new(),
+                    "The Tracr terminals closed. Choose Retry to continue discard.".into(),
+                );
             } else {
                 self.refresh(current, false);
             }
@@ -570,10 +595,6 @@ impl Modal {
             return;
         }
         if release && !self.can_release() {
-            return;
-        }
-        if !release && let Some(approved) = self.resume.take() {
-            self.start_worktree(approved, true);
             return;
         }
         let approved = self
@@ -674,6 +695,23 @@ impl Modal {
         matches!(&self.task, Some(Task::Archive(task)) if task.is_finished())
     }
 
+    pub(crate) fn resuming_worktree(&self) -> bool {
+        self.resume.is_some()
+    }
+
+    pub(crate) fn start_resume(&mut self) {
+        if self.task.is_none()
+            && let Some(approved) = self.resume.take()
+        {
+            self.local = None;
+            self.start_worktree(approved, true);
+        }
+    }
+
+    pub(crate) fn applying(&self) -> bool {
+        matches!(self.task, Some(Task::Discard(_) | Task::Worktree(_)))
+    }
+
     pub(crate) fn executing(&self) -> bool {
         matches!(
             self.task,
@@ -756,11 +794,16 @@ impl Modal {
             return None;
         }
         match self.task.take().expect("ready task") {
-            Task::Review { task, .. } => {
+            Task::Review { task, releasing } => {
                 match task.await.unwrap_or_else(|e| Err(e.to_string())) {
                     Ok((Ok(_), _)) if self.resume.is_some() => self.show_blocked(
                         Vec::new(),
-                        "Idle release checks finished. Choose Retry to continue discard.".into(),
+                        if releasing {
+                            "Idle release checks finished. Choose Retry to continue discard."
+                        } else {
+                            "Choose Retry to continue discard."
+                        }
+                        .into(),
                     ),
                     Ok((Ok(plan), text)) => self.review = Some((plan, CachedBody::new(text))),
                     Ok((Err(blockers), text)) => self.show_blocked(blockers, text),
@@ -1196,8 +1239,9 @@ impl Modal {
                 parts[0]
             };
             self.limit.set(body.draw(frame, body_area, self.scroll));
+            let status = self.error.as_deref().map(safe_text).unwrap_or(progress);
             frame.render_widget(
-                Paragraph::new(progress).wrap(Wrap { trim: true }),
+                Paragraph::new(status).wrap(Wrap { trim: true }),
                 regions.status,
             );
             modal::buttons(
@@ -1227,7 +1271,14 @@ impl Modal {
             }
             self.limit.set(body.draw(frame, regions.body, self.scroll));
             frame.render_widget(
-                Paragraph::new(self.copy_status.as_deref().unwrap_or("")).wrap(Wrap { trim: true }),
+                Paragraph::new(
+                    self.copy_status
+                        .as_deref()
+                        .or(self.error.as_deref())
+                        .map(safe_text)
+                        .unwrap_or_default(),
+                )
+                .wrap(Wrap { trim: true }),
                 regions.status,
             );
             let long_width = 22 + 18 * u16::from(copy) + 30 * u16::from(release);
@@ -1452,6 +1503,7 @@ mod tests {
         assert!(!modal.ready());
 
         let exit = ExitNotice {
+            preview_owner: None,
             id: 1,
             exit_verified: false,
             failed: true,

@@ -13,7 +13,7 @@ import sys
 import tempfile
 import termios
 import time
-from pty_support import Terminal
+from pty_support import Terminal, terminal_runtime
 
 binary = str(Path(sys.argv[1]).resolve())
 project = Path(__file__).resolve().parents[3]
@@ -43,16 +43,18 @@ with tempfile.TemporaryDirectory(prefix='tracr-folder-') as tmp:
             fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
         child = subprocess.Popen([runner, '--config', 'config.toml', 'browse', '--fixture', 'catalog.json', path],
                                  cwd=root, stdin=slave, stdout=slave, stderr=slave,
-                                 preexec_fn=setup, env={**os.environ, 'TERM':'xterm-256color', 'CARGO_NET_OFFLINE':'true'})
+                                 preexec_fn=setup, env={**os.environ, 'TERM':'xterm-256color',
+                                                        'XDG_RUNTIME_DIR': terminal_runtime(),
+                                                        'CARGO_NET_OFFLINE':'true'})
         output = bytearray()
         screen = Terminal.__new__(Terminal)
         screen.output = output
         try:
             deadline = time.monotonic() + 20
-            marker = b'DIRECTMATCH' if path == '.' else b'currently shown'
-            while marker not in output:
-                assert child.poll() is None, bytes(output[-1500:])
-                assert time.monotonic() < deadline, bytes(output[-1500:])
+            marker = 'DIRECTMATCH' if path == '.' else 'No sessions currently shown'
+            while marker not in screen.text():
+                assert child.poll() is None, screen.text()[-1500:]
+                assert time.monotonic() < deadline, screen.text()[-1500:]
                 if select.select([master], [], [], .1)[0]:
                     output.extend(os.read(master, 65536))
             assert b'SIBLINGEXCLUDED' not in output

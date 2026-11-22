@@ -314,10 +314,11 @@ With fewer than 12 content rows, only the focused drawer panel is shown.
   visible beside the session list on wide screens.
 - Up / Down or `k/j` selects items. In Folders, `l` expands a folder;
   Left / `h` collapses it or selects its displayed parent.
-- Enter opens the only session, or starts creation when a folder has no
-  sessions. With multiple sessions, the main view shows the list. The drawer
-  hides for coding; focus moves to the session or session list. Incomplete discovery
-  does not start a session automatically.
+- Enter opens the only existing session or attaches to the highlighted terminal.
+  With multiple choices, keyboard focus moves to Sessions. An open terminal can
+  appear there before its history is discovered. Enter starts a new session
+  automatically after discovery confirms there are no open terminals or
+  unarchived sessions in the folder. Press **n** to start another session.
 - Drawer selection and scroll positions survive toggles and terminal resizes.
   Dialogs belong to the area that opened them: toggling preserves unfinished
   forms in both areas. Background operations continue and their results return
@@ -576,32 +577,45 @@ picker navigates to its folder.
 **Ctrl+B** backgrounds the terminal and remembers the session-list view for that folder; selecting an
 open session reattaches without restarting it. **Ctrl+C** still interrupts Codex. **Alt+backtick** toggles the drawer without backgrounding the terminal; input belongs
 to the drawer while open and returns to the coding area when closed.
-From the browser, press **g** for Open terminals (including newly started sessions).
-The navigator lists open terminals with aligned provider and status columns; use
-↑/↓ or j/k to select, Enter to attach, and g or Escape to return.
-Press **Delete** in the navigator or **x** in Sessions to request closure.
-Press **Enter** to confirm or **Escape** to cancel.
-New terminals keep their own entries until closed; tracr does not infer their
-Codex session identity from timing or directory names.
+From the browser, press **g** for Open terminals. The picker lists running terminals
+from every Tracr window under the same Linux user, including newly started sessions.
+Use ↑/↓ or j/k to select, Enter to attach, and g or Escape to return.
 
-Each tracr instance owns its terminals. Quitting with open terminals asks before
-closing them. Multiple tracr instances can open the same Codex session, each with
-its own terminal UI and dimensions. Codex provides shared conversation behaviour
-through its built-in shared server; tracr does not synchronise terminal output.
-Local terminal UIs do not persist after their owning tracr exits. Inside tmux with
-its default prefix, press Ctrl+B twice
-to send the background shortcut through to tracr.
+The Folders drawer also shows shared terminals under their folders, including
+collapsed folders. Up and Down take one stop per folder with zero or one
+terminal. A sole terminal is highlighted. With multiple terminals, they stop
+on each terminal row. Press **Enter**
+to attach from a terminal row or a folder with one terminal. Press **Left** from a
+terminal row to return to its folder.
 
-Exiting Codex restores the session list and refreshes metadata.
-Ctrl-C belongs to Codex while its terminal is focused; SIGTERM to tracr terminates
-its owned child process groups, with a five-second grace period. See the relinking section below
-for supported versions and permission configurations.
+Attaching from either view opens the same live terminal and scrollback. The latest
+attachment controls keyboard input, mouse reporting to the child, and terminal size.
+Earlier attachments can still watch, scroll, and select text. With the read-only
+terminal focused, press **Enter** to take control. Tracr consumes that press.
+
+Quitting Tracr leaves terminals running in a per-user background process. Open a
+new Tracr window and use the Folders drawer or **g** to return to them. Use **x**
+from a terminal row, a folder with one terminal, or Sessions to close
+an individual terminal for all viewers. In the picker, use **Delete**.
+Press **Enter** to confirm or **Escape** to cancel. Exiting Codex also
+closes that terminal and refreshes session metadata. Terminals last as long as
+the background process runs, up to logout if the system ends user processes,
+a crash, or reboot.
+
+Opening a saved session from Sessions reuses its running Tracr terminal across
+windows. If two windows enter an empty folder at once, they share the terminal
+created by the first window. Press **n** to deliberately start another session.
+Attach from the Folders drawer or **g** to open an exact running terminal.
+Inside tmux with its default prefix, press
+Ctrl+B twice to send the background shortcut through to Tracr. Ctrl+C belongs to Codex while its terminal is
+focused.
 
 Resume and inline PTY checks (no real sessions or inference):
 
 ```sh
 python tests/fixtures/app-server/resume_check.py target/debug/tracr
 python tests/fixtures/app-server/inline_check.py target/debug/tracr
+python tests/fixtures/app-server/terminal_share_check.py target/debug/tracr
 python tests/fixtures/app-server/drawer_check.py target/debug/tracr
 ```
 
@@ -612,9 +626,10 @@ no account credentials or external model inference):
 python tests/fixtures/app-server/shared_check.py target/debug/tracr /absolute/path/to/codex
 ```
 
-Verified with Codex 0.171.0: both UIs receive updates and accept input, use
-independent terminal sizes, and a newly attached UI can resolve an existing
-approval. Closing one Tracr leaves the other UI usable. The optional
+The native check exercises one shared terminal. The latest attachment controls
+input and terminal size. Quitting a window leaves the terminal running, and
+confirming closure closes it for all viewers. A newly attached window can answer
+an existing Codex approval. The optional
 `./scripts/check.sh --codex /absolute/path/to/codex` run includes this check.
 
 ## Checks

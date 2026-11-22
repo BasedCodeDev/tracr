@@ -8,7 +8,7 @@ const MODE_ALTERNATE_SCREEN: u8 = 0b0000_1000;
 const MODE_BRACKETED_PASTE: u8 = 0b0001_0000;
 
 /// The xterm mouse handling mode currently in use.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Copy, Clone, Debug, Eq, PartialEq)]
 pub enum MouseProtocolMode {
     /// Mouse handling is disabled.
     None,
@@ -41,7 +41,7 @@ impl Default for MouseProtocolMode {
 }
 
 /// The encoding to use for the enabled `MouseProtocolMode`.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Copy, Clone, Debug, Eq, PartialEq)]
 pub enum MouseProtocolEncoding {
     /// Default single-printable-byte encoding.
     Default,
@@ -82,6 +82,16 @@ pub struct Screen {
     errors: usize,
 }
 
+/// Rendering state for a viewer which does not parse the PTY's byte stream.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct ScreenView {
+    grid: crate::grid::GridView,
+    modes: u8,
+    mouse_mode: MouseProtocolMode,
+    mouse_encoding: MouseProtocolEncoding,
+    reset: bool,
+}
+
 impl Screen {
     pub(crate) fn new(
         size: crate::grid::Size,
@@ -108,6 +118,33 @@ impl Screen {
 
             errors: 0,
         }
+    }
+
+    /// Cursor identifying the end of the primary screen's retained history.
+    pub fn history_cursor(&self) -> u64 {
+        self.grid.history_cursor()
+    }
+
+    /// Snapshot the current display and any missing primary-screen history.
+    pub fn view(&self, known_history: Option<u64>) -> ScreenView {
+        ScreenView {
+            grid: self.grid().view(known_history),
+            modes: self.modes,
+            mouse_mode: self.mouse_protocol_mode,
+            mouse_encoding: self.mouse_protocol_encoding,
+            reset: known_history.is_none(),
+        }
+    }
+
+    pub(crate) fn apply_view(&mut self, view: ScreenView) {
+        if view.reset {
+            let (rows, cols) = self.size();
+            *self = Self::new(crate::grid::Size { rows, cols }, self.grid.scrollback_len());
+        }
+        self.modes = view.modes;
+        self.mouse_protocol_mode = view.mouse_mode;
+        self.mouse_protocol_encoding = view.mouse_encoding;
+        self.grid_mut().apply_view(view.grid, view.reset);
     }
 
     pub(crate) fn set_size(&mut self, rows: u16, cols: u16) {

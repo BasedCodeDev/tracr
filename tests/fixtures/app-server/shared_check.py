@@ -11,10 +11,16 @@ import sys
 import threading
 import time
 
-from pty_support import Terminal
+from pty_support import Terminal, stop_terminal_host
 from real_check import history_visible, stop_daemons, submit_status, verify_status
 from real_status_check import Owner, probe
 from diagnostics import run_cli, scratch_dir
+
+
+def take_control(client):
+    client.expect('Read-only')
+    client.send(b'\r')
+    client.wait(lambda: 'Read-only' not in client.text())
 
 
 def main():
@@ -88,11 +94,13 @@ def main():
             submit_status(client)
             client.wait(lambda: tid in client.text())
             verify_status(client.text(), tid, str(project))
-        result['checks'].append('two ordinary resumes display the same session')
+        result['checks'].append('two ordinary resumes share one terminal')
         first, second = clients
-        second.resize(40, 120)
+        first.expect('Read-only')
+        second.resize(40, 180)
         first.resize(60, 180)
-        result['checks'].append('independent terminal dimensions')
+        first.expect('Read-only')
+        result['checks'].append('the latest attachment controls the terminal')
         # Connect using a relative path to stay below AF_UNIX's pathname limit.
         previous = Path.cwd()
         try:
@@ -102,6 +110,7 @@ def main():
             os.chdir(previous)
         assert tid in owner.call('thread/loaded/list', {})['data']
         for number, sender in enumerate([first, second], 1):
+            take_control(sender)
             prompt = f'SHARED_INPUT_{number}'
             sender.send(prompt.encode())
             sender.expect(prompt)
@@ -114,13 +123,10 @@ def main():
         assert len(turns) == 3, 'expected fixture turn plus two UI turns'
         assert len({turn['id'] for turn in turns}) == 3, 'duplicate turns'
         result['checks'].append('input from either UI produces one response visible in both')
-        second.send(b'\x02')
-        second.expect('Open here')
-        second.send(b'q')
-        second.expect('Close all owned terminals and quit?')
-        second.send(b'y')
+        second.send(b'\x02q')
         second.wait(lambda: second.child.poll() is not None)
         assert second.child.returncode == 0
+        take_control(first)
         first.send(b'SHARED_INPUT_3')
         first.expect('SHARED_INPUT_3')
         time.sleep(.3)
@@ -135,15 +141,28 @@ def main():
         first.expect('Allow the disposable shared-session approval check?')
         joining = Terminal(command, env)
         clients.append(joining)
+        joining.resize(45, 180)
         joining.inspect('ID: ' + tid)
         joining.send(b'\r')
         joining.expect('Allow the disposable shared-session approval check?')
-        joining.send(b'\r')
+        take_control(first)
+        joining.expect('Read-only')
+        first.expect('Allow the disposable shared-session approval check?')
+        first.send(b'\r')
         for client in [first, joining]:
             client.expect('SHARED_APPROVAL_DONE')
         turns = owner.call('thread/read', {'threadId': tid, 'includeTurns': True})['thread']['turns']
         assert len(turns) == 5
-        result['checks'].append('newly attached UI resolves an existing approval for both views')
+        result['checks'].append('Enter takes control before a second Enter resolves the approval')
+        joining.send(b'\x02g')
+        joining.expect('Open terminals (1)')
+        joining.send(b'\x1b[3~')
+        joining.expect('Close this terminal?')
+        joining.send(b'\r')
+        joining.expect('No open terminals')
+        first.wait(lambda: 'Read-only' not in first.text()
+                   and 'SHARED_APPROVAL_DONE' not in first.text())
+        result['checks'].append('confirmed closure reaches both windows')
         result['status'] = 'passed'
     except Exception as error:
         result['error'] = str(error)
@@ -152,6 +171,8 @@ def main():
         for index, client in enumerate(clients):
             (root / f'terminal-{index}.bin').write_bytes(client.output)
             client.close()
+        if clients:
+            stop_terminal_host()
         if owner:
             owner.close()
         if env:

@@ -17,7 +17,7 @@ const ACTIVE_TURN: &str = "Finish the active turn in Codex, then choose Retry.";
 pub(crate) struct Feedback {
     pub message: String,
     pub details: Option<String>,
-    pub release: Option<SessionSummary>,
+    pub release: Option<Box<SessionSummary>>,
 }
 
 impl Feedback {
@@ -92,7 +92,8 @@ pub(crate) async fn archive(state: &Path, target: &SessionTarget) -> Result<(), 
                 feedback.release = tokio::time::timeout(Duration::from_secs(12), idle_candidate(target))
                     .await
                     .ok()
-                    .flatten();
+                    .flatten()
+                    .map(Box::new);
                 if feedback.release.is_some() {
                     feedback.message.push_str(" You can also try releasing the idle session here.");
                 }

@@ -769,8 +769,9 @@ fn empty_folder_creation_picker_and_validation() {
     browser.begin_refresh();
     assert_eq!(
         handle_key(&mut browser, &mut view, key(KeyCode::Enter)),
-        Action::ResumeSelected
+        Action::Continue
     );
+    assert!(view.source_picker.is_none());
 }
 
 #[tokio::test]

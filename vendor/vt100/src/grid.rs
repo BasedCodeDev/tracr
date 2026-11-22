@@ -16,6 +16,17 @@ pub struct Grid {
     scrolled: u64,
 }
 
+/// A display update with only the scrollback rows the viewer is missing.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct GridView {
+    size: Size,
+    pos: Pos,
+    rows: Vec<crate::row::Row>,
+    history_start: u64,
+    history_from: u64,
+    history: Vec<crate::row::Row>,
+}
+
 impl Grid {
     pub fn new(size: Size, scrollback_len: usize) -> Self {
         Self {
@@ -173,6 +184,56 @@ impl Grid {
     ) -> Option<&mut crate::cell::Cell> {
         self.drawing_row_mut(pos.row)
             .and_then(|r| r.get_mut(pos.col))
+    }
+
+    pub fn view(&self, known_history: Option<u64>) -> GridView {
+        let start = self.history_start();
+        let from = known_history.unwrap_or(start).clamp(start, self.scrolled);
+        GridView {
+            size: self.size,
+            pos: self.pos,
+            rows: self.rows.clone(),
+            history_start: start,
+            history_from: from,
+            history: self
+                .scrollback
+                .iter()
+                .skip((from - start) as usize)
+                .cloned()
+                .collect(),
+        }
+    }
+
+    pub fn apply_view(&mut self, view: GridView, reset: bool) {
+        let extra = if reset {
+            self.scrollback.clear();
+            self.scrollback_offset = 0;
+            0
+        } else {
+            view.history_from.saturating_sub(self.scrolled)
+        };
+        let keep_from = view.history_start.max(self.history_start());
+        let remove = (keep_from - self.history_start()).min(self.scrollback.len() as u64);
+        self.scrollback.drain(..remove as usize);
+        if view.history_from != self.scrolled {
+            self.scrollback.clear();
+        }
+        let scrolled = view.history_from + view.history.len() as u64;
+        self.scrollback.extend(view.history);
+        if self.scrollback_offset > 0 {
+            self.scrollback_offset = self
+                .scrollback_offset
+                .saturating_add((extra + scrolled - view.history_from) as usize)
+                .min(self.scrollback.len());
+        }
+        self.scrolled = scrolled;
+        self.rows = view.rows;
+        self.size = view.size;
+        self.pos = view.pos;
+    }
+
+    pub fn history_cursor(&self) -> u64 {
+        self.scrolled
     }
 
     pub fn history_start(&self) -> u64 {
@@ -735,13 +796,13 @@ impl Grid {
     }
 }
 
-#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct Size {
     pub rows: u16,
     pub cols: u16,
 }
 
-#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct Pos {
     pub row: u16,
     pub col: u16,

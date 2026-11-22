@@ -646,7 +646,7 @@ impl Reader {
 }
 
 /// Child-selected keyboard modes, independent for the primary and alternate screen.
-#[derive(Default)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Modes {
     stacks: [Vec<u8>; 2],
     pub alternate: bool,

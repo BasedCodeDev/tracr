@@ -47,6 +47,11 @@ impl Parser {
         self.screen.set_scrollback(rows);
     }
 
+    /// Update the display without interpreting PTY output or emitting replies.
+    pub fn apply_view(&mut self, view: crate::ScreenView) {
+        self.screen.apply_view(view);
+    }
+
     /// Returns a reference to a `Screen` object containing the terminal
     /// state.
     #[must_use]

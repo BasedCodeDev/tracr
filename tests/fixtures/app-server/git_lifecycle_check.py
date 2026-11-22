@@ -121,7 +121,7 @@ os.execv(os.environ['GIT_TEST_REAL'], [os.environ['GIT_TEST_REAL'], *args])
                 terminal.send(b'\x1b[Z');terminal.expect_focus('Folders')
                 terminal.send(b'z')  # Reveal the main checkout outside the focused worktree.
                 for direction in [b'\x1b[A'] * 40 + [b'\x1b[B'] * 100:
-                    if any(re.search(r'> .*project \(', terminal.line(row)) for row in range(terminal.dimensions[0])):
+                    if any(re.search(r'> .*project(?:\s|$)', terminal.line(row)) for row in range(terminal.dimensions[0])):
                         break
                     terminal.send(direction)
                     deadline = time.monotonic() + .15
@@ -129,7 +129,7 @@ os.execv(os.environ['GIT_TEST_REAL'], [os.environ['GIT_TEST_REAL'], *args])
                 terminal.expect('[HEAD] History 299'); terminal.expect(f'[{main_branch}]')
                 terminal.send(b'l')
                 for direction in [b'\x1b[A'] * 40 + [b'\x1b[B'] * 100:
-                    if any(re.search(r'> .* (?:listed|feature) \(', terminal.line(row)) for row in range(terminal.dimensions[0])):
+                    if any(re.search(r'> .* (?:listed|feature)(?:\s|$)', terminal.line(row)) for row in range(terminal.dimensions[0])):
                         break
                     terminal.send(direction)
                     deadline = time.monotonic() + .15

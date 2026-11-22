@@ -1,4 +1,4 @@
-use crate::browser::{Browser, Discovery, FolderFilter, safe_text};
+use crate::browser::{Browser, Discovery, FolderFilter, FolderRow, safe_text};
 use crate::scrollbar;
 use crossterm::{
     event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
@@ -17,7 +17,9 @@ use ratatui::{
     },
 };
 use std::{
+    collections::BTreeMap,
     io::{self, IsTerminal},
+    path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -275,6 +277,7 @@ pub struct AreaDialogs {
     pub preparing: bool,
     pub source_picker: Option<usize>,
     pub creation_folder: Option<std::path::PathBuf>,
+    pub automatic_creation: bool,
     pub worktree_picker: Option<WorktreePicker>,
     pub relink: Option<RelinkModal>,
     pub folder_move: Option<crate::folder_move_ui::Modal>,
@@ -381,10 +384,159 @@ pub(crate) fn list_index(code: KeyCode, index: usize, len: usize, page: usize) -
     }
 }
 
+#[doc(hidden)]
+pub enum FolderPaneRow {
+    Folder(FolderRow),
+    Terminal {
+        id: u64,
+        folder: PathBuf,
+        label: String,
+        depth: usize,
+        status: Span<'static>,
+    },
+}
+
+impl FolderPaneRow {
+    fn depth(&self) -> usize {
+        match self {
+            Self::Folder(row) => row.depth,
+            Self::Terminal { depth, .. } => *depth,
+        }
+    }
+
+    #[cfg(test)]
+    fn text(&self) -> String {
+        match self {
+            Self::Folder(row) => format!("{} ({})", safe_text(&row.label), row.count),
+            Self::Terminal { label, .. } => label.clone(),
+        }
+    }
+}
+
+fn folder_navigation_stops(rows: &[FolderPaneRow]) -> impl DoubleEndedIterator<Item = usize> + '_ {
+    // A folder's terminal rows are consecutive and sit immediately after it.
+    let is_terminal = move |index| matches!(rows.get(index), Some(FolderPaneRow::Terminal { .. }));
+    (0..rows.len()).filter(move |&index| {
+        if is_terminal(index) {
+            is_terminal(index + 1) || (index > 0 && is_terminal(index - 1))
+        } else {
+            !(is_terminal(index + 1) && is_terminal(index + 2))
+        }
+    })
+}
+
+fn folder_navigation_target(
+    rows: &[FolderPaneRow],
+    current: Option<usize>,
+    delta: isize,
+) -> Option<usize> {
+    let target = current.unwrap_or(0).saturating_add_signed(delta);
+    let mut stops = folder_navigation_stops(rows);
+    if delta < 0 {
+        stops
+            .rfind(|&index| index <= target)
+            .or_else(|| folder_navigation_stops(rows).next())
+            .filter(|&index| current.is_none_or(|current| index <= current))
+    } else {
+        stops
+            .find(|&index| index >= target)
+            .or_else(|| folder_navigation_stops(rows).next_back())
+            .filter(|&index| current.is_none_or(|current| index >= current))
+    }
+}
+
+fn folder_terminal_ids<'a>(
+    terminals: &'a crate::inline_terminal::Manager,
+    folder: &'a FolderFilter,
+) -> impl Iterator<Item = u64> + 'a {
+    terminals.open_terminals().filter_map(move |terminal| {
+        matches!(folder, FolderFilter::Path(path) if terminal.folder == *path)
+            .then_some(terminal.id)
+    })
+}
+
+struct SessionTerminalRow {
+    id: u64,
+    title: String,
+    status: Span<'static>,
+}
+
+fn session_terminal_rows(
+    browser: &Browser,
+    view: &View,
+    sessions: &[crate::domain::SessionSummary],
+) -> Vec<SessionTerminalRow> {
+    let FolderFilter::Path(folder) = &browser.folder else {
+        return Vec::new();
+    };
+    if !browser.query.trim().is_empty() {
+        return Vec::new();
+    }
+    view.terminals
+        .borrow()
+        .open_terminals()
+        .filter(|terminal| {
+            browser.folder_matches_path(folder, &terminal.folder)
+                && !sessions
+                    .iter()
+                    .any(|session| terminal.key.as_ref() == Some(&session.key))
+        })
+        .map(|terminal| SessionTerminalRow {
+            id: terminal.id,
+            title: safe_text(&terminal.title),
+            status: terminal.status_span(browser),
+        })
+        .collect()
+}
+
+fn session_choice_index(
+    browser: &Browser,
+    view: &View,
+    sessions: &[crate::domain::SessionSummary],
+    terminals: &[SessionTerminalRow],
+) -> Option<usize> {
+    terminals
+        .iter()
+        .position(|terminal| Some(terminal.id) == view.selected_session_terminal)
+        .map(|index| sessions.len() + index)
+        .or_else(|| {
+            sessions
+                .iter()
+                .position(|session| Some(&session.key) == browser.selected.as_ref())
+        })
+        .or_else(|| (sessions.is_empty() && !terminals.is_empty()).then_some(0))
+}
+
+fn select_session_choice(
+    browser: &mut Browser,
+    view: &mut View,
+    position: impl FnOnce(usize, usize) -> usize,
+) {
+    let sessions = browser.visible();
+    let terminals = session_terminal_rows(browser, view, &sessions);
+    let index = position(
+        session_choice_index(browser, view, &sessions, &terminals).unwrap_or(0),
+        (sessions.len() + terminals.len()).saturating_sub(1),
+    );
+    if let Some(session) = sessions.get(index) {
+        browser.selected = Some(session.key.clone());
+        view.selected_session_terminal = None;
+    } else {
+        view.selected_session_terminal = terminals
+            .get(index.saturating_sub(sessions.len()))
+            .map(|terminal| terminal.id);
+    }
+}
+
 pub struct View {
     pub folder_navigation: FolderNavigation,
     /// Scoped to the displayed frame and its next input; cleared before updates.
-    pub folder_rows_snapshot: Option<std::rc::Rc<Vec<crate::browser::FolderRow>>>,
+    #[doc(hidden)]
+    pub folder_rows_snapshot: Option<std::rc::Rc<Vec<FolderPaneRow>>>,
+    #[doc(hidden)]
+    pub selected_folder_terminal: Option<u64>,
+    #[doc(hidden)]
+    pub selected_session_terminal: Option<u64>,
     pub drawer_reminder: std::cell::Cell<DrawerReminder>,
     // Keyboard focus / explicit opening; wide session browsing also pins visibility.
     pub drawer_open: bool,
@@ -440,6 +592,8 @@ pub struct View {
     pub preparing: bool,
     pub source_picker: Option<usize>,
     pub creation_folder: Option<std::path::PathBuf>,
+    #[doc(hidden)]
+    pub automatic_creation: bool,
     pub worktree_picker: Option<WorktreePicker>,
     pub relink: Option<RelinkModal>,
     pub folder_move: Option<crate::folder_move_ui::Modal>,
@@ -457,6 +611,8 @@ impl Default for View {
         Self {
             folder_navigation: Default::default(),
             folder_rows_snapshot: Default::default(),
+            selected_folder_terminal: None,
+            selected_session_terminal: None,
             drawer_reminder: Default::default(),
             drawer_open: Default::default(),
             drawer_git: Default::default(),
@@ -508,6 +664,7 @@ impl Default for View {
             preparing: Default::default(),
             source_picker: Default::default(),
             creation_folder: Default::default(),
+            automatic_creation: false,
             worktree_picker: Default::default(),
             relink: Default::default(),
             folder_move: Default::default(),
@@ -522,10 +679,117 @@ impl Default for View {
 }
 
 impl View {
-    fn folder_rows(&self, browser: &Browser) -> std::rc::Rc<Vec<crate::browser::FolderRow>> {
-        self.folder_rows_snapshot
-            .clone()
-            .unwrap_or_else(|| std::rc::Rc::new(browser.folder_rows()))
+    fn folder_rows(&self, browser: &Browser) -> std::rc::Rc<Vec<FolderPaneRow>> {
+        self.folder_rows_snapshot.clone().unwrap_or_else(|| {
+            let folders = browser.folder_rows();
+            let terminals = self.terminals.borrow();
+            let mut by_folder: BTreeMap<&Path, Vec<_>> = BTreeMap::new();
+            for terminal in terminals.open_terminals() {
+                by_folder
+                    .entry(terminal.folder.as_path())
+                    .or_default()
+                    .push(terminal);
+            }
+            let mut rows = Vec::with_capacity(folders.len());
+            for row in folders {
+                let children = match &row.filter {
+                    FolderFilter::Path(path) => by_folder
+                        .remove(path.as_path())
+                        .map(|entries| (path.clone(), entries)),
+                    _ => None,
+                };
+                let depth = row.depth + 1;
+                rows.push(FolderPaneRow::Folder(row));
+                if let Some((folder, entries)) = children {
+                    rows.extend(entries.into_iter().map(|terminal| {
+                        let marker = if terminals.active == Some(terminal.id) {
+                            "◆"
+                        } else {
+                            "○"
+                        };
+                        FolderPaneRow::Terminal {
+                            id: terminal.id,
+                            folder: folder.clone(),
+                            label: format!("{marker} {}", safe_text(&terminal.title)),
+                            depth,
+                            status: terminal.status_span(browser),
+                        }
+                    }));
+                }
+            }
+            std::rc::Rc::new(rows)
+        })
+    }
+
+    fn sync_terminal_folders(&self, browser: &mut Browser) -> bool {
+        browser.set_terminal_folders(
+            self.terminals
+                .borrow()
+                .open_terminals()
+                .map(|terminal| terminal.folder.clone())
+                .collect(),
+        )
+    }
+
+    fn folder_selection(&self, browser: &Browser, rows: &[FolderPaneRow]) -> Option<usize> {
+        self.selected_folder_terminal(browser)
+            .and_then(|selected| {
+                rows.iter().position(
+                    |row| matches!(row, FolderPaneRow::Terminal { id, .. } if *id == selected),
+                )
+            })
+            .or_else(|| {
+                rows.iter().position(
+                    |row| matches!(row, FolderPaneRow::Folder(row) if row.filter == browser.folder),
+                )
+            })
+    }
+
+    fn selected_folder_terminal(&self, browser: &Browser) -> Option<u64> {
+        let selected = self.selected_folder_terminal?;
+        let terminals = self.terminals.borrow();
+        let mut ids = folder_terminal_ids(&terminals, &browser.folder);
+        let first = ids.next()?;
+        let second = ids.next()?;
+        (first == selected || second == selected || ids.any(|id| id == selected))
+            .then_some(selected)
+    }
+
+    fn folder_terminal_target(&self, browser: &Browser) -> Option<u64> {
+        self.selected_folder_terminal(browser).or_else(|| {
+            let terminals = self.terminals.borrow();
+            let mut ids = folder_terminal_ids(&terminals, &browser.folder);
+            let first = ids.next()?;
+            ids.next().is_none().then_some(first)
+        })
+    }
+
+    fn select_folder_row(&mut self, browser: &mut Browser, row: &FolderPaneRow) {
+        self.selected_session_terminal = None;
+        match row {
+            FolderPaneRow::Folder(row) => {
+                self.selected_folder_terminal = None;
+                browser.select_folder(row.filter.clone());
+            }
+            FolderPaneRow::Terminal { id, folder, .. } => {
+                self.selected_folder_terminal = Some(*id);
+                if !matches!(&browser.folder, FolderFilter::Path(path) if path == folder) {
+                    browser.select_folder(FolderFilter::Path(folder.clone()));
+                }
+            }
+        }
+    }
+
+    fn selected_session_terminal(&self, browser: &Browser) -> Option<u64> {
+        if self.selected_session_terminal.is_none() && browser.selected.is_some() {
+            return None;
+        }
+        let sessions = browser.visible();
+        let terminals = session_terminal_rows(browser, self, &sessions);
+        let index = session_choice_index(browser, self, &sessions, &terminals)?;
+        terminals
+            .get(index.checked_sub(sessions.len())?)
+            .map(|terminal| terminal.id)
     }
     fn coalesce_navigation(&self) -> bool {
         !self.modal_open()
@@ -597,6 +861,10 @@ impl View {
         std::mem::swap(
             &mut self.creation_folder,
             &mut self.hidden_dialogs.creation_folder,
+        );
+        std::mem::swap(
+            &mut self.automatic_creation,
+            &mut self.hidden_dialogs.automatic_creation,
         );
         std::mem::swap(
             &mut self.worktree_picker,
@@ -2235,6 +2503,7 @@ pub(crate) fn render_picker(
 enum Command {
     ToggleDrawer,
     OpenTerminals,
+    OpenFolderTerminal,
     CloseTerminal,
     CreateWorktree,
     DiscardWorktree,
@@ -2304,6 +2573,7 @@ fn available_when_folders_hidden(command: Command) -> bool {
             | Command::PaneLeft
             | Command::PaneRight
             | Command::EnterFolder
+            | Command::OpenFolderTerminal
             | Command::PreviousPane
     )
 }
@@ -2339,6 +2609,7 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
         }
     }
     use Command::*;
+    let has_folder_terminal = view.context() == 0 && view.folder_terminal_target(browser).is_some();
     let mut entries = vec![
         (Help, "General", "?", "Help / actions"),
         (Quit, "General", "q / Ctrl-C", "Quit tracr"),
@@ -2378,10 +2649,18 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
             "Select Folders",
         ),
         (
-            EnterFolder,
+            if has_folder_terminal {
+                OpenFolderTerminal
+            } else {
+                EnterFolder
+            },
             "Folders",
             "Enter",
-            "Open location / session (drawer stays open)",
+            if has_folder_terminal {
+                "Open terminal"
+            } else {
+                "Open location / session (drawer stays open)"
+            },
         ),
         (
             PreviousItem,
@@ -2397,7 +2676,7 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
     ];
     entries.retain(|entry| {
         (entry.0 != Recover || view.recovery_available)
-            && (entry.0 != EnterFolder || view.context() == 0)
+            && (!matches!(entry.0, EnterFolder | OpenFolderTerminal) || view.context() == 0)
             && (entry.0 != PreviousPane || view.context() == 1)
             && (!matches!(entry.0, PageUp | PageDown | FirstItem | LastItem) || view.context() != 2)
     });
@@ -2445,7 +2724,10 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
     if view.context() == 0 {
         entries.push((CreateWorktree, "Folders", "w", "Create worktree"));
         if let Some(selected) = crate::worktree_discard_ui::selected(browser)
-            && view.discard_recovery_root.as_deref().is_none_or(|root| root == selected)
+            && view
+                .discard_recovery_root
+                .as_deref()
+                .is_none_or(|root| root == selected)
             && crate::worktree_discard_ui::unavailable(browser).is_none()
         {
             entries.push((DiscardWorktree, "Folders", "Delete", "Discard worktree…"));
@@ -2645,13 +2927,21 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
     }
     entries
         .retain(|entry| entry.0 != CreateWorktree || worktree_unavailable(browser, view).is_none());
-    if browser
+    let has_codex = browser
         .specs
         .iter()
-        .any(|spec| matches!(spec, crate::browser::SourceSpec::Codex { .. }))
-        && (view.context() == 1 || !view.terminals.borrow().is_empty())
-    {
+        .any(|spec| matches!(spec, crate::browser::SourceSpec::Codex { .. }));
+    let has_terminal_picker =
+        has_codex && (view.context() == 1 || !view.terminals.borrow().is_empty());
+    if has_terminal_picker {
         entries.push((OpenTerminals, "Terminals", "g", "Open terminals"));
+    }
+    let can_close_terminal = if view.context() == 0 {
+        has_folder_terminal
+    } else {
+        has_terminal_picker
+    };
+    if can_close_terminal {
         entries.push((CloseTerminal, "Terminals", "x", "Close terminal"));
     }
     if view.context() == 0 {
@@ -2828,6 +3118,11 @@ fn worktree_unavailable(browser: &Browser, view: &View) -> Option<String> {
 
 fn unavailable(command: Command, browser: &Browser, view: &View) -> Option<String> {
     match command {
+        Command::OpenFolderTerminal | Command::CloseTerminal
+            if view.context() == 0 && view.folder_terminal_target(browser).is_none() =>
+        {
+            Some("Select an open terminal first.".into())
+        }
         Command::FolderFocus
             if browser.focus_root.is_none() && !matches!(browser.folder, FolderFilter::Path(_)) =>
         {
@@ -3355,6 +3650,30 @@ fn draw_search(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
     );
 }
 
+pub(crate) fn ellipsize(mut text: String, width: usize) -> String {
+    use unicode_segmentation::UnicodeSegmentation;
+    use unicode_width::UnicodeWidthStr;
+
+    if width == 0 {
+        return String::new();
+    }
+    if text.width() <= width {
+        return text;
+    }
+    let mut available = width - 1;
+    let mut end = 0;
+    for grapheme in text.graphemes(true) {
+        let Some(remaining) = available.checked_sub(grapheme.width()) else {
+            break;
+        };
+        available = remaining;
+        end += grapheme.len();
+    }
+    text.truncate(end);
+    text.push('…');
+    text
+}
+
 /// Slice terminal columns without splitting graphemes or wide glyphs.
 fn graph_viewport(spans: Vec<Span<'static>>, offset: usize, width: usize) -> Line<'static> {
     use unicode_segmentation::UnicodeSegmentation;
@@ -3384,27 +3703,29 @@ fn graph_viewport(spans: Vec<Span<'static>>, offset: usize, width: usize) -> Lin
 
 /// Draw connectors from the complete displayed hierarchy, including projected
 /// worktrees. Filesystem parents and viewport boundaries are not tree endings.
-fn folder_tree_prefixes(rows: &[crate::browser::FolderRow]) -> Vec<String> {
+fn folder_tree_prefixes(rows: &[FolderPaneRow]) -> Vec<String> {
     let mut later_sibling = vec![false; rows.len()];
     let mut depths = Vec::new();
     for (index, row) in rows.iter().enumerate().rev() {
-        while depths.last().is_some_and(|depth| *depth > row.depth) {
+        let depth = row.depth();
+        while depths.last().is_some_and(|sibling| *sibling > depth) {
             depths.pop();
         }
-        later_sibling[index] = depths.last() == Some(&row.depth);
+        later_sibling[index] = depths.last() == Some(&depth);
         if !later_sibling[index] {
-            depths.push(row.depth);
+            depths.push(depth);
         }
     }
     let mut ancestors = Vec::new();
     rows.iter()
         .enumerate()
         .map(|(index, row)| {
-            ancestors.resize(row.depth + 1, false);
-            ancestors[row.depth] = later_sibling[index];
+            let depth = row.depth();
+            ancestors.resize(depth + 1, false);
+            ancestors[depth] = later_sibling[index];
             let mut prefix = String::new();
-            if row.depth > 0 {
-                for &continues in ancestors.iter().take(row.depth.min(20)).skip(1) {
+            if depth > 0 {
+                for &continues in ancestors.iter().take(depth.min(20)).skip(1) {
                     prefix.push_str(if continues { "│  " } else { "   " });
                 }
                 prefix.push_str(if later_sibling[index] {
@@ -3415,6 +3736,15 @@ fn folder_tree_prefixes(rows: &[crate::browser::FolderRow]) -> Vec<String> {
             }
             prefix
         })
+        .collect()
+}
+
+#[cfg(test)]
+fn folder_tree_labels(rows: &[FolderPaneRow]) -> Vec<String> {
+    folder_tree_prefixes(rows)
+        .into_iter()
+        .zip(rows)
+        .map(|(prefix, row)| prefix + &row.text())
         .collect()
 }
 
@@ -3514,6 +3844,32 @@ fn folder_row_line(
     name
 }
 
+fn terminal_tree_line(
+    prefix: String,
+    terminal_label: &str,
+    status: &Span<'static>,
+    width: usize,
+) -> Line<'static> {
+    use unicode_width::UnicodeWidthStr;
+
+    let first_title_column = prefix.width() + "○ ".width();
+    let status_width = status.width();
+    // Leave one column for the title and one between the title and status.
+    let show_status = width >= first_title_column + 2 + status_width;
+    let label_width = if show_status {
+        width - status_width - 1
+    } else {
+        width
+    };
+    let mut line = Line::from(ellipsize(prefix + terminal_label, label_width));
+    if show_status {
+        let padding = width - line.width() - status_width;
+        line.spans.push(Span::raw(" ".repeat(padding)));
+        line.spans.push(status.clone());
+    }
+    line
+}
+
 fn folder_title(browser: &Browser, width: u16) -> String {
     use unicode_width::UnicodeWidthStr;
     let prefix = "Folders · ";
@@ -3521,14 +3877,22 @@ fn folder_title(browser: &Browser, width: u16) -> String {
     let Some(root) = browser.focus_root.as_ref().filter(|_| available > 0) else {
         return "Folders".into();
     };
-    let path = safe_text(&root.display().to_string());
-    let path_width = path.width();
-    if path_width <= available {
-        return format!("{prefix}{path}");
+    format!("{prefix}{}", path_suffix(root, available))
+}
+
+pub(crate) fn path_suffix(path: &std::path::Path, width: usize) -> String {
+    use unicode_width::UnicodeWidthStr;
+    if width == 0 {
+        return String::new();
     }
-    let remaining = available - 1;
+    let path = safe_text(&path.display().to_string());
+    let path_width = path.width();
+    if path_width <= width {
+        return path;
+    }
+    let remaining = width.saturating_sub(1);
     let suffix = graph_viewport(vec![Span::raw(path)], path_width - remaining, remaining);
-    format!("{prefix}…{suffix}")
+    format!("…{suffix}")
 }
 
 fn draw_session_frame(frame: &mut Frame<'_>, area: Rect, title: &str, focused: bool) -> Rect {
@@ -3584,7 +3948,14 @@ fn draw_pane(frame: &mut Frame<'_>, area: Rect, pane: usize, browser: &Browser, 
     match pane {
         0 => {
             let folders = view.folder_rows(browser);
-            let selected = folders.iter().position(|row| row.filter == browser.folder);
+            let selected = view
+                .folder_terminal_target(browser)
+                .and_then(|terminal| {
+                    folders.iter().position(
+                        |row| matches!(row, FolderPaneRow::Terminal { id, .. } if *id == terminal),
+                    )
+                })
+                .or_else(|| view.folder_selection(browser, &folders));
             let title = folder_title(browser, area.width.saturating_sub(2));
             let block = pane_block(&title, view.context() == 0);
             let list_body = block.inner(area);
@@ -3599,10 +3970,17 @@ fn draw_pane(frame: &mut Frame<'_>, area: Rect, pane: usize, browser: &Browser, 
                 .iter()
                 .zip(folder_tree_prefixes(&folders))
                 .map(|(row, prefix)| {
-                    let style = activity_color(browser.folder_activity(&row.filter))
-                        .map_or(Style::default(), |color| Style::default().fg(color));
-                    let name = folder_tree_name(row, prefix, style);
-                    ListItem::new(folder_row_line(name, row, width, style))
+                    ListItem::new(match row {
+                        FolderPaneRow::Folder(row) => {
+                            let style = activity_color(browser.folder_activity(&row.filter))
+                                .map_or(Style::default(), |color| Style::default().fg(color));
+                            let name = folder_tree_name(row, prefix, style);
+                            folder_row_line(name, row, width, style)
+                        }
+                        FolderPaneRow::Terminal { label, status, .. } => {
+                            terminal_tree_line(prefix, label, status, width)
+                        }
+                    })
                 })
                 .collect();
             frame.render_widget(block, area);
@@ -3685,6 +4063,12 @@ fn draw_pane(frame: &mut Frame<'_>, area: Rect, pane: usize, browser: &Browser, 
             } else {
                 browser.visible()
             };
+            let terminals = if preview.is_none() {
+                session_terminal_rows(browser, view, &sessions)
+            } else {
+                Vec::new()
+            };
+            let count = sessions.len() + terminals.len();
             let selected = preview
                 .as_ref()
                 .map(|s| &s.key)
@@ -3713,11 +4097,11 @@ fn draw_pane(frame: &mut Frame<'_>, area: Rect, pane: usize, browser: &Browser, 
                 })
                 .unwrap_or_else(|| browser.scope_label());
             let body = draw_session_frame(frame, area, &scope, focused);
-            if sessions.is_empty() {
+            if count == 0 {
                 draw_empty_sessions(frame, body, browser, focused);
                 return;
             }
-            let total_rows = sessions.len() * 3;
+            let total_rows = count * 3;
             let visible_rows = usize::from(body.height);
             // Preserve eight columns for essential status labels in tiny panes.
             let right_padding = area
@@ -3751,9 +4135,25 @@ fn draw_pane(frame: &mut Frame<'_>, area: Rect, pane: usize, browser: &Browser, 
                         Line::default(),
                     ])
                 })
+                .chain(terminals.iter().map(|terminal| {
+                    ListItem::new(vec![
+                        Line::styled(
+                            terminal.title.clone(),
+                            Style::default().add_modifier(Modifier::BOLD),
+                        ),
+                        Line::from(vec![
+                            terminal.status.clone(),
+                            Span::raw(" · Enter Open · x Close terminal"),
+                        ]),
+                        Line::default(),
+                    ])
+                }))
                 .collect();
-            let mut state = ListState::default()
-                .with_selected(sessions.iter().position(|s| Some(&s.key) == selected));
+            let mut state = ListState::default().with_selected(if preview.is_some() {
+                sessions.iter().position(|s| Some(&s.key) == selected)
+            } else {
+                session_choice_index(browser, view, &sessions, &terminals)
+            });
             view.session_rows_drawn
                 .set(inner.height > 0 && inner.width > 0);
             view.session_page_size.set(visible_rows / 3);
@@ -4223,7 +4623,11 @@ fn creation_sources(browser: &Browser) -> Vec<usize> {
         .collect()
 }
 fn enter_folder(browser: &mut Browser, view: &mut View) -> Action {
-    if !matches!(browser.folder, FolderFilter::Path(_)) {
+    let FolderFilter::Path(folder) = browser.folder.clone() else {
+        return Action::Continue;
+    };
+    if let Some(id) = view.folder_terminal_target(browser) {
+        open_terminal(view, id);
         return Action::Continue;
     }
     if view.drawer_open {
@@ -4233,18 +4637,116 @@ fn enter_folder(browser: &mut Browser, view: &mut View) -> Action {
     view.git_focus = false;
     browser.query.clear();
     browser.reconcile(0);
+    view.selected_session_terminal = None;
+    // Reveal the list even if this folder previously displayed a terminal.
+    let mut terminals = view.terminals.borrow_mut();
+    terminals.sync_folder(Some(&folder));
+    terminals.background();
+    drop(terminals);
     if browser.loading() || browser.diagnostics().iter().any(|source| !source.complete) {
         return Action::Continue;
     }
-    let sessions = browser.visible();
-    match sessions.as_slice() {
-        [] => execute_command(Command::Create, browser, view),
-        [session] => {
+    let mut sessions = browser.visible();
+    sessions.retain(|session| !session.archived);
+    let terminals = session_terminal_rows(browser, view, &sessions);
+    match (sessions.as_slice(), terminals.as_slice()) {
+        ([], []) => create_session(browser, view, true),
+        ([], [terminal]) => {
+            open_session_terminal(browser, view, terminal.id);
+            Action::Continue
+        }
+        ([session], []) => {
             browser.selected = Some(session.key.clone());
             execute_command(Command::Resume, browser, view)
         }
         _ => Action::Continue,
     }
+}
+
+fn open_terminal(view: &mut View, id: u64) {
+    let result = {
+        let mut terminals = view.terminals.borrow_mut();
+        let closing = terminals
+            .open_terminals()
+            .any(|terminal| terminal.id == id && terminal.is_closing());
+        if closing {
+            Err("The terminal is closing. Wait for it to exit before reopening the session.")
+        } else if terminals.activate(id) {
+            Ok(())
+        } else {
+            Err("The terminal could not be attached. Try again after the list refreshes.")
+        }
+    };
+    if let Err(message) = result {
+        view.message = Some(message.into());
+        return;
+    }
+    if view.drawer_open {
+        view.toggle_drawer();
+    }
+    view.focus = 1;
+    view.git_focus = false;
+    view.message = None;
+}
+
+fn open_session_terminal(browser: &mut Browser, view: &mut View, id: u64) {
+    open_terminal(view, id);
+    if view.message.is_none() {
+        let folder = view.terminals.borrow().active_folder();
+        if let Some(folder) = folder
+            && !matches!(&browser.folder, FolderFilter::Path(path) if path == &folder)
+        {
+            browser.open_folder(folder);
+        }
+    }
+}
+
+fn create_session(browser: &mut Browser, view: &mut View, automatic: bool) -> Action {
+    if let Some(reason) = unavailable(Command::Create, browser, view) {
+        view.message = Some(reason);
+        return Action::Continue;
+    }
+    if view.drawer_open {
+        view.toggle_drawer();
+    }
+    view.focus = 1;
+    view.creation_folder = match &browser.folder {
+        FolderFilter::Path(path) => Some(path.clone()),
+        _ => None,
+    };
+    view.automatic_creation = automatic;
+    let sources = creation_sources(browser);
+    if sources.len() == 1 {
+        return Action::CreateNew(sources[0]);
+    }
+    view.source_picker = Some(0);
+    view.source_page_size.set(0);
+    view.source_control = 0;
+    Action::Continue
+}
+
+fn reusable_terminal(view: &mut View, key: &crate::domain::SessionKey) -> bool {
+    let owned = view
+        .terminals
+        .borrow()
+        .open_terminals()
+        .find(|terminal| terminal.key.as_ref() == Some(key))
+        .map(|terminal| terminal.id);
+    if let Some(id) = owned {
+        open_terminal(view, id);
+        return true;
+    }
+    let mut preview = view.session_preview.borrow_mut();
+    if !preview.terminals.owns(key) {
+        return false;
+    }
+    if preview.promote(&mut view.terminals.borrow_mut(), key) {
+        view.message = None;
+    } else {
+        view.message =
+            Some("The terminal preview is closing. Try opening the session after it exits.".into());
+    }
+    true
 }
 
 fn can_create(browser: &Browser) -> bool {
@@ -4810,7 +5312,7 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
             return Action::Continue;
         }
         KeyCode::Char('g') => Command::OpenTerminals,
-        KeyCode::Char('x') if view.focus == 1 => Command::CloseTerminal,
+        KeyCode::Char('x') => Command::CloseTerminal,
         KeyCode::Char('q') => Command::Quit,
         KeyCode::Char('/') => Command::Search,
         KeyCode::Char('r') => Command::Refresh,
@@ -4854,11 +5356,16 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
         KeyCode::Home => Command::FirstItem,
         KeyCode::End => Command::LastItem,
         KeyCode::Enter if key.kind == KeyEventKind::Repeat => return Action::Continue,
+        KeyCode::Enter if view.focus == 0 && view.folder_terminal_target(browser).is_some() => {
+            Command::OpenFolderTerminal
+        }
         KeyCode::Enter if view.focus == 0 => Command::EnterFolder,
         KeyCode::Enter
-            if view.focus == 1 && can_create(browser) && browser.visible().is_empty() =>
+            if view.focus == 1
+                && view.selected_session_terminal(browser).is_none()
+                && browser.visible().is_empty() =>
         {
-            Command::Create
+            Command::EnterFolder
         }
         KeyCode::Enter => Command::Resume,
         _ => return Action::Continue,
@@ -4867,6 +5374,15 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
 }
 
 fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> Action {
+    if view.context() == 1
+        && matches!(
+            command,
+            Command::Info | Command::Relink | Command::ArchiveSession | Command::DeleteSession
+        )
+        && view.selected_session_terminal(browser).is_some()
+    {
+        return Action::Continue;
+    }
     if git_preview_blocked(browser, view)
         && matches!(
             command,
@@ -5085,12 +5601,27 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
         }
         Command::OpenTerminals => {
             view.git_zoomed = false;
-            view.terminals.borrow_mut().picker = true;
+            view.terminals.borrow_mut().open_picker();
         }
-        Command::CloseTerminal => view
-            .terminals
-            .borrow_mut()
-            .request_close(browser.selected.as_ref()),
+        Command::OpenFolderTerminal => {
+            if let Some(id) = view.folder_terminal_target(browser) {
+                open_terminal(view, id);
+            }
+            return Action::Continue;
+        }
+        Command::CloseTerminal => {
+            if view.context() == 0 {
+                if let Some(id) = view.folder_terminal_target(browser) {
+                    view.terminals.borrow_mut().request_close_id(id);
+                }
+            } else if let Some(id) = view.selected_session_terminal(browser) {
+                view.terminals.borrow_mut().request_close_id(id);
+            } else {
+                view.terminals
+                    .borrow_mut()
+                    .request_close(browser.selected.as_ref());
+            }
+        }
         Command::Quit => return Action::Quit,
         Command::Relink => return Action::OpenRelink,
         Command::MoveFolder => return Action::OpenFolderMove,
@@ -5160,18 +5691,14 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
             match view.focus {
                 0 => {
                     let rows = view.folder_rows(browser);
-                    let i = rows
-                        .iter()
-                        .position(|r| r.filter == browser.folder)
-                        .unwrap_or(0);
-                    if let Some(row) = rows.get(
-                        i.saturating_add_signed(delta)
-                            .min(rows.len().saturating_sub(1)),
-                    ) {
-                        browser.select_folder(row.filter.clone());
+                    let current = view.folder_selection(browser, &rows);
+                    if let Some(index) = folder_navigation_target(&rows, current, delta) {
+                        view.select_folder_row(browser, &rows[index]);
                     }
                 }
-                1 => browser.move_selection(delta),
+                1 => select_session_choice(browser, view, |current, last| {
+                    current.saturating_add_signed(delta).min(last)
+                }),
                 _ => {}
             }
         }
@@ -5180,18 +5707,17 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
             match view.focus {
                 0 => {
                     let rows = view.folder_rows(browser);
-                    if let Some(row) = if first { rows.first() } else { rows.last() } {
-                        browser.select_folder(row.filter.clone());
+                    let mut stops = folder_navigation_stops(&rows);
+                    if let Some(index) = if first {
+                        stops.next()
+                    } else {
+                        stops.next_back()
+                    } {
+                        view.select_folder_row(browser, &rows[index]);
                     }
                 }
                 1 => {
-                    let sessions = browser.visible();
-                    browser.selected = (if first {
-                        sessions.first()
-                    } else {
-                        sessions.last()
-                    })
-                    .map(|session| session.key.clone());
+                    select_session_choice(browser, view, |_, last| if first { 0 } else { last });
                 }
                 _ => {}
             }
@@ -5204,6 +5730,12 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
             return Action::Continue;
         }
         Command::FolderLeft | Command::FolderRight => {
+            if view.selected_folder_terminal(browser).is_some() {
+                if command == Command::FolderLeft {
+                    view.selected_folder_terminal = None;
+                }
+                return Action::Continue;
+            }
             let FolderFilter::Path(path) = browser.folder.clone() else {
                 return Action::Continue;
             };
@@ -5224,28 +5756,14 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
                 }
             }
         }
-        Command::Create => {
-            if let Some(reason) = unavailable(Command::Create, browser, view) {
-                view.message = Some(reason);
+        Command::Create => return create_session(browser, view, false),
+        Command::Resume => {
+            if view.context() == 1
+                && let Some(id) = view.selected_session_terminal(browser)
+            {
+                open_session_terminal(browser, view, id);
                 return Action::Continue;
             }
-            if view.drawer_open {
-                view.toggle_drawer();
-            }
-            view.focus = 1;
-            view.creation_folder = match &browser.folder {
-                FolderFilter::Path(path) => Some(path.clone()),
-                _ => None,
-            };
-            let sources = creation_sources(browser);
-            if sources.len() == 1 {
-                return Action::CreateNew(sources[0]);
-            }
-            view.source_picker = Some(0);
-            view.source_page_size.set(0);
-            view.source_control = 0;
-        }
-        Command::Resume => {
             if view.drawer_open {
                 view.toggle_drawer();
             }
@@ -5347,6 +5865,16 @@ pub async fn run_with_startup_trace(
         message: browser.state_warning.take(),
         ..View::default()
     };
+    let host = match crate::terminal_host::Client::connect() {
+        Ok(host) => host,
+        Err(error) => {
+            view.message = Some(format!("Could not connect to the terminal host: {error}"));
+            crate::terminal_host::Client::unavailable()
+        }
+    };
+    *view.terminals.get_mut() = crate::inline_terminal::Manager::connected(host.clone(), false);
+    view.session_preview.get_mut().terminals =
+        crate::inline_terminal::Manager::connected(host, true);
     if let Some(path) = browser.state_path.as_deref() {
         match crate::state::drawer_shortcut_learned(path) {
             Ok(true) => {
@@ -5440,6 +5968,7 @@ pub async fn run_with_startup_trace(
             }
             if tick_session_preview(&browser, &view) { idle.wake(); }
             let (terminal_changed, terminal_exits) = view.terminals.borrow_mut().poll();
+            candidates_dirty |= view.sync_terminal_folders(&mut browser);
             let unexpected_terminal_failure = terminal_exits.iter().find(|notice| {
                 notice.failed && notice.was_active
                     && !view.discard.as_ref().is_some_and(|modal| modal.tracks_terminal(notice.id))
@@ -5450,7 +5979,7 @@ pub async fn run_with_startup_trace(
                 }
             }
             if terminal_changed { idle.wake(); }
-            if let Some(error)=view.terminals.borrow_mut().input_error.take() {view.message=Some(error);}
+            if let Some(error)=view.terminals.borrow_mut().input_error.take() {view.message=Some(error); idle.wake();}
             if !terminal_exits.is_empty() {
                 view.select_dialog_area(false);
                 view.message = Some(terminal_exits.iter().map(|notice| notice.message.as_str()).collect::<Vec<_>>().join("; "));
@@ -5550,6 +6079,7 @@ pub async fn run_with_startup_trace(
                 candidates.extend(terminal_folder.iter().cloned());
                 if let FolderFilter::Path(path) = &browser.folder { candidates.push(path.clone()); }
                 candidates.extend(browser.folder_rows().into_iter().filter_map(|r| match r.filter { FolderFilter::Path(p) => Some(p), _ => None }));
+                candidates.extend(browser.terminal_folders().cloned());
                 candidates.extend(browser.all().into_iter().filter_map(|s| s.cwd));
                 candidates.extend(browser.repositories.values().flat_map(|r| r.worktrees.iter().map(|w| w.path.clone())));
                 git_discovery.set_candidates(candidates);
@@ -5625,8 +6155,8 @@ pub async fn run_with_startup_trace(
                 break;
             }
             // Reload is distinct from termination: never interrupt interactive Codex.
-            // Background terminals and mutations must also settle first.
-            if reload_requested && view.terminals.borrow().is_empty() && relink_task.iter().all(Option::is_none) && folder_task.iter().all(Option::is_none)
+            // This window's known terminals and mutations must also settle first.
+            if reload_requested && !view.terminals.borrow().has_known_terminals() && relink_task.iter().all(Option::is_none) && folder_task.iter().all(Option::is_none)
                 && !view.discard.as_ref().is_some_and(|modal| modal.executing())
                 && !view.worktree_create.as_ref().is_some_and(|modal| modal.executing) && !view.hidden_dialogs.worktree_create.as_ref().is_some_and(|modal| modal.executing) {
                 reloading = true;
@@ -5636,7 +6166,12 @@ pub async fn run_with_startup_trace(
                 while input_reader.poll(Duration::ZERO)? { let _ = input_reader.read()?; }
                 let session = modal.session_key().is_some();
                 let refreshing_archive = modal.archive_attempt_ready();
-                if let Some(result) = modal.tick().await {
+                let applying = modal.applying();
+                let result = modal.tick().await;
+                if applying && !modal.applying() {
+                    view.terminals.borrow().release();
+                }
+                if let Some(result) = result {
                     use crate::worktree_discard_ui::Discarded;
 
                     view.discard = None;
@@ -5832,9 +6367,18 @@ pub async fn run_with_startup_trace(
                                 "Resume folder changed to {}. Review it, then press Enter again.",
                                 command.cwd.display()
                             ));
+                        } else if reusable_terminal(&mut view, &command.session.key) {
+                            if view.message.is_none() && browser.folder == ready.origin {
+                                if let Some(folder) = view.terminals.borrow().active_folder() {
+                                    browser.open_folder(folder);
+                                }
+                            }
                         } else {
                             save_folder(&mut browser, last_folder.as_deref(), &mut view);
                             let result = view.terminals.borrow_mut().launch(&command.launch, Some(command.session.key.clone()), command.session.title.clone());
+                            if result.is_ok() {
+                                candidates_dirty |= view.sync_terminal_folders(&mut browser);
+                            }
                             if result.is_ok() && browser.folder == ready.origin {
                                 browser.open_folder(command.cwd.clone());
                                 view.terminals.borrow_mut().sync_folder(Some(&command.cwd));
@@ -5858,7 +6402,8 @@ pub async fn run_with_startup_trace(
             if let Some(info) = view.git_details.as_mut() { info.tick().await; }
             let frame_timing = trace.span("ui_draw_frame");
             let size = terminal.size()?;
-            view.folder_rows_snapshot = Some(std::rc::Rc::new(browser.folder_rows()));
+            view.selected_folder_terminal = view.selected_folder_terminal(&browser);
+            view.folder_rows_snapshot = Some(view.folder_rows(&browser));
             view.session_rows_drawn.set(false);
             terminal.draw(|frame| { draw(frame, &browser, &view); view.terminals.borrow().draw_overlay(frame, &browser); })?;
             frame_timing.finish("ok", None);
@@ -5954,16 +6499,12 @@ pub async fn run_with_startup_trace(
                     view.terminals.borrow_mut().input_rich(&incoming, packet.key.as_ref())
                 } else { Ok(crate::inline_terminal::Input::Pass) };
                 match terminal_input {
-                    Ok(crate::inline_terminal::Input::Quit) => {
-                        if !mutation_running { break; }
-                        view.message = Some("Wait for the running operation to finish before quitting.".into());
-                        continue;
-                    },
                     Ok(result @ (crate::inline_terminal::Input::Consumed | crate::inline_terminal::Input::Reattached)) => {
                         let active = view.terminals.borrow().active;
                         if previous_terminal != active || matches!(result, crate::inline_terminal::Input::Reattached) {
                             let folder = view.terminals.borrow().active_folder();
                             if let Some(folder) = folder {
+                                view.selected_folder_terminal = None;
                                 browser.open_folder(folder.clone());
                                 let mut terminals = view.terminals.borrow_mut();
                                 terminals.sync_folder(Some(&folder));
@@ -6074,8 +6615,19 @@ pub async fn run_with_startup_trace(
                         Action::RetryDiscard | Action::ReleaseDiscardIdle | Action::ApplyDiscard => {
                             if let Some(modal) = view.discard.as_mut() {
                                 let local = modal.terminals(&view.terminals.borrow());
-                                if matches!(action, Action::ApplyDiscard) && local.is_empty() {
-                                    modal.start();
+                                let apply = matches!(action, Action::ApplyDiscard);
+                                let resume = matches!(action, Action::RetryDiscard) && modal.resuming_worktree();
+                                if (apply || resume) && local.is_empty() {
+                                    if let Some(target) = modal.terminal_target() {
+                                        let reservation = view.terminals.borrow_mut().reserve(target);
+                                        match reservation {
+                                            Ok(()) => {
+                                                if apply { modal.start(); } else { modal.start_resume(); }
+                                                if !modal.executing() { view.terminals.borrow().release(); }
+                                            }
+                                            Err(error) => modal.terminal_error(error.to_string()),
+                                        }
+                                    }
                                 } else {
                                     modal.refresh(local, matches!(action, Action::ReleaseDiscardIdle));
                                 }
@@ -6205,7 +6757,7 @@ pub async fn run_with_startup_trace(
                         }
                         Action::Quit => {
                             if mutation_running { view.message = Some("Wait for the running operation to finish before quitting.".into()); }
-                            else if view.terminals.borrow_mut().request_quit() { break; }
+                            else { break; }
                         },
                         Action::Refresh => {
                             view.message = None;
@@ -6221,6 +6773,15 @@ pub async fn run_with_startup_trace(
                         }
                         Action::CreateNew(index) => {
                             let Some(path) = view.creation_folder.take() else { continue; };
+                            let automatic = std::mem::take(&mut view.automatic_creation);
+                            if automatic && (browser.loading()
+                                || browser.diagnostics().iter().any(|source| !source.complete)
+                                || browser.folder_has_unarchived_sessions(&FolderFilter::Path(path.clone()))
+                                || view.terminals.borrow().open_terminals().any(|terminal| browser.folder_matches_path(&path, &terminal.folder)))
+                            {
+                                view.message = Some("Folder sessions changed. Press Enter to select an existing session.".into());
+                                continue;
+                            }
                             let spec = &browser.specs[index];
                             let command = match spec.prepare_new(&path) {
                                 Ok(command) => command,
@@ -6231,7 +6792,11 @@ pub async fn run_with_startup_trace(
                             };
                             let title = format!("New session · {}", path.display());
                             save_folder(&mut browser, last_folder.as_deref(), &mut view);
-                            let result = view.terminals.borrow_mut().launch(&command, None, title);
+                            let result = if automatic {
+                                view.terminals.borrow_mut().launch_in_empty_folder(&command, title)
+                            } else {
+                                view.terminals.borrow_mut().launch(&command, None, title)
+                            };
                             view.focus = 1;
                             view.git_focus = false;
                             match result {
@@ -6240,12 +6805,13 @@ pub async fn run_with_startup_trace(
                             }
                         }
                         Action::ResumeSelected => {
-                            if browser.selected.as_ref().is_some_and(|key| view.terminals.borrow_mut().attach(key)) {
-                                if let Some(folder) = view.terminals.borrow().active_folder() { browser.open_folder(folder); }
-                                let mut terminals = view.terminals.borrow_mut();
-                                let folder = terminals.active_folder();
-                                terminals.sync_folder(folder.as_deref());
-                                view.focus = 1; view.git_focus = false; continue;
+                            if browser.selected.as_ref().is_some_and(|key| reusable_terminal(&mut view, key)) {
+                                if view.message.is_none() {
+                                    if let Some(folder) = view.terminals.borrow().active_folder() {
+                                        browser.open_folder(folder);
+                                    }
+                                }
+                                continue;
                             }
                             if let Some(session) = browser
                                 .visible()
@@ -6819,12 +7385,13 @@ mod cleanup_tests {
     fn folder_navigation_reuses_displayed_rows_and_release_keeps_selection() {
         let mut browser = entry_fixture(3, 1);
         let mut view = folder_view();
-        let rows = std::rc::Rc::new(browser.folder_rows());
-        browser.folder = rows[0].filter.clone();
+        let folders = browser.folder_rows();
+        let rows = view.folder_rows(&browser);
+        browser.folder = folders[0].filter.clone();
         view.folder_rows_snapshot = Some(rows.clone());
         assert!(std::rc::Rc::ptr_eq(&rows, &view.folder_rows(&browser)));
         press(&mut browser, &mut view, KeyCode::Down);
-        assert_eq!(browser.folder, rows[1].filter);
+        assert_eq!(browser.folder, folders[1].filter);
         let selected = browser.folder.clone();
         handle_key(
             &mut browser,
@@ -6840,8 +7407,405 @@ mod cleanup_tests {
         assert!(!std::rc::Rc::ptr_eq(&rows, &next));
         assert!(
             next.iter()
-                .any(|row| row.filter == FolderFilter::Path("/new/tree/leaf".into()))
+                .any(|row| matches!(row, FolderPaneRow::Folder(row)
+                    if row.filter == FolderFilter::Path("/new/tree/leaf".into())))
         );
+    }
+
+    fn launch_folder_terminal(view: &View, folder: &Path, title: &str) -> u64 {
+        let mut terminals = view.terminals.borrow_mut();
+        terminals
+            .launch(
+                &crate::domain::LaunchCommand {
+                    executable: "/bin/sh".into(),
+                    args: vec!["-c".into(), "exec sleep 30".into()],
+                    cwd: folder.into(),
+                    env: vec![],
+                },
+                None,
+                title.into(),
+            )
+            .unwrap();
+        terminals.active.unwrap()
+    }
+
+    fn confirm_terminal_close(view: &View, id: u64) {
+        let mut terminals = view.terminals.borrow_mut();
+        assert!(terminals.has_overlay());
+        terminals
+            .input(&Event::Key(KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+            )))
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while terminals.open_terminals().any(|terminal| terminal.id == id) {
+            terminals.poll();
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn folder_navigation_skips_redundant_stops_in_both_directions() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_owned();
+        let single = root.join("a-single");
+        let multiple = root.join("b-multiple");
+        let nested = multiple.join("nested");
+        let empty = root.join("c-empty");
+        for folder in [&single, &nested, &empty] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let mut browser = Browser::new(vec![]);
+        browser.open_folder(empty.clone());
+        browser.select_folder(FolderFilter::Path(root.clone()));
+        browser.toggle_folder_focus();
+        browser.expanded.insert(multiple.clone());
+        let mut view = folder_view();
+        launch_folder_terminal(&view, &single, "Single");
+        let first = launch_folder_terminal(&view, &multiple, "First");
+        let second = launch_folder_terminal(&view, &multiple, "Second");
+        launch_folder_terminal(&view, &nested, "Nested");
+        view.sync_terminal_folders(&mut browser);
+
+        view.folder_page_size.set(2);
+        for (key, folder, terminal) in [
+            (KeyCode::Home, &root, None),
+            (KeyCode::Down, &single, None),
+            (KeyCode::Char('j'), &multiple, Some(first)),
+            (KeyCode::Down, &multiple, Some(second)),
+            (KeyCode::Down, &nested, None),
+            (KeyCode::Down, &empty, None),
+            (KeyCode::Down, &empty, None),
+            (KeyCode::Up, &nested, None),
+            (KeyCode::Char('k'), &multiple, Some(second)),
+            (KeyCode::Up, &multiple, Some(first)),
+            (KeyCode::Left, &multiple, None),
+            (KeyCode::Up, &single, None),
+            (KeyCode::Up, &root, None),
+            (KeyCode::PageDown, &multiple, Some(first)),
+            (KeyCode::PageDown, &nested, None),
+            (KeyCode::PageUp, &multiple, Some(first)),
+            (KeyCode::End, &empty, None),
+            (KeyCode::PageUp, &nested, None),
+            (KeyCode::Up, &multiple, Some(second)),
+            (KeyCode::Up, &multiple, Some(first)),
+        ] {
+            press(&mut browser, &mut view, key);
+            assert_eq!(
+                browser.folder,
+                FolderFilter::Path(folder.clone()),
+                "{key:?}"
+            );
+            assert_eq!(view.selected_folder_terminal(&browser), terminal, "{key:?}");
+        }
+
+        // The terminal under the cursor becomes the sole terminal in its group.
+        view.terminals.borrow_mut().request_close_id(second);
+        confirm_terminal_close(&view, second);
+        let rows = view.folder_rows(&browser);
+        assert_eq!(view.selected_folder_terminal(&browser), None);
+        assert!(matches!(
+            &rows[view.folder_selection(&browser, &rows).unwrap()],
+            FolderPaneRow::Folder(row) if row.filter == FolderFilter::Path(multiple)
+        ));
+        press(&mut browser, &mut view, KeyCode::Down);
+        assert_eq!(browser.folder, FolderFilter::Path(nested));
+    }
+
+    #[test]
+    fn folder_terminal_rows_follow_the_visible_worktree_hierarchy() {
+        let temp = tempfile::tempdir().unwrap();
+        let main = temp.path().join("main");
+        let linked = temp.path().join("linked");
+        let nested = linked.join("src");
+        let unrelated = temp.path().join("unrelated");
+        for folder in [&main, &nested, &unrelated] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let checkout = |path, branch: &str| crate::git::Worktree {
+            path,
+            head: None,
+            branch: Some(format!("refs/heads/{branch}")),
+            bare: false,
+            locked: false,
+            prunable: false,
+        };
+        let mut browser = Browser::new(vec![]);
+        browser.open_folder(main.clone());
+        browser.install_repository(crate::git::Repository {
+            common_dir: main.join(".git"),
+            git_dir: main.join(".git"),
+            worktrees: vec![
+                checkout(main.clone(), "main"),
+                checkout(linked.clone(), "feature"),
+            ],
+        });
+        browser.expanded.insert(linked.clone());
+        let view = folder_view();
+        launch_folder_terminal(&view, &main, "Main process");
+        launch_folder_terminal(&view, &nested, "Nested process");
+        launch_folder_terminal(&view, &unrelated, "Unrelated process");
+        assert!(view.sync_terminal_folders(&mut browser));
+        browser.toggle_folder_focus();
+
+        assert_eq!(
+            folder_tree_labels(&view.folder_rows(&browser)),
+            [
+                "main (0)",
+                "├─ ○ Main process",
+                "└─ ◇ feature (0)",
+                "   └─ src (0)",
+                "      └─ ○ Nested process",
+            ]
+        );
+        browser.expanded.remove(&main);
+        assert_eq!(
+            folder_tree_labels(&view.folder_rows(&browser)),
+            ["main (0)", "└─ ○ Main process"]
+        );
+    }
+
+    #[test]
+    fn folder_terminal_keys_attach_and_confirm_close_by_id() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("terminal-only");
+        std::fs::create_dir(&folder).unwrap();
+        let mut browser = Browser::new(vec![]);
+        browser.open_folder(temp.path().to_owned());
+        browser.toggle_folder_focus();
+        let mut view = folder_view();
+        let title = "Shared 界👩‍💻 from the same long terminal title";
+        let first = launch_folder_terminal(&view, &folder, title);
+        let second = launch_folder_terminal(&view, &folder, title);
+        view.terminals.borrow_mut().background();
+        view.sync_terminal_folders(&mut browser);
+        let parent = FolderFilter::Path(folder.clone());
+        browser.select_folder(parent.clone());
+
+        press(&mut browser, &mut view, KeyCode::Down);
+        assert_eq!(view.selected_folder_terminal(&browser), Some(first));
+        assert_eq!(view.terminals.borrow().active, None);
+        assert_eq!(browser.folder, parent);
+        press(&mut browser, &mut view, KeyCode::Left);
+        assert_eq!(view.selected_folder_terminal(&browser), None);
+        view.folder_page_size.set(2);
+        press(&mut browser, &mut view, KeyCode::PageDown);
+        assert_eq!(view.selected_folder_terminal(&browser), Some(second));
+
+        for width in [14, 34, 100] {
+            let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(width, 9)).unwrap();
+            terminal
+                .draw(|frame| draw_pane(frame, frame.area(), 0, &browser, &view))
+                .unwrap();
+            let rows: Vec<_> = terminal
+                .backend()
+                .buffer()
+                .content
+                .chunks(usize::from(width))
+                .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+                .collect();
+            if width == 14 {
+                assert_eq!(rows.iter().filter(|row| row.contains("○ S…")).count(), 2);
+                assert!(rows.iter().all(|row| !row.contains("open")));
+                continue;
+            }
+            assert!(rows.iter().any(|row| row.contains("└─ terminal-only")));
+            for prefix in ["├─ ○ Shared", "└─ ○ Shared"] {
+                let row = rows.iter().find(|row| row.contains(prefix)).unwrap();
+                assert_eq!(row.contains('…'), width == 34);
+                assert_eq!(row.contains("terminal title"), width == 100);
+                assert!(row.ends_with("open┃"));
+            }
+        }
+
+        press(&mut browser, &mut view, KeyCode::Up);
+        assert_eq!(view.selected_folder_terminal(&browser), Some(first));
+        press(&mut browser, &mut view, KeyCode::Enter);
+        assert_eq!(view.terminals.borrow().active, Some(first));
+        assert!(!view.drawer_open);
+        assert!(!browser.expanded.contains(&folder));
+
+        view.toggle_drawer();
+        press(&mut browser, &mut view, KeyCode::End);
+        assert_eq!(view.selected_folder_terminal(&browser), Some(second));
+        let entries = menu_entries(&browser, &view);
+        assert!(entries.iter().any(|entry| entry.label == "Open terminal"));
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.command == Command::CloseTerminal)
+        );
+        press(&mut browser, &mut view, KeyCode::Char('x'));
+        assert!(view.terminals.borrow().has_overlay());
+        view.terminals
+            .borrow_mut()
+            .input(&Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)))
+            .unwrap();
+        assert!(!view.terminals.borrow().has_overlay());
+        assert_eq!(view.terminals.borrow().open_terminals().count(), 2);
+
+        press(&mut browser, &mut view, KeyCode::Char('x'));
+        confirm_terminal_close(&view, second);
+        assert_eq!(view.terminals.borrow().active, Some(first));
+        assert_eq!(view.selected_folder_terminal(&browser), None);
+        let rows = view.folder_rows(&browser);
+        assert!(matches!(
+            &rows[view.folder_selection(&browser, &rows).unwrap()],
+            FolderPaneRow::Folder(row) if row.filter == parent
+        ));
+
+        press(&mut browser, &mut view, KeyCode::End);
+        assert_eq!(browser.folder, parent);
+        assert_eq!(view.selected_folder_terminal(&browser), None);
+        for height in [4, 9] {
+            let mut terminal =
+                Terminal::new(ratatui::backend::TestBackend::new(100, height)).unwrap();
+            terminal
+                .draw(|frame| draw_pane(frame, frame.area(), 0, &browser, &view))
+                .unwrap();
+            let highlighted: Vec<_> = terminal
+                .backend()
+                .buffer()
+                .content
+                .chunks(100)
+                .filter(|row| row[1].symbol() == ">")
+                .collect();
+            assert_eq!(highlighted.len(), 1);
+            let text: String = highlighted[0].iter().map(|cell| cell.symbol()).collect();
+            assert!(text.contains("Shared"), "{text}");
+        }
+        assert!(
+            menu_entries(&browser, &view)
+                .iter()
+                .any(|entry| entry.command == Command::OpenFolderTerminal)
+        );
+        view.terminals.borrow_mut().background();
+        press(&mut browser, &mut view, KeyCode::Enter);
+        assert!(!view.drawer_open);
+        assert_eq!(view.terminals.borrow().active, Some(first));
+
+        view.toggle_drawer();
+        press(&mut browser, &mut view, KeyCode::Char('x'));
+        confirm_terminal_close(&view, first);
+        assert!(view.sync_terminal_folders(&mut browser));
+        assert_eq!(browser.folder, FolderFilter::Path(temp.path().to_owned()));
+        assert!(view.terminals.borrow().is_empty());
+    }
+
+    #[test]
+    fn terminal_status_is_shared_and_colored_in_folder_and_picker_rows() {
+        use crate::{browser::Update, domain::RuntimeStatus};
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut browser = entry_fixture(1, 1);
+        let key = browser.visible()[0].key.clone();
+        browser.open_folder(temp.path().to_owned());
+        browser.toggle_folder_focus();
+        let mut view = folder_view();
+        view.terminals
+            .borrow_mut()
+            .launch(
+                &crate::domain::LaunchCommand {
+                    executable: "/bin/sh".into(),
+                    args: vec!["-c".into(), "exec sleep 30".into()],
+                    cwd: temp.path().into(),
+                    env: vec![],
+                },
+                Some(key.clone()),
+                "Tracked terminal".into(),
+            )
+            .unwrap();
+        let tracked = view.terminals.borrow().active.unwrap();
+        let other = launch_folder_terminal(&view, temp.path(), "Other terminal");
+        view.sync_terminal_folders(&mut browser);
+        view.terminals.borrow_mut().picker = true;
+
+        let input = |view: &View, code| {
+            view.terminals
+                .borrow_mut()
+                .input(&Event::Key(KeyEvent::new(code, KeyModifiers::NONE)))
+                .unwrap();
+        };
+        let locate = |cells: &[ratatui::buffer::Cell], text: &str| {
+            cells.windows(text.len()).position(|window| {
+                window
+                    .iter()
+                    .zip(text.bytes())
+                    .all(|(cell, letter)| cell.symbol().as_bytes() == [letter])
+            })
+        };
+        let assert_status = |view: &View, browser: &Browser, label: &str, color, selected| {
+            let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 12)).unwrap();
+            for picker in [false, true] {
+                terminal
+                    .draw(|frame| {
+                        if picker {
+                            view.terminals.borrow().draw_overlay(frame, browser);
+                        } else {
+                            draw_pane(frame, frame.area(), 0, browser, view);
+                        }
+                    })
+                    .unwrap();
+                let (row, title) = terminal
+                    .backend()
+                    .buffer()
+                    .content
+                    .chunks(100)
+                    .find_map(|row| locate(row, "Tracked terminal").map(|title| (row, title)))
+                    .unwrap();
+                assert_eq!(row[title].fg, Color::Reset);
+                assert_eq!(row[title].modifier.contains(Modifier::BOLD), selected);
+                let start = locate(&row[title..], label).unwrap() + title;
+                assert!(row[start..start + label.len()].iter().all(|cell| {
+                    cell.fg == color && cell.modifier.contains(Modifier::BOLD) == selected
+                }));
+                if picker {
+                    assert_eq!(row[start - 14].symbol(), "c");
+                    assert_eq!(row[start - 14].fg, Color::Reset);
+                } else {
+                    assert_eq!(start + label.len(), 99);
+                }
+            }
+        };
+
+        for (runtime, label, color) in [
+            (RuntimeStatus::Unknown, "open", Color::Reset),
+            (RuntimeStatus::Unloaded, "open", Color::Reset),
+            (RuntimeStatus::Idle, "idle", Color::Rgb(255, 255, 170)),
+            (
+                RuntimeStatus::Waiting {
+                    approval: true,
+                    input: false,
+                },
+                "waiting",
+                Color::Rgb(255, 165, 0),
+            ),
+            (RuntimeStatus::Error, "error", Color::Red),
+            (RuntimeStatus::Running, "working", Color::Green),
+        ] {
+            let statuses = match runtime {
+                RuntimeStatus::Unknown | RuntimeStatus::Unloaded => BTreeMap::new(),
+                _ => BTreeMap::from([(key.clone(), runtime)]),
+            };
+            browser.apply(Update::Live {
+                generation: browser.generation,
+                source: 0,
+                statuses,
+                sessions: BTreeMap::new(),
+                error: (runtime == RuntimeStatus::Unknown).then(|| "offline".into()),
+            });
+            view.selected_folder_terminal = Some(other);
+            input(&view, KeyCode::End);
+            assert_status(&view, &browser, label, color, false);
+            view.selected_folder_terminal = Some(tracked);
+            input(&view, KeyCode::Home);
+            assert_status(&view, &browser, label, color, true);
+        }
+        input(&view, KeyCode::Delete);
+        input(&view, KeyCode::Enter);
+        assert_status(&view, &browser, "closing", Color::DarkGray, true);
     }
 
     #[test]
@@ -7068,6 +8032,96 @@ mod cleanup_tests {
     }
 
     #[test]
+    fn empty_sessions_pane_clears_filters_before_deciding_to_create() {
+        let mut browser = entry_fixture(1, 1);
+        browser.query = "does not match".into();
+        let mut view = View::default();
+        assert!(browser.visible().is_empty());
+        assert_eq!(enter(&mut browser, &mut view), Action::ResumeSelected);
+        assert_eq!(browser.visible().len(), 1);
+        assert!(view.creation_folder.is_none());
+    }
+
+    #[test]
+    fn folder_entry_focuses_sessions_for_open_terminals_without_history() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut browser = entry_fixture(0, 1);
+        browser.open_folder(temp.path().to_owned());
+        let mut view = folder_view();
+        let first = launch_folder_terminal(&view, temp.path(), "First terminal");
+        let second = launch_folder_terminal(&view, temp.path(), "Second terminal");
+        assert_eq!(enter(&mut browser, &mut view), Action::Continue);
+        assert!(!view.drawer_open);
+        assert_eq!(view.focus, 1);
+        assert!(view.terminals.borrow().active.is_none());
+        assert!(view.creation_folder.is_none());
+        assert_eq!(view.selected_session_terminal(&browser), Some(first));
+
+        let mut display = Terminal::new(ratatui::backend::TestBackend::new(100, 12)).unwrap();
+        display
+            .draw(|frame| draw_pane(frame, frame.area(), 1, &browser, &view))
+            .unwrap();
+        let text: String = display
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(text.contains("First terminal"));
+        assert!(text.contains("Second terminal"));
+
+        press(&mut browser, &mut view, KeyCode::Down);
+        assert_eq!(view.selected_session_terminal(&browser), Some(second));
+        assert_eq!(enter(&mut browser, &mut view), Action::Continue);
+        assert_eq!(view.terminals.borrow().active, Some(second));
+        assert_eq!(view.terminals.borrow().open_terminals().count(), 2);
+    }
+
+    #[test]
+    fn reusing_a_session_promotes_its_preview_and_waits_for_closing() {
+        let temp = tempfile::tempdir().unwrap();
+        let browser = entry_fixture(1, 1);
+        let key = browser.visible()[0].key.clone();
+        let mut view = View::default();
+        view.session_preview.borrow_mut().key = Some(key.clone());
+        view.session_preview
+            .borrow_mut()
+            .terminals
+            .launch_preview(
+                &crate::domain::LaunchCommand {
+                    executable: "/bin/sh".into(),
+                    args: vec!["-c".into(), "exec sleep 30".into()],
+                    cwd: temp.path().into(),
+                    env: vec![],
+                },
+                key.clone(),
+                "Existing preview".into(),
+            )
+            .unwrap();
+        assert!(reusable_terminal(&mut view, &key));
+        assert!(view.session_preview.borrow().terminals.is_empty());
+        let id = view.terminals.borrow().active.unwrap();
+        assert!(reusable_terminal(&mut view, &key));
+        assert_eq!(view.terminals.borrow().active, Some(id));
+        view.terminals.borrow_mut().request_close_id(id);
+        view.terminals
+            .borrow_mut()
+            .input(&Event::Key(KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+            )))
+            .unwrap();
+        assert!(reusable_terminal(&mut view, &key));
+        assert!(
+            view.message
+                .as_deref()
+                .is_some_and(|text| text.contains("closing"))
+        );
+        assert_eq!(view.terminals.borrow().open_terminals().count(), 1);
+    }
+
+    #[test]
     fn folder_entry_preserves_creation_intent_through_source_picker() {
         let mut browser = entry_fixture(0, 2);
         let mut view = folder_view();
@@ -7113,7 +8167,7 @@ mod cleanup_tests {
         assert_eq!(enter(&mut browser, &mut view), Action::CreateNew(0));
         browser.include_archived = true;
         view = folder_view();
-        assert_eq!(enter(&mut browser, &mut view), Action::ResumeSelected);
+        assert_eq!(enter(&mut browser, &mut view), Action::CreateNew(0));
         browser.folder = FolderFilter::All;
         view = folder_view();
         assert_eq!(enter(&mut browser, &mut view), Action::Continue);
@@ -9508,6 +10562,22 @@ mod folder_viewport_tests {
     }
 
     #[test]
+    fn ellipsis_fits_without_splitting_graphemes() {
+        for (text, width, expected) in [
+            ("short", 10, "short"),
+            ("exact", 5, "exact"),
+            ("界", 0, ""),
+            ("界", 1, "…"),
+            ("a界", 3, "a界"),
+            ("ab界x", 4, "ab…"),
+            ("ab👩‍💻xyz", 5, "ab👩‍💻…"),
+            ("a\u{301}bc", 2, "a\u{301}…"),
+        ] {
+            assert_eq!(super::ellipsize(text.into(), width), expected);
+        }
+    }
+
+    #[test]
     fn folder_connectors_stay_white_while_text_keeps_activity_color() {
         use crate::{
             browser::{FolderFilter, FolderRow, FolderStatusCounts},
@@ -9566,12 +10636,14 @@ mod folder_viewport_tests {
     #[test]
     fn folder_branches_follow_displayed_hierarchy_and_collapsed_siblings() {
         use crate::browser::{FolderFilter, FolderRow};
-        let row = |label: &str, depth| FolderRow {
-            label: label.into(),
-            depth,
-            count: 0,
-            status_counts: Default::default(),
-            filter: FolderFilter::Path(std::path::PathBuf::from(label)),
+        let row = |label: &str, depth| {
+            super::FolderPaneRow::Folder(FolderRow {
+                label: label.into(),
+                depth,
+                count: 0,
+                status_counts: Default::default(),
+                filter: FolderFilter::Path(std::path::PathBuf::from(label)),
+            })
         };
         // The linked worktree's filesystem path is irrelevant to this hierarchy.
         let mut rows = vec![
@@ -9594,7 +10666,10 @@ mod folder_viewport_tests {
             super::folder_tree_prefixes(&rows),
             ["", "├─ ", "└─ ", "   └─ "]
         );
-        assert!(super::folder_attention_line(&rows[0], 10).spans.is_empty());
+        let super::FolderPaneRow::Folder(row) = &rows[0] else {
+            unreachable!();
+        };
+        assert!(super::folder_attention_line(row, 10).spans.is_empty());
     }
 
     #[test]
