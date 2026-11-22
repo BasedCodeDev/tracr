@@ -36,7 +36,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-inline-') as directory:
         terminal.wait(lambda: size()['columns'] == 160 and size()['rows'] == 40)
         terminal.send(b'\x1b`')
         terminal.expect_action('Background session')
-        terminal.wait(lambda: size()['columns'] == 98)
+        terminal.wait(lambda: size()['columns'] == 99)
         # Ctrl+B works while drawer navigation owns input and keeps it open.
         terminal.send(b'\x02')
         terminal.expect('Open here')

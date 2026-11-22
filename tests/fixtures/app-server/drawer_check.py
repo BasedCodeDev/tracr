@@ -91,7 +91,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-drawer-') as directory:
         t.wait(lambda: inputs.exists() and inputs.read_bytes() == b'\t')
         t.send(toggle)
         t.wait(lambda: t.drawer_focused())
-        t.wait(lambda: size()['columns'] == 178)
+        t.wait(lambda: size()['columns'] == 179)
         t.send(b'\t')
         t.send(b'\x1b[C')
         t.wait(lambda: size()['columns'] == 240)
@@ -107,7 +107,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-drawer-') as directory:
         t.send(toggle)
         t.expect_action('Background session')
         assert 'Alt+~' not in t.text()
-        t.wait(lambda: size()['columns'] == 178)
+        t.wait(lambda: size()['columns'] == 179)
         t.send(b'\x1b~')
         t.wait(lambda: size()['columns'] == 240)
         # Resize across the breakpoint while the drawer owns input.
@@ -122,7 +122,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-drawer-') as directory:
         t.send(toggle)
         t.wait(lambda: t.drawer_focused())
         t.resize(30, 120)
-        t.wait(lambda: size()['columns'] == 70)
+        t.wait(lambda: size()['columns'] == 71)
         t.send(toggle)
         t.wait(lambda: size()['columns'] == 120)
         assert size()['pid'] == launch['pid']

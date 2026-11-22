@@ -34,8 +34,12 @@ with tempfile.TemporaryDirectory(prefix='tracr-worktree-overlay-') as directory:
         terminal.expect('FAKE CODING SESSION')
 
         def label(value, framed=False):
-            edge = terminal.dimensions[1] - int(framed)
-            terminal.wait(lambda: terminal.line(0, 0, edge).endswith(value))
+            def matches():
+                row = terminal.line(0, 0, terminal.dimensions[1])
+                has_frame = any(heading in row for heading in ('┏ Codex ━ ', '┌ Codex ─ '))
+                return has_frame == framed and row.endswith(value)
+
+            terminal.wait(matches)
 
         label('feature/overlay')
         terminal.wait(lambda: (home / 'terminal-size.json').exists())
