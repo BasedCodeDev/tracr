@@ -579,7 +579,8 @@ to the drawer while open and returns to the coding area when closed.
 From the browser, press **g** for Open terminals (including newly started sessions).
 The navigator lists open terminals with aligned provider and status columns; use
 ↑/↓ or j/k to select, Enter to attach, and g or Escape to return.
-Use **x** in Sessions or the navigator to close a terminal. Closure requires confirmation.
+Press **Delete** in the navigator or **x** in Sessions to request closure.
+Press **Enter** to confirm or **Escape** to cancel.
 New terminals keep their own entries until closed; tracr does not infer their
 Codex session identity from timing or directory names.
 

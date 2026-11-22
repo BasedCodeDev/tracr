@@ -239,6 +239,7 @@ pub struct ExitNotice {
 pub enum Input {
     Pass,
     Consumed,
+    Reattached,
     Quit,
 }
 impl Manager {
@@ -899,16 +900,15 @@ impl Manager {
                 if key.kind == KeyEventKind::Release {
                     return Ok(Input::Consumed);
                 }
-                match key.code {
-                    KeyCode::Esc | KeyCode::Char('n') => self.confirmation = None,
-                    KeyCode::Char('y') => {
-                        match confirmation {
-                            Confirmation::Quit => return Ok(Input::Quit),
-                            Confirmation::Close(id) => {
-                                if let Some(s) = self.sessions.iter_mut().find(|s| s.id == *id) {
-                                    s.stop();
-                                }
-                            }
+                match (confirmation, key.code) {
+                    (_, KeyCode::Esc | KeyCode::Char('n')) => self.confirmation = None,
+                    (Confirmation::Quit, KeyCode::Char('y')) => return Ok(Input::Quit),
+                    (Confirmation::Close(id), KeyCode::Enter)
+                        if key.kind == KeyEventKind::Press
+                            && key.modifiers == KeyModifiers::NONE =>
+                    {
+                        if let Some(s) = self.sessions.iter_mut().find(|s| s.id == *id) {
+                            s.stop();
                         }
                         self.confirmation = None;
                     }
@@ -943,9 +943,13 @@ impl Manager {
                         if let Some(s) = self.sessions.get(self.selected) {
                             self.activate(s.id);
                             self.picker = false;
+                            return Ok(Input::Reattached);
                         }
                     }
-                    KeyCode::Char('x') => {
+                    KeyCode::Delete
+                        if key.kind == KeyEventKind::Press
+                            && key.modifiers == KeyModifiers::NONE =>
+                    {
                         if let Some(s) = self.sessions.get(self.selected) {
                             self.confirmation = Some(Confirmation::Close(s.id));
                         }
@@ -1294,10 +1298,10 @@ impl Manager {
         }
         if inner.height > 0 {
             frame.render_widget(
-                Paragraph::new(if self.confirmation.is_some() {
-                    "y Confirm · Esc/n Cancel"
-                } else {
-                    "↑/↓ j/k Select · Enter Open · x Close · g/Esc Back"
+                Paragraph::new(match self.confirmation {
+                    Some(Confirmation::Quit) => "y Confirm · Esc/n Cancel",
+                    Some(Confirmation::Close(_)) => "Enter Close · Esc Cancel",
+                    None => "↑/↓ j/k Select · Enter Open · Delete Close · g/Esc Back",
                 })
                 .style(Style::default().fg(Color::DarkGray)),
                 Rect::new(inner.x, inner.bottom() - 1, inner.width, 1),
@@ -2190,9 +2194,12 @@ time.sleep(60)
                 .unwrap();
             assert!(manager.picker);
         }
-        manager
-            .input(&key(KeyCode::Enter, KeyModifiers::NONE))
-            .unwrap();
+        assert!(matches!(
+            manager
+                .input(&key(KeyCode::Enter, KeyModifiers::NONE))
+                .unwrap(),
+            Input::Reattached
+        ));
         assert!(!manager.picker);
         assert_eq!(manager.active, id);
         assert_eq!(manager.sessions[0].pid, pid);
@@ -2475,6 +2482,10 @@ time.sleep(60)
             picker: true,
             ..Manager::default()
         };
+        manager
+            .input(&key(KeyCode::Delete, KeyModifiers::NONE))
+            .unwrap();
+        assert!(manager.picker && manager.confirmation.is_none());
         for title in ["First", "Second", "Last 界"] {
             manager
                 .launch(&command("import time; time.sleep(30)"), None, title.into())
@@ -2530,6 +2541,7 @@ time.sleep(60)
                 if width >= 100 {
                     assert!(text.contains("terminal"));
                     assert!(text.contains("open"));
+                    assert!(text.contains("Enter Open · Delete Close"));
                 }
             }
         }
@@ -2537,13 +2549,40 @@ time.sleep(60)
             .input(&key(KeyCode::Char('k'), KeyModifiers::NONE))
             .unwrap();
         assert_eq!(manager.selected, 1);
+        for ignored in [
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+            KeyEvent::new_with_kind(KeyCode::Delete, KeyModifiers::NONE, KeyEventKind::Repeat),
+            KeyEvent::new_with_kind(KeyCode::Delete, KeyModifiers::NONE, KeyEventKind::Release),
+        ] {
+            manager.input(&Event::Key(ignored)).unwrap();
+            assert!(manager.confirmation.is_none());
+        }
         manager
-            .input(&key(KeyCode::Char('x'), KeyModifiers::NONE))
+            .input(&key(KeyCode::Delete, KeyModifiers::NONE))
             .unwrap();
-        assert!(matches!(manager.confirmation, Some(Confirmation::Close(_))));
+        let selected = manager.sessions[1].id;
+        for ignored in [
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT),
+            KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Repeat),
+            KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Release),
+        ] {
+            manager.input(&Event::Key(ignored)).unwrap();
+            assert!(
+                matches!(manager.confirmation, Some(Confirmation::Close(id)) if id == selected)
+            );
+            assert!(manager.sessions[1].stopping.is_none());
+        }
         for quit in [false, true] {
             if quit {
-                manager.confirmation = Some(Confirmation::Quit);
+                assert!(!manager.request_quit());
+                assert!(matches!(
+                    manager
+                        .input(&key(KeyCode::Enter, KeyModifiers::NONE))
+                        .unwrap(),
+                    Input::Consumed
+                ));
+                assert!(matches!(manager.confirmation, Some(Confirmation::Quit)));
             }
             for (width, height) in [(100, 12), (35, 12), (12, 5), (1, 1)] {
                 let mut terminal =
@@ -2562,7 +2601,11 @@ time.sleep(60)
                     assert!(text.contains("Second"));
                     assert_eq!(text.contains("First"), quit);
                     assert_eq!(text.contains("Last 界"), quit);
-                    assert!(text.contains("y Confirm · Esc/n Cancel"));
+                    assert!(text.contains(if quit {
+                        "y Confirm · Esc/n Cancel"
+                    } else {
+                        "Enter Close · Esc Cancel"
+                    }));
                     assert!(
                         buffer
                             .content
@@ -2577,11 +2620,13 @@ time.sleep(60)
                     }
                 }
             }
+            manager
+                .input(&key(KeyCode::Esc, KeyModifiers::NONE))
+                .unwrap();
+            assert!(manager.confirmation.is_none() && manager.picker);
+            assert_eq!(manager.selected, 1);
+            assert!(manager.sessions[1].stopping.is_none());
         }
-        manager
-            .input(&key(KeyCode::Esc, KeyModifiers::NONE))
-            .unwrap();
-        assert!(manager.confirmation.is_none() && manager.picker);
         manager
             .input(&key(KeyCode::Char('g'), KeyModifiers::NONE))
             .unwrap();
@@ -2807,7 +2852,7 @@ time.sleep(60)
         assert!(!manager.is_empty());
         manager.request_close(Some(&session_key));
         manager
-            .input(&key(KeyCode::Char('y'), KeyModifiers::NONE))
+            .input(&key(KeyCode::Enter, KeyModifiers::NONE))
             .unwrap();
         wait(&mut manager, |m| m.is_empty());
     }
