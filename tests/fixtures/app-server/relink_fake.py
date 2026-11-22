@@ -24,6 +24,9 @@ for line in sys.stdin:
     metadata.write_text(json.dumps({'type':'session_meta','payload':{'id':'session'}})+'\n'+json.dumps({'type':'turn_context','payload':{'active_permission_profile':recorded}})+'\n')
     thread=dict(path=str(metadata),id='session',name=state.get('title', 'Relink fixture'),preview='',cwd=state['cwd'],createdAt=100,updatedAt=state.get('updated_at', 200),source='cli',historyMode='legacy',model='probe',modelProvider='probe',canAcceptDirectInput=True)
     if 'attached_to' in state:thread['attachedToThreadId']=state['attached_to']
+    side = metadata.with_name('side-fixture.jsonl')
+    if state.get('managed'):
+        side.write_text(json.dumps({'type':'session_meta','payload':{'id':'side-fixture'}})+'\n')
     method=request['method'];params=request.get('params',{})
     try:
         if method=='initialize':result={}
@@ -31,7 +34,11 @@ for line in sys.stdin:
             included = params.get('archived', False) == state.get('archived', False)
             if 'attached_to' in state: included &= params.get('attachedToThreadId') == state['attached_to']
             result={'data':[thread] if included else [],'nextCursor':None}
-        elif method=='thread/read':result={'thread':thread}
+        elif method=='thread/read':
+            if params.get('threadId') == 'side-fixture':
+                thread = dict(id='side-fixture', name='Managed side chat', createdAt=101, updatedAt=201,
+                              cwd=state['cwd'], path=str(side), attachedToThreadId='session')
+            result={'thread':thread}
         elif method=='thread/resume':
             if state.get('loaded') or state.get('reattach'):raise RuntimeError('already has an active writer')
             if state.get('archived'):raise RuntimeError('session is archived')

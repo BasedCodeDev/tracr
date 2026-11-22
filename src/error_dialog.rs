@@ -6,17 +6,21 @@ use ratatui::{
 };
 use std::cell::Cell;
 
+use crate::modal::Button;
+
 #[derive(Clone, Copy)]
 pub enum Event {
     None,
     Copy,
     Close,
+    FollowUp,
 }
 pub struct ErrorDialog {
     pub title: String,
     pub summary: String,
     body: String,
     information: bool,
+    follow_up: Option<&'static str>,
     content: Option<crate::info_content::Information>,
     pub scroll: u16,
     pub button_focus: usize,
@@ -35,6 +39,7 @@ impl ErrorDialog {
             summary: summary.into(),
             body: body.into(),
             information: false,
+            follow_up: None,
             content: None,
             scroll: 0,
             button_focus: 1,
@@ -48,6 +53,40 @@ impl ErrorDialog {
         dialog.information = true;
         dialog
     }
+    pub(crate) fn set_follow_up(&mut self, label: &'static str) {
+        self.follow_up = Some(label);
+    }
+
+    fn buttons(&self) -> Vec<Button<Event>> {
+        let mut buttons = vec![
+            Button {
+                action: Event::Copy,
+                label: match (self.follow_up, self.information) {
+                    (Some(_), _) => "Copy",
+                    (None, true) => "Copy information",
+                    (None, false) => "Copy message",
+                },
+                enabled: self.copy_task.is_none(),
+                primary: false,
+            },
+            Button {
+                action: Event::Close,
+                label: "Close",
+                enabled: true,
+                primary: self.follow_up.is_none(),
+            },
+        ];
+        if let Some(label) = self.follow_up {
+            buttons.push(Button {
+                action: Event::FollowUp,
+                label,
+                enabled: true,
+                primary: true,
+            });
+        }
+        buttons
+    }
+
     pub fn set_body(&mut self, body: String) {
         self.body = body;
     }
@@ -70,32 +109,21 @@ impl ErrorDialog {
         self.scroll = self.scroll.min(self.scroll_limit.get());
         match key.code {
             KeyCode::Char('c') if self.copy_task.is_none() => return Event::Copy,
-            KeyCode::Tab | KeyCode::BackTab => crate::modal::cycle(
-                &mut self.button_focus,
-                &[self.copy_task.is_none(), true],
-                key.code == KeyCode::BackTab,
-            ),
+            KeyCode::Tab | KeyCode::BackTab => {
+                let enabled = self
+                    .buttons()
+                    .iter()
+                    .map(|button| button.enabled)
+                    .collect::<Vec<_>>();
+                crate::modal::cycle(
+                    &mut self.button_focus,
+                    &enabled,
+                    key.code == KeyCode::BackTab,
+                );
+            }
             KeyCode::Enter | KeyCode::Char(' ') => {
-                use crate::modal::Button;
-                return crate::modal::activate(
-                    key,
-                    &[
-                        Button {
-                            action: Event::Copy,
-                            label: "Copy",
-                            enabled: self.copy_task.is_none(),
-                            primary: false,
-                        },
-                        Button {
-                            action: Event::Close,
-                            label: "Close",
-                            enabled: true,
-                            primary: true,
-                        },
-                    ],
-                    self.button_focus,
-                )
-                .unwrap_or(Event::None);
+                return crate::modal::activate(key, &self.buttons(), self.button_focus)
+                    .unwrap_or(Event::None);
             }
             KeyCode::Esc => return Event::Close,
             KeyCode::Char('i') if self.information => return Event::Close,
@@ -176,28 +204,10 @@ impl ErrorDialog {
             Paragraph::new(self.copy_status.as_deref().unwrap_or("")).wrap(Wrap { trim: false }),
             regions.status,
         );
-        use crate::modal::Button;
         crate::modal::buttons(
             frame,
             regions.actions,
-            &[
-                Button {
-                    action: Event::Copy,
-                    label: if self.information {
-                        "Copy information"
-                    } else {
-                        "Copy message"
-                    },
-                    enabled: self.copy_task.is_none(),
-                    primary: false,
-                },
-                Button {
-                    action: Event::Close,
-                    label: "Close",
-                    enabled: true,
-                    primary: true,
-                },
-            ],
+            &self.buttons(),
             Some(self.button_focus),
         );
         frame.render_widget(
@@ -205,6 +215,8 @@ impl ErrorDialog {
                 "Esc close · c Copy"
             } else if inner.width < 50 {
                 "c Copy message · Esc close"
+            } else if self.follow_up.is_some() {
+                "Tab selects · Enter activates · Esc closes · c copies"
             } else if self.information {
                 "c Copy · Enter activate · Esc close · ↑/↓ scroll"
             } else {

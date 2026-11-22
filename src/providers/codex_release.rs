@@ -1,8 +1,16 @@
 //! Bounded release for explicit operations. Never used by passive monitoring.
 use super::{codex::Rpc, codex_live::OperationalClient};
-use crate::{config::SourceConfig, domain::RuntimeStatus, relocation as r};
+use crate::{
+    config::SourceConfig,
+    domain::{RuntimeStatus, SessionSummary},
+    relocation as r,
+};
 use serde_json::{Value, json};
-use std::{collections::HashSet, path::Path, time::Duration};
+use std::{
+    collections::{BTreeMap, HashSet},
+    path::Path,
+    time::Duration,
+};
 use tokio::time::{sleep, timeout};
 
 /// Native release identity; independent of any proposed destination.
@@ -58,7 +66,9 @@ async fn release_idle_checked(
             {
                 return Err("Session changed before release".into());
             }
-            verify_top_level(&detail)?;
+            if let Some(outcome) = dependent(&detail)? {
+                return Ok(outcome);
+            }
         }
         let (thread, archived) = r::listed(&mut rpc, &session.key.native_id).await?;
         if thread["cwd"].as_str() != old.to_str()
@@ -83,24 +93,28 @@ async fn release_idle_checked(
     .map_err(|_| "Idle release check timed out".to_owned())?
 }
 
-fn verify_top_level(thread: &Value) -> Result<(), String> {
-    if !thread["attachedToThreadId"].is_null() {
-        return Err("This session is a side chat. Close it in its parent Codex session.".into());
+fn parent_id<'a>(thread: &'a Value, field: &str) -> Result<Option<&'a str>, String> {
+    match &thread[field] {
+        Value::Null => Ok(None),
+        Value::String(id) if !id.is_empty() => Ok(Some(id)),
+        _ => Err("Could not verify the conversation's parent.".into()),
     }
-    if !thread["parentThreadId"].is_null() {
-        return Err(
-            "This session was spawned by another conversation. Close its parent Codex session."
-                .into(),
-        );
-    }
-    Ok(())
 }
 
-#[derive(Debug, PartialEq, Eq)]
+fn dependent(thread: &Value) -> Result<Option<ReleaseOutcome>, String> {
+    if let Some(parent) = parent_id(thread, "attachedToThreadId")? {
+        return Ok(Some(ReleaseOutcome::SideChat(parent.to_owned())));
+    }
+    Ok(parent_id(thread, "parentThreadId")?.map(|_| ReleaseOutcome::Spawned))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReleaseOutcome {
     Released,
     AlreadyUnloaded,
     StillLoaded,
+    SideChat(String),
+    Spawned,
     Busy,
     Terminals(super::codex_terminals::Blocker),
     /// No connection was established; exclusive native writer acquisition is still required.
@@ -123,6 +137,9 @@ pub(crate) async fn prepare(
             terminals: None,
         }),
         ReleaseOutcome::Terminals(blocker) => Err(blocker.failure()),
+        ReleaseOutcome::SideChat(_) | ReleaseOutcome::Spawned => {
+            Err("This session depends on another conversation.".into())
+        }
         ReleaseOutcome::Busy => Err(
             "This session is active or its state cannot be verified. Close it before moving."
                 .into(),
@@ -160,6 +177,14 @@ pub async fn release(
 }
 
 async fn loaded(client: &mut OperationalClient, id: &str) -> Result<bool, String> {
+    Ok(loaded_ids(client, Some(id)).await?.contains(id))
+}
+
+async fn loaded_ids(
+    client: &mut OperationalClient,
+    stop_after: Option<&str>,
+) -> Result<HashSet<String>, String> {
+    let mut loaded = HashSet::new();
     let mut cursor = Value::Null;
     let mut seen = HashSet::new();
     loop {
@@ -170,16 +195,20 @@ async fn loaded(client: &mut OperationalClient, id: &str) -> Result<bool, String
             .as_array()
             .ok_or("Invalid loaded session list")?;
         for value in ids {
-            let value = value.as_str().ok_or("Invalid loaded session ID")?;
-            if value == id {
-                return Ok(true);
+            let id = value
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .ok_or("Invalid loaded session ID")?;
+            loaded.insert(id.to_owned());
+            if Some(id) == stop_after {
+                return Ok(loaded);
             }
         }
         cursor = page["nextCursor"].clone();
         if cursor.is_null() {
-            return Ok(false);
+            return Ok(loaded);
         }
-        if !cursor.is_string() || !seen.insert(cursor.to_string()) {
+        if !cursor.as_str().is_some_and(|id| !id.is_empty()) || !seen.insert(cursor.to_string()) {
             return Err("Invalid or repeated loaded session cursor".into());
         }
     }
@@ -212,8 +241,8 @@ async fn release_inner(
     if !p.matches(thread) {
         return Err("Release session identity changed".into());
     }
-    if verify_home {
-        verify_top_level(thread)?;
+    if verify_home && let Some(outcome) = dependent(thread)? {
+        return Ok(outcome);
     }
     match RuntimeStatus::from_codex(thread.get("status")) {
         RuntimeStatus::Unloaded => return Ok(ReleaseOutcome::AlreadyUnloaded),
@@ -233,8 +262,8 @@ async fn release_inner(
         .await
         .map_err(|e| e.to_string())?;
     let (before, archived) = r::listed(&mut metadata, id).await?;
-    if verify_home {
-        verify_top_level(&before)?;
+    if verify_home && let Some(outcome) = dependent(&before)? {
+        return Ok(outcome);
     }
     if archived || p.archived {
         return Err("Automatic release of loaded archived sessions is not yet verified. Close the session and retry once it is unloaded.".into());
@@ -305,4 +334,143 @@ async fn release_inner(
     }
     metadata.close().await;
     Ok(ReleaseOutcome::Released)
+}
+
+/// Verify live work before allowing Tracr to close a reviewed Codex terminal.
+pub(crate) async fn verify_terminal_close(
+    binary: &Path,
+    source: &SourceConfig,
+    session: &SessionSummary,
+) -> Result<(), String> {
+    timeout(Duration::from_secs(20), async {
+        let mut client = OperationalClient::connect(binary, source.clone()).await?;
+        client.validate_server_home(&source.home)?;
+        let id = session.key.native_id.as_str();
+        let ids = loaded_ids(&mut client, None).await?;
+        if !ids.contains(id) {
+            return Err("Codex no longer reports the parent session loaded.".into());
+        }
+        let mut threads = BTreeMap::new();
+        let mut children = BTreeMap::<String, Vec<String>>::new();
+        for child in ids {
+            let thread = live_thread(&mut client, &child).await?;
+            for field in ["attachedToThreadId", "parentThreadId"] {
+                if let Some(parent) = parent_id(&thread, field)? {
+                    children
+                        .entry(parent.to_owned())
+                        .or_default()
+                        .push(child.clone());
+                }
+            }
+            threads.insert(child, thread);
+        }
+
+        let root = &threads[id];
+        if root["createdAt"].as_i64() != Some(session.created_at)
+            || root["cwd"].as_str() != session.cwd.as_deref().and_then(Path::to_str)
+            || dependent(root)?.is_some()
+        {
+            return Err("The parent session changed. Review it again.".into());
+        }
+
+        let mut pending = vec![id];
+        let mut checked = HashSet::new();
+        while let Some(child) = pending.pop() {
+            if !checked.insert(child) {
+                continue;
+            }
+            if let Some(children) = children.get(child) {
+                pending.extend(children.iter().map(String::as_str));
+            }
+            verify_idle_without_commands(&mut client, child, &threads[child], child == id).await?;
+        }
+        // Recheck activity after the background-terminal queries.
+        for child in checked.into_iter().filter(|child| *child != id) {
+            let thread = live_thread(&mut client, child).await?;
+            if !matches!(
+                RuntimeStatus::from_codex(thread.get("status")),
+                RuntimeStatus::Idle | RuntimeStatus::Unloaded
+            ) {
+                return Err(
+                    "A dependent conversation became active or could not be verified idle.".into(),
+                );
+            }
+        }
+        let current = live_thread(&mut client, id).await?;
+        if current["createdAt"] != root["createdAt"]
+            || current["cwd"] != root["cwd"]
+            || dependent(&current)?.is_some()
+            || RuntimeStatus::from_codex(current.get("status")) != RuntimeStatus::Idle
+        {
+            return Err("The parent session changed or is no longer idle.".into());
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| "Timed out checking for active conversations or background commands.".to_owned())?
+}
+
+async fn live_thread(client: &mut OperationalClient, id: &str) -> Result<Value, String> {
+    let response = client
+        .call("thread/read", json!({"threadId":id,"includeTurns":false}))
+        .await?;
+    let thread = &response["thread"];
+    if thread["id"].as_str() != Some(id) {
+        return Err("Codex returned a different live session.".into());
+    }
+    Ok(thread.clone())
+}
+
+async fn verify_idle_without_commands(
+    client: &mut OperationalClient,
+    id: &str,
+    thread: &Value,
+    parent: bool,
+) -> Result<(), String> {
+    let label = if parent {
+        "The parent session"
+    } else {
+        "A dependent conversation"
+    };
+    let status = RuntimeStatus::from_codex(thread.get("status"));
+    if !parent && status == RuntimeStatus::Unloaded {
+        return Ok(());
+    }
+    if status != RuntimeStatus::Idle {
+        return Err(format!(
+            "{label} is active, waiting, or could not be verified idle."
+        ));
+    }
+    let terminals = super::codex_terminals::list(client, id)
+        .await
+        .map_err(|error| format!("Could not verify background commands for {id}. {error}"))?;
+    if !terminals.is_empty() {
+        return Err(format!("{label} has background commands running."));
+    }
+    Ok(())
+}
+
+pub(crate) async fn side_chat_loaded(
+    binary: &Path,
+    source: &SourceConfig,
+    session: &SessionSummary,
+    parent: &str,
+) -> Result<bool, String> {
+    timeout(Duration::from_secs(10), async {
+        let mut client = OperationalClient::connect(binary, source.clone()).await?;
+        client.validate_server_home(&source.home)?;
+        let id = &session.key.native_id;
+        if !loaded(&mut client, id).await? {
+            return Ok(false);
+        }
+        let thread = live_thread(&mut client, id).await?;
+        if thread["createdAt"].as_i64() != Some(session.created_at)
+            || parent_id(&thread, "attachedToThreadId")? != Some(parent)
+        {
+            return Err("The side chat identity or parent changed.".into());
+        }
+        Ok(RuntimeStatus::from_codex(thread.get("status")) != RuntimeStatus::Unloaded)
+    })
+    .await
+    .map_err(|_| "Side chat status check timed out.".to_owned())?
 }

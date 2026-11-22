@@ -460,8 +460,12 @@ selected in Sessions, Git, or on a session's terminal row in Folders. In
 Folders, press **Left** or **h** on a terminal row to select its folder.
 **Release idle sessions…** on a folder covers its displayed descendants,
 including linked worktrees. Review the list and choose **Release**. Tracr
-reports the outcome for each session. Released sessions remain saved and can
-be reopened normally.
+reports the outcome for each session. If a reviewed session stays loaded and
+Tracr manages its terminal, **Close listed terminals and retry…** lets you
+review and confirm closure. Tracr checks for active conversations and
+background commands before closing, then retries release after the terminal
+exits. The results include the status of reviewed side chats. Released
+sessions remain saved and can be reopened normally.
 
 Before the first successful check, or if monitoring fails, sessions show **Status
 unknown**. On failure, activity highlights are cleared and the footer reports that

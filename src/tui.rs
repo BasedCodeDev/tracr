@@ -4596,6 +4596,9 @@ pub enum Action {
     OpenSessionDelete,
     OpenIdleRelease,
     ApplyIdleRelease,
+    ReviewIdleReleaseClose,
+    BackToIdleReleaseResults,
+    ConfirmIdleReleaseClose,
     CloseIdleRelease,
     RecoverDiscard,
     ApplyDiscard,
@@ -5036,7 +5039,7 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
         match dialog.key(key) {
             crate::error_dialog::Event::Copy => return Action::CopyErrorReport,
             crate::error_dialog::Event::Close => view.error_dialog = None,
-            crate::error_dialog::Event::None => {}
+            crate::error_dialog::Event::None | crate::error_dialog::Event::FollowUp => {}
         }
         return Action::Continue;
     }
@@ -5073,7 +5076,7 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
         match info.key(key) {
             crate::error_dialog::Event::Copy => info.copy_report(),
             crate::error_dialog::Event::Close => view.commit_info = None,
-            crate::error_dialog::Event::None => {}
+            crate::error_dialog::Event::None | crate::error_dialog::Event::FollowUp => {}
         }
         return Action::Continue;
     }
@@ -5084,7 +5087,9 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
                 view.info = None;
                 return Action::CloseInformation;
             }
-            crate::error_dialog::Event::None => return Action::Continue,
+            crate::error_dialog::Event::None | crate::error_dialog::Event::FollowUp => {
+                return Action::Continue;
+            }
         }
     }
     if let Some(modal) = view.folder_move.as_mut() {
@@ -6162,11 +6167,15 @@ pub async fn run_with_startup_trace(
             let unexpected_terminal_failure = terminal_exits.iter().find(|notice| {
                 notice.failed && notice.was_active
                     && !view.discard.as_ref().is_some_and(|modal| modal.tracks_terminal(notice.id))
+                    && !view.session_release.as_ref().is_some_and(|modal| modal.tracks_terminal(notice.id))
             });
             if let Some(modal) = view.discard.as_mut() {
                 if modal.poll_terminals(&view.terminals.borrow(), &terminal_exits, std::time::Instant::now()) {
                     idle.wake();
                 }
+            }
+            if let Some(modal) = view.session_release.as_mut() {
+                modal.poll_terminals(&mut view.terminals.borrow_mut(), &terminal_exits);
             }
             if terminal_changed { idle.wake(); }
             if let Some(error)=view.terminals.borrow_mut().input_error.take() {view.message=Some(error); idle.wake();}
@@ -6360,11 +6369,9 @@ pub async fn run_with_startup_trace(
                 break;
             }
             if let Some(modal) = view.session_release.as_mut().filter(|modal| modal.ready())
-                && let Some(report) = modal.tick().await
+                && modal.tick(&view.terminals).await
             {
                 while input_reader.poll(Duration::ZERO)? { let _ = input_reader.read()?; }
-                view.session_release = None;
-                view.error_dialog = Some(report);
             }
             if let Some(modal) = view.discard.as_mut().filter(|modal| modal.ready()) {
                 while input_reader.poll(Duration::ZERO)? { let _ = input_reader.read()?; }
@@ -6769,6 +6776,25 @@ pub async fn run_with_startup_trace(
                                 }
                             } else if let Some(modal) = view.session_release.as_mut() {
                                 modal.start();
+                            }
+                        }
+                        Action::ReviewIdleReleaseClose => {
+                            if let Some(modal) = view.session_release.as_mut() {
+                                modal.review_close();
+                            }
+                        }
+                        Action::BackToIdleReleaseResults => {
+                            if let Some(modal) = view.session_release.as_mut() {
+                                modal.back_to_results();
+                            }
+                        }
+                        Action::ConfirmIdleReleaseClose => {
+                            if let Some(modal) = view.session_release.as_mut() {
+                                if mutation_running || pending.iter().any(Option::is_some) {
+                                    modal.wait_for_operation();
+                                } else {
+                                    modal.start_close();
+                                }
                             }
                         }
                         Action::CloseIdleRelease => view.session_release = None,

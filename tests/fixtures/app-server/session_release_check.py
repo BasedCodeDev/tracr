@@ -201,6 +201,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-folder-release-') as tmp:
         ):
             assert outcome in report, report
         assert 'Session no longer appears' not in report, report
+        assert 'Close listed terminals and retry…' not in report, report
         assert resumes(direct) == resumes(descendant) == resumes(worktree) == 1
         blocked = (busy, terminals, archived, unrelated, running, wrong_home, changed, side_chat)
         assert all(resumes(home) == 0 for home in blocked)
@@ -212,5 +213,88 @@ with tempfile.TemporaryDirectory(prefix='tracr-folder-release-') as tmp:
         t.finish()
     finally:
         t.close()
+
+def check_managed_close(keep_side_loaded):
+    with tempfile.TemporaryDirectory(prefix='tracr-close-release-') as tmp:
+        root = Path(tmp)
+        project = repo(root)
+        home = fixture(root, project, 'Managed parent', managed=True, attached=True,
+                       side_loaded=True, keep_side_loaded=keep_side_loaded)
+        t = terminal(root, project, [home])
+        try:
+            t.expect('Managed side chat')
+            t.send(b'\x1b[F')
+            t.inspect('ID: session')
+            t.send(b'\r')
+            t.expect('DISPOSABLE IDLE CODEX TERMINAL')
+            assert (home / 'terminal-started').exists()
+            t.send(b'\x1b`')
+            t.send(b'\x1b[1;3D')
+            t.expect_focus('Folders')
+            saved = snapshots([home])
+            saved_side = (home / 'sessions/side-fixture.jsonl').read_bytes()
+
+            def review_release():
+                t.action('Release idle sessions…')
+                t.expect('>[ Cancel ]')
+                t.send(b'\t\r')
+                t.expect('Close listed terminals and retry…')
+                t.expect('Parent: Managed parent')
+                assert not (home / 'terminal-closed').exists()
+
+            def review_close():
+                t.send(b'\t\r')
+                t.expect('Close the listed Tracr terminals and retry release?')
+                t.expect('>[ Cancel ]')
+                assert not (home / 'terminal-closed').exists()
+
+            if not keep_side_loaded:
+                review_release()
+                review_close()
+                t.send(b'\r')
+                t.expect('Close listed terminals and retry…')
+                assert not (home / 'terminal-closed').exists()
+                review_close()
+                settings(home, side_status=active)
+                t.send(b'\t\r')
+                t.expect('A dependent conversation is active')
+                assert not (home / 'terminal-closed').exists()
+                settings(home, side_status={'type': 'idle'})
+
+                t.send(b'\r')
+                t.wait(lambda: 'Idle release results' not in t.text())
+                review_release()
+                review_close()
+                settings(home, terminals=True)
+                t.send(b'\t\r')
+                t.expect('The parent session has background commands running.')
+                assert not (home / 'terminal-closed').exists()
+                settings(home, terminals=False)
+
+                t.send(b'\r')
+                t.wait(lambda: 'Idle release results' not in t.text())
+            review_release()
+            review_close()
+            before = resumes(home)
+            t.send(b'\t\r')
+            t.expect('Tracr terminal closed. Released.')
+            if keep_side_loaded:
+                t.expect('Side chat is still loaded.')
+            else:
+                t.expect('Side chat unloaded after closing the parent terminal.')
+            assert (home / 'terminal-closed').exists()
+            assert resumes(home) == before + 1
+            assert not state(home)['loaded'] and state(home)['side_loaded'] == keep_side_loaded
+            verify_conversations(saved, {home: project})
+            assert (home / 'sessions/side-fixture.jsonl').read_bytes() == saved_side
+            t.send(b'\r')
+            t.wait(lambda: 'Idle release results' not in t.text())
+            t.finish()
+        finally:
+            t.close()
+
+
+for keep_side_loaded in (False, True):
+    check_managed_close(keep_side_loaded)
 
 print('Standalone idle release selection, confirmation, and mixed outcomes passed.')

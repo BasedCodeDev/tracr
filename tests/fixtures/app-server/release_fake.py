@@ -6,6 +6,28 @@ if sys.argv[1:]==['--version']:
     print('codex-cli 0.169.0');raise SystemExit
 home=Path(os.environ['CODEX_HOME'])
 settings=json.loads((home/'native.json').read_text())
+if sys.argv[1:2] == ['resume']:
+    import signal
+
+    assert sys.argv[-1] == 'session' and settings.get('managed'), sys.argv
+
+    def detach(_signal, _frame):
+        native = home / 'native.json'
+        state = json.loads(native.read_text())
+        state['attached'] = False
+        if not state.get('keep_side_loaded'):
+            state['side_loaded'] = False
+        staging = home / 'terminal-state.tmp'
+        staging.write_text(json.dumps(state))
+        staging.replace(native)
+        (home / 'terminal-closed').touch()
+        raise SystemExit
+
+    signal.signal(signal.SIGTERM, detach)
+    (home / 'terminal-started').touch()
+    print('DISPOSABLE IDLE CODEX TERMINAL', flush=True)
+    while True:
+        signal.pause()
 if sys.argv[1:]==['app-server','proxy']:
     import base64
     import hashlib
@@ -46,7 +68,10 @@ if sys.argv[1:]==['app-server','proxy']:
             params = request.get('params', {})
             if method == 'initialize': result = {'codexHome': settings.get('server_home', str(home))}
             elif method == 'thread/loaded/list':
-                result = {'data':['session'] if settings.get('loaded') else [], 'nextCursor':None}
+                ids = ['session'] if settings.get('loaded') else []
+                if settings.get('side_loaded'):
+                    ids.append('side-fixture')
+                result = {'data':ids, 'nextCursor':None}
             elif method == 'thread/read':
                 result = {'thread':dict(id='session', createdAt=100, cwd=settings['cwd'], path=str(home/'sessions/fixture.jsonl'), status=settings.get('status',{'type':'idle'}))}
                 if 'attached_to' in settings:
@@ -55,6 +80,12 @@ if sys.argv[1:]==['app-server','proxy']:
                         name=settings['title'],
                         updatedAt=settings.get('updated_at', 200),
                     )
+                if params.get('threadId') == 'side-fixture':
+                    result = {'thread':dict(
+                        id='side-fixture', createdAt=101, updatedAt=201, cwd=settings['cwd'],
+                        path=str(home/'sessions/side-fixture.jsonl'), name='Managed side chat',
+                        attachedToThreadId='session', status=settings.get('side_status', {'type':'idle'}),
+                    )}
             elif method == 'thread/backgroundTerminals/list':
                 entries=settings.get('terminals', [])
                 if entries is True: entries=[dict(processId='p1',itemId='i1',command='sleep 300',cwd=settings['cwd'])]

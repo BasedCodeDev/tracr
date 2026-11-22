@@ -1737,6 +1737,9 @@ async fn release_blocker(blocker: &Blocker) -> Result<String> {
         Ok(ReleaseOutcome::StillLoaded) => {
             "Still loaded. Close any Codex client using this conversation and retry.".into()
         }
+        Ok(ReleaseOutcome::SideChat(_) | ReleaseOutcome::Spawned) => {
+            "This session depends on another conversation. Close it in Codex.".into()
+        }
         Ok(ReleaseOutcome::Busy) => {
             "Conversation became active or its status could not be verified.".into()
         }
