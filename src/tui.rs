@@ -1844,7 +1844,13 @@ pub fn draw(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
     };
 
     if fullscreen_terminal {
-        draw_fullscreen_terminal(frame, browser, view, modal.is_none());
+        draw_fullscreen_terminal(
+            frame,
+            browser,
+            view,
+            modal.is_none(),
+            !matches!(modal, Some(Modal::CheckoutReview)),
+        );
     } else {
         draw_browser(frame, browser, view);
     }
@@ -1858,11 +1864,18 @@ pub fn draw(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
     }
 }
 
-fn draw_fullscreen_terminal(frame: &mut Frame<'_>, browser: &Browser, view: &View, focused: bool) {
+fn draw_fullscreen_terminal(
+    frame: &mut Frame<'_>,
+    browser: &Browser,
+    view: &View,
+    focused: bool,
+    show_worktree: bool,
+) {
     let area = frame.area();
     let mut terminals = view.terminals.borrow_mut();
-    let label = terminals
-        .active_folder()
+    let label = show_worktree
+        .then(|| terminals.active_folder())
+        .flatten()
         .and_then(|folder| crate::inline_terminal::WorktreeLabel::for_folder(browser, &folder));
     let preview_hint = terminals
         .active
@@ -2181,7 +2194,7 @@ fn draw_modal(frame: &mut Frame<'_>, browser: &Browser, view: &View, modal: Moda
             let title = terminals
                 .open_terminals()
                 .find(|terminal| Some(terminal.id) == terminals.active)
-                .map_or("Agent terminal", |terminal| terminal.title.as_str());
+                .map_or("", |terminal| terminal.title.as_str());
             view.checkout_preview.draw_review(frame, title);
         }
         Modal::TerminalRecovery(dialog) => dialog.draw(frame),

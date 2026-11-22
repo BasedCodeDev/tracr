@@ -14,6 +14,8 @@ F5 = b'\x1b[15~'
 EDIT = b'\x1b[15;2~'
 F5_REPEAT = b'\x1b[15;1:2~'
 F5_RELEASE = b'\x1b[15;1:3~'
+ENTER_REPEAT = b'\x1b[13;1:2u'
+ENTER_RELEASE = b'\x1b[13;1:3u'
 
 
 def git(cwd, *args):
@@ -215,24 +217,24 @@ while True:
 
         terminal.send(F5_REPEAT + F5_RELEASE + b'\x1b[O\x1b[I')
         terminal.expect('Preview running')
-        terminal.expect('Loading latest completed reply')
+        terminal.expect('Loading review notes')
         assert running(first['leader'])
         terminal.wait(lambda: (home / 'review-first.waiting').exists())
         (home / 'review-first.release').touch()
-        terminal.expect('Latest completed reply')
+        terminal.expect('What to review')
         terminal.expect('CHECK REVIEW FILTER')
         assert 'INCOMPLETE-REPLY' not in terminal.text()
         terminal.send(b'\x1b[6~' * 8)
         terminal.expect('REVIEW END')
         terminal.resize(16, 40)
-        terminal.expect('Session details')
-        terminal.expect('Latest completed reply')
-        terminal.expect('[ Stop preview ]')
-        terminal.expect('Checkout …/checkout')
+        terminal.expect('What to review')
+        terminal.expect('>[ Stop preview ]')
+        assert 'feature' not in terminal.line(0)
+        assert all(text not in terminal.text() for text in ('Session details', 'Checkout', 'window switcher'))
         terminal.resize(24, 80)
 
         before = received()
-        terminal.send(b'blocked-keys\r')
+        terminal.send(b'blocked-keys ' + ENTER_REPEAT + ENTER_RELEASE)
         paste(terminal, 'blocked-paste')
         click(terminal, 0, 0)
         terminal.send(b'\x1b`')
@@ -245,11 +247,10 @@ while True:
         assert received() == before
         assert (checkout / 'launches').read_text().splitlines() == ['live']
 
-        terminal.send(b'\t')
         terminal.expect('>[ Stop preview ]')
         terminal.send(b'\r')
         terminal.expect('Stopping preview')
-        terminal.send(b'during-cleanup')
+        terminal.send(b'during-cleanup' + ENTER_REPEAT + ENTER_RELEASE)
         stopped(terminal, first)
         terminal.expect('F5 Preview')
         assert received() == before
@@ -274,8 +275,8 @@ while True:
         terminal.expect('Launch checkout preview?')
         approve(terminal)
         completed = preview_moment(terminal, 'complete')
-        terminal.expect('Loading latest completed reply')
-        terminal.expect('No review summary available')
+        terminal.expect('Loading review notes')
+        terminal.expect('No review notes available')
         assert 'RETIRED REPLY' not in terminal.text()
         settings()
         terminal.send(b'\x1b[O')

@@ -864,11 +864,11 @@ same process group so Tracr can stop them. Each Tracr instance manages one
 preview.
 
 While the preview is open, the originating terminal shows **Preview running**
-with the session, checkout, and latest completed Codex reply when available.
-Use your desktop’s window switcher to return to the preview. Press F5 or select
-**Stop preview** to end the review and return to prompting. Alt+backtick still
-opens the drawer while the preview runs. Switching terminals, starting another
-Codex turn, removing the checkout, or quitting Tracr also stops the preview.
+with the session title and the latest completed Codex reply when available.
+Press Enter or F5 to return to prompting, or click **Stop preview**.
+Alt+backtick opens the drawer during review. Switching terminals, starting
+another Codex turn, removing the checkout, or quitting Tracr also stops the
+preview.
 
 After a normal exit, Tracr briefly shows **Preview complete** when you return
 to the terminal. When the command fails, Tracr shows the end of its output with

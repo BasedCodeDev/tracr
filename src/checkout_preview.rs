@@ -168,11 +168,8 @@ impl Controller {
     }
 
     pub(crate) fn draw_review(&self, frame: &mut Frame<'_>, title: &str) {
-        if let Some(State::Running {
-            root, stop, review, ..
-        }) = &self.state
-        {
-            review.draw(frame, title, root, stop.is_none());
+        if let Some(State::Running { stop, review, .. }) = &self.state {
+            review.draw(frame, title, stop.is_none());
         }
     }
 
