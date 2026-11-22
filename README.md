@@ -487,13 +487,12 @@ its actions in the main workspace. The focused panel’s border shows **? Action
 (or **?** when narrow), opening its actions and shortcuts. Current-tab actions come
 first, including item navigation, with available actions above dimmed unavailable
 ones. A divider separates these from **Global** actions such as switching panels,
-terminal management, search, refresh, and quit. Press **/** to filter by
-action name, section, or shortcut; all typed terms must match. Backspace edits and
-Ctrl+U clears the filter. Arrows select and Enter runs an available action. Escape
-leaves search mode while retaining the filter; Escape again closes the menu.
-Outside search, j/k, paging, Home/End, and ? also work. Unavailable actions explain
-why they cannot run. Each opening starts unfiltered, and the drawer preserves its
-own search state when you switch areas.
+terminal management, search, refresh, and quit. Type to filter by action name,
+section, or shortcut. All typed terms must match. Backspace edits the query and
+Ctrl+U clears it. Use arrows, Page Up/Down, or Home/End to select an action.
+Enter runs an available action. Escape or **?** closes the menu. Unavailable
+actions explain why they cannot run. Each opening starts unfiltered, and the
+drawer preserves its own search state when you switch areas.
 
 Normal browsing reserves no shortcut footer rows. Feedback, diagnostics, and
 focused-folder status use one row when needed. Full-screen coding retains the drawer

@@ -266,7 +266,6 @@ pub struct AreaDialogs {
     pub help_entries: Option<Vec<MenuEntry>>,
     pub help_control: usize,
     pub help_query: String,
-    pub help_searching: bool,
     pub search_control: usize,
     pub source_control: usize,
     pub relink_back: bool,
@@ -577,7 +576,6 @@ pub struct View {
     pub help_entries: Option<Vec<MenuEntry>>,
     pub help_control: usize,
     pub help_query: String,
-    pub help_searching: bool,
     pub search_control: usize,
     pub source_control: usize,
     pub relink_back: bool,
@@ -653,7 +651,6 @@ impl Default for View {
             help_entries: Default::default(),
             help_control: Default::default(),
             help_query: Default::default(),
-            help_searching: Default::default(),
             search_control: Default::default(),
             source_control: Default::default(),
             relink_back: Default::default(),
@@ -834,10 +831,6 @@ impl View {
         );
         std::mem::swap(&mut self.help, &mut self.hidden_dialogs.help);
         std::mem::swap(&mut self.help_query, &mut self.hidden_dialogs.help_query);
-        std::mem::swap(
-            &mut self.help_searching,
-            &mut self.hidden_dialogs.help_searching,
-        );
         std::mem::swap(
             &mut self.help_selected,
             &mut self.hidden_dialogs.help_selected,
@@ -2674,7 +2667,6 @@ fn open_help(browser: &Browser, view: &mut View) {
     view.help = true;
     view.help_control = 0;
     view.help_query.clear();
-    view.help_searching = false;
     view.help_page.get_mut().clear();
 }
 fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
@@ -3307,22 +3299,14 @@ fn draw_help(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
         return;
     }
     let search_area = Rect::new(inner.x, inner.y, inner.width, 1);
-    let query = format!(
-        "{}{}",
-        if view.help_searching {
-            "Search: "
-        } else {
-            "/ Filter: "
-        },
-        view.help_query
-    );
+    let query = format!("Search: {}", view.help_query);
     // Keep the end of a long query visible while editing.
     let overflow =
         unicode_width::UnicodeWidthStr::width(query.as_str()).saturating_sub(inner.width as usize);
     frame.render_widget(
         Paragraph::new(query)
             .scroll((0, overflow.min(u16::MAX as usize) as u16))
-            .style(Style::default().fg(if view.help_searching {
+            .style(Style::default().fg(if view.help_control == 0 {
                 Color::Cyan
             } else {
                 Color::DarkGray
@@ -3448,18 +3432,10 @@ fn draw_help(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
         );
     }
     frame.render_widget(
-        Paragraph::new(if inner.width >= 43 {
-            if view.help_searching {
-                "↑/↓ select · Enter run · Esc stop search"
-            } else {
-                "/ filter · ↑/↓ select · Enter run · Esc close"
-            }
-        } else if view.help_searching {
-            "Esc stop search · ↑↓ · Enter run"
-        } else if inner.width >= 32 {
-            "/ filter · Esc close · Enter run"
+        Paragraph::new(if inner.width >= 51 {
+            "Type to filter · ↑/↓ select · Enter run · Esc close"
         } else {
-            "/ filter · Esc close"
+            "↑↓ · Enter run · Esc close"
         }),
         sections[2],
     );
@@ -5245,58 +5221,46 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
         return Action::Continue;
     }
     if view.help {
+        let plain_char = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
+        let edited = match key.code {
+            KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
+                view.help_query.clear();
+                true
+            }
+            KeyCode::Backspace => {
+                view.help_query.pop();
+                true
+            }
+            KeyCode::Char(c) if plain_char && c != '?' && (c != ' ' || view.help_control == 0) => {
+                view.help_query.push(c);
+                true
+            }
+            _ => false,
+        };
+        if edited {
+            view.help_selected = 0;
+            view.help_control = 0;
+            view.help_page.get_mut().clear();
+            return Action::Continue;
+        }
         let entries = filtered_menu_entries(browser, view);
         view.help_selected = view.help_selected.min(entries.len().saturating_sub(1));
         let selected_command = entries.get(view.help_selected).map(|entry| entry.command);
         let action_enabled =
             selected_command.is_some_and(|command| unavailable(command, browser, view).is_none());
-        if view.help_searching {
-            let edited = match key.code {
-                KeyCode::Esc => {
-                    view.help_searching = false;
-                    return Action::Continue;
-                }
-                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    view.help_query.clear();
-                    true
-                }
-                KeyCode::Backspace => {
-                    view.help_query.pop();
-                    true
-                }
-                KeyCode::Char(c)
-                    if !key.modifiers.intersects(
-                        KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
-                    ) =>
-                {
-                    view.help_query.push(c);
-                    true
-                }
-                _ => false,
-            };
-            if edited {
-                view.help_selected = 0;
-                view.help_control = 0;
-                return Action::Continue;
-            }
-        }
         match key.code {
-            KeyCode::Char('/') if !view.help_searching => {
-                view.help_searching = true;
-                view.help_control = 0;
-            }
             KeyCode::Tab | KeyCode::BackTab => crate::modal::cycle(
                 &mut view.help_control,
                 &[true, true, action_enabled],
                 key.code == KeyCode::BackTab,
             ),
-            KeyCode::Enter | KeyCode::Char(' ') if view.help_control == 1 => view.help = false,
-            KeyCode::Esc | KeyCode::Char('?') => view.help = false,
-            KeyCode::Up | KeyCode::Char('k') => {
-                view.help_selected = view.help_selected.saturating_sub(1)
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                view.help_selected = (view.help_selected + 1).min(entries.len().saturating_sub(1))
+            KeyCode::Esc => view.help = false,
+            KeyCode::Char('?') if plain_char => view.help = false,
+            KeyCode::Up => view.help_selected = view.help_selected.saturating_sub(1),
+            KeyCode::Down => {
+                view.help_selected = (view.help_selected + 1).min(entries.len().saturating_sub(1));
             }
             KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End => {
                 view.help_selected =
@@ -5304,8 +5268,12 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
                         .borrow()
                         .select(key.code, view.help_selected, entries.len());
             }
-            KeyCode::Enter | KeyCode::Char(' ') if key.kind != KeyEventKind::Repeat => {
-                if let Some(command) = selected_command.filter(|_| action_enabled) {
+            KeyCode::Enter | KeyCode::Char(' ')
+                if plain_char && key.kind != KeyEventKind::Repeat =>
+            {
+                if view.help_control == 1 {
+                    view.help = false;
+                } else if let Some(command) = selected_command.filter(|_| action_enabled) {
                     view.help = false;
                     return execute_command(command, browser, view);
                 }
@@ -11677,7 +11645,6 @@ mod action_discovery_tests {
         handle_key(browser, view, KeyEvent::new(code, KeyModifiers::NONE))
     }
     fn type_query(browser: &mut Browser, view: &mut View, query: &str) {
-        press(browser, view, KeyCode::Char('/'));
         for c in query.chars() {
             press(browser, view, KeyCode::Char(c));
         }
@@ -11841,7 +11808,7 @@ mod action_discovery_tests {
     fn searching_matches_terms_shortcuts_and_executes_original_action() {
         let mut browser = Browser::new(vec![]);
         let mut view = View::default();
-        open_help(&browser, &mut view);
+        press(&mut browser, &mut view, KeyCode::Char('?'));
         type_query(&mut browser, &mut view, "GENERAL ARCHIVED");
         let entries = filtered_menu_entries(&browser, &view);
         assert_eq!(entries.len(), 1);
@@ -11851,7 +11818,6 @@ mod action_discovery_tests {
         assert!(browser.include_archived);
         open_help(&browser, &mut view);
         assert!(view.help_query.is_empty());
-        assert!(!view.help_searching);
         assert!(
             unavailable(
                 menu_entries(&browser, &view)[view.help_selected].command,
@@ -11863,6 +11829,14 @@ mod action_discovery_tests {
         view.help = false;
         view.toggle_drawer();
         open_help(&browser, &mut view);
+        press(&mut browser, &mut view, KeyCode::Char('/'));
+        assert_eq!(view.help_query, "/");
+        assert!(
+            filtered_menu_entries(&browser, &view)
+                .iter()
+                .any(|entry| entry.command == Command::Search)
+        );
+        press(&mut browser, &mut view, KeyCode::Backspace);
         type_query(&mut browser, &mut view, "Shift-Tab");
         assert_eq!(
             filtered_menu_entries(&browser, &view)[0].command,
@@ -11871,9 +11845,26 @@ mod action_discovery_tests {
         press(&mut browser, &mut view, KeyCode::Backspace);
         assert_eq!(view.help_query, "Shift-Ta");
         press(&mut browser, &mut view, KeyCode::Esc);
-        assert!(view.help && !view.help_searching);
-        assert_eq!(view.help_query, "Shift-Ta");
-        press(&mut browser, &mut view, KeyCode::Esc);
+        assert!(!view.help);
+    }
+
+    #[test]
+    fn typing_returns_focus_to_the_first_filtered_action() {
+        let mut browser = Browser::new(vec![]);
+        let mut view = View::default();
+        open_help(&browser, &mut view);
+        type_query(&mut browser, &mut view, "session");
+        assert!(filtered_menu_entries(&browser, &view).len() > 1);
+        press(&mut browser, &mut view, KeyCode::Down);
+        assert_eq!(view.help_selected, 1);
+        press(&mut browser, &mut view, KeyCode::Tab);
+        assert_eq!(view.help_control, 1);
+        type_query(&mut browser, &mut view, "s");
+        assert_eq!(view.help_query, "sessions");
+        assert_eq!(view.help_selected, 0);
+        assert_eq!(view.help_control, 0);
+        press(&mut browser, &mut view, KeyCode::Tab);
+        press(&mut browser, &mut view, KeyCode::Char(' '));
         assert!(!view.help);
     }
 
@@ -11882,8 +11873,8 @@ mod action_discovery_tests {
         let mut browser = Browser::new(vec![]);
         let mut view = View::default();
         open_help(&browser, &mut view);
-        type_query(&mut browser, &mut view, "zzzzjk?");
-        assert_eq!(view.help_query, "zzzzjk?");
+        type_query(&mut browser, &mut view, "jkzzzz");
+        assert_eq!(view.help_query, "jkzzzz");
         for code in [
             KeyCode::Down,
             KeyCode::End,
@@ -11985,16 +11976,15 @@ mod action_discovery_tests {
         let mut view = View::default();
         open_help(&browser, &mut view);
         view.help_query = "session".into();
-        view.help_searching = true;
         view.toggle_drawer();
         assert!(!view.help);
         open_help(&browser, &mut view);
         view.help_query = "folder".into();
         view.toggle_drawer();
-        assert!(view.help && view.help_searching);
+        assert!(view.help);
         assert_eq!(view.help_query, "session");
         view.toggle_drawer();
-        assert!(view.help && !view.help_searching);
+        assert!(view.help);
         assert_eq!(view.help_query, "folder");
     }
 
