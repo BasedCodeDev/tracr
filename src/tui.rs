@@ -8055,7 +8055,7 @@ mod cleanup_tests {
             (animated, deadline)
         };
         let elapsed = if status == RuntimeStatus::Idle {
-            750
+            500
         } else {
             0
         };
@@ -8133,7 +8133,7 @@ mod cleanup_tests {
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 26)).unwrap();
         let now = std::time::Instant::now();
         let elapsed = if status == RuntimeStatus::Idle {
-            750
+            500
         } else {
             0
         };
