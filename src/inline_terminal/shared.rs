@@ -13,6 +13,7 @@ impl Session {
         Self {
             id: terminal.id,
             key: terminal.key,
+            codex_activity: terminal.codex_activity,
             title: terminal.title,
             folder: terminal.folder.path(),
             ownership: if terminal.preview {
@@ -60,13 +61,15 @@ impl Session {
                 .filter(|(owner, _)| *owner == client)
                 .map(|(_, token)| token),
             backlogged: self.pty.as_ref().is_some_and(Pty::backlogged),
+            codex_activity: self.codex_activity,
         }
     }
 
     fn update_catalog(&mut self, terminal: host::Terminal) -> bool {
         let remote = self.remote.as_mut().expect("remote terminal");
-        let changed =
-            remote.control != terminal.control || self.stopping.is_some() != terminal.closing;
+        let changed = remote.control != terminal.control
+            || self.stopping.is_some() != terminal.closing
+            || self.codex_activity != terminal.codex_activity;
         if remote.control != terminal.control {
             remote.viewport_top = (terminal.control.is_none()
                 && self.parser.screen().scrollback() > 0)
@@ -80,6 +83,7 @@ impl Session {
         }
         remote.backlogged = terminal.backlogged;
         self.stopping = terminal.closing.then(Instant::now);
+        self.codex_activity = terminal.codex_activity;
         changed
     }
 

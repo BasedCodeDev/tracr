@@ -4,6 +4,7 @@ No credentials or model inference. Run with tracr and Codex executable paths.
 import base64
 import http.server
 import importlib.util
+import itertools
 import json
 import os
 from pathlib import Path
@@ -24,17 +25,28 @@ spec=importlib.util.spec_from_file_location('probe', ROOT/'scripts/probe_codex_r
 probe=importlib.util.module_from_spec(spec);spec.loader.exec_module(probe)
 
 class Owner:
-    def __init__(self, codex, env):
-        self.sock=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
-        self.sock.settimeout(8)
-        control = Path(env['CODEX_HOME']) / 'app-server-control/app-server-control.sock'
-        self.sock.connect(str(control.resolve()))
-        self.p=SimpleNamespace(stdin=self.sock.makefile('wb'),stdout=self.sock.makefile('rb'))
+    def __init__(self, codex, env, *, standalone=False):
+        self.sock = None
+        if standalone:
+            self.p = subprocess.Popen([codex, 'app-server', '--stdio'], env=env,
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      stderr=subprocess.DEVNULL)
+        else:
+            self.sock=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
+            self.sock.settimeout(8)
+            control = Path(env['CODEX_HOME']) / 'app-server-control/app-server-control.sock'
+            self.sock.connect(str(control.resolve()))
+            self.p=SimpleNamespace(stdin=self.sock.makefile('wb'),stdout=self.sock.makefile('rb'))
         self.q=queue.Queue();self.seq=0
-        key=base64.b64encode(os.urandom(16)).decode()
-        self.p.stdin.write(f'GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n'.encode());self.p.stdin.flush()
+        if self.sock:
+            key=base64.b64encode(os.urandom(16)).decode()
+            self.p.stdin.write(f'GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n'.encode());self.p.stdin.flush()
         def read():
             try:
+                if not self.sock:
+                    for line in self.p.stdout:
+                        self.q.put(json.loads(line))
+                    return
                 header=b''
                 while not header.endswith(b'\r\n\r\n'):
                     data=self.p.stdout.read(1)
@@ -50,7 +62,7 @@ class Owner:
                     data=self.p.stdout.read(length)
                     if prefix[0]&15==1:self.q.put(json.loads(data))
             except Exception as error:self.q.put(error)
-            self.q.put(None)
+            finally:self.q.put(None)
         self.reader=threading.Thread(target=read,daemon=True);self.reader.start()
         try:
             self.call('initialize',{'clientInfo':{'name':'tracr_status_owner','version':'0.2'},'capabilities':{'experimentalApi':True}})
@@ -58,7 +70,11 @@ class Owner:
         except BaseException:
             self.close();raise
     def send(self, message):
-        data=json.dumps(message).encode();mask=os.urandom(4)
+        data=json.dumps(message).encode()
+        if not self.sock:
+            self.p.stdin.write(data+b'\n');self.p.stdin.flush()
+            return
+        mask=os.urandom(4)
         prefix=bytes([129,128|len(data)]) if len(data)<126 else bytes([129,254])+struct.pack('!H',len(data))
         self.p.stdin.write(prefix+mask+bytes(v^mask[i%4] for i,v in enumerate(data)));self.p.stdin.flush()
     def call(self, method, params):
@@ -72,10 +88,27 @@ class Owner:
                 if 'error' in result:raise RuntimeError(str(result['error']))
                 return result['result']
         raise RuntimeError('owner RPC timeout')
+    def next_request(self, method):
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            result = self.q.get(timeout=max(.01, deadline-time.monotonic()))
+            if result is None or isinstance(result, Exception):
+                raise RuntimeError(str(result))
+            if result.get('method') == method and 'id' in result:
+                return result
+        raise RuntimeError(f'No Codex request for {method}')
     def close(self):
-        try:self.sock.shutdown(socket.SHUT_RDWR)
-        except OSError:pass
-        self.p.stdin.close();self.p.stdout.close();self.sock.close()
+        if self.sock:
+            try:self.sock.shutdown(socket.SHUT_RDWR)
+            except OSError:pass
+        self.p.stdin.close()
+        if not self.sock:
+            try:self.p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.p.kill()
+                self.p.wait()
+        self.p.stdout.close()
+        if self.sock:self.sock.close()
 
 
 def main():
@@ -84,6 +117,8 @@ def main():
     env=probe.environment(home);env['PATH']='/usr/bin:/bin'
     release=threading.Event()
     received=threading.Event()
+    finish=threading.Event()
+    responses=itertools.count()
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self,*args):pass
         def do_GET(self):
@@ -92,8 +127,12 @@ def main():
             self.rfile.read(int(self.headers.get('Content-Length','0')))
             received.set()
             release.wait(30)
-            item={'type':'function_call','id':'fc_wait','call_id':'call_wait','name':'request_user_input','arguments':json.dumps({'questions':[{'id':'choice','header':'Test','question':'Synthetic status test?','options':[{'label':'One','description':'First choice'},{'label':'Two','description':'Second choice'}]}]})}
-            events=[('response.created',{'response':{'id':'resp_status','status':'in_progress','output':[]}}),('response.output_item.done',{'output_index':0,'item':item}),('response.completed',{'response':{'id':'resp_status','status':'completed','output':[item],'usage':{'input_tokens':1,'output_tokens':1,'total_tokens':2}}})]
+            serial=next(responses)
+            if finish.is_set():
+                item={'type':'message','id':f'msg_{serial}','role':'assistant','status':'completed','content':[{'type':'output_text','text':'Finished.','annotations':[]}]}
+            else:
+                item={'type':'function_call','id':f'fc_{serial}','call_id':f'call_{serial}','name':'request_user_input','arguments':json.dumps({'questions':[{'id':'choice','header':'Test','question':'Synthetic status test?','options':[{'label':label,'description':f'Choice {label}'} for label in ('One','Two','Three')]}]})}
+            events=[('response.created',{'response':{'id':f'resp_{serial}','status':'in_progress','output':[]}}),('response.output_item.done',{'output_index':0,'item':item}),('response.completed',{'response':{'id':f'resp_{serial}','status':'completed','output':[item],'usage':{'input_tokens':1,'output_tokens':1,'total_tokens':2}}})]
             self.send_response(200);self.send_header('Content-Type','text/event-stream');self.end_headers()
             for event,data in events:
                 data['type']=event
@@ -111,7 +150,7 @@ def main():
     project=home/'project';project.mkdir()
     daemon_log=(home/'daemon.log').open('w')
     daemon=subprocess.Popen([codex,'app-server','--listen','unix://'],env=env,cwd=home,stdout=daemon_log,stderr=daemon_log)
-    owner=None;terminal=None;results=[]
+    owner=None;terminal=None;standalone=None;observer=None;results=[]
     try:
         # The owned daemon binds its home-specific rendezvous before a proxy can connect.
         deadline=time.monotonic()+10
@@ -140,6 +179,37 @@ def main():
 
         release.clear()
         received.clear()
+        local_project=home/'standalone-project';local_project.mkdir()
+        standalone=Owner(codex,env,standalone=True)
+        local_thread=standalone.call('thread/start',{'cwd':str(local_project),'modelProvider':'probe','model':'probe','approvalPolicy':'never','sandbox':'read-only'})['thread']
+        standalone.call('turn/start',{'threadId':local_thread['id'],'input':[{'type':'text','text':'Standalone input status test.','text_elements':[]}], 'collaborationMode':{'mode':'plan','settings':{'model':'probe','reasoning_effort':None,'developer_instructions':None}}})
+        assert received.wait(15)
+        command=[binary,'--codex-home',str(home/'codex'),'--codex-bin',codex,str(local_project)]
+        terminal=Terminal(command,env)
+        terminal.expect('Running')
+        release.set()
+        question=standalone.next_request('item/tool/requestUserInput')
+        assert len(question['params']['questions'][0]['options']) == 3
+        assert owner.call('thread/read', {'threadId':local_thread['id'],'includeTurns':False})['thread']['status']['type'] == 'notLoaded'
+        observer=Terminal(command,env)
+        for window in (terminal, observer):
+            window.expect('Waiting for input')
+            assert b'\x1b[38;2;255;165;0;' in window.output or b'\x1b[38;2;255;165;0m' in window.output
+        finish.set()
+        standalone.send({'id':question['id'],'result':{'answers':{'choice':{'answers':['One']}}}})
+        for window in (terminal, observer):
+            window.wait(lambda: 'Idle' in window.text() and 'Waiting for input' not in window.text())
+        standalone.close()
+        standalone=None
+        for window in (terminal, observer):
+            window.expect('Unloaded')
+            window.finish()
+            window.close()
+        terminal=None;observer=None
+        results.append('standalone running, three-option prompt, answer, idle and release visible in two windows')
+
+        release.clear()
+        received.clear()
         terminal = Terminal([binary, '--codex-home', str(home / 'codex'),
                              '--codex-bin', codex, str(launch_project)], env)
         terminal.expect('Create new session')
@@ -152,6 +222,13 @@ def main():
         terminal.send(b'\x02')  # Background Codex and inspect the same browser's session list.
         terminal.expect('Running')
         terminal.expect('Synthetic Tracr launch status test.')
+        observer = Terminal([binary, '--codex-home', str(home / 'codex'),
+                             '--codex-bin', codex, str(launch_project)], env)
+        for window in (terminal, observer):
+            window.expect('Running')
+            window.send(b'O')
+            window.expect('Open terminals')
+            window.expect('working')
         ids = owner.call('thread/loaded/list', {'limit': 100})['data']
         loaded = [
             owner.call('thread/read', {'threadId': thread_id, 'includeTurns': False})['thread']
@@ -169,6 +246,12 @@ def main():
         assert settings['approval_policy'] == 'on-request'
         assert settings['approvals_reviewer'] == 'auto_review'
         results.append('new session visible live with automatic approval review')
+        release.set()
+        for window in (terminal, observer):
+            window.wait(lambda:'Open terminals' in window.text() and 'idle' in window.text())
+            window.send(b'O')
+            window.wait(lambda:'Open terminals' not in window.text() and 'Idle' in window.text())
+        results.append('folder and picker follow working and idle for a shared terminal in two windows')
         result={'status':'passed','checks':results,'evidence':str(home)}
         (home/'results.json').write_text(json.dumps(result,indent=2)+'\n')
         print(json.dumps(result))
@@ -176,6 +259,8 @@ def main():
         release.set()
         if terminal:
             (home/'terminal.bin').write_bytes(terminal.output);terminal.close()
+        if observer:observer.close()
+        if standalone:standalone.close()
         if owner:owner.close()
         daemon.terminate()
         try:daemon.wait(timeout=10)

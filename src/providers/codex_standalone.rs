@@ -1,0 +1,293 @@
+//! Read activity from live local Codex writers outside the shared app server.
+use crate::{
+    config::SourceConfig,
+    domain::{ProviderId, RuntimeStatus, SessionKey},
+};
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs::{self, OpenOptions},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::Path,
+};
+
+const READ_LIMIT: u64 = 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Writer {
+    pid: u32,
+    major: u32,
+    minor: u32,
+    inode: u64,
+}
+
+impl Writer {
+    fn parse(line: &str) -> Option<Self> {
+        let mut fields = line.split_whitespace();
+        fields.next()?;
+        if fields.next()? != "FLOCK" || fields.next()? != "ADVISORY" || fields.next()? != "WRITE" {
+            return None;
+        }
+        let pid = fields.next()?.parse().ok()?;
+        let mut file = fields.next()?.split(':');
+        Some(Self {
+            pid,
+            major: u32::from_str_radix(file.next()?, 16).ok()?,
+            minor: u32::from_str_radix(file.next()?, 16).ok()?,
+            inode: file.next()?.parse().ok()?,
+        })
+    }
+}
+
+fn writers() -> std::io::Result<HashSet<Writer>> {
+    Ok(fs::read_to_string("/proc/locks")?
+        .lines()
+        .filter_map(Writer::parse)
+        .collect())
+}
+
+pub(crate) fn snapshot(source: &SourceConfig) -> BTreeMap<SessionKey, RuntimeStatus> {
+    let Ok(locks) = source.home.join("thread-writer-locks").canonicalize() else {
+        return BTreeMap::new();
+    };
+    let Ok(sessions) = source.home.join("sessions").canonicalize() else {
+        return BTreeMap::new();
+    };
+    let Ok(writers_before) = writers() else {
+        return BTreeMap::new();
+    };
+
+    let mut by_pid = BTreeMap::<_, Vec<_>>::new();
+    for writer in writers_before {
+        by_pid.entry(writer.pid).or_default().push(writer);
+    }
+    let mut observed = Vec::new();
+    for (pid, held) in by_pid {
+        let Ok(fds) = fs::read_dir(format!("/proc/{pid}/fd")) else {
+            continue;
+        };
+        let mut lock_files = Vec::new();
+        let mut rollouts = Vec::new();
+        for entry in fds.flatten() {
+            let Ok(path) = fs::read_link(entry.path()) else {
+                continue;
+            };
+            if path.parent() == Some(locks.as_path())
+                && let Some(id) = path.file_stem().and_then(|name| name.to_str())
+                && path
+                    .extension()
+                    .is_some_and(|extension| extension == "lock")
+                && let Ok(info) = fs::read_to_string(
+                    Path::new(&format!("/proc/{pid}/fdinfo")).join(entry.file_name()),
+                )
+                && let Some(writer) = info
+                    .lines()
+                    .filter_map(|line| Writer::parse(line.strip_prefix("lock:")?))
+                    .find(|writer| held.contains(writer))
+            {
+                lock_files.push((id.to_owned(), writer));
+            } else if path.starts_with(&sessions)
+                && path
+                    .extension()
+                    .is_some_and(|extension| extension == "jsonl")
+            {
+                rollouts.push((entry.path(), path));
+            }
+        }
+        for (id, writer) in lock_files {
+            let suffix = format!("-{id}");
+            let Some(status) = rollouts.iter().find_map(|(fd, path)| {
+                let name = path.file_stem()?.to_str()?;
+                let thread_name = name.split_once('_').map_or(name, |(thread, _)| thread);
+                if !name.starts_with("rollout-") || !thread_name.ends_with(&suffix) {
+                    return None;
+                }
+                read_rollout(fd, path, &id)
+            }) else {
+                continue;
+            };
+            observed.push((writer, id, status));
+        }
+    }
+
+    // A writer may close or move to another process while we read its rollout.
+    let Ok(writers_after) = writers() else {
+        return BTreeMap::new();
+    };
+    observed
+        .into_iter()
+        .filter(|(writer, _, _)| writers_after.contains(writer))
+        .map(|(_, native_id, status)| {
+            (
+                SessionKey {
+                    provider: ProviderId("codex".into()),
+                    source_id: source.id.clone(),
+                    native_id,
+                },
+                status,
+            )
+        })
+        .collect()
+}
+
+fn read_rollout(fd: &Path, path: &Path, id: &str) -> Option<RuntimeStatus> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let metadata = file.metadata().ok()?;
+    let held = fs::metadata(fd).ok()?;
+    if !metadata.is_file() || (metadata.dev(), metadata.ino()) != (held.dev(), held.ino()) {
+        return None;
+    }
+
+    let mut header = Vec::new();
+    BufReader::new((&mut file).take(READ_LIMIT))
+        .read_until(b'\n', &mut header)
+        .ok()?;
+    let meta: Value = serde_json::from_slice(&header).ok()?;
+    if meta["type"] != "session_meta"
+        || meta["payload"]["id"].as_str() != Some(id)
+        || super::codex::is_guardian(&meta["payload"])
+    {
+        return None;
+    }
+
+    let start = metadata.len().saturating_sub(READ_LIMIT);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut tail = Vec::new();
+    file.take(READ_LIMIT).read_to_end(&mut tail).ok()?;
+    if start != 0 {
+        // The window can begin in the middle of a record.
+        let first_newline = tail.iter().position(|&byte| byte == b'\n')?;
+        rollout_status(&tail[first_newline + 1..])
+    } else {
+        rollout_status(&tail)
+    }
+}
+
+fn rollout_status(tail: &[u8]) -> Option<RuntimeStatus> {
+    // Ignore the final line while the writer is still appending it.
+    let last_newline = tail.iter().rposition(|&byte| byte == b'\n')?;
+    let mut resolved = HashSet::new();
+    let mut waiting = false;
+    for line in tail[..last_newline].rsplit(|&byte| byte == b'\n') {
+        let row: Value = serde_json::from_slice(line).ok()?;
+        let payload = &row["payload"];
+        let kind = payload["type"].as_str();
+        match (row["type"].as_str(), kind) {
+            (Some("event_msg"), Some("task_complete" | "turn_aborted")) => {
+                return Some(RuntimeStatus::Idle);
+            }
+            (Some("event_msg"), Some("task_started")) => {
+                return Some(if waiting {
+                    RuntimeStatus::Waiting {
+                        approval: false,
+                        input: true,
+                    }
+                } else {
+                    RuntimeStatus::Running
+                });
+            }
+            (Some("retained_context"), Some("verified_answer"))
+            | (Some("response_item"), Some("function_call_output")) => {
+                if let Some(id) = payload["call_id"].as_str() {
+                    resolved.insert(id.to_owned());
+                }
+            }
+            (Some("response_item"), Some("function_call"))
+                if payload["name"] == "request_user_input" =>
+            {
+                waiting |= !resolved.contains(payload["call_id"].as_str()?);
+            }
+            (Some("session_meta"), _) => return Some(RuntimeStatus::Idle),
+            _ => {}
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+
+    const STARTED: &str = r#"{"type":"event_msg","payload":{"type":"task_started"}}"#;
+    const QUESTION: &str = r#"{"type":"response_item","payload":{"type":"function_call","name":"request_user_input","call_id":"ask"}}"#;
+    const ANSWER: &str =
+        r#"{"type":"retained_context","payload":{"type":"verified_answer","call_id":"ask"}}"#;
+    const OUTPUT: &str =
+        r#"{"type":"response_item","payload":{"type":"function_call_output","call_id":"ask"}}"#;
+    const ABORTED: &str = r#"{"type":"event_msg","payload":{"type":"turn_aborted"}}"#;
+    const WAITING: RuntimeStatus = RuntimeStatus::Waiting {
+        approval: false,
+        input: true,
+    };
+
+    #[test]
+    fn active_turn_transitions_follow_verified_history() {
+        let status =
+            |events: &[&str]| rollout_status(format!("{}\n", events.join("\n")).as_bytes());
+        assert_eq!(status(&[QUESTION]), None);
+        assert_eq!(status(&[STARTED]), Some(RuntimeStatus::Running));
+        assert_eq!(status(&[STARTED, QUESTION]), Some(WAITING));
+        assert_eq!(
+            status(&[STARTED, QUESTION, ANSWER]),
+            Some(RuntimeStatus::Running)
+        );
+        assert_eq!(
+            status(&[STARTED, QUESTION, OUTPUT]),
+            Some(RuntimeStatus::Running)
+        );
+        assert_eq!(
+            status(&[STARTED, QUESTION, ABORTED]),
+            Some(RuntimeStatus::Idle)
+        );
+        assert_eq!(
+            status(&[STARTED, QUESTION, ABORTED, STARTED]),
+            Some(RuntimeStatus::Running)
+        );
+    }
+
+    #[test]
+    fn snapshot_requires_a_held_lock_and_a_matching_open_rollout() {
+        let home = tempfile::tempdir().unwrap();
+        let source = SourceConfig {
+            id: crate::domain::SourceId("local".into()),
+            home: home.path().to_owned(),
+        };
+        let locks = source.home.join("thread-writer-locks");
+        let sessions = source.home.join("sessions/2050/01/01");
+        fs::create_dir_all(&locks).unwrap();
+        fs::create_dir_all(&sessions).unwrap();
+        let lock = fs::File::create(locks.join("one.lock")).unwrap();
+        let path = sessions.join("rollout-2050-01-01T00-00-00-one.jsonl");
+        let write = |id| {
+            let meta = serde_json::json!({"type":"session_meta","payload":{"id":id}});
+            fs::write(&path, format!("{meta}\n{STARTED}\n{QUESTION}\n")).unwrap();
+        };
+        write("one");
+        assert!(snapshot(&source).is_empty());
+        // SAFETY: the file descriptor remains open while the test holds the lock.
+        assert_eq!(
+            unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        assert!(snapshot(&source).is_empty());
+        let rollout = fs::File::open(&path).unwrap();
+        let key = SessionKey {
+            provider: ProviderId("codex".into()),
+            source_id: source.id.clone(),
+            native_id: "one".into(),
+        };
+        assert_eq!(snapshot(&source).get(&key), Some(&WAITING));
+        write("two");
+        assert!(snapshot(&source).is_empty());
+        write("one");
+        drop(lock);
+        assert!(snapshot(&source).is_empty());
+        drop(rollout);
+    }
+}

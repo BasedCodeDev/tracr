@@ -119,6 +119,11 @@ pub enum Update {
         sessions: BTreeMap<SessionKey, SessionSummary>,
         error: Option<String>,
     },
+    StandaloneLive {
+        generation: u64,
+        source: usize,
+        threads: BTreeMap<SessionKey, (RuntimeStatus, Option<SessionSummary>)>,
+    },
     Ready {
         generation: u64,
         source: usize,
@@ -150,6 +155,7 @@ impl Update {
     fn generation(&self) -> u64 {
         match self {
             Self::Live { generation, .. }
+            | Self::StandaloneLive { generation, .. }
             | Self::Ready { generation, .. }
             | Self::Page { generation, .. }
             | Self::Finished { generation, .. }
@@ -167,6 +173,13 @@ impl Update {
             Self::Live {
                 source, statuses, ..
             } => ("ui_apply_live", Some(*source), Some(statuses.len())),
+            Self::StandaloneLive {
+                source, threads, ..
+            } => (
+                "ui_apply_standalone_live",
+                Some(*source),
+                Some(threads.len()),
+            ),
             Self::Folder { .. } => ("ui_apply_folder", None, None),
             Self::Detail { .. } => ("ui_apply_detail", None, None),
         }
@@ -179,6 +192,7 @@ pub struct SourceState {
     pub live_error: Option<String>,
     pub live_checked: bool,
     live_sessions: BTreeMap<SessionKey, SessionSummary>,
+    standalone: BTreeMap<SessionKey, (RuntimeStatus, Option<SessionSummary>)>,
     committed: BTreeMap<SessionKey, SessionSummary>,
     staging: BTreeMap<SessionKey, SessionSummary>,
     pub loading: bool,
@@ -191,6 +205,10 @@ impl SourceState {
         self.committed.contains_key(key)
             || self.staging.contains_key(key)
             || self.live_sessions.contains_key(key)
+            || self
+                .standalone
+                .get(key)
+                .is_some_and(|(_, summary)| summary.is_some())
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -264,6 +282,7 @@ pub struct Browser {
     pub specs: Vec<SourceSpec>,
     pub folders: BTreeMap<PathBuf, FolderStatus>,
     terminal_folders: BTreeSet<PathBuf>,
+    terminal_activity: BTreeMap<SessionKey, RuntimeStatus>,
     pub folder: FolderFilter,
     pub initial_folder: Option<PathBuf>,
     pub focus_root: Option<PathBuf>,
@@ -296,6 +315,7 @@ impl Browser {
             specs,
             folders: BTreeMap::new(),
             terminal_folders: BTreeSet::new(),
+            terminal_activity: BTreeMap::new(),
             folder: FolderFilter::All,
             initial_folder: None,
             focus_root: None,
@@ -601,6 +621,7 @@ impl Browser {
             source.committed.append(&mut source.staging);
             source.live.clear();
             source.live_sessions.clear();
+            source.standalone.clear();
             source.live_checked = false;
             source.live_error = None;
             source.loading = true;
@@ -621,6 +642,7 @@ impl Browser {
             source.staging.remove(key);
             source.live.remove(key);
             source.live_sessions.remove(key);
+            source.standalone.remove(key);
         }
         self.details.remove(key);
         self.search_cache.remove(key);
@@ -689,6 +711,12 @@ impl Browser {
             if let Some(status) = source.live.get(key) {
                 return *status;
             }
+            if let Some(status) = self.terminal_activity.get(key) {
+                return *status;
+            }
+            if let Some((status, _)) = source.standalone.get(key) {
+                return *status;
+            }
             if matches!(spec, SourceSpec::Codex { source: config, .. }
                 if key.provider.0 == "codex" && config.id == key.source_id)
             {
@@ -700,6 +728,17 @@ impl Browser {
             }
         }
         RuntimeStatus::Unknown
+    }
+
+    pub(crate) fn set_terminal_activity(
+        &mut self,
+        activity: BTreeMap<SessionKey, RuntimeStatus>,
+    ) -> bool {
+        if self.terminal_activity == activity {
+            return false;
+        }
+        self.terminal_activity = activity;
+        true
     }
     pub fn folder_activity(&self, filter: &FolderFilter) -> RuntimeStatus {
         let mut status = RuntimeStatus::Unknown;
@@ -727,8 +766,10 @@ impl Browser {
         let mut records = BTreeMap::new();
         for source in &self.sources {
             for session in source
-                .live_sessions
+                .standalone
                 .values()
+                .filter_map(|(_, summary)| summary.as_ref())
+                .chain(source.live_sessions.values())
                 .chain(source.committed.values())
                 .chain(source.staging.values())
             {
@@ -1100,6 +1141,9 @@ impl Browser {
             return false;
         }
         match update {
+            Update::StandaloneLive {
+                source, threads, ..
+            } => self.sources[*source].standalone != *threads,
             Update::Live {
                 source,
                 statuses,
@@ -1154,6 +1198,11 @@ impl Browser {
             .position(|s| Some(&s.key) == self.selected.as_ref())
             .unwrap_or(0);
         match update {
+            Update::StandaloneLive {
+                source, threads, ..
+            } => {
+                self.sources[source].standalone = threads;
+            }
             Update::Live {
                 source,
                 statuses,
@@ -1270,6 +1319,13 @@ impl Discovery {
                 {
                     let tx = self.tx.clone();
                     let generation = browser.generation;
+                    self.tasks.push(tokio::spawn(poll_standalone(
+                        tx.clone(),
+                        generation,
+                        source,
+                        binary.clone(),
+                        config.clone(),
+                    )));
                     self.tasks.push(tokio::spawn(async move {
                         loop {
                             let error = match crate::providers::codex_live::LiveClient::connect(
@@ -1473,6 +1529,62 @@ impl Discovery {
             }
         }
         while closing.join_next().await.is_some() {}
+    }
+}
+
+async fn poll_standalone(
+    tx: mpsc::UnboundedSender<Update>,
+    generation: u64,
+    source: usize,
+    binary: PathBuf,
+    config: SourceConfig,
+) {
+    let mut metadata = BTreeMap::<SessionKey, SessionSummary>::new();
+    let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        interval.tick().await;
+        let config_for_scan = config.clone();
+        let statuses = tokio::task::spawn_blocking(move || {
+            crate::providers::codex_standalone::snapshot(&config_for_scan)
+        })
+        .await
+        .unwrap_or_default();
+        metadata.retain(|key, _| statuses.contains_key(key));
+        let pending: Vec<_> = statuses
+            .keys()
+            .filter(|key| !metadata.contains_key(*key))
+            .collect();
+        if !pending.is_empty() {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                let Ok(provider) = CodexProvider::connect(&binary, config.clone()).await else {
+                    return;
+                };
+                for key in pending {
+                    if let Ok(Some(summary)) = provider.read(key).await {
+                        metadata.insert(key.clone(), summary);
+                    }
+                }
+            })
+            .await;
+        }
+        let threads = statuses
+            .into_iter()
+            .map(|(key, status)| {
+                let summary = metadata.get(&key).cloned();
+                (key, (status, summary))
+            })
+            .collect();
+        if tx
+            .send(Update::StandaloneLive {
+                generation,
+                source,
+                threads,
+            })
+            .is_err()
+        {
+            return;
+        }
     }
 }
 impl Drop for Discovery {
