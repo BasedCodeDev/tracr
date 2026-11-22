@@ -328,14 +328,14 @@ impl Modal {
         }
     }
 
-    pub(crate) fn has_pending_recovery(&self) -> bool {
-        matches!(
-            self.target,
+    pub(crate) fn recovery_root(&self) -> Option<&Path> {
+        match &self.target {
             Target::Worktree {
-                previous: Some(_),
+                previous: Some(journal),
                 ..
-            }
-        )
+            } => Some(journal.root()),
+            _ => None,
+        }
     }
 
     pub(crate) fn terminals(&self, manager: &Manager) -> Vec<DiscardTerminal> {
@@ -609,7 +609,10 @@ impl Modal {
                     };
                     let review = match preview {
                         Preview::Ready(plan) => {
-                            let body = plan.review();
+                            let notice = previous
+                                .as_ref()
+                                .and_then(|journal| journal.tip_change(&plan));
+                            let body = plan.review(notice.as_deref());
                             Ok((Review::Worktree(plan), body))
                         }
                         Preview::Blocked(blockers) => Err(blockers),
@@ -771,11 +774,8 @@ impl Modal {
             Task::Discard(task) => Some(task.await.unwrap_or_else(|e| Err(e.to_string()))),
             Task::Worktree(task) => match task.await.unwrap_or_else(|e| Err(e.to_string())) {
                 Ok(discard::Execution::Finished(main)) => Some(Ok(Discarded::Worktree(main))),
-                Ok(discard::Execution::Review(plan)) => {
-                    let body = format!(
-                        "The reviewed worktree or its conversations changed.\n\n{}",
-                        plan.review()
-                    );
+                Ok(discard::Execution::Review { plan, notice }) => {
+                    let body = plan.review(Some(&notice));
                     self.review = Some((Review::Worktree(plan), CachedBody::new(body)));
                     None
                 }

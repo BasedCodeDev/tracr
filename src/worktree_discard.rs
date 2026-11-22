@@ -93,6 +93,12 @@ struct Checkout {
     nested_repositories: BTreeMap<PathBuf, NestedRepository>,
 }
 
+impl Checkout {
+    fn same_directory(&self, other: &Self) -> bool {
+        self.directory == other.directory && self.git_dir == other.git_dir
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum NestedRepository {
     Bare,
@@ -106,6 +112,38 @@ struct Target {
     common_dir: PathBuf,
     branch: String,
     tip: String,
+}
+
+impl Target {
+    fn check_registration(&self, observed: &Self) -> Result<()> {
+        if self.path != observed.path
+            || self.main != observed.main
+            || self.common_dir != observed.common_dir
+        {
+            return Err("The worktree registration was replaced. Recovery stopped.".into());
+        }
+        if self.branch != observed.branch {
+            let original = self
+                .branch
+                .strip_prefix("refs/heads/")
+                .unwrap_or(&self.branch);
+            return Err(format!(
+                "The worktree has switched branches. Check out {} before reviewing this discard.",
+                crate::browser::safe_text(original),
+            ));
+        }
+        Ok(())
+    }
+
+    fn tip_change(&self, previous: &Self) -> Option<String> {
+        (self.tip != previous.tip).then(|| {
+            format!(
+                "The branch tip changed. Review the current discard before confirming.\nPrevious commit  {}\nCurrent commit   {}",
+                crate::browser::safe_text(&previous.tip),
+                crate::browser::safe_text(&self.tip),
+            )
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -275,12 +313,14 @@ impl Plan {
             .expect("validated branch")
     }
 
-    pub(crate) fn review(&self) -> String {
+    pub(crate) fn review(&self, notice: Option<&str>) -> String {
         use crate::browser::safe_text;
         use std::fmt::Write;
 
-        let mut body = format!(
-            "This permanently deletes the items below.\n\nWorktree  {}\nLocal branch  {}\n{} commits absent from the main checkout\n",
+        let mut body = notice.map_or_else(String::new, |notice| format!("{notice}\n\n"));
+        let _ = writeln!(
+            body,
+            "This permanently deletes the items below.\n\nWorktree  {}\nLocal branch  {}\n{} commits absent from the main checkout",
             safe_text(&self.target.path.display().to_string()),
             safe_text(self.branch()),
             self.unique_commits,
@@ -381,6 +421,10 @@ pub(crate) struct Journal {
 impl Journal {
     pub(crate) fn root(&self) -> &Path {
         &self.approved.target.path
+    }
+
+    pub(crate) fn tip_change(&self, plan: &Plan) -> Option<String> {
+        plan.target.tip_change(&self.approved.target)
     }
 
     pub(crate) fn progress(&self) -> String {
@@ -1252,8 +1296,9 @@ async fn conversations(
 async fn inspect(
     state: &Path,
     sources: &[Source],
-    target: Target,
+    mut target: Target,
     previous: Option<&Journal>,
+    reviewing: bool,
 ) -> Result<Preview> {
     relocation_clear(state)?;
     for location in [&target.common_dir, &target.main, state]
@@ -1273,20 +1318,40 @@ async fn inspect(
     {
         return Err("The surviving checkout changed.".into());
     }
-    let branch = branch_tip(&target).await?;
     let present = repo.worktrees.iter().any(|row| row.path == target.path);
     let checkout = if present {
         if previous.is_some_and(|old| old.phase == Phase::RemovingBranch) {
             return Err("The worktree path became registered again. Recovery stopped.".into());
         }
-        if identify(target.path.clone()).await? != target || branch.as_deref() != Some(&target.tip)
-        {
-            return Err("The registered worktree or feature branch changed.".into());
-        }
+        let observed = identify(target.path.clone()).await?;
+        target.check_registration(&observed)?;
         let checkout = checkout(&target).await?;
-        if let Some(original) = previous.and_then(|old| old.approved.checkout.as_ref()) {
-            if checkout.directory != original.directory || checkout.git_dir != original.git_dir {
-                return Err("The worktree directory was replaced. Recovery stopped.".into());
+        if let Some(original) = previous.and_then(|old| old.approved.checkout.as_ref())
+            && !checkout.same_directory(original)
+        {
+            return Err(
+                "The worktree directory or Git metadata was replaced. Recovery stopped.".into(),
+            );
+        }
+        if branch_tip(&target).await?.as_ref() != Some(&observed.tip) {
+            return Err(
+                "The branch tip changed during the check. Reopen the discard review.".into(),
+            );
+        }
+        if observed.tip != target.tip {
+            if reviewing
+                && previous.is_some_and(|journal| {
+                    journal.phase == Phase::Conversations && journal.approved.checkout.is_some()
+                })
+            {
+                // Only execution after confirmation saves the new tip.
+                target.tip = observed.tip;
+            } else if previous.is_some_and(|journal| journal.phase != Phase::Conversations) {
+                return Err(
+                    "The branch tip changed after Git cleanup began. Recovery stopped.".into(),
+                );
+            } else {
+                return Err("The branch tip changed. Reopen the discard review.".into());
             }
         }
         Some(checkout)
@@ -1302,6 +1367,7 @@ async fn inspect(
         {
             return Err("The local branch is now checked out in another worktree.".into());
         }
+        let branch = branch_tip(&target).await?;
         if branch.as_deref() != Some(&target.tip)
             && !(branch.is_none() && previous.is_some_and(|old| old.phase == Phase::RemovingBranch))
         {
@@ -1410,7 +1476,7 @@ pub(crate) async fn preview(
         }
         None => identify(selected.ok_or("Select a linked feature worktree.")?).await?,
     };
-    inspect(state, sources, target, previous).await
+    inspect(state, sources, target, previous, true).await
 }
 
 fn session_operations_clear(state: &Path) -> Result<()> {
@@ -1732,7 +1798,10 @@ fn save(state: &Path, journal: &Journal) -> Result<()> {
 
 pub(crate) enum Execution {
     Finished(PathBuf),
-    Review(Box<Plan>),
+    Review {
+        plan: Box<Plan>,
+        notice: String,
+    },
     Paused {
         blockers: Vec<Blocker>,
         journal: Option<Box<Journal>>,
@@ -1779,8 +1848,22 @@ pub(crate) async fn execute(
         }
     };
     if changed {
-        return if retry {
-            Ok(Execution::Review(Box::new(plan)))
+        approved.target.check_registration(&plan.target)?;
+        if let Some((observed, original)) = plan.checkout.as_ref().zip(approved.checkout.as_ref())
+            && !observed.same_directory(original)
+        {
+            return Err(
+                "The worktree directory or Git metadata was replaced. Recovery stopped.".into(),
+            );
+        }
+        let tip_change = plan.target.tip_change(&approved.target);
+        return if retry || tip_change.is_some() {
+            let notice = tip_change
+                .unwrap_or_else(|| "The reviewed worktree or its conversations changed.".into());
+            Ok(Execution::Review {
+                plan: Box::new(plan),
+                notice,
+            })
         } else {
             Err("The reviewed worktree or its conversations changed. Open a new preview.".into())
         };
@@ -1885,7 +1968,7 @@ pub(crate) async fn execute(
         }
     }
 
-    let verified = match inspect(state, sources, target.clone(), Some(&journal)).await? {
+    let verified = match inspect(state, sources, target.clone(), Some(&journal), false).await? {
         Preview::Ready(verified) => verified,
         Preview::Blocked(blockers) => {
             return Ok(Execution::Paused {

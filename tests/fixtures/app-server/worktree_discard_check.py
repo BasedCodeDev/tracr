@@ -343,8 +343,23 @@ def check_writer_recovery(root, binary, scenario):
         assert git('branch', '--list', 'feature')
         assert json.loads(store.read_text())['deleted'] == [first]
 
-    t = Terminal([binary, '--codex-home', str(home), '--codex-bin',
-                  str(Path(__file__).resolve()), str(worktree)], env, start_in_sessions=False)
+    def launch(folder=worktree):
+        return Terminal([binary, '--codex-home', str(home), '--codex-bin',
+                         str(Path(__file__).resolve()), str(folder)], env, start_in_sessions=False)
+
+    def expect_tip_review(before, after):
+        t.expect('Type the branch name')
+        t.expect('The branch tip changed.')
+        t.expect('Previous commit ' + before)
+        t.expect('Current commit ' + after)
+        t.send(b'\x1b[6~')
+        t.expect('1 Codex conversations remaining')
+        t.expect('>[ Cancel ]')
+        still_paused()
+        assert journal.read_bytes() == original_journal
+
+    journal = root / 'state' / 'tracr' / 'worktree-discard' / 'current.json'
+    t = launch()
     try:
         t.expect('[◇ feature *]')
         t.expect_focus('Folders')
@@ -388,6 +403,11 @@ def check_writer_recovery(root, binary, scenario):
             save_state(store, saved)
             if scenario == 'changed':
                 (worktree / 'new-file.txt').write_text('Created while discard was paused.\n')
+            elif scenario == 'tip':
+                original_journal = journal.read_bytes()
+                original_tip = git('rev-parse', 'feature')
+                git('commit', '--allow-empty', '--only', '-qm', 'New tip during discard', cwd=worktree)
+                refreshed_tip = git('rev-parse', 'feature')
 
         retry()
         if scenario == 'changed':
@@ -395,9 +415,79 @@ def check_writer_recovery(root, binary, scenario):
             t.expect('changed.')
             still_paused()
             confirm(t)
+        elif scenario == 'tip':
+            expect_tip_review(original_tip, refreshed_tip)
+            t.send(b'\x1b')
+            t.wait(lambda: 'Type the branch name' not in t.text())
+            t.finish()
+            t.close()
+
+            other = worktree.with_name('unrelated')
+            git('worktree', 'add', '-q', str(other), 'unrelated')
+            t = launch(other)
+            t.expect('Unfinished discard')
+            t.expect('[◇ unrelated]')
+            t.expect_focus('Folders')
+            t.send(b'\x1b[3~')
+            t.expect(f'Unfinished discard for {worktree}. Press D to review it.')
+            t.send(b'D')
+            expect_tip_review(original_tip, refreshed_tip)
+            t.send(b'\x1b')
+            t.wait(lambda: 'Type the branch name' not in t.text())
+            t.finish()
+            t.close()
+            git('worktree', 'remove', str(other))
+
+            # Both recovery entry points should reopen the journal at the new tip.
+            t = launch()
+            t.expect('Unfinished discard')
+            t.expect('[◇ feature *]')
+            t.expect_focus('Folders')
+            t.expect_action('Discard worktree')
+            t.send(b'\x1b[3~')
+            expect_tip_review(original_tip, refreshed_tip)
+            t.send(b'\x1b')
+            t.wait(lambda: 'Type the branch name' not in t.text())
+
+            git('switch', '-qc', 'different', cwd=worktree)
+            t.send(b'D')
+            t.expect('The worktree has switched branches.')
+            assert journal.read_bytes() == original_journal
+            still_paused()
+            t.send(b'\x1b')
+            t.wait(lambda: 'The worktree has switched branches.' not in t.text())
+            git('switch', '-q', 'feature', cwd=worktree)
+            git('branch', '-d', 'different', cwd=worktree)
+
+            original_directory = worktree.with_name('original')
+            worktree.rename(original_directory)
+            worktree.mkdir()
+            for item in original_directory.iterdir():
+                item.rename(worktree / item.name)
+            t.send(b'D')
+            t.expect('The worktree directory or Git metadata was replaced.')
+            assert journal.read_bytes() == original_journal
+            still_paused()
+            t.send(b'\x1b')
+            t.wait(lambda: 'The worktree directory or Git metadata was replaced.' not in t.text())
+            for item in worktree.iterdir():
+                item.rename(original_directory / item.name)
+            worktree.rmdir()
+            original_directory.rename(worktree)
+
+            t.send(b'D')
+            expect_tip_review(original_tip, refreshed_tip)
+            git('commit', '--allow-empty', '--only', '-qm', 'New tip during review', cwd=worktree)
+            last_tip = git('rev-parse', 'feature')
+            confirm(t)
+            expect_tip_review(refreshed_tip, last_tip)
+            confirm(t)
         t.expect('Worktree, local branch, and conversations discarded')
         assert json.loads(store.read_text())['deleted'] == [first, blocked]
         verify_git(main, worktree, git)
+        assert json.loads(journal.read_bytes())['phase'] == 'Complete'
+        if scenario == 'tip':
+            t.expect_action('Review unfinished discard', False)
         t.finish()
     except Exception as error:
         raise AssertionError(t.text()) from error
@@ -1190,6 +1280,6 @@ if __name__ == '__main__':
                 check_archive(root / 'archive-sessions', binary)
                 check_archive_recovery(root / 'archive-recovery', binary)
                 check_fake(root, binary)
-                for scenario in ('resume', 'changed', 'release'):
+                for scenario in ('resume', 'changed', 'release', 'tip'):
                     check_writer_recovery(root / ('writer-' + scenario), binary, scenario)
         print('worktree discard: passed')
