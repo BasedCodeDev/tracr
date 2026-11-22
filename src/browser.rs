@@ -852,6 +852,19 @@ impl Browser {
         })
     }
 
+    pub(crate) fn session_folder(&self, key: &SessionKey) -> Option<&std::path::Path> {
+        self.sources
+            .iter()
+            .find_map(|source| {
+                source
+                    .staging
+                    .get(key)
+                    .or_else(|| source.committed.get(key))
+                    .or_else(|| source.live_sessions.get(key))
+            })
+            .and_then(|session| session.cwd.as_deref())
+    }
+
     pub fn visible(&self) -> Vec<SessionSummary> {
         self.matching_sessions(&self.query, !self.query.trim().is_empty(), false)
     }

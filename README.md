@@ -826,6 +826,39 @@ The verifier reports passed, failed, and blocked stages and retains logs. See
 [validation status](docs/validation.md) for current blockers and coverage.
 
 
+## Launch a checkout preview
+
+Press **F5** in an active Tracr agent terminal to run a preview from that Git
+checkout’s root. Add `.tracr-preview.toml` to the project with an executable
+and its arguments.
+
+```toml
+command = ["./scripts/preview", "--open"]
+```
+
+Tracr reads the working copy of this file. New worktrees inherit the committed
+settings from their starting commit. To customize one checkout locally, add
+an override in Tracr’s `config.toml` and restart Tracr.
+
+```toml
+[preview_overrides."/home/me/project/.worktrees/my-branch"]
+command = ["./scripts/preview", "--open", "--port", "5174"]
+```
+
+On first launch, Tracr shows the checkout and command for approval. A shared
+command is approved for the current Tracr run across the repository’s
+checkouts. An override is approved for its specific checkout. Changes to the
+argument list or executable require a new approval. The checkout supplies any
+project scripts or code the command runs.
+
+The command handles building, readiness, and opening the app. Keep the
+launcher in the foreground for the whole review and keep its workers in the
+same process group so Tracr can stop them. Each Tracr instance manages one
+preview. F5 stops it. Switching terminals, starting another Codex turn,
+removing the checkout, or quitting Tracr also stops it. Opening the drawer
+or switching to the app’s window keeps the preview running. When the command
+fails, Tracr shows the end of its output. Close the dialog and press F5 to retry.
+
 ## Create a Git worktree
 
 In **Folders**, press **w** or choose **Create worktree** from `?` to start from

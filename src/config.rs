@@ -19,6 +19,8 @@ pub enum ConfigError {
     MissingHome,
     #[error("path must not be empty")]
     EmptyPath,
+    #[error("preview override path must be absolute: {0:?}")]
+    RelativePreviewPath(PathBuf),
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -26,6 +28,16 @@ pub enum ConfigError {
 struct FileConfig {
     #[serde(default)]
     codex_homes: Vec<PathBuf>,
+    #[serde(default)]
+    preview_overrides: PreviewOverrides,
+}
+
+pub type PreviewOverrides = std::collections::BTreeMap<PathBuf, PreviewCommand>;
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreviewCommand {
+    pub command: Vec<String>,
 }
 
 /// Explicit environment snapshot keeps configuration tests independent of process globals.
@@ -79,6 +91,7 @@ pub struct ResolvedConfig {
     pub codex_sources: Vec<SourceConfig>,
     pub state_dir: PathBuf,
     pub cache_dir: PathBuf,
+    pub preview_overrides: PreviewOverrides,
 }
 
 /// Lexical normalization deliberately does not resolve symlinks or require existence.
@@ -177,5 +190,15 @@ pub fn resolve(
         codex_sources,
         state_dir: env.xdg(&env.state_home, ".local/state")?.join("tracr"),
         cache_dir: env.xdg(&env.cache_home, ".cache")?.join("tracr"),
+        preview_overrides: file
+            .preview_overrides
+            .into_iter()
+            .map(|(path, command)| {
+                if !path.is_absolute() {
+                    return Err(ConfigError::RelativePreviewPath(path));
+                }
+                Ok((absolute_path(&path, Path::new("/"))?, command))
+            })
+            .collect::<Result<_, _>>()?,
     })
 }

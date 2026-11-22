@@ -235,7 +235,7 @@ async fn run(cli: Cli, launched: std::time::Instant) -> Result<u8, Box<dyn std::
         Command::Worktrees { .. } | Command::MoveSession { .. } => unreachable!(),
         Command::Browse { .. } => {
             trace.mark("browser_configured", Some(browser.specs.len()));
-            tracr::tui::run_with_startup_trace(browser, trace).await?;
+            tracr::tui::run_with_preview_config(browser, trace, config.preview_overrides).await?;
             Ok(tracr::dev_reload::exit_code())
         }
         Command::List { json, .. } => {
