@@ -8014,6 +8014,7 @@ mod cleanup_tests {
                 .map(|session| (session.key.clone(), RuntimeStatus::Idle))
                 .collect(),
             sessions: Default::default(),
+            titles: Default::default(),
             error: None,
         });
         browser.open_folder(temp.path().into());
