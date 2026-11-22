@@ -1894,7 +1894,6 @@ mod tests {
         let animation = ActivityAnimation::default();
         animation.set_palette(Some(crate::activity_animation::Palette {
             green: Some([20, 200, 40]),
-            background: [0, 0, 0],
         }));
         let render = |manager: &Manager, width| {
             let mut terminal =
@@ -1911,7 +1910,7 @@ mod tests {
                 .buffer()
                 .content
                 .iter()
-                .filter(|c| c.fg == Color::Rgb(10, 100, 20))
+                .filter(|c| c.fg == Color::Rgb(20, 200, 40))
                 .map(|c| c.symbol())
                 .collect::<String>();
             (animated, deadline)

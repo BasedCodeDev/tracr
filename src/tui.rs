@@ -8009,8 +8009,8 @@ mod cleanup_tests {
 
     #[test]
     fn running_and_idle_activity_animate_in_lists_search_and_session_information() {
-        assert_browser_activity_animation(RuntimeStatus::Running, Color::Rgb(10, 100, 20));
-        assert_browser_activity_animation(RuntimeStatus::Idle, Color::Rgb(204, 204, 136));
+        assert_browser_activity_animation(RuntimeStatus::Running, Color::Rgb(20, 200, 40));
+        assert_browser_activity_animation(RuntimeStatus::Idle, Color::Rgb(255, 255, 213));
     }
 
     fn assert_browser_activity_animation(status: RuntimeStatus, color: Color) {
@@ -8023,7 +8023,6 @@ mod cleanup_tests {
         view.activity_animation
             .set_palette(Some(crate::activity_animation::Palette {
                 green: Some([20, 200, 40]),
-                background: [0, 0, 0],
             }));
         let now = std::time::Instant::now();
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 26)).unwrap();
@@ -8056,7 +8055,7 @@ mod cleanup_tests {
             (animated, deadline)
         };
         let elapsed = if status == RuntimeStatus::Idle {
-            1500
+            1250
         } else {
             0
         };
@@ -8090,8 +8089,8 @@ mod cleanup_tests {
 
     #[tokio::test]
     async fn git_running_and_idle_annotations_and_branches_animate() {
-        assert_git_activity_animation(RuntimeStatus::Running, Color::Rgb(10, 100, 20)).await;
-        assert_git_activity_animation(RuntimeStatus::Idle, Color::Rgb(204, 204, 136)).await;
+        assert_git_activity_animation(RuntimeStatus::Running, Color::Rgb(20, 200, 40)).await;
+        assert_git_activity_animation(RuntimeStatus::Idle, Color::Rgb(255, 255, 213)).await;
     }
 
     async fn assert_git_activity_animation(status: RuntimeStatus, color: Color) {
@@ -8130,12 +8129,11 @@ mod cleanup_tests {
         view.activity_animation
             .set_palette(Some(crate::activity_animation::Palette {
                 green: Some([20, 200, 40]),
-                background: [0, 0, 0],
             }));
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 26)).unwrap();
         let now = std::time::Instant::now();
         let elapsed = if status == RuntimeStatus::Idle {
-            1500
+            1250
         } else {
             0
         };

@@ -18,7 +18,6 @@ pub(crate) type Rgb = [u8; 3];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Palette {
     pub green: Option<Rgb>,
-    pub background: Rgb,
 }
 
 const IDLE_YELLOW: Rgb = [255, 255, 170];
@@ -26,7 +25,7 @@ pub(crate) const IDLE_COLOR: Color = Color::Rgb(IDLE_YELLOW[0], IDLE_YELLOW[1], 
 const DELAY: Duration = Duration::from_millis(600);
 const SWEEP: Duration = Duration::from_secs(1);
 const PERIOD: Duration = Duration::from_millis(1100);
-const PULSE_PERIOD: Duration = Duration::from_secs(3);
+const PULSE_PERIOD: Duration = Duration::from_millis(2500);
 const FRAME: Duration = Duration::from_millis(32);
 
 #[derive(Default)]
@@ -130,7 +129,7 @@ impl ActivityAnimation {
         let pulse_start = self.pulse_started.get().unwrap_or(now);
         let shimmer_elapsed = now.saturating_duration_since(shimmer_start);
         let shimmer_phase = phase(shimmer_elapsed);
-        let pulse_alpha = pulse_alpha(now.saturating_duration_since(pulse_start));
+        let pulse_color = pulse_color(now.saturating_duration_since(pulse_start));
         let mut has_shimmer = false;
         let mut has_pulse = false;
         let buffer = frame.buffer_mut();
@@ -141,20 +140,16 @@ impl ActivityAnimation {
             else {
                 continue;
             };
-            let background = match cell.bg {
-                Color::Rgb(r, g, b) => [r, g, b],
-                _ => palette.background,
-            };
             match glyph.effect {
                 Effect::Shimmer { center, width } if cell.fg == Color::Green => {
                     if let Some(green) = palette.green {
                         has_shimmer = true;
-                        cell.fg = sweep_color(green, background, center, width, shimmer_phase);
+                        cell.fg = sweep_color(green, center, width, shimmer_phase);
                     }
                 }
                 Effect::Pulse if cell.fg == IDLE_COLOR => {
                     has_pulse = true;
-                    cell.fg = blend(IDLE_YELLOW, background, pulse_alpha);
+                    cell.fg = pulse_color;
                 }
                 _ => {}
             }
@@ -181,9 +176,11 @@ fn shimmer_wait(elapsed: Duration, phase: Duration) -> Duration {
     }
 }
 
-fn pulse_alpha(elapsed: Duration) -> f64 {
+fn pulse_color(elapsed: Duration) -> Color {
     let phase = elapsed.as_secs_f64() % PULSE_PERIOD.as_secs_f64();
-    0.9 + 0.1 * (std::f64::consts::TAU * phase / PULSE_PERIOD.as_secs_f64()).cos()
+    let intensity =
+        (1.0 - (std::f64::consts::TAU * phase / PULSE_PERIOD.as_secs_f64()).cos()) / 2.0;
+    lighten(IDLE_YELLOW, 0.5 * intensity)
 }
 
 fn phase(elapsed: Duration) -> Duration {
@@ -191,19 +188,18 @@ fn phase(elapsed: Duration) -> Duration {
     Duration::from_nanos(nanos as u64)
 }
 
-fn sweep_color(green: Rgb, background: Rgb, center: f64, width: f64, phase: Duration) -> Color {
+fn sweep_color(green: Rgb, center: f64, width: f64, phase: Duration) -> Color {
     let half_width = (width * 0.1).max(3.0);
     let progress = phase.min(SWEEP).as_secs_f64() / SWEEP.as_secs_f64();
     let position = progress * (width + 2.0 * half_width) - half_width;
     let distance = ((center - position).abs() / half_width).min(1.0);
     let intensity = (1.0 + (std::f64::consts::PI * distance).cos()) / 2.0;
-    blend(green, background, 0.5 + 0.5 * intensity)
+    lighten(green, 0.25 * intensity)
 }
 
-fn blend(foreground: Rgb, background: Rgb, alpha: f64) -> Color {
-    let [r, g, b] = std::array::from_fn(|i| {
-        (f64::from(foreground[i]) * alpha + f64::from(background[i]) * (1.0 - alpha)) as u8
-    });
+fn lighten(base: Rgb, amount: f64) -> Color {
+    let [r, g, b] = base
+        .map(|channel| (f64::from(channel) + f64::from(u8::MAX - channel) * amount).round() as u8);
     Color::Rgb(r, g, b)
 }
 
@@ -225,14 +221,13 @@ mod tests {
     #[test]
     fn sweep_has_a_soft_peak_and_repeats_after_the_pause() {
         let green = [0, 200, 0];
-        let background = [200, 200, 200];
-        let color = |center, elapsed| sweep_color(green, background, center, 7.0, phase(elapsed));
+        let color = |center, elapsed| sweep_color(green, center, 7.0, phase(elapsed));
         let at = Duration::from_millis;
         for elapsed in [0, 599, 1600, 1699] {
-            assert_eq!(color(0.5, at(elapsed)), Color::Rgb(100, 200, 100));
+            assert_eq!(color(0.5, at(elapsed)), Color::Rgb(0, 200, 0));
         }
-        assert_eq!(color(3.5, at(1100)), Color::Rgb(0, 200, 0));
-        assert_eq!(color(5.0, at(1100)), Color::Rgb(50, 200, 50));
+        assert_eq!(color(3.5, at(1100)), Color::Rgb(64, 214, 64));
+        assert_eq!(color(5.0, at(1100)), Color::Rgb(32, 207, 32));
         assert_ne!(color(0.5, at(850)), color(6.5, at(850)));
         assert_eq!(color(0.5, at(850)), color(6.5, at(1350)));
         assert_eq!(color(0.5, at(850)), color(0.5, at(1950)));
@@ -269,13 +264,10 @@ mod tests {
             (color, deadline.map(|deadline| deadline - now))
         };
         assert_eq!(draw(0, false), (IDLE_COLOR, None));
-        animation.set_palette(Some(Palette {
-            green: None,
-            background: [0; 3],
-        }));
+        animation.set_palette(Some(Palette { green: None }));
         assert_eq!(draw(0, false), (IDLE_COLOR, Some(FRAME)));
-        assert_eq!(draw(1500, false), (Color::Rgb(204, 204, 136), Some(FRAME)));
-        assert_eq!(draw(3000, false), (IDLE_COLOR, Some(FRAME)));
+        assert_eq!(draw(1250, false), (Color::Rgb(255, 255, 213), Some(FRAME)));
+        assert_eq!(draw(2500, false), (IDLE_COLOR, Some(FRAME)));
         assert_eq!(draw(4500, true), (IDLE_COLOR, None));
         assert_eq!(draw(4501, false), (IDLE_COLOR, Some(FRAME)));
     }
@@ -285,7 +277,6 @@ mod tests {
         let animation = ActivityAnimation::default();
         animation.set_palette(Some(Palette {
             green: Some([0, 200, 0]),
-            background: [0; 3],
         }));
         let mut terminal = Terminal::new(TestBackend::new(7, 2)).unwrap();
         let start = Instant::now();
@@ -319,11 +310,11 @@ mod tests {
             draw(580, true, true),
             (
                 Some(Duration::from_millis(20)),
-                Color::Rgb(0, 100, 0),
+                Color::Rgb(0, 200, 0),
                 IDLE_COLOR
             )
         );
-        assert_eq!(draw(1100, true, true).1, Color::Rgb(0, 200, 0));
+        assert_eq!(draw(1100, true, true).1, Color::Rgb(64, 214, 64));
         assert_eq!(draw(1600, true, true).0, Some(FRAME));
         assert_eq!(draw(1600, true, false).0, Some(Duration::from_millis(100)));
         assert_eq!(draw(1600, true, true).2, IDLE_COLOR);
@@ -368,13 +359,12 @@ mod tests {
         assert_eq!(draw(0, 0, false).1.fg, Color::Green);
         animation.set_palette(Some(Palette {
             green: Some([0, 200, 0]),
-            background: [0, 0, 0],
         }));
         let (deadline, first, wide) = draw(0, 0, false);
         assert_eq!(deadline, Some(start + DELAY));
         assert_eq!(first.symbol(), "e\u{0301}");
         assert_eq!(wide.symbol(), "界");
-        assert_eq!(first.fg, Color::Rgb(0, 100, 0));
+        assert_eq!(first.fg, Color::Rgb(0, 200, 0));
         assert_eq!(draw(600, 0, false).0, Some(start + DELAY + FRAME));
         assert_eq!(
             draw(1600, 0, false).0,
