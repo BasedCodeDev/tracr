@@ -2194,10 +2194,17 @@ async fn focused_folder_ui_shows_scope_and_blocks_navigation_above_root() {
             .collect::<String>()
     };
     assert!(text(&terminal).contains("Folders · /focused/project"));
+    let folder_row = |terminal: &Terminal<TestBackend>| -> String {
+        (1..10)
+            .map(|x| terminal.backend().buffer()[(x, 1)].symbol())
+            .collect()
+    };
+    assert_eq!(folder_row(&terminal), "> project");
     assert!(!text(&terminal).contains("z Exit zoom"));
     let mut narrow = Terminal::new(TestBackend::new(20, 12)).unwrap();
     narrow.draw(|frame| draw(frame, &browser, &view)).unwrap();
     assert!(text(&narrow).contains("Folders · …project"));
+    assert_eq!(folder_row(&narrow), "> project");
     handle_key(
         &mut browser,
         &mut view,

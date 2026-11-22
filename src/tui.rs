@@ -1165,7 +1165,7 @@ fn panel_layout(
     } else {
         let regions = Layout::vertical([Constraint::Ratio(1, 3), Constraint::Min(0)]).split(drawer);
         let folder_limit = regions[0];
-        let capacity = usize::from(pane_block("", false).inner(folder_limit).height);
+        let capacity = usize::from(block("", false).inner(folder_limit).height);
         let unused_rows = capacity.saturating_sub(view.folder_rows(browser).len()) as u16;
         let folders = Rect {
             height: folder_limit.height - unused_rows,
@@ -3980,7 +3980,7 @@ fn draw_pane(frame: &mut Frame<'_>, area: Rect, pane: usize, browser: &Browser, 
                 })
                 .or_else(|| view.folder_selection(browser, &folders));
             let title = folder_title(browser, area.width.saturating_sub(2));
-            let block = pane_block(&title, view.context() == 0);
+            let block = block(&title, view.context() == 0);
             let list_body = block.inner(area);
             let visible_rows = usize::from(list_body.height);
             let scrolling = folders.len() > visible_rows;
@@ -6982,11 +6982,11 @@ mod cleanup_tests {
         press(&mut browser, &mut view, KeyCode::Home);
         assert_eq!(browser.folder, rows[0].filter);
         press(&mut browser, &mut view, KeyCode::PageDown);
-        assert_eq!(browser.folder, rows[6].filter);
+        assert_eq!(browser.folder, rows[7].filter);
         press(&mut browser, &mut view, KeyCode::End);
         assert_eq!(browser.folder, rows.last().unwrap().filter);
         press(&mut browser, &mut view, KeyCode::PageUp);
-        assert_eq!(browser.folder, rows[rows.len() - 7].filter);
+        assert_eq!(browser.folder, rows[rows.len() - 8].filter);
 
         browser.open_folder("/tmp".into());
         view.toggle_drawer();
@@ -10604,9 +10604,9 @@ mod cleanup_tests {
                 let cap = Layout::vertical([Constraint::Ratio(1, 3), Constraint::Min(0)])
                     .split(area)[0]
                     .height;
-                let visible = usize::from(pane_block("", false).inner(folders).height);
+                let visible = usize::from(block("", false).inner(folders).height);
                 let row_count = view.folder_rows(browser).len();
-                assert_eq!(folders.height, (row_count + 3).min(usize::from(cap)) as u16);
+                assert_eq!(folders.height, (row_count + 2).min(usize::from(cap)) as u16);
                 assert_eq!(git.y, folders.bottom());
                 assert_eq!(git.bottom(), area.bottom());
 
@@ -10727,17 +10727,17 @@ mod cleanup_tests {
         let rows = browser.folder_rows();
         let last = rows.len() - 1;
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(160, 9)).unwrap();
-        // Six tree rows use the interior, with the lower middle on screen row five.
+        // Seven tree rows fit between the two borders, centered on screen row four.
         for (selected, top, cursor) in [
-            (0, 0, 2),
-            (3, 0, 5),
-            (10, 7, 5),
-            (11, 8, 5),
-            (10, 7, 5),
-            (last, last - 5, 7),
-            (last - 1, last - 5, 6),
-            (last - 2, last - 5, 5),
-            (last - 3, last - 6, 5),
+            (0, 0, 1),
+            (3, 0, 4),
+            (10, 7, 4),
+            (11, 8, 4),
+            (10, 7, 4),
+            (last, last - 6, 7),
+            (last - 1, last - 6, 6),
+            (last - 2, last - 6, 5),
+            (last - 3, last - 6, 4),
         ] {
             browser.folder = rows[selected].filter.clone();
             terminal
@@ -10745,14 +10745,14 @@ mod cleanup_tests {
                 .unwrap();
             let buffer = terminal.backend().buffer();
             assert_eq!(buffer[(1, cursor)].symbol(), ">");
-            let first: String = (0..160).map(|x| buffer[(x, 2)].symbol()).collect();
+            let first: String = (0..160).map(|x| buffer[(x, 1)].symbol()).collect();
             assert!(first.contains(&rows[top].label), "{first}");
-            let thumb: Vec<_> = (2..8)
+            let thumb: Vec<_> = (1..8)
                 .filter(|y| buffer[(158, *y)].fg == Color::Rgb(112, 112, 112))
                 .collect();
             assert!(!thumb.is_empty());
             if selected == 0 {
-                assert_eq!(thumb.first(), Some(&2));
+                assert_eq!(thumb.first(), Some(&1));
             }
             if selected == last {
                 assert_eq!(thumb.last(), Some(&7));
@@ -10763,11 +10763,12 @@ mod cleanup_tests {
         browser.folder = rows[10].filter.clone();
         for (height, cursor) in [
             (8, Some(4)),
-            (13, Some(7)),
-            (5, Some(3)),
+            (13, Some(6)),
+            (5, Some(2)),
             (4, Some(2)),
-            (3, None),
-            (9, Some(5)),
+            (3, Some(1)),
+            (2, None),
+            (9, Some(4)),
         ] {
             terminal.backend_mut().resize(160, height);
             terminal.resize(Rect::new(0, 0, 160, height)).unwrap();
@@ -10794,14 +10795,14 @@ mod cleanup_tests {
         terminal
             .draw(|frame| draw_pane(frame, frame.area(), 0, &browser, &view))
             .unwrap();
-        assert_eq!(terminal.backend().buffer()[(1, 5)].symbol(), ">");
+        assert_eq!(terminal.backend().buffer()[(1, 4)].symbol(), ">");
         // A short list fits without artificial empty space above its rows.
         browser.expanded.clear();
         browser.folder = FolderFilter::Unlinked;
         terminal
             .draw(|frame| draw_pane(frame, frame.area(), 0, &browser, &view))
             .unwrap();
-        assert_eq!(terminal.backend().buffer()[(1, 2)].symbol(), ">");
+        assert_eq!(terminal.backend().buffer()[(1, 1)].symbol(), ">");
     }
 
     #[test]

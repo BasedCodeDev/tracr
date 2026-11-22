@@ -408,7 +408,7 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
     let has_folder_label =
         |row: &str, label: &str| row.trim_end_matches([' ', '┃', '│', '🮇']).ends_with(label);
     let rows = render(&browser, 100, 20);
-    assert!(rows[2].contains("Unlinked folders"));
+    assert!(rows[1].contains("Unlinked folders"));
     assert!(rows.iter().any(|row| has_folder_label(row, " app")));
     assert!(rows.iter().any(|row| has_folder_label(row, " work")));
     assert!(!rows.iter().any(|row| row.contains(" child ")));
@@ -435,7 +435,7 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
     assert!(rows.iter().any(|row| has_folder_label(row, " leaf")));
 
     let narrow = render(&browser, 38, 18);
-    assert!(narrow[2].contains("Unlinked folders"));
+    assert!(narrow[1].contains("Unlinked folders"));
     let page_size = view.folder_page_size.get();
     browser.folder = FolderFilter::Unknown;
     let narrow = render(&browser, 38, 18);
