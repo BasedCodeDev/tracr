@@ -256,7 +256,7 @@ impl Session {
         self.pty.as_ref().expect("local PTY").write(bytes)
     }
 
-    fn writable(&self) -> bool {
+    pub(crate) fn writable(&self) -> bool {
         self.remote
             .as_ref()
             .is_none_or(|remote| remote.control.is_some())
@@ -424,6 +424,7 @@ pub struct ExitNotice {
 pub enum Input {
     Pass,
     Consumed,
+    Submitted,
     Reattached,
 }
 fn tick_selection(s: &mut Session, visible: bool, height: u16) -> bool {
@@ -1322,7 +1323,10 @@ impl Manager {
         Ok(Input::Consumed)
     }
     pub fn input(&mut self, event: &Event) -> io::Result<Input> {
-        self.input_rich(event, None)
+        self.input_rich(event, None).map(|result| match result {
+            Input::Submitted => Input::Consumed,
+            other => other,
+        })
     }
     pub fn input_rich(
         &mut self,
@@ -1395,6 +1399,11 @@ impl Manager {
                 s.write(bytes)?;
                 s.parser.set_scrollback(0);
                 s.selection = None;
+                if matches!(event, Event::Key(key) if key.code == KeyCode::Enter
+                    && key.kind == KeyEventKind::Press && key.modifiers == KeyModifiers::NONE)
+                {
+                    return Ok(Input::Submitted);
+                }
             }
         }
         Ok(Input::Consumed)
@@ -1785,6 +1794,7 @@ mod tests {
         let update =
             |browser: &mut Browser, entries: &[(&SessionKey, &str, RuntimeStatus)], error| {
                 browser.apply(Update::Live {
+                    poll_started: std::time::Instant::now(),
                     unsaved: Default::default(),
                     generation: browser.generation,
                     source: 0,

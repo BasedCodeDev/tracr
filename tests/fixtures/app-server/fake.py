@@ -71,7 +71,11 @@ if len(sys.argv) > 1 and sys.argv[1] in ('resume', '--cd'):
     if settings.get('ignore_term'):
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
     tty.setraw(0)
+    marker = sys.argv[-1] if settings.get('attention_terminal_marker') and sys.argv[1] == 'resume' else None
     def report_size(*_):
+        if marker and _:
+            height = os.get_terminal_size(0).lines
+            os.write(1, f'\x1b7\x1b[{height-1};1HCOMPOSER {marker}\x1b8'.encode())
         if settings.get('report_size'):
             # Rapid drawer/fullscreen changes can deliver nested SIGWINCH signals.
             previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGWINCH})
@@ -100,7 +104,8 @@ if len(sys.argv) > 1 and sys.argv[1] in ('resume', '--cd'):
     os.write(1, b'FAKE CODING SESSION\r\n')
     if settings.get('scroll_fixture'):
         height = os.get_terminal_size(0).lines
-        os.write(1, f'\x1b[{height-1};1HCOMPOSER\x1b[1;{height-2}r\x1b[{height-2};1H'.encode())
+        composer = f'COMPOSER {marker}' if marker else 'COMPOSER'
+        os.write(1, f'\x1b[{height-1};1H{composer}\x1b[1;{height-2}r\x1b[{height-2};1H'.encode())
         for index in range(200):
             os.write(1, f'\r\n\x1b[31mHISTORY-{index:04}\x1b[0m'.encode())
         os.write(1, f'\x1b[r\x1b[{height-1};9H'.encode())

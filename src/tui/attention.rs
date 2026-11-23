@@ -1,6 +1,6 @@
 use super::{View, open_session_terminal};
 use crate::{
-    browser::Browser,
+    browser::{Browser, Update},
     domain::{RuntimeStatus, SessionKey},
     git_discovery::Outcome,
     inline_terminal::{Manager, Session},
@@ -15,11 +15,24 @@ use std::{
 use tokio::task::JoinHandle;
 
 const HISTORY_LIMIT: usize = 2;
+const HANDOFF_TIMEOUT: Duration = Duration::from_secs(6);
+pub(super) const ENABLED_LABEL: &str = "Attention mode on";
 
 #[derive(Default)]
 pub struct Attention {
     sessions: BTreeMap<SessionKey, SessionAttention>,
     notice: Option<(Instant, &'static str)>,
+    pub(super) enabled: bool,
+    handoff: Option<Handoff>,
+}
+
+struct Handoff {
+    terminal: u64,
+    key: SessionKey,
+    generation: u64,
+    source: usize,
+    submitted: Instant,
+    confirmed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -133,6 +146,84 @@ impl Drop for SessionAttention {
 }
 
 impl Attention {
+    pub(super) fn cancel_handoff(&mut self) -> bool {
+        self.handoff.take().is_some()
+    }
+
+    pub(super) fn submitted(&mut self, browser: &Browser, terminals: &Manager) {
+        if !self.enabled {
+            return;
+        }
+        let Some((key, terminal)) = focused_codex(browser, terminals) else {
+            return;
+        };
+        let Some((source, RuntimeStatus::Idle | RuntimeStatus::Waiting { .. })) =
+            browser.live_status(key)
+        else {
+            return;
+        };
+        self.handoff = Some(Handoff {
+            terminal: terminal.id,
+            key: key.clone(),
+            generation: browser.generation,
+            source,
+            submitted: Instant::now(),
+            confirmed: false,
+        });
+    }
+
+    pub(super) fn observe_live(&mut self, update: &Update) {
+        let Some(handoff) = &mut self.handoff else {
+            return;
+        };
+        if let Update::Live {
+            generation,
+            source,
+            poll_started,
+            statuses,
+            error,
+            ..
+        } = update
+            && *generation == handoff.generation
+            && *source == handoff.source
+        {
+            match statuses.get(&handoff.key) {
+                Some(
+                    status @ (RuntimeStatus::Idle
+                    | RuntimeStatus::Waiting { .. }
+                    | RuntimeStatus::Running),
+                ) if error.is_none() => {
+                    if *poll_started > handoff.submitted {
+                        handoff.confirmed = *status == RuntimeStatus::Running;
+                    }
+                }
+                _ => self.handoff = None,
+            }
+        }
+    }
+
+    pub(super) fn handoff_ready(
+        &mut self,
+        browser: &Browser,
+        terminals: &Manager,
+        interactive: bool,
+    ) -> bool {
+        let Some(handoff) = &self.handoff else {
+            return false;
+        };
+        if !interactive
+            || browser.generation != handoff.generation
+            || handoff.submitted.elapsed() >= HANDOFF_TIMEOUT
+            || !focused_codex(browser, terminals).is_some_and(|(key, terminal)| {
+                terminal.id == handoff.terminal && *key == handoff.key
+            })
+        {
+            self.handoff = None;
+            return false;
+        }
+        handoff.confirmed
+    }
+
     pub(super) async fn update(&mut self, browser: &Browser, terminals: &Manager) {
         let now = Instant::now();
         let observed: BTreeMap<_, _> = codex_terminals(browser, terminals)
@@ -201,6 +292,15 @@ impl Attention {
     }
 }
 
+fn focused_codex<'a>(
+    browser: &'a Browser,
+    terminals: &'a Manager,
+) -> Option<(&'a SessionKey, &'a Session)> {
+    let id = terminals.active?;
+    codex_terminals(browser, terminals)
+        .find(|(_, terminal)| terminal.id == id && terminal.writable())
+}
+
 fn codex_terminals<'a>(
     browser: &'a Browser,
     terminals: &'a Manager,
@@ -237,6 +337,15 @@ fn linked_root<'a>(browser: &'a Browser, folder: &Path) -> Option<&'a Path> {
 
 fn available_worktree(browser: &Browser, folder: &Path) -> bool {
     linked_root(browser, folder).is_some_and(|root| folder.is_dir() && root.join(".git").is_file())
+}
+
+pub(super) fn toggle(browser: &mut Browser, view: &mut View) {
+    view.attention.enabled = !view.attention.enabled;
+    view.attention.notice = None;
+    view.attention.cancel_handoff();
+    if view.attention.enabled {
+        next(browser, view);
+    }
 }
 
 pub(super) fn next(browser: &mut Browser, view: &mut View) {
@@ -303,6 +412,55 @@ pub(super) fn next(browser: &mut Browser, view: &mut View) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handoff_requires_a_fresh_running_snapshot_for_the_submitted_conversation() {
+        let key = SessionKey {
+            source_id: crate::domain::SourceId("source".into()),
+            provider: crate::domain::ProviderId("codex".into()),
+            native_id: "thread".into(),
+        };
+        let submitted = Instant::now();
+        let mut attention = Attention {
+            enabled: true,
+            handoff: Some(Handoff {
+                terminal: 1,
+                key: key.clone(),
+                generation: 2,
+                source: 3,
+                submitted,
+                confirmed: false,
+            }),
+            ..Attention::default()
+        };
+        let snapshot =
+            |generation, source, poll_started, status: Option<RuntimeStatus>, error| Update::Live {
+                generation,
+                source,
+                poll_started,
+                statuses: status
+                    .into_iter()
+                    .map(|status| (key.clone(), status))
+                    .collect(),
+                folders: Default::default(),
+                sessions: Default::default(),
+                unsaved: Default::default(),
+                titles: Default::default(),
+                error,
+            };
+        let running = Some(RuntimeStatus::Running);
+        let fresh = submitted + Duration::from_millis(1);
+        attention.observe_live(&snapshot(2, 3, submitted, running, None));
+        attention.observe_live(&snapshot(1, 3, fresh, running, None));
+        attention.observe_live(&snapshot(2, 4, fresh, running, None));
+        assert!(!attention.handoff.as_ref().unwrap().confirmed);
+        attention.observe_live(&snapshot(2, 3, fresh, running, None));
+        assert!(attention.handoff.as_ref().unwrap().confirmed);
+        attention.observe_live(&snapshot(2, 3, fresh, Some(RuntimeStatus::Idle), None));
+        assert!(!attention.handoff.as_ref().unwrap().confirmed);
+        attention.observe_live(&snapshot(2, 3, fresh, None, None));
+        assert!(attention.handoff.is_none());
+    }
 
     fn turn(id: &str, state: TurnState) -> Option<LatestTurn> {
         Some(LatestTurn {
@@ -423,6 +581,7 @@ mod tests {
         }]);
         let snapshot = |browser: &mut Browser, entries: &[(&SessionKey, bool)], error| {
             browser.apply(Update::Live {
+                poll_started: std::time::Instant::now(),
                 unsaved: Default::default(),
                 generation: browser.generation,
                 source: 0,

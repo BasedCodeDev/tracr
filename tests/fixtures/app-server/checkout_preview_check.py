@@ -77,6 +77,7 @@ while True:
         path = home / 'fake.next.json'
         path.write_text(json.dumps(dict(
             db_cwd=str(nested), read_cwd=str(nested), scroll_fixture=True, review_mouse=True,
+            attention_terminal_marker=True,
             live_threads=live_threads if live_threads is not None else dict(first=dict(type=status, activeFlags=[])),
             **options,
         )))
@@ -390,8 +391,8 @@ while True:
         stopped(terminal, switched)
         terminal.expect('F5 Preview')
 
-        # Both terminals need attention. The picker shows their observed live
-        # status and marks the attached terminal without sending input to Codex.
+        # Both terminals need attention. Check their live status in the picker
+        # and identify the attached terminal by its visible composer.
         approval = dict(type='active', activeFlags=['waitingOnApproval'])
         user_input = dict(type='active', activeFlags=['waitingOnUserInput'])
         titles = {session: {'name': f'Task {session}'} for session in ('first', 'second')}
@@ -400,13 +401,15 @@ while True:
 
         def expect_attached(session, waiting):
             terminal.send(b'\x1b`o')
-            terminal.expect('Open terminals (2)')
-            terminal.wait(lambda: terminal.text().count('waiting') >= waiting)
-            terminal.expect(f'◆ Task {session}')
+            terminal.expect('Open sessions (2)')
+            terminal.expect('Approval · Task first')
+            if waiting == 2:
+                terminal.expect('Input · Task second')
+            terminal.expect(f'COMPOSER {session}')
 
         def close_picker():
             terminal.send(b'\x1b')
-            terminal.wait(lambda: 'Open terminals (2)' not in terminal.text())
+            terminal.wait(lambda: 'Open sessions (2)' not in terminal.text())
 
         expect_attached('second', 2)
         inputs = received()
@@ -436,8 +439,8 @@ while True:
         settings(**idle_preview, attention_gate='initial')
         terminal.wait((home / 'attention-initial.waiting').exists)
         terminal.send(b'o')
-        terminal.expect('Open terminals (2)')
-        terminal.expect('idle')
+        terminal.expect('Open sessions (2)')
+        terminal.expect('Idle · Task second')
         close_picker()
         terminal.send(b'\x1b`\x1b~')
         terminal.expect('Checking for completed work')
@@ -483,7 +486,7 @@ while True:
         active = dict(type='active', activeFlags=[])
         settings(live_threads=dict(first=approval, second=active), live_metadata=titles)
         expect_attached('second', 1)
-        terminal.expect('working')
+        terminal.expect('Running · Task second')
         close_picker()
         terminal.send(b'\x1b~')
         expect_attached('first', 1)
@@ -491,8 +494,8 @@ while True:
         interrupted = turn('revision', 'interrupted', 'Stopped')
         settings(**{**idle_preview, 'attention_turns': dict(second=[interrupted, completed])})
         terminal.send(b'o')
-        terminal.expect('Open terminals (2)')
-        terminal.expect('idle')
+        terminal.expect('Open sessions (2)')
+        terminal.expect('Idle · Task second')
         close_picker()
         terminal.send(b'\x1b`')
         terminal.expect('F5 Preview')

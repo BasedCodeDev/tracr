@@ -1634,6 +1634,11 @@ fn browser_footer(_area: Rect, browser: &Browser, view: &View) -> (String, u16) 
         } else {
             message
         };
+    let message = match (view.attention.enabled, message.is_empty()) {
+        (true, true) => attention::ENABLED_LABEL.into(),
+        (true, false) => format!("{} | {message}", attention::ENABLED_LABEL),
+        (false, _) => message,
+    };
     let height = u16::from(!message.is_empty());
     (message, height)
 }
@@ -1839,7 +1844,12 @@ fn draw_fullscreen_terminal(frame: &mut Frame<'_>, browser: &Browser, view: &Vie
             Rect::new(area.x + 4, area.y + 2, 5, 1),
         );
     }
-    if focused && let Some(notice) = view.attention.notice() {
+    if focused
+        && let Some(notice) = view
+            .attention
+            .notice()
+            .or(view.attention.enabled.then_some(attention::ENABLED_LABEL))
+    {
         frame.render_widget(
             Paragraph::new(notice).style(Style::default().fg(Color::Cyan).bg(Color::Black)),
             Rect::new(
@@ -2723,6 +2733,7 @@ pub(crate) fn render_picker(
 enum Command {
     ToggleDrawer,
     NextAttention,
+    ToggleAttention,
     OpenSessions,
     OpenFolderSession,
     CreateWorktree,
@@ -2786,6 +2797,7 @@ fn available_when_folders_hidden(command: Command) -> bool {
         Command::FolderToggle
             | Command::OpenSessions
             | Command::NextAttention
+            | Command::ToggleAttention
             | Command::BackgroundTerminal
             | Command::Help
             | Command::Quit
@@ -3108,6 +3120,16 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
     }
     entries.push((ToggleDrawer, "Navigation", "Alt+`", "Toggle Tracr drawer"));
     entries.push((NextAttention, "Navigation", "Alt+~", "Next attention"));
+    entries.push((
+        ToggleAttention,
+        "Navigation",
+        "",
+        if view.attention.enabled {
+            "Attention mode: On"
+        } else {
+            "Attention mode: Off"
+        },
+    ));
     if view.browser_drawer_pinned() {
         for entry in &mut entries {
             if entry.0 == ToggleDrawer || (entry.0 == GitReturn && !view.git_zoomed) {
@@ -6038,6 +6060,7 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
     match command {
         Command::ToggleDrawer => view.toggle_drawer(),
         Command::NextAttention => attention::next(browser, view),
+        Command::ToggleAttention => attention::toggle(browser, view),
         Command::BackgroundTerminal => view.terminals.borrow_mut().background(),
         Command::GitSelectWorktree => {
             if view.git_hidden || view.git_size_limited {
@@ -6657,6 +6680,7 @@ pub async fn run_with_preview_config(
                             };
                             (span, count)
                         });
+                        view.attention.observe_live(&update);
                         if browser.update_changes(&update) {
                             let paths_changed = matches!(&update, crate::browser::Update::Page { .. } | crate::browser::Update::Finished { .. } | crate::browser::Update::Live { .. } | crate::browser::Update::StandaloneLive { .. });
                             session_metadata_changed |= paths_changed;
@@ -7179,11 +7203,24 @@ pub async fn run_with_preview_config(
             let review_captures_input = view.review_captures_input();
             let terminal_focus = outer_focused && view.terminal_focused() && !view.checkout_preview.has_dialog() && !review_captures_input;
             if let Err(error) = view.terminals.borrow_mut().sync_focus(terminal_focus) { view.message = Some(error.to_string()); }
+            if view.attention.handoff_ready(&browser, view.terminals.get_mut(), terminal_focus)
+                && !input_reader.has_pending_input()?
+            {
+                view.attention.cancel_handoff();
+                attention::next(&mut browser, &mut view);
+                idle.wake();
+                continue;
+            }
             if !review_captures_input && view.terminals.borrow().input_backlogged() {tokio::time::sleep(wait).await;}
             else if input_reader.poll(wait)? {
                 idle.wake();
                 let packet=if view.coalesce_navigation() { input_reader.read_navigation()? } else { input_reader.read()? };
                 let incoming=packet.event;
+                let interrupted_handoff = match &incoming {
+                    Event::Resize(..) => false,
+                    Event::Key(key) if key.kind == KeyEventKind::Release => false,
+                    _ => view.attention.cancel_handoff(),
+                };
                 if matches!(incoming, Event::FocusGained | Event::FocusLost) {
                     outer_focused = matches!(incoming, Event::FocusGained);
                     if view.folder_navigation.pending() { view.folder_navigation.deadline = Some(std::time::Instant::now()); }
@@ -7257,6 +7294,12 @@ pub async fn run_with_preview_config(
                     view.terminals.borrow_mut().input_rich(&incoming, packet.key.as_ref())
                 } else { Ok(crate::inline_terminal::Input::Pass) };
                 match terminal_input {
+                    Ok(crate::inline_terminal::Input::Submitted) => {
+                        if terminal_focus && !interrupted_handoff {
+                            view.attention.submitted(&browser, view.terminals.get_mut());
+                        }
+                        continue;
+                    },
                     Ok(result @ (crate::inline_terminal::Input::Consumed | crate::inline_terminal::Input::Reattached)) => {
                         let active = view.terminals.borrow().active;
                         if previous_terminal != active || matches!(result, crate::inline_terminal::Input::Reattached) {
@@ -8485,6 +8528,8 @@ mod cleanup_tests {
             10,
         );
         browser.apply(crate::browser::Update::Live {
+            folders: Default::default(),
+            poll_started: std::time::Instant::now(),
             generation: browser.generation,
             source: 0,
             statuses: [(key.clone(), waiting), (other.clone(), RuntimeStatus::Idle)].into(),
@@ -8734,6 +8779,7 @@ mod cleanup_tests {
         let snapshot = |status: RuntimeStatus, saved: bool| {
             let entry = (conversation.key.clone(), conversation.clone());
             Update::Live {
+                poll_started: std::time::Instant::now(),
                 folders: Default::default(),
                 generation,
                 source: 0,
@@ -8880,6 +8926,7 @@ mod cleanup_tests {
         statuses.insert(selected.clone(), RuntimeStatus::Running);
         let update = |browser: &mut Browser, statuses| {
             browser.apply(Update::Live {
+                poll_started: std::time::Instant::now(),
                 folders: Default::default(),
                 generation: browser.generation,
                 source: 0,
@@ -8993,6 +9040,7 @@ mod cleanup_tests {
             error: None,
         });
         browser.apply(Update::Live {
+            poll_started: std::time::Instant::now(),
             unsaved: Default::default(),
             generation: 2,
             source: 0,
@@ -12019,6 +12067,7 @@ mod cleanup_tests {
                 BTreeMap::from([(session.key.clone(), status)])
             };
             browser.apply(Update::Live {
+                poll_started: std::time::Instant::now(),
                 unsaved: Default::default(),
                 titles: BTreeMap::new(),
                 generation: 1,

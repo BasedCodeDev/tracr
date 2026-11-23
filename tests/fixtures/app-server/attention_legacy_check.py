@@ -8,6 +8,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 
 from pty_support import Terminal, terminal_runtime
 
@@ -71,13 +72,14 @@ with tempfile.TemporaryDirectory(prefix='tracr-attention-legacy-') as directory:
     config.write_text('')
     idle = dict(type='idle')
     working = dict(type='active', activeFlags=[])
+    waiting = dict(type='active', activeFlags=['waitingOnApproval'])
     turns = {'first': [completed('old-first', 'Review the first checkout.')]}
 
-    def settings(second=idle, **extra):
+    def settings(first=idle, second=idle, **extra):
         pending = home / 'fake.next.json'
         pending.write_text(json.dumps(dict(
             db_folders={id: str(path) for id, path in folders.items()},
-            live_threads=dict(first=idle, second=second),
+            live_threads=dict(first=first, second=second),
             live_metadata={id: dict(cwd=str(path), name=f'Legacy {id}') for id, path in folders.items()},
             attention_turns=turns,
             **extra,
@@ -120,7 +122,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-attention-legacy-') as directory:
         settings(second=working)
         t.send(DRAWER + b'o')
         t.expect('Open sessions (2)')
-        t.expect('working')
+        t.expect('Running · Legacy second')
         t.expect('Legacy first')
         t.send(b'\x1b')
         t.wait(lambda: 'Open sessions (2)' not in t.text())
@@ -136,6 +138,91 @@ with tempfile.TemporaryDirectory(prefix='tracr-attention-legacy-') as directory:
         t.expect('Legacy second')
         t.expect('Review the second checkout.')
         assert 'Launch checkout preview?' not in t.text()
-        print('legacy worktree identity, completed-turn routing, and shared preview approval: passed')
+
+        def stop_preview():
+            t.send(F5)
+            t.wait(lambda: 'Preview running' not in t.text() and 'Stopping preview' not in t.text())
+            t.expect('F5 Preview')
+
+        def focused_checkout(name):
+            t.text()
+            top = ''.join(t.cells.get((0, col), ' ') for col in range(t.dimensions[1]))
+            return top.rstrip().endswith(name) and not t.drawer_focused()
+
+        def toggle(label):
+            t.send(DRAWER + b'?')
+            t.expect('Search:')
+            t.send(b'Attention mode')
+            t.expect(label)
+            t.send(b'\r')
+            t.wait(lambda: 'Actions & shortcuts' not in t.text())
+
+        def expect_status(label):
+            t.send(DRAWER + b'O')
+            t.expect('Open sessions (2)')
+            t.expect(label)
+            t.send(b'\x1b')
+            t.wait(lambda: 'Open sessions (2)' not in t.text())
+            t.send(DRAWER)
+            t.wait(lambda: not t.drawer_focused())
+
+        stop_preview()
+        settings(first=waiting)
+        expect_status('Approval · Legacy first')
+        toggle('Attention mode: Off')
+        t.wait(lambda: focused_checkout('first'))
+        t.expect('Attention mode on')
+
+        # A submitted approval hands off to the completed turn, using F5's approval.
+        t.send(b'\r')
+        time.sleep(.2)
+        settings(first=working)
+        t.expect('Review the second checkout.')
+        assert 'Launch checkout preview?' not in t.text()
+        stop_preview()
+        t.wait(lambda: focused_checkout('second'))
+
+        # Background readiness alone leaves the composer in focus.
+        settings(first=waiting)
+        expect_status('Approval · Legacy first')
+        assert focused_checkout('second')
+
+        # Keys queued with Enter cancel before any focus switch is applied.
+        for tail in (b'draft', b'\x1b[13;1:2u', b'\x1b[O\x1b[I'):
+            t.send(b'\r' + tail)
+            time.sleep(.2)
+            settings(first=waiting, second=working)
+            poll_seen = time.monotonic() + 2.5
+            t.wait(lambda: time.monotonic() >= poll_seen)
+            assert focused_checkout('second')
+            expect_status('Running · Legacy second')
+            settings(first=waiting)
+            expect_status('Idle · Legacy second')
+
+        t.send(b'\r')
+        expired = time.monotonic() + 6.3
+        t.wait(lambda: time.monotonic() >= expired)
+        settings(first=waiting, second=working)
+        poll_seen = time.monotonic() + 2.5
+        t.wait(lambda: time.monotonic() >= poll_seen)
+        assert focused_checkout('second')
+        settings(first=waiting)
+        expect_status('Idle · Legacy second')
+
+        # A plain prompt hands off to the waiting terminal.
+        t.send(b'prompt\r')
+        time.sleep(.2)
+        settings(first=waiting, second=working)
+        t.wait(lambda: focused_checkout('first'))
+
+        # With no eligible destination, stay here after confirmation.
+        t.send(b'\r')
+        time.sleep(.2)
+        settings(first=working, second=working)
+        t.expect('No other sessions waiting or ready for review')
+        assert focused_checkout('first')
+        toggle('Attention mode: On')
+        t.wait(lambda: 'Attention mode on' not in t.text())
+        print('legacy routing, shared preview approval, and attention handoffs: passed')
     finally:
         t.close()

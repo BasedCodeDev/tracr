@@ -297,6 +297,13 @@ already approved. Press **F5** to set up or approve a preview from the terminal.
 An older Codex terminal without a session ID can join the cycle when it and a
 live conversation are the only match in the same directory.
 
+Turn on **Attention mode** in the Actions menu to run Next attention once and
+enable automatic handoffs. From a full-screen terminal, open the drawer with
+**Alt+backtick** and press **?** for Actions. After you press Enter in an idle
+or waiting Codex session, Tracr switches only if a fresh live status check
+confirms that Codex started working within six seconds. Further input or a
+focus change cancels the handoff. The mode starts off each time you open Tracr.
+
 At 120 columns and 12 rows or larger, the drawer opens on the left and the coding
 area resizes beside it. While browsing sessions, the drawer stays visible and
 Alt+backtick switches keyboard focus between Sessions and the remembered drawer

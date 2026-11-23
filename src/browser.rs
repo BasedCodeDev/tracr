@@ -10,6 +10,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     path::PathBuf,
     sync::Arc,
+    time::Instant,
 };
 use tokio::{
     sync::{Semaphore, mpsc},
@@ -115,6 +116,7 @@ pub enum Update {
     Live {
         generation: u64,
         source: usize,
+        poll_started: Instant,
         statuses: BTreeMap<SessionKey, RuntimeStatus>,
         folders: BTreeMap<SessionKey, PathBuf>,
         sessions: BTreeMap<SessionKey, SessionSummary>,
@@ -725,6 +727,13 @@ impl Browser {
             })
             .collect()
     }
+    pub(crate) fn live_status(&self, key: &SessionKey) -> Option<(usize, RuntimeStatus)> {
+        self.sources
+            .iter()
+            .enumerate()
+            .find_map(|(index, source)| Some((index, *source.live.get(key)?)))
+    }
+
     pub fn runtime_status(&self, key: &SessionKey) -> RuntimeStatus {
         if let Some(status) = self.sources.iter().find_map(|source| source.live.get(key)) {
             return *status;
@@ -1583,6 +1592,7 @@ impl Discovery {
                     )));
                     self.tasks.push(tokio::spawn(async move {
                         loop {
+                            let mut poll_started = Instant::now();
                             let error = match crate::providers::codex_live::LiveClient::connect(
                                 &binary,
                                 config.clone(),
@@ -1590,6 +1600,7 @@ impl Discovery {
                             .await
                             {
                                 Ok(mut client) => loop {
+                                    poll_started = Instant::now();
                                     match client.session_snapshot().await {
                                         Ok(snapshot) => {
                                             let mut statuses = BTreeMap::new();
@@ -1618,6 +1629,7 @@ impl Discovery {
                                                 .send(Update::Live {
                                                     generation,
                                                     source,
+                                                    poll_started,
                                                     statuses,
                                                     folders,
                                                     sessions,
@@ -1641,6 +1653,7 @@ impl Discovery {
                                 .send(Update::Live {
                                     generation,
                                     source,
+                                    poll_started,
                                     statuses: BTreeMap::new(),
                                     folders: BTreeMap::new(),
                                     sessions: BTreeMap::new(),
