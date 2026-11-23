@@ -82,6 +82,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-attention-legacy-') as directory:
             live_threads=dict(first=first, second=second),
             live_metadata={id: dict(cwd=str(path), name=f'Legacy {id}') for id, path in folders.items()},
             attention_turns=turns,
+            attention_hosted_fixture=True,
             **extra,
         )))
         pending.replace(home / 'fake.json')
@@ -195,8 +196,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-attention-legacy-') as directory:
             settings_seen()
 
         t.send(b'\r')
-        expired = time.monotonic() + 6.3
-        t.wait(lambda: time.monotonic() >= expired)
+        t.expect('Could not confirm Codex started')
         settings(first=waiting, second=working)
         settings_seen()
         assert 'Request a revision Legacy second' in t.text()
@@ -244,8 +244,27 @@ with tempfile.TemporaryDirectory(prefix='tracr-attention-legacy-') as directory:
         settings(first=working, second=working)
         settings_seen()
         turns['second'] = [completed('new-result', 'A new result after review.')]
+        second_config.write_text('command = ["sleep", "60"]\n')
         settings(first=working)
         expect_review('second', 'A new result after review.')
+        t.send(b'\r')
+        t.expect('Preview running')
+        t.send(b'\x1b[O')  # Focus leaves Tracr for the preview.
+        t.send(b'\x1b[I')  # Focus returns before stopping and revising.
+        stop_preview(True)
+
+        # Only the terminal reports this short turn. The daemon still says
+        # the source is idle. Passive pointer motion must preserve the handoff.
+        settings(first=waiting, attention_hosted_turn='second')
+        settings_seen()
+        t.send(b'revise\r\x1b[<35;30;4M')
+        t.expect('Approval needed Legacy first')
+        t.send(b'\r')
+        time.sleep(.2)
+        settings(first=working)
+        t.expect('Waiting for input or a result to review')
+        settings_seen()
+        assert 'Waiting for input or a result to review' in t.text()
         t.send(DRAWER)  # Exit Attention mode
         t.wait(lambda: 'Exit Attention mode' not in t.text())
         print('legacy routing and the focused review, approval, and revision loop: passed')

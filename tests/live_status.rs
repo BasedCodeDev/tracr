@@ -187,6 +187,7 @@ fn standalone_status_survives_daemon_failure_and_yields_to_loaded_threads() {
     let mut browser = Browser::new(vec![SourceSpec::Codex { binary, source }]);
     browser.begin_refresh();
     browser.apply(Update::StandaloneLive {
+        poll_started: std::time::Instant::now(),
         generation: 1,
         source: 0,
         threads: BTreeMap::from([(key.clone(), (waiting, Some(thread)))]),
@@ -212,6 +213,7 @@ fn standalone_status_survives_daemon_failure_and_yields_to_loaded_threads() {
     assert_eq!(browser.runtime_status(&key), waiting);
     assert_eq!(browser.folder_activity(&FolderFilter::All), waiting);
     browser.apply(Update::StandaloneLive {
+        poll_started: std::time::Instant::now(),
         generation: 1,
         source: 0,
         threads: BTreeMap::new(),

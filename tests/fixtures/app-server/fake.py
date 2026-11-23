@@ -115,6 +115,9 @@ if len(sys.argv) > 1 and sys.argv[1] in ('resume', '--cd'):
     report_key_events = False
     while True:
         key = os.read(0, 1)
+        if key == b'\r' and settings.get('attention_hosted_fixture'):
+            if json.loads((home / 'fake.json').read_text()).get('attention_hosted_turn') == Path.cwd().name:
+                os.write(1, b'\x1b]7501;state=working:app=codex\x07\x1b]7501;state=idle:app=codex\x07')
         if settings.get('session_title_fixture'):
             if key in (b'1', b'2', b'3'):
                 thread_id = f'{int(key):08d}-0000-4000-8000-abcdef000000'

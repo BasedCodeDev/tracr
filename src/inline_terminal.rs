@@ -131,7 +131,7 @@ struct Pty {
     pending_input: std::cell::RefCell<std::collections::VecDeque<Vec<u8>>>,
     queued_bytes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     writer_status: mpsc::Receiver<String>,
-    output: mpsc::Receiver<Vec<u8>>,
+    output: mpsc::Receiver<(Option<u64>, Vec<u8>)>,
     io_stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     output_closed: bool,
     delivery_failed: bool,
@@ -154,6 +154,7 @@ pub(crate) struct Session {
     pub(crate) id: u64,
     pub(crate) key: Option<SessionKey>,
     pub(crate) codex_activity: Option<RuntimeStatus>,
+    pub(crate) codex_started_at: Option<u64>,
     pub(crate) title: String,
     title_thread: Option<titles::Thread>,
     tracks_title: bool,
@@ -424,8 +425,24 @@ pub struct ExitNotice {
 pub enum Input {
     Pass,
     Consumed,
-    Submitted,
+    Submitted(Submission),
     Reattached,
+}
+
+pub struct Submission {
+    pub(crate) started: Instant,
+    pub(crate) monotonic_ns: Option<u64>,
+}
+
+// CLOCK_MONOTONIC is shared by the UI and the terminal host.
+fn monotonic_ns() -> Option<u64> {
+    let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
+    // SAFETY: clock_gettime initializes the timespec on success.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, time.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let time = unsafe { time.assume_init() };
+    Some(u64::try_from(time.tv_sec).ok()? * 1_000_000_000 + u64::try_from(time.tv_nsec).ok()?)
 }
 fn tick_selection(s: &mut Session, visible: bool, height: u16) -> bool {
     if let Some(selection) = s.selection.as_ref().filter(|selection| {
@@ -875,7 +892,7 @@ impl Manager {
                     }
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        if tx.send(buffer[..n].to_vec()).is_err() {
+                        if tx.send((monotonic_ns(), buffer[..n].to_vec())).is_err() {
                             break;
                         }
                     }
@@ -933,6 +950,7 @@ impl Manager {
             id: self.next_id,
             key,
             codex_activity: None,
+            codex_started_at: None,
             title,
             title_thread: None,
             tracks_title: title_source.is_some(),
@@ -1011,7 +1029,7 @@ impl Manager {
             }
             let mut received_output = false;
             for _ in 0..32 {
-                let bytes = match pty.output.try_recv() {
+                let (received_at, bytes) = match pty.output.try_recv() {
                     Ok(bytes) => bytes,
                     Err(mpsc::TryRecvError::Disconnected) => {
                         pty.output_closed = true;
@@ -1042,6 +1060,7 @@ impl Manager {
                             {
                                 // Activity emitted before the identity changed belongs to the old thread.
                                 s.codex_activity = None;
+                                s.codex_started_at = None;
                             }
                             // After an in-terminal switch, attach through the terminal ID.
                             s.switched_conversation |= leaves_launch;
@@ -1059,7 +1078,12 @@ impl Manager {
                     s.queries.advance(&mut queries, byte);
                     s.alternate_scroll = queries.alternate_scroll;
                     s.modes = queries.modes;
-                    s.codex_activity = queries.codex_activity;
+                    if s.codex_activity != queries.codex_activity {
+                        s.codex_activity = queries.codex_activity;
+                        if s.codex_activity == Some(RuntimeStatus::Running) {
+                            s.codex_started_at = received_at;
+                        }
+                    }
                     if queries.reset {
                         s.reset += 1;
                     }
@@ -1324,7 +1348,7 @@ impl Manager {
     }
     pub fn input(&mut self, event: &Event) -> io::Result<Input> {
         self.input_rich(event, None).map(|result| match result {
-            Input::Submitted => Input::Consumed,
+            Input::Submitted(_) => Input::Consumed,
             other => other,
         })
     }
@@ -1396,13 +1420,17 @@ impl Manager {
                 _ => Vec::new(),
             };
             if !bytes.is_empty() {
+                let submission = matches!(event, Event::Key(key) if key.code == KeyCode::Enter
+                    && key.kind == KeyEventKind::Press && key.modifiers == KeyModifiers::NONE)
+                .then(|| Submission {
+                    started: Instant::now(),
+                    monotonic_ns: monotonic_ns(),
+                });
                 s.write(bytes)?;
                 s.parser.set_scrollback(0);
                 s.selection = None;
-                if matches!(event, Event::Key(key) if key.code == KeyCode::Enter
-                    && key.kind == KeyEventKind::Press && key.modifiers == KeyModifiers::NONE)
-                {
-                    return Ok(Input::Submitted);
+                if let Some(submission) = submission {
+                    return Ok(Input::Submitted(submission));
                 }
             }
         }

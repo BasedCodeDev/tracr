@@ -14,6 +14,7 @@ impl Session {
             id: terminal.id,
             key: terminal.key,
             codex_activity: terminal.codex_activity,
+            codex_started_at: terminal.codex_started_at,
             title: terminal.title,
             title_thread: terminal.title_thread,
             tracks_title: terminal.tracks_title,
@@ -68,6 +69,7 @@ impl Session {
                 .map(|(_, token)| token),
             backlogged: self.pty.as_ref().is_some_and(Pty::backlogged),
             codex_activity: self.codex_activity,
+            codex_started_at: self.codex_started_at,
         }
     }
 
@@ -76,6 +78,7 @@ impl Session {
         let changed = remote.control != terminal.control
             || self.stopping.is_some() != terminal.closing
             || self.codex_activity != terminal.codex_activity
+            || self.codex_started_at != terminal.codex_started_at
             || self.title_thread != terminal.title_thread
             || self.tracks_title != terminal.tracks_title
             || self.switched_conversation != terminal.switched_conversation;
@@ -96,6 +99,7 @@ impl Session {
         remote.backlogged = terminal.backlogged;
         self.stopping = terminal.closing.then(Instant::now);
         self.codex_activity = terminal.codex_activity;
+        self.codex_started_at = terminal.codex_started_at;
         changed
     }
 

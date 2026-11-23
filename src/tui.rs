@@ -6685,7 +6685,7 @@ pub async fn run_with_preview_config(
                             };
                             (span, count)
                         });
-                        view.attention.observe_live(&update);
+                        view.attention.observe_live(browser.generation, &update);
                         if browser.update_changes(&update) {
                             let paths_changed = matches!(&update, crate::browser::Update::Page { .. } | crate::browser::Update::Finished { .. } | crate::browser::Update::Live { .. } | crate::browser::Update::StandaloneLive { .. });
                             session_metadata_changed |= paths_changed;
@@ -7216,7 +7216,7 @@ pub async fn run_with_preview_config(
             if view.attention.handoff_ready(&browser, view.terminals.get_mut(), terminal_focus)
                 && !input_reader.has_pending_input()?
             {
-                attention::advance(&mut view);
+                attention::complete_handoff(&mut view);
                 idle.wake();
                 continue;
             }
@@ -7233,8 +7233,9 @@ pub async fn run_with_preview_config(
                 let packet=if view.coalesce_navigation() { input_reader.read_navigation()? } else { input_reader.read()? };
                 let incoming=packet.event;
                 let interrupted_handoff = match &incoming {
-                    Event::Resize(..) => false,
+                    Event::Resize(..) | Event::FocusGained => false,
                     Event::Key(key) if key.kind == KeyEventKind::Release => false,
+                    Event::Mouse(mouse) if mouse.kind == crossterm::event::MouseEventKind::Moved => false,
                     _ => view.attention.cancel_handoff(),
                 };
                 if matches!(incoming, Event::FocusGained | Event::FocusLost) {
@@ -7314,9 +7315,9 @@ pub async fn run_with_preview_config(
                     view.terminals.borrow_mut().input_rich(&incoming, packet.key.as_ref())
                 } else { Ok(crate::inline_terminal::Input::Pass) };
                 match terminal_input {
-                    Ok(crate::inline_terminal::Input::Submitted) => {
+                    Ok(crate::inline_terminal::Input::Submitted(submission)) => {
                         if terminal_focus && !interrupted_handoff {
-                            view.attention.submitted(&browser, view.terminals.get_mut());
+                            view.attention.submitted(&browser, view.terminals.get_mut(), submission);
                         }
                         continue;
                     },

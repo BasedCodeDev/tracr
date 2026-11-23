@@ -303,9 +303,11 @@ mode opens an input or approval prompt first, then presents completed work
 in the preview launch dialog. Choose **Launch** to run the preview and
 **Stop preview** to return to the revision prompt.
 
-After you submit an answer or revision, Tracr advances when a fresh live status
-check confirms Codex started working within six seconds. Further input or a
-focus change cancels the handoff. **F7 Done & next** dismisses the reviewed turn
+After you submit an answer or revision, Tracr advances when fresh activity
+confirms that the same Codex session started working within six seconds.
+Further typing or leaving the window cancels the handoff. If Tracr cannot
+confirm the change, it stays in the current session and shows a brief message.
+**F7 Done & next** dismisses the reviewed turn
 for this Tracr run. The waiting screen opens the next item
 when it arrives. Press **Shift+F5** or **Alt+backtick** to stop any running preview
 and exit Attention mode, which starts off each run.

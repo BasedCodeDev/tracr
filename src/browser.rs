@@ -127,6 +127,7 @@ pub enum Update {
     StandaloneLive {
         generation: u64,
         source: usize,
+        poll_started: Instant,
         threads: BTreeMap<SessionKey, (RuntimeStatus, Option<SessionSummary>)>,
     },
     Ready {
@@ -758,7 +759,7 @@ impl Browser {
         RuntimeStatus::Unknown
     }
 
-    fn standalone_status(&self, key: &SessionKey) -> Option<RuntimeStatus> {
+    pub(crate) fn standalone_status(&self, key: &SessionKey) -> Option<RuntimeStatus> {
         self.sources
             .iter()
             .find_map(|source| source.standalone.get(key).map(|(status, _)| *status))
@@ -1841,6 +1842,7 @@ async fn poll_standalone(
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         interval.tick().await;
+        let poll_started = Instant::now();
         let config_for_scan = config.clone();
         let statuses = tokio::task::spawn_blocking(move || {
             crate::providers::codex_standalone::snapshot(&config_for_scan)
@@ -1876,6 +1878,7 @@ async fn poll_standalone(
             .send(Update::StandaloneLive {
                 generation,
                 source,
+                poll_started,
                 threads,
             })
             .is_err()

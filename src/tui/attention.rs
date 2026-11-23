@@ -3,7 +3,7 @@ use crate::{
     browser::{Browser, Update},
     domain::{RuntimeStatus, SessionKey},
     git_discovery::Outcome,
-    inline_terminal::{Manager, Session},
+    inline_terminal::{Manager, Session, Submission},
     providers::codex::{LatestTurn, TurnState, latest_turn},
 };
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
@@ -25,6 +25,7 @@ use tokio::task::JoinHandle;
 
 const HISTORY_LIMIT: usize = 2;
 const HANDOFF_TIMEOUT: Duration = Duration::from_secs(6);
+const WAITING_REFRESH_GRACE: Duration = Duration::from_secs(4);
 pub(super) const ENABLED_LABEL: &str = "Attention mode on";
 
 #[derive(Default)]
@@ -53,10 +54,31 @@ struct FocusedItem {
 struct Handoff {
     terminal: u64,
     key: SessionKey,
-    generation: u64,
     source: usize,
     submitted: Instant,
+    terminal_after: Option<u64>,
+    legacy_terminal_was_resting: bool,
+    shared_was_resting: bool,
+    standalone_was_resting: bool,
     confirmed: Option<Instant>,
+}
+
+impl Handoff {
+    fn hosted_started(&self, status: Option<RuntimeStatus>, started_at: Option<u64>) -> bool {
+        match (started_at, self.terminal_after) {
+            (Some(report), Some(submission)) => report > submission,
+            // Older hosts can confirm an edge from the resting state seen
+            // before the input request to Running in a subsequent poll.
+            (None, Some(_)) => {
+                self.legacy_terminal_was_resting && status == Some(RuntimeStatus::Running)
+            }
+            _ => false,
+        }
+    }
+}
+
+fn resting(status: RuntimeStatus) -> bool {
+    matches!(status, RuntimeStatus::Idle | RuntimeStatus::Waiting { .. })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -81,6 +103,7 @@ struct SessionAttention {
     revised: bool,
     lookup: Lookup,
     can_retry: bool,
+    waiting_refresh_until: Option<Instant>,
 }
 
 impl SessionAttention {
@@ -93,6 +116,7 @@ impl SessionAttention {
             revised: false,
             lookup: Lookup::Settled,
             can_retry: false,
+            waiting_refresh_until: None,
         }
     }
 
@@ -100,6 +124,7 @@ impl SessionAttention {
         if self.status == status {
             return;
         }
+        self.waiting_refresh_until = None;
         if !matches!(self.status, RuntimeStatus::Waiting { .. }) {
             self.since = now;
         }
@@ -182,7 +207,12 @@ impl Attention {
         self.handoff.take().is_some()
     }
 
-    pub(super) fn submitted(&mut self, browser: &Browser, terminals: &Manager) {
+    pub(super) fn submitted(
+        &mut self,
+        browser: &Browser,
+        terminals: &Manager,
+        submission: Submission,
+    ) {
         if !self.enabled {
             return;
         }
@@ -191,49 +221,94 @@ impl Attention {
         else {
             return;
         };
-        let Some((source, RuntimeStatus::Idle | RuntimeStatus::Waiting { .. })) =
-            browser.live_status(key)
+        let shared = browser.live_status(key).map(|(_, status)| status);
+        let standalone = browser.standalone_status(key);
+        let hosted = terminal.codex_activity;
+        let statuses = [shared, hosted, standalone];
+        if !statuses.into_iter().flatten().any(resting) {
+            if !statuses.contains(&Some(RuntimeStatus::Running)) {
+                self.notice = Some((
+                    Instant::now() + Duration::from_secs(4),
+                    "Could not read Codex status. Staying in this session.",
+                ));
+            }
+            return;
+        }
+        let Some(source) = browser
+            .specs
+            .iter()
+            .position(|spec| spec.creation_source_id() == Some(&key.source_id))
         else {
             return;
         };
+        self.notice = None;
         self.handoff = Some(Handoff {
             terminal: terminal.id,
             key: key.clone(),
-            generation: browser.generation,
             source,
-            submitted: Instant::now(),
+            submitted: submission.started,
+            terminal_after: submission.monotonic_ns,
+            legacy_terminal_was_resting: hosted.is_some_and(resting),
+            shared_was_resting: shared != Some(RuntimeStatus::Running),
+            standalone_was_resting: standalone != Some(RuntimeStatus::Running),
             confirmed: None,
         });
     }
 
-    pub(super) fn observe_live(&mut self, update: &Update) {
+    pub(super) fn observe_live(&mut self, generation: u64, update: &Update) {
         let Some(handoff) = &mut self.handoff else {
             return;
         };
-        if let Update::Live {
-            generation,
-            source,
-            poll_started,
-            statuses,
-            error,
-            ..
-        } = update
-            && *generation == handoff.generation
-            && *source == handoff.source
+        let (observed_generation, source, started, status, standalone) = match update {
+            Update::Live {
+                generation,
+                source,
+                poll_started,
+                statuses,
+                error: None,
+                ..
+            } => (
+                *generation,
+                *source,
+                *poll_started,
+                statuses.get(&handoff.key).copied(),
+                false,
+            ),
+            Update::StandaloneLive {
+                generation,
+                source,
+                poll_started,
+                threads,
+            } => (
+                *generation,
+                *source,
+                *poll_started,
+                threads.get(&handoff.key).map(|(status, _)| *status),
+                true,
+            ),
+            _ => return,
+        };
+        if observed_generation != generation
+            || source != handoff.source
+            || started <= handoff.submitted
         {
-            match statuses.get(&handoff.key) {
-                Some(
-                    status @ (RuntimeStatus::Idle
-                    | RuntimeStatus::Waiting { .. }
-                    | RuntimeStatus::Running),
-                ) if error.is_none() => {
-                    if *poll_started > handoff.submitted {
-                        handoff.confirmed =
-                            (*status == RuntimeStatus::Running).then_some(*poll_started);
-                    }
-                }
-                _ => self.handoff = None,
-            }
+            return;
+        }
+        let was_resting = if standalone {
+            &mut handoff.standalone_was_resting
+        } else {
+            &mut handoff.shared_was_resting
+        };
+        if !*was_resting {
+            *was_resting = status.is_some_and(resting);
+            return;
+        }
+        if status == Some(RuntimeStatus::Running) {
+            handoff.confirmed = Some(
+                handoff
+                    .confirmed
+                    .map_or(started, |earlier| earlier.max(started)),
+            );
         }
     }
 
@@ -246,17 +321,16 @@ impl Attention {
         let Some(handoff) = &self.handoff else {
             return false;
         };
-        if !interactive
-            || browser.generation != handoff.generation
-            || handoff.submitted.elapsed() >= HANDOFF_TIMEOUT
-            || !focused_codex(browser, terminals).is_some_and(|(key, terminal)| {
-                terminal.id == handoff.terminal && *key == handoff.key && terminal.writable()
-            })
-        {
+        let focused = focused_codex(browser, terminals).filter(|(key, terminal)| {
+            terminal.id == handoff.terminal && **key == handoff.key && terminal.writable()
+        });
+        if !interactive || focused.is_none() {
             self.cancel_handoff();
             return false;
         }
-        handoff
+        focused.is_some_and(|(_, terminal)| {
+            handoff.hosted_started(terminal.codex_activity, terminal.codex_started_at)
+        }) || handoff
             .confirmed
             .is_some_and(|confirmed| confirmed > handoff.submitted)
     }
@@ -330,6 +404,19 @@ impl Attention {
 }
 
 pub(super) fn poll_focus(browser: &Browser, view: &mut View) -> bool {
+    if view
+        .attention
+        .handoff
+        .as_ref()
+        .is_some_and(|handoff| handoff.submitted.elapsed() >= HANDOFF_TIMEOUT)
+    {
+        view.attention.cancel_handoff();
+        view.attention.notice = Some((
+            Instant::now() + Duration::from_secs(4),
+            "Could not confirm Codex started. Staying in this session.",
+        ));
+        return true;
+    }
     if let Some(item) = &view.attention.focus
         && !view.checkout_preview_owner(browser).is_some_and(|owner| {
             owner.id == item.terminal
@@ -498,13 +585,7 @@ pub(super) fn focus_input(event: &Event, browser: &mut Browser, view: &mut View)
     }
     if view.attention.reviewing() && !preview_has_control(view) {
         if pressed(KeyCode::F(7)) || hit(controls.done) {
-            if let Some(item) = &view.attention.focus
-                && let Some(turn) = &item.turn
-            {
-                view.attention
-                    .reviewed
-                    .insert(item.key.clone(), turn.clone());
-            }
+            retire_review(&mut view.attention);
             advance(view);
             return true;
         }
@@ -590,6 +671,26 @@ pub(super) fn advance(view: &mut View) {
     view.attention.focus = None;
 }
 
+pub(super) fn complete_handoff(view: &mut View) {
+    retire_review(&mut view.attention);
+    if let Some(handoff) = &view.attention.handoff
+        && let Some(session) = view.attention.sessions.get_mut(&handoff.key)
+        && matches!(session.status, RuntimeStatus::Waiting { .. })
+    {
+        // Let a slower status source catch up with the one that saw work start.
+        session.waiting_refresh_until = Some(Instant::now() + WAITING_REFRESH_GRACE);
+    }
+    advance(view);
+}
+
+fn retire_review(attention: &mut Attention) {
+    if let Some(item) = &attention.focus
+        && let Some(turn) = &item.turn
+    {
+        attention.reviewed.insert(item.key.clone(), turn.clone());
+    }
+}
+
 pub(super) fn focus_next(browser: &mut Browser, view: &mut View) -> bool {
     let (targets, _) = targets(browser, view, true);
     for (priority, _, key, id) in targets {
@@ -639,6 +740,11 @@ fn targets(browser: &Browser, view: &View, focus: bool) -> (Vec<Target>, bool) {
                     continue;
                 }
                 if let Some((priority, since)) = session.rank()
+                    && !(focus
+                        && priority == Priority::Waiting
+                        && session
+                            .waiting_refresh_until
+                            .is_some_and(|until| Instant::now() < until))
                     && !(focus
                         && priority == Priority::Review
                         && view.attention.reviewed.get(key) == session.latest.as_ref())
@@ -728,14 +834,17 @@ mod tests {
             handoff: Some(Handoff {
                 terminal: 1,
                 key: key.clone(),
-                generation: 2,
                 source: 3,
                 submitted,
+                terminal_after: Some(100),
+                legacy_terminal_was_resting: false,
+                shared_was_resting: false,
+                standalone_was_resting: false,
                 confirmed: None,
             }),
             ..Attention::default()
         };
-        let snapshot =
+        let shared =
             |generation, source, poll_started, status: Option<RuntimeStatus>, error| Update::Live {
                 generation,
                 source,
@@ -750,18 +859,45 @@ mod tests {
                 titles: Default::default(),
                 error,
             };
+        let standalone = |poll_started, key, status| Update::StandaloneLive {
+            generation: 2,
+            source: 3,
+            poll_started,
+            threads: BTreeMap::from([(key, (status, None))]),
+        };
         let running = Some(RuntimeStatus::Running);
         let fresh = submitted + Duration::from_millis(1);
-        attention.observe_live(&snapshot(2, 3, submitted, running, None));
-        attention.observe_live(&snapshot(1, 3, fresh, running, None));
-        attention.observe_live(&snapshot(2, 4, fresh, running, None));
+        attention.observe_live(2, &shared(2, 3, submitted, running, None));
+        attention.observe_live(2, &shared(1, 3, fresh, running, None));
+        attention.observe_live(2, &shared(2, 4, fresh, running, None));
+        attention.observe_live(2, &shared(2, 3, fresh, None, Some("offline".into())));
+        attention.observe_live(2, &shared(2, 3, fresh, running, None));
+        let handoff = attention.handoff.as_ref().unwrap();
+        assert!(handoff.confirmed.is_none());
+        assert!(!handoff.hosted_started(running, Some(99)));
+        assert!(!handoff.hosted_started(running, None));
+        assert!(handoff.hosted_started(Some(RuntimeStatus::Idle), Some(101)));
+
+        attention.observe_live(2, &standalone(fresh, key.clone(), RuntimeStatus::Running));
         assert!(attention.handoff.as_ref().unwrap().confirmed.is_none());
-        attention.observe_live(&snapshot(2, 3, fresh, running, None));
-        assert!(attention.handoff.as_ref().unwrap().confirmed.is_some());
-        attention.observe_live(&snapshot(2, 3, fresh, Some(RuntimeStatus::Idle), None));
+        attention.observe_live(2, &standalone(fresh, key.clone(), RuntimeStatus::Idle));
+        let mut other = key.clone();
+        other.native_id = "other".into();
+        attention.observe_live(2, &standalone(fresh, other, RuntimeStatus::Running));
+        attention.observe_live(
+            2,
+            &standalone(submitted, key.clone(), RuntimeStatus::Running),
+        );
         assert!(attention.handoff.as_ref().unwrap().confirmed.is_none());
-        attention.observe_live(&snapshot(2, 3, fresh, None, None));
-        assert!(attention.handoff.is_none());
+        attention.observe_live(2, &standalone(fresh, key.clone(), RuntimeStatus::Running));
+        assert_eq!(attention.handoff.as_ref().unwrap().confirmed, Some(fresh));
+
+        // A later resting snapshot doesn't erase evidence of a short turn.
+        attention.observe_live(2, &shared(2, 3, fresh, Some(RuntimeStatus::Idle), None));
+        assert_eq!(attention.handoff.as_ref().unwrap().confirmed, Some(fresh));
+        let later = fresh + Duration::from_millis(1);
+        attention.observe_live(2, &shared(2, 3, later, running, None));
+        assert_eq!(attention.handoff.as_ref().unwrap().confirmed, Some(later));
     }
 
     fn turn(id: &str, state: TurnState) -> Option<LatestTurn> {
