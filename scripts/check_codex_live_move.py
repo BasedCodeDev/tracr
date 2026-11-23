@@ -61,7 +61,7 @@ def check(binary, tracr, root, mode, profile, active):
     target = root / 'new folder'
 
     def move(*extra, code=0):
-        result = subprocess.run([tracr, '--codex-bin', str(wrapper), 'move-session', tid, str(target), '--live', *extra], env=env, cwd=root, capture_output=True, text=True, timeout=160)
+        result = subprocess.run([tracr, '--codex-bin', str(wrapper), 'move-session', tid, str(target), *extra], env=env, cwd=root, capture_output=True, text=True, timeout=160)
         assert result.returncode == code, result.stdout + result.stderr
         report = json.loads(result.stdout)
         assert report['schema_version'] == 1

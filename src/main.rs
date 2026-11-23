@@ -28,13 +28,13 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
-    /// Move a session's directory association (JSON output).
+    /// Move a session's directory association, detecting its owner automatically (JSON output).
     MoveSession {
         /// Exact native session ID, as shown by list --json.
         session_id: String,
         #[arg(value_parser = clap::builder::OsStringValueParser::new().try_map(parse_folder))]
         destination: PathBuf,
-        /// Update an attached session through its shared Codex daemon.
+        /// Require the shared Codex daemon to own the session before starting a move.
         #[arg(long)]
         live: bool,
         /// Require the session to start in this directory (or already be at destination).

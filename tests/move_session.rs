@@ -25,7 +25,7 @@ fn run_binary(
     for home in homes {
         command.arg("--codex-home").arg(home);
     }
-    if extra.contains(&"--live") && homes[0].ends_with("missing-agent") {
+    if homes[0].ends_with("missing-agent") {
         command.env("TRACR_TEST_VERSION_QUERY_FAIL", "1");
     }
     let output = command
@@ -131,25 +131,87 @@ fn live_without_a_shared_daemon_never_falls_back_to_offline_move() {
     );
 }
 #[test]
-fn writer_conflict_is_reported_and_directory_is_unchanged() {
+fn default_move_retries_after_an_exclusive_writer_leaves() {
+    use std::os::fd::AsRawFd;
+
     let temp = setup();
     let root = temp.path();
-    let home = home(root, "codex", json!({"loaded":true}));
-    let (code, report) = run(root, &[&home], "session", &[]);
+    let home = home(root, "codex", json!({}));
+    let old = root.join("old");
+    let flags = ["--from", old.to_str().unwrap()];
+    let writer = std::fs::File::create(home.join("writer.lock")).unwrap();
+    assert_eq!(unsafe { libc::flock(writer.as_raw_fd(), libc::LOCK_EX) }, 0);
+
+    let mut preview = flags.to_vec();
+    preview.push("--dry-run");
+    let (code, report) = run(root, &[&home], "session", &preview);
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["status"], "preview");
+
+    let (code, report) = run(root, &[&home], "session", &flags);
     assert_eq!(code, 1, "{report}");
-    let state: Value =
-        serde_json::from_slice(&std::fs::read(home.join("native.json")).unwrap()).unwrap();
-    assert_eq!(state["cwd"], root.join("old").to_str().unwrap());
+    assert_eq!(report["status"], "rejected");
+    assert!(
+        report["error"]
+            .as_str()
+            .unwrap()
+            .contains("has an active writer")
+    );
+    assert_eq!(
+        read_json(&home.join("native.json"))["cwd"],
+        old.to_str().unwrap()
+    );
+    let requests = std::fs::read_to_string(home.join("requests.jsonl")).unwrap();
+    assert!(requests.contains("thread/resume"));
+    assert!(!requests.contains("thread/settings/update"));
+
+    drop(writer);
+    let (code, report) = run(root, &[&home], "session", &flags);
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["status"], "moved");
+    assert_eq!(
+        read_json(&home.join("native.json"))["cwd"],
+        root.join("new").to_str().unwrap()
+    );
+}
+
+fn read_json(path: &Path) -> Value {
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+#[test]
+fn default_move_acquires_its_own_writer_when_daemon_has_no_owner() {
+    let temp = setup();
+    let root = temp.path();
+    let home = home(root, "codex", json!({"scenario":"unloaded"}));
+    let (code, report) = run_binary(root, &[&home], "session", &[], "live_move_fake.py");
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["status"], "moved");
+    let live_requests = std::fs::read_to_string(home.join("live_requests.jsonl")).unwrap();
+    assert!(live_requests.contains("thread/loaded/list"));
+    assert!(!live_requests.contains("thread/resume"));
+    assert!(!live_requests.contains("thread/settings/update"));
+    let native_requests = std::fs::read_to_string(home.join("requests.jsonl")).unwrap();
+    assert_eq!(native_requests.matches("thread/settings/update").count(), 1);
 }
 
 #[test]
 fn live_closeout_moves_with_mismatched_or_unavailable_versions() {
-    for scenario in ["normal", "missing-agent"] {
+    for (scenario, explicit_live) in [
+        ("normal", false),
+        ("missing-agent", false),
+        ("normal", true),
+    ] {
         let temp = setup();
         let root = temp.path();
         let home = home(root, scenario, json!({"scenario":scenario}));
         let from = root.join("old");
-        let preview = ["--live", "--from", from.to_str().unwrap(), "--dry-run"];
+        let mut flags = vec!["--from", from.to_str().unwrap()];
+        if explicit_live {
+            flags.push("--live");
+        }
+        let mut preview = flags.clone();
+        preview.push("--dry-run");
         let run =
             |flags: &[&str]| run_binary(root, &[&home], "session", flags, "live_move_fake.py");
         let (code, report) = run(&preview);
@@ -163,7 +225,7 @@ fn live_closeout_moves_with_mismatched_or_unavailable_versions() {
                 .contains("thread/settings/update")
         );
 
-        let (code, report) = run(&preview[..3]);
+        let (code, report) = run(&flags);
         assert_eq!(code, 0, "{scenario}: {report}");
         assert_eq!(report["status"], "moved");
         assert_eq!(report["destination"], root.join("new").to_str().unwrap());
@@ -172,10 +234,68 @@ fn live_closeout_moves_with_mismatched_or_unavailable_versions() {
             serde_json::from_slice(&std::fs::read(report["journal"].as_str().unwrap()).unwrap())
                 .unwrap();
         assert_eq!(journal["phase"], "complete");
+        let requests = std::fs::read_to_string(home.join("live_requests.jsonl")).unwrap();
+        assert_eq!(requests.matches("thread/settings/update").count(), 1);
 
-        let (code, report) = run(&preview[..3]);
+        let (code, report) = run(&flags);
         assert_eq!(code, 0, "{scenario}: {report}");
         assert_eq!(report["status"], "already_at_destination");
+    }
+}
+
+#[test]
+fn uncertain_live_moves_only_retry_verification() {
+    for scenario in ["lost-ack", "update-error", "settings-race"] {
+        let temp = setup();
+        let root = temp.path();
+        let home = home(root, "codex", json!({"scenario":scenario}));
+        let old = root.join("old");
+        let flags = ["--from", old.to_str().unwrap()];
+        let (code, report) = run_binary(root, &[&home], "session", &flags, "live_move_fake.py");
+        assert_eq!(code, 1, "{scenario}: {report}");
+        assert_eq!(report["status"], "unresolved");
+        let journal = Path::new(report["journal"].as_str().unwrap());
+        assert_eq!(read_json(journal)["phase"], "updating");
+
+        // Attempt verification with the shared daemon unavailable.
+        if scenario == "lost-ack" {
+            let path = home.join("native.json");
+            let saved_state = read_json(&path);
+            let mut stale = saved_state.clone();
+            stale["read_cwd"] = json!(old);
+            std::fs::write(&path, stale.to_string()).unwrap();
+            let (code, retry) = run(root, &[&home], "session", &flags);
+            assert_eq!(code, 1, "{retry}");
+            assert_eq!(retry["status"], "unresolved");
+            assert_eq!(retry["journal"], report["journal"]);
+            std::fs::write(&path, saved_state.to_string()).unwrap();
+
+            let (code, preview) = run(
+                root,
+                &[&home],
+                "session",
+                &["--from", old.to_str().unwrap(), "--dry-run"],
+            );
+            assert_eq!(code, 0, "{preview}");
+            assert_eq!(preview["status"], "already_at_destination");
+            assert_eq!(read_json(journal)["phase"], "updating");
+        }
+        let (code, retry) = run(root, &[&home], "session", &flags);
+        assert_eq!(retry["journal"], report["journal"]);
+        if scenario == "lost-ack" {
+            assert_eq!(code, 0, "{retry}");
+            assert_eq!(retry["status"], "already_at_destination");
+            assert_eq!(read_json(journal)["phase"], "complete");
+        } else {
+            assert_eq!(code, 1, "{retry}");
+            assert_eq!(retry["status"], "unresolved");
+            assert_eq!(read_json(journal)["phase"], "updating");
+        }
+        let requests = std::fs::read_to_string(home.join("live_requests.jsonl")).unwrap();
+        assert_eq!(requests.matches("thread/settings/update").count(), 1);
+        let requests = std::fs::read_to_string(home.join("requests.jsonl")).unwrap();
+        assert!(!requests.contains("thread/resume"));
+        assert!(!requests.contains("thread/settings/update"));
     }
 }
 

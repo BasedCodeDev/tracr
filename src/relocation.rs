@@ -400,7 +400,18 @@ pub(crate) fn simple_permissions(
 pub(crate) async fn resume(rpc: &mut Rpc, id: &str) -> Result<Value, String> {
     rpc.call("thread/resume", json!({"threadId":id,"excludeTurns":true}))
         .await
-        .map_err(err)
+        .map_err(|error| {
+            if error.is_active_writer(id) {
+                "Another Codex client has an active writer for this session. Close the session in that client and retry.".into()
+            } else {
+                err(error)
+            }
+        })
+}
+
+enum WriterPreparation {
+    ReleaseIdle,
+    Direct,
 }
 
 pub async fn execute(
@@ -420,9 +431,39 @@ pub async fn execute_with_progress(
     recovery: bool,
     progress: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 ) -> Outcome {
+    execute_operation(
+        binary,
+        source,
+        state,
+        p,
+        recovery,
+        progress,
+        WriterPreparation::ReleaseIdle,
+    )
+    .await
+}
+
+pub(crate) async fn execute_exclusive(
+    binary: &Path,
+    source: &SourceConfig,
+    state: &Path,
+    p: Preview,
+) -> Outcome {
+    execute_operation(binary, source, state, p, false, None, WriterPreparation::Direct).await
+}
+
+async fn execute_operation(
+    binary: &Path,
+    source: &SourceConfig,
+    state: &Path,
+    p: Preview,
+    recovery: bool,
+    progress: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    preparation: WriterPreparation,
+) -> Outcome {
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(120),
-        execute_inner(binary, source, state, p.clone(), recovery, progress),
+        execute_inner(binary, source, state, p.clone(), recovery, progress, preparation),
     )
     .await
     .unwrap_or_else(|_| Err("Operation timed out; inspect the journal before retrying".into()));
@@ -444,8 +485,10 @@ async fn execute_inner(
     mut p: Preview,
     recovery: bool,
     progress: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    preparation: WriterPreparation,
 ) -> Result<(), Failure> {
     let _coordination = crate::folder_move::lock(state)?;
+    crate::move_session::require_no_pending_live(state, |key| key == &p.key)?;
     if crate::folder_move::pending(state)?.is_some() {
         return Err("Recover the unfinished folder move first.".into());
     }
@@ -548,8 +591,10 @@ async fn execute_inner(
         if recovery && p.profile != Profile::Legacy && !j.permission_validation.as_ref().is_some_and(|v| v.version == 1 && v.profile == p.profile) {
             return Err("This journal lacks built-in permission verification. If no move occurred, start a fresh preview; otherwise this operation needs manual recovery review.".into());
         }
-        if let Some(tx) = &progress { let _ = tx.send("Releasing idle session…".into()); }
-        crate::providers::codex_release::prepare(binary, source, &p, recovery).await?;
+        if matches!(preparation, WriterPreparation::ReleaseIdle) {
+            if let Some(tx) = &progress { let _ = tx.send("Releasing idle session…".into()); }
+            crate::providers::codex_release::prepare(binary, source, &p, recovery).await?;
+        }
         if let Some(tx) = &progress { let _ = tx.send("Acquiring exclusive ownership…".into()); }
         persist(&path, &j)?;
         touched = true;
