@@ -515,6 +515,11 @@ async fn execute_inner(
             error: None,
         }
     };
+    if !j.plan.entries.is_empty() {
+        crate::move_session::require_no_pending_live(state, |key| {
+            j.plan.entries.iter().any(|entry| &entry.session.key == key)
+        })?;
+    }
     let moved = renamed(&j.plan)?;
     if moved && j.plan.entries.iter().any(|e| e.settings.is_none()) {
         return Err(

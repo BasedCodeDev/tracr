@@ -43,14 +43,17 @@ for line in sys.stdin:
             if params.get('threadId') == 'side-fixture':
                 thread = dict(id='side-fixture', name='Managed side chat', createdAt=101, updatedAt=201,
                               cwd=state['cwd'], path=str(side), attachedToThreadId='session')
+            elif 'read_cwd' in state:
+                thread['cwd'] = state['read_cwd']
             result={'thread':thread}
         elif method=='thread/resume':
-            if state.get('loaded') or state.get('reattach'):raise RuntimeError('already has an active writer')
+            writer_error=f"thread {params['threadId']} already has an active writer"
+            if state.get('loaded') or state.get('reattach'):raise RuntimeError(writer_error)
             if state.get('archived'):raise RuntimeError('session is archived')
             if lock is None:
                 lock=(home/'writer.lock').open('w')
                 try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-                except BlockingIOError:lock.close();lock=None;raise RuntimeError('already has an active writer')
+                except BlockingIOError:lock.close();lock=None;raise RuntimeError(writer_error)
             result={'thread':thread,'cwd':state['cwd'],'runtimeWorkspaceRoots':[state['cwd']], 'sandbox':({'type':'workspaceWrite','writableRoots':[],'networkAccess':False,'excludeSlashTmp':False,'excludeTmpdirEnvVar':False} if state.get('profile')==':workspace' else {'type':'readOnly','networkAccess':False}),'model':'probe','modelProvider':'probe','approvalPolicy':'never','activePermissionProfile':({'id':state['profile']} if state.get('profile') else None)}
         elif method=='thread/settings/update':
             assert lock is not None

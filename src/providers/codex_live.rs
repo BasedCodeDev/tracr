@@ -165,7 +165,7 @@ impl LiveClient {
             .await
             .map_err(|_| "live status poll timed out".to_owned())?
     }
-    async fn read_snapshot(&mut self) -> Result<BTreeMap<SessionKey, LiveSession>, String> {
+    async fn read_loaded_ids(&mut self) -> Result<HashSet<String>, String> {
         let mut ids = HashSet::new();
         let mut cursors = HashSet::new();
         let mut cursor = None;
@@ -193,8 +193,11 @@ impl LiveClient {
                 _ => return Err("invalid or repeated live status cursor".into()),
             }
         }
+        Ok(ids)
+    }
+    async fn read_snapshot(&mut self) -> Result<BTreeMap<SessionKey, LiveSession>, String> {
         let mut result = BTreeMap::new();
-        for id in ids {
+        for id in self.read_loaded_ids().await? {
             let response = self
                 .call("thread/read", json!({"threadId":id,"includeTurns":false}))
                 .await?;
@@ -269,6 +272,12 @@ impl OperationalClient {
         .await
         .map_err(|_| "release connection timed out".to_owned())?
         .map(Self)
+    }
+    pub(crate) async fn is_loaded(&mut self, id: &str) -> Result<bool, String> {
+        timeout(Duration::from_secs(20), self.0.read_loaded_ids())
+            .await
+            .map_err(|_| "live session ownership check timed out".to_owned())?
+            .map(|ids| ids.contains(id))
     }
     pub(crate) async fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
         self.0.call(method, params).await

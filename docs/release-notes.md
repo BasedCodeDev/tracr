@@ -4,7 +4,7 @@
 - Browse full-screen Git history with commit details beside it. Inspect changes and references, follow branch-grouped sessions and live terminal previews, and navigate without losing the previous preview while new data loads.
 - Search conversation contents with opt-in deep search, alongside the existing metadata search.
 - Query worktrees and live agent activity with `tracr worktrees [PATH]`, using JSON by default or `--text` for a table. Check `complete` before treating an empty result as authoritative.
-- Move session directory associations with `tracr move-session SESSION_ID DESTINATION`. Use `--dry-run` to validate, `--from` to check the starting directory, and `--live` for verified relocation through a shared Codex daemon. Output is JSON; project files are not moved by this command.
+- Move a session's directory association with `tracr move-session SESSION_ID DESTINATION`. Tracr uses the shared daemon when it owns the session and otherwise acquires Codex's exclusive writer. Use `--dry-run` to validate the move and `--from` to guard the starting directory. The command reports results in JSON.
 - Delete an individual Codex conversation from Sessions while preserving its folder and other sessions. Discard linked feature worktrees with explicit confirmation and verified conversation deletion before filesystem cleanup. These are permanent operations; loaded clients and uncertain state can block them.
 - Improve startup responsiveness, folder navigation, live worktree labels, and terminal dialogs. New Codex sessions enable automatic approval review.
 

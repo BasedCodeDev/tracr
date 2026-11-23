@@ -23,7 +23,10 @@ and recovery flow.
 
 ## Live CLI relocation
 
-`tracr move-session ID DESTINATION --live [--from OLD]` uses the shared Codex daemon.
+`tracr move-session ID DESTINATION [--from OLD]` uses the shared Codex daemon
+when it reports the thread is loaded. If ownership cannot be confirmed, Tracr
+validates the saved session and acquires the native writer through stdio. A
+competing writer blocks the move. `--live` requires daemon ownership for a new move.
 Tracr validates the API responses at runtime. The daemon's reported Codex home
 must resolve to the selected source. The exact ID must resolve uniquely through a
 complete source inventory. The session must already be loaded, unarchived, and use
@@ -42,8 +45,9 @@ still change settings concurrently. Disagreement is unresolved, not rolled back.
 Before mutation, a private audit journal records source/session identity, original
 and target directories and model/permission settings. The journal is marked complete
 only after readback. Transport loss after issuing the update is unresolved.
-Live journals are inspection records, not inputs to the exclusive-writer recovery
-engine. Inspect native state and the journal before retrying. An active turn can
+On retry, Tracr checks the journal and verifies the session's identity, directory
+and archive state through both a native read and the database-first listing.
+An unapplied or conflicting update stays unresolved for inspection. An active turn can
 retain its earlier tool context and existing processes retain their OS cwd, so
 branch-closing skills should relocate as their final step and use explicit paths
 for remaining work. Project-root/client sidebar changes are not part of this API.

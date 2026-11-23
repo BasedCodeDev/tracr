@@ -666,19 +666,19 @@ Use the exact native ID from `tracr list --json` (`session.key.native_id`) and a
 existing destination directory:
 
 ```sh
-tracr move-session SESSION_ID /path/to/main-checkout --live --from /path/to/worktree
+tracr move-session SESSION_ID /path/to/main-checkout --from /path/to/worktree
 ```
 
-This is the interface for a branch-closing skill: finish the merge and any
-worktree synchronization first, resolve the main checkout through Git, then move
+This is the interface for a branch-closing skill. Finish the merge, attempt
+worktree synchronization, and resolve the main checkout through Git. Then move
 that conversation there. Use the current conversation's known ID; do not guess
 from titles or select the newest session. `--from` guards against moving a session
 that has changed directories, while allowing retries already at the destination.
-The CLI does not merge branches, delete worktrees, move files, or change BasedGit
-instructions. The destination is a checkout directory, not a branch name.
+The command updates the session's directory association. Pass the path to a
+checkout as the destination.
 
-`--live` supports attached idle **and active** sessions on a shared Codex
-daemon. Tracr validates the daemon and native responses at runtime. It updates
+Tracr checks whether the shared Codex daemon owns the session. For attached
+idle and active sessions, it validates the daemon and native responses and updates
 native settings without interrupting the turn,
 releasing the owner, or launching another model turn. History, identity, archive
 state, model and supported permission settings are preserved. Tracr verifies the
@@ -695,11 +695,14 @@ remaining commands. This command does not promise to transfer an already-running
 shell or refresh a client's project/sidebar association. Native session-directory
 listing is verified; project-root associations are unchanged.
 
-Add `--dry-run` to validate selection and permissions without changing cwd. Live
-validation briefly attaches to the existing runtime. Without `--live`, the command
-uses the same exclusive-writer relocation as the TUI (currently Codex 0.167.2 /
-0.169.0), including archive restoration. It does not silently fall back between
-live and exclusive-writer modes. Global `--config`, `--codex-home` and `--codex-bin`
+If the daemon is unavailable or has no owner for the session, Tracr uses Codex's
+exclusive writer and preserves archive state. If another client holds that
+writer, close the session in that client and retry. Scripts can use `--live` to
+require daemon ownership before starting a move.
+
+Add `--dry-run` to validate the proposed move. Tracr checks ownership again
+on execution, when an exclusive writer may still be required. Global
+`--config`, `--codex-home` and `--codex-bin`
 select the same sources as other commands. Ambiguous IDs and incomplete discovery
 fail before the move; use an explicit `--codex-home` when selecting among sources.
 
@@ -707,12 +710,12 @@ JSON output has `schema_version: 1`, `status`, `session` (the discovered metadat
 before the move), `destination` (canonical path), `journal`, and `error`. Status is
 `preview`, `moved`, `already_at_destination`, `rejected`, or `unresolved`.
 Exit 0 means success/preview, 1 means rejection or unresolved/error, and 2 means
-invalid arguments. Treat `unresolved` as potentially applied, never as proof the
-session stayed in the worktree. Check the reported journal and `tracr list --json`
-before deciding to retry; no automatic rollback is attempted. Live audit journals
-are private files under the Tracr state directory's `live-relocations/` and are
-not recovered by the TUI's `u` action. The ordinary offline journals retain their
-existing TUI recovery workflow.
+invalid arguments. An `unresolved` move may have applied. Check the reported
+journal and `tracr list --json`. Retrying an unfinished live move with the same
+paths verifies the saved destination without sending another update. If readback
+still disagrees or the journal records a conflict, the move stays unresolved.
+Live journals are private files under the Tracr state directory's
+`live-relocations/`. Use the TUI's `u` action for exclusive-writer journal recovery.
 
 Native acceptance (disposable homes, local scripted model, no credentials):
 
