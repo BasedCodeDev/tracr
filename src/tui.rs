@@ -522,15 +522,15 @@ fn select_session_choice(
     }
     let create_rows = usize::from(can_create(browser));
     let current = if view.session_create_selected(browser) {
-        0
+        count
     } else {
-        session_choice_index(browser, view, &sessions, &terminals).unwrap_or(0) + create_rows
+        session_choice_index(browser, view, &sessions, &terminals).unwrap_or(0)
     };
-    let next = position(current, count + create_rows - 1);
-    let Some(index) = next.checked_sub(create_rows) else {
+    let index = position(current, count + create_rows - 1);
+    if index == count {
         view.session_create_folder = Some(browser.folder.clone());
         return;
-    };
+    }
     view.session_create_folder = None;
     if let Some(session) = sessions.get(index) {
         browser.selected = Some(session.key.clone());
@@ -1593,11 +1593,17 @@ fn next_age_update(browser: &Browser, view: &View, height: u16) -> Option<std::t
         .unwrap_or_default()
         .as_secs()
         .min(i64::MAX as u64) as i64;
-    let (sessions, _) = session_tree(browser, browser.visible());
-    let selected = sessions
-        .iter()
-        .position(|session| Some(&session.key) == browser.selected.as_ref())
-        .unwrap_or(0);
+    let all_sessions = browser.visible();
+    let terminals = session_terminal_rows(browser, view, &all_sessions);
+    let (sessions, _) = session_tree(browser, all_sessions);
+    let selected = if view.session_create_selected(browser) {
+        sessions.len() + terminals.len()
+    } else {
+        sessions
+            .iter()
+            .position(|session| Some(&session.key) == browser.selected.as_ref())
+            .unwrap_or(0)
+    };
     let count = usize::from(height / 3).max(1);
     let start = selected.saturating_sub(count.saturating_sub(1));
     sessions
@@ -5345,9 +5351,10 @@ fn draw_pane_targets(
                     Line::default(),
                 ])
             });
-            let items: Vec<_> = create_item
-                .into_iter()
-                .chain(sessions.iter().zip(&families).map(|(s, family)| {
+            let items: Vec<_> = sessions
+                .iter()
+                .zip(&families)
+                .map(|(s, family)| {
                     ListItem::new(vec![
                         title_line(s, *family).0,
                         {
@@ -5365,7 +5372,7 @@ fn draw_pane_targets(
                         },
                         Line::default(),
                     ])
-                }))
+                })
                 .chain(terminals.iter().map(|terminal| {
                     ListItem::new(vec![
                         Line::styled(
@@ -5376,14 +5383,14 @@ fn draw_pane_targets(
                         Line::default(),
                     ])
                 }))
+                .chain(create_item)
                 .collect();
             let mut state = ListState::default().with_selected(if preview.is_some() {
                 sessions.iter().position(|s| Some(&s.key) == selected)
             } else if create_rows > 0 && view.session_create_selected(browser) {
-                Some(0)
+                Some(count)
             } else {
                 session_choice_index(browser, view, &sessions, &terminals)
-                    .map(|index| index + create_rows)
             });
             view.session_rows_drawn
                 .set(inner.height > 0 && inner.width > 0);
@@ -5396,26 +5403,24 @@ fn draw_pane_targets(
                 &mut state,
             );
             let marker = if state.selected().is_some() { 2 } else { 0 };
-            let sessions_above_view = state.offset().saturating_sub(create_rows);
-            let create_rows_in_view = create_rows.saturating_sub(state.offset());
             for (i, session) in sessions
                 .iter()
-                .skip(sessions_above_view)
-                .take((visible_rows / 3).saturating_sub(create_rows_in_view))
+                .skip(state.offset())
+                .take(visible_rows / 3)
                 .enumerate()
             {
-                let (title, status) = title_line(session, families[sessions_above_view + i]);
+                let (title, status) = title_line(session, families[state.offset() + i]);
                 if view.activity_animation.supports(status) {
                     view.activity_animation.mark(
                         &title,
                         Rect::new(
                             inner.x + marker,
-                            inner.y + ((i + create_rows_in_view) * 3) as u16,
+                            inner.y + (i * 3) as u16,
                             inner.width.saturating_sub(marker),
                             1,
                         ),
                         0,
-                        (sessions_above_view + i) * 3,
+                        (state.offset() + i) * 3,
                     );
                 }
             }
@@ -5444,7 +5449,7 @@ fn draw_pane_targets(
                     let x = marker + family.indent();
                     if family.group.count > 0
                         && x < usize::from(inner.width)
-                        && let Some(y) = ((i + create_rows) * 3).checked_sub(top).filter(|&y| y < visible_rows)
+                        && let Some(y) = (i * 3).checked_sub(top).filter(|&y| y < visible_rows)
                     {
                         hits.add(
                             Rect::new(inner.x + x as u16, inner.y + y as u16, 1, 1),
@@ -9300,23 +9305,22 @@ mod cleanup_tests {
                 .draw(|frame| draw_pane(frame, frame.area(), 1, &browser, &view))
                 .unwrap();
             press(&mut browser, &mut view, KeyCode::Home);
-            assert!(view.session_create_selected(&browser));
+            assert_eq!(browser.selected.as_ref(), sessions.first());
             press(&mut browser, &mut view, KeyCode::PageDown);
-            assert_eq!(browser.selected.as_ref(), Some(&sessions[step - 1]));
+            assert_eq!(browser.selected.as_ref(), Some(&sessions[step]));
             press(&mut browser, &mut view, KeyCode::PageDown);
-            assert_eq!(browser.selected.as_ref(), Some(&sessions[step * 2 - 1]));
+            assert_eq!(browser.selected.as_ref(), Some(&sessions[step * 2]));
             press(&mut browser, &mut view, KeyCode::PageUp);
-            assert_eq!(browser.selected.as_ref(), Some(&sessions[step - 1]));
+            assert_eq!(browser.selected.as_ref(), Some(&sessions[step]));
         }
         for _ in 0..sessions.len() {
             press(&mut browser, &mut view, KeyCode::PageDown);
-        }
-        assert_eq!(browser.selected.as_ref(), sessions.last());
-        for _ in 0..sessions.len() {
-            press(&mut browser, &mut view, KeyCode::PageUp);
         }
         assert!(view.session_create_selected(&browser));
-        press(&mut browser, &mut view, KeyCode::Down);
+        for _ in 0..sessions.len() {
+            press(&mut browser, &mut view, KeyCode::PageUp);
+        }
+        assert!(!view.session_create_selected(&browser));
         assert_eq!(browser.selected.as_ref(), sessions.first());
 
         browser.open_folder("/empty".into());
@@ -10855,39 +10859,34 @@ mod cleanup_tests {
                     .collect::<Vec<_>>()
             };
             let rows = rendered_rows(&mut terminal, &browser, &view);
-            assert_eq!(rows[2].chars().position(|c| c == '['), Some(27));
-            assert!(rows[2].contains(CREATE_SESSION_LIST_LABEL));
-            assert!(!rows[3].contains("Press n"));
-            assert_eq!(rows[5].chars().skip(1).take(2).collect::<String>(), "> ");
-            assert!(rows[5].contains(&format!("> {}", first.title)));
+            assert!(!rows.join("\n").contains(CREATE_SESSION_LIST_LABEL));
+            assert_eq!(rows[2].chars().skip(1).take(2).collect::<String>(), "> ");
+            assert!(rows[2].contains(&format!("> {}", first.title)));
 
-            press(&mut browser, &mut view, KeyCode::Up);
+            press(&mut browser, &mut view, KeyCode::End);
             assert!(view.session_create_selected(&browser));
             assert_eq!(
                 execute_command(Command::DeleteSession, &mut browser, &mut view),
                 Action::Continue
             );
-            press(&mut browser, &mut view, KeyCode::Down);
-            assert_eq!(browser.selected.as_ref(), Some(&first.key));
+            press(&mut browser, &mut view, KeyCode::Up);
+            let last = browser.visible().pop().unwrap();
+            assert_eq!(browser.selected.as_ref(), Some(&last.key));
             assert_eq!(enter(&mut browser, &mut view), Action::ResumeSelected);
 
-            press(&mut browser, &mut view, KeyCode::End);
-            assert!(
-                !rendered_rows(&mut terminal, &browser, &view)
-                    .join("\n")
-                    .contains(CREATE_SESSION_LIST_LABEL)
-            );
-            press(&mut browser, &mut view, KeyCode::Home);
-            for (width, label) in [
-                (80, CREATE_SESSION_LIST_LABEL),
-                (24, "[ New session · n ]"),
-                (16, "[ n New ]"),
+            press(&mut browser, &mut view, KeyCode::Down);
+            assert!(view.session_create_selected(&browser));
+            for (width, label, start) in [
+                (80, CREATE_SESSION_LIST_LABEL, 27),
+                (24, "[ New session · n ]", 3),
+                (16, "[ n New ]", 4),
             ] {
                 terminal.backend_mut().resize(width, 12);
                 terminal.resize(Rect::new(0, 0, width, 12)).unwrap();
                 let rows = rendered_rows(&mut terminal, &browser, &view);
-                assert!(rows[2].contains(label), "{}", rows[2]);
-                assert_eq!(rows[2].chars().nth(1), Some('>'));
+                assert!(rows[8].contains(label), "{}", rows[8]);
+                assert_eq!(rows[8].chars().position(|c| c == '['), Some(start));
+                assert_eq!(rows[8].chars().nth(1), Some('>'));
             }
             let expected = if sources == 1 {
                 Action::CreateNew(0)
@@ -13521,7 +13520,7 @@ mod cleanup_tests {
     #[test]
     fn session_scrollbar_tracks_three_line_entries_and_hides_after_resize() {
         let mut browser = entry_fixture(30, 1);
-        let view = View::default();
+        let mut view = View::default();
         let keys: Vec<_> = browser.visible().iter().map(|s| s.key.clone()).collect();
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 12)).unwrap();
         for index in [0, 15, 29, 0] {
@@ -13543,9 +13542,6 @@ mod cleanup_tests {
             if index == 0 {
                 assert_eq!(thumb.first(), Some(&2));
             }
-            if index == 29 {
-                assert_eq!(thumb.last(), Some(&11));
-            }
             let text: String = buffer.content.iter().map(|c| c.symbol()).collect();
             let selected = browser
                 .visible()
@@ -13554,6 +13550,14 @@ mod cleanup_tests {
                 .unwrap();
             assert!(text.contains(&selected.title));
         }
+        press(&mut browser, &mut view, KeyCode::End);
+        terminal
+            .draw(|frame| draw_pane(frame, frame.area(), 1, &browser, &view))
+            .unwrap();
+        assert_eq!(
+            terminal.backend().buffer()[(79, 11)].fg,
+            Color::Rgb(112, 112, 112)
+        );
         terminal.backend_mut().resize(80, 100);
         terminal.resize(Rect::new(0, 0, 80, 100)).unwrap();
         terminal

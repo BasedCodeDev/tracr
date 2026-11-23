@@ -239,7 +239,7 @@ start a new session in the selected folder, including folders with existing
 sessions. Starting creation focuses Sessions immediately;
 any harness picker or launch error appears there. The new coding session fills
 the screen and receives keyboard input.
-In a populated Sessions list, press **Home** to highlight **Create new session**,
+In a populated Sessions list, press **End** to highlight **Create new session**,
 then press **Enter** to activate it.
 When no sessions are shown, **Enter** also creates a session. With an existing
 session highlighted, **Enter** resumes it.
