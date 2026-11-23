@@ -67,7 +67,7 @@ pub(crate) struct Thread {
 }
 
 impl Thread {
-    fn exact_key(&self) -> Option<&SessionKey> {
+    pub(super) fn exact_key(&self) -> Option<&SessionKey> {
         is_thread_id(&self.prefix.native_id).then_some(&self.prefix)
     }
 

@@ -274,7 +274,7 @@ impl Manager {
             )
         });
         let displaying = self.active.is_some();
-        let period = Duration::from_millis(if displaying || self.picker { 30 } else { 180 });
+        let period = Duration::from_millis(if displaying { 30 } else { 180 });
         if (self.preview && self.sessions.is_empty())
             || self.last_poll.is_some_and(|last| last.elapsed() < period)
         {
@@ -308,7 +308,6 @@ impl Manager {
             }
         };
         let active = self.active;
-        let selection = self.sessions.get(self.selected).map(|s| s.id);
         let mut previous: std::collections::BTreeMap<_, _> =
             self.sessions.drain(..).map(|s| (s.id, s)).collect();
         for terminal in terminals {
@@ -338,9 +337,6 @@ impl Manager {
         } else {
             self.active = None;
         }
-        self.selected = selection
-            .and_then(|id| self.sessions.iter().position(|session| session.id == id))
-            .unwrap_or_else(|| self.selected.min(self.sessions.len().saturating_sub(1)));
         // Do not surface exits that happened before this window joined the host,
         // or output from unrelated terminals that this window never displayed.
         let exits: Vec<_> = exits
@@ -382,26 +378,39 @@ impl Manager {
         only_if_empty: bool,
     ) -> io::Result<Option<host::Terminal>> {
         let mut matches = self.sessions.iter().filter(|session| {
-            (key.is_some() && session.resume_key() == key)
-                || (only_if_empty && session.folder == folder)
+            (key.is_some_and(|key| {
+                session
+                    .title_thread
+                    .as_ref()
+                    .and_then(titles::Thread::exact_key)
+                    .or_else(|| session.resume_key())
+                    == Some(key)
+            })) || (only_if_empty && session.folder == folder)
         });
         let Some(session) = matches.next() else {
+            if key.is_some_and(|key| {
+                self.sessions
+                    .iter()
+                    .any(|session| session.matches_conversation(key))
+            }) {
+                return Err(io::Error::other(
+                    "Tracr is identifying this open session. Try opening it again shortly.",
+                ));
+            }
             return Ok(None);
         };
         if matches.next().is_some() {
             return Err(io::Error::other(
-                "Open terminals already exist. Choose one from Sessions.",
+                "Multiple sessions are open. Choose one from Sessions.",
             ));
         }
         if session.is_closing() {
             return Err(io::Error::other(
-                "The existing terminal is closing. Wait for it to exit.",
+                "The session is stopping. Wait for it to stop.",
             ));
         }
         if preview || session.preview_owner.is_some() {
-            return Err(io::Error::other(
-                "The session already has an open terminal.",
-            ));
+            return Err(io::Error::other("The session is already open."));
         }
         let id = session.id;
         self.host_attach(client, id)?;
@@ -583,7 +592,11 @@ impl Manager {
 
     pub(crate) fn host_matching(&self, target: &host::Target) -> Vec<DiscardTerminal> {
         self.discard_terminals(|s| {
-            s.preview_owner.is_none() && target.matches(s.key.as_ref(), &s.folder)
+            s.preview_owner.is_none()
+                && match target {
+                    host::Target::Session(key) => s.matches_conversation(key),
+                    host::Target::Worktree(_) => target.matches(s.key.as_ref(), &s.folder),
+                }
         })
     }
 
@@ -604,9 +617,10 @@ impl Manager {
         reviewed: &[u64],
     ) -> (bool, Vec<DiscardTerminal>) {
         let current = self.host_matching(target);
-        if current
-            .iter()
-            .any(|terminal| !reviewed.contains(&terminal.id))
+        if (matches!(target, host::Target::Session(_)) && current.len() != reviewed.len())
+            || current
+                .iter()
+                .any(|terminal| !reviewed.contains(&terminal.id))
         {
             return (true, current);
         }

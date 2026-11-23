@@ -1,4 +1,4 @@
-"""Standalone idle release through Sessions, Folders, and Git."""
+"""Standalone idle release through Open sessions, Sessions, Folders, and Git."""
 import json
 import os
 from pathlib import Path
@@ -102,6 +102,46 @@ def git(project, *args):
                    env=environment(project.parent))
 
 
+with tempfile.TemporaryDirectory(prefix='tracr-picker-stop-') as tmp:
+    root = Path(tmp)
+    project = repo(root)
+    home = fixture(root, project, 'Picker idle conversation')
+    state_dir = root / 'state' / 'tracr'
+    state_dir.mkdir(parents=True)
+    browser_state = state_dir / 'browser-state.json'
+    browser_state.write_text(json.dumps({'folder': str(project)}))
+    t = terminal(root, project, [home])
+    try:
+        t.inspect('ID: session')
+        t.expect('Idle')
+        saved = snapshots([home])
+        t.send(b'O')
+        t.expect('Open sessions (1)')
+        t.inspect('ID: session')
+        t.expect('Open sessions (1)')
+        t.send(b'\x1b[3~')
+        t.expect('Stop the selected Codex sessions?')
+        t.send(b'\t\r')
+        t.wait(lambda: 'Stop results' in t.text() or 'Could not stop session' in t.text())
+        assert 'Stopped.' in t.text(), t.text()
+        assert (state_dir / 'relocation.lock').is_file()
+        assert browser_state.is_file()
+        t.send(b'\r')
+        t.wait(lambda: 'Stop results' not in t.text())
+        t.expect('No open sessions')
+        t.send(b'\x1b')
+        t.wait(lambda: 'Open sessions' not in t.text())
+        t.expect('Unloaded')
+        t.send(b'\x1b[3~')
+        t.expect('This session is already stopped.')
+        t.inspect('ID: session')
+        assert not state(home)['loaded'] and resumes(home) == 1
+        verify_conversations(saved, {home: project})
+        t.finish()
+    finally:
+        t.close()
+
+
 with tempfile.TemporaryDirectory(prefix='tracr-session-release-') as tmp:
     root = Path(tmp)
     project = repo(root)
@@ -112,10 +152,10 @@ with tempfile.TemporaryDirectory(prefix='tracr-session-release-') as tmp:
         t.expect('Idle')
         saved = snapshots([home])
         t.expect_action('Delete session…')
-        t.action('Release session…')
+        t.action('Stop session…')
         t.expect('>[ Cancel ]')
         t.send(b'\r')
-        t.wait(lambda: 'Release these Codex sessions?' not in t.text())
+        t.wait(lambda: 'Stop the selected Codex sessions?' not in t.text())
         assert resumes(home) == 0
 
         t.send(b'\x1b`')
@@ -123,18 +163,18 @@ with tempfile.TemporaryDirectory(prefix='tracr-session-release-') as tmp:
         t.send(b'\x1b[1;3C')
         t.expect_action('Select worktree folder')
         t.send(b'\x1b[B')
-        t.expect_action('Release session…')
-        t.send(b'U')
+        t.expect_action('Stop session…')
+        t.send(b'\x1b[3~')
         t.expect('>[ Cancel ]')
         t.expect('Codex home')
         t.expect('Selected idle conversation')
         assert resumes(home) == 0
         t.send(b'\t\r')
-        t.expect('Releasing sessions…')
-        t.expect('Release results')
-        t.expect('Released.')
+        t.expect('Checking session activity…')
+        t.expect('Stop results')
+        t.expect('Stopped.')
         t.send(b'\r')
-        t.wait(lambda: 'Release results' not in t.text())
+        t.wait(lambda: 'Stop results' not in t.text())
         t.send(b'\x1b')
         t.expect('Unloaded')
         assert not state(home)['loaded'] and resumes(home) == 1
@@ -176,7 +216,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-folder-release-') as tmp:
         t.expect_focus('Folders')
         t.expect('◇ feature')
         saved = snapshots(locations)
-        t.action('Release sessions…')
+        t.action('Stop sessions…')
         t.expect('Esc cancels')
         review = scroll_pages(t, 5)
         for title in ('Linked idle', 'Child idle', 'Direct idle', 'Became active', 'Side chat'):
@@ -187,16 +227,17 @@ with tempfile.TemporaryDirectory(prefix='tracr-folder-release-') as tmp:
         settings(busy, status=active)
         settings(changed, updated_at=201)
         t.send(b'\t\r')
-        t.expect('Release results')
+        t.expect('Stop results')
+        t.resize(80, 220)
         report = scroll_pages(t, 7)
         for outcome in (
-            'Still loaded in Codex.', 'Active or live status could not be verified.',
-            'Background commands are running.', 'Shared daemon belongs to a different Codex home',
+            'This session is still loaded.', 'Active or live status could not be verified.',
+            'Background commands are running.',
             'Session changed before release', 'This session is a side chat.',
         ):
             assert outcome in report, report
         assert 'Session no longer appears' not in report, report
-        assert 'Close listed terminals and retry…' not in report, report
+        assert 'Stop listed sessions…' not in report, report
         assert 'turn batch-turn' in report, report
         assert state(running)['active_turn'] == 'batch-turn'
         assert resumes(direct) == resumes(descendant) == resumes(worktree) == 1
@@ -208,7 +249,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-folder-release-') as tmp:
         assert all(state(home)['loaded'] for home in (direct, *blocked))
         verify_conversations(saved, locations)
         t.send(b'\r')
-        t.wait(lambda: 'Release results' not in t.text())
+        t.wait(lambda: 'Stop results' not in t.text())
         t.finish()
     finally:
         t.close()
@@ -240,9 +281,9 @@ def check_managed_close(keep_side_loaded, individual=False):
             def review_release():
                 if individual:
                     t.send(b'\x1b[H')
-                    t.action('Release session…')
+                    t.action('Stop session…')
                 else:
-                    t.action('Release sessions…')
+                    t.action('Stop sessions…')
                 t.expect('>[ Cancel ]')
                 t.send(b'\t\r')
                 if not state(home).get('side_terminals'):
@@ -253,8 +294,8 @@ def check_managed_close(keep_side_loaded, individual=False):
                     t.expect('Include the parent session')
                     t.expect('Managed parent')
                     t.send(b'\t\r')
-                label = ('Stop commands, close terminals, and retry…' if state(home).get('side_terminals')
-                         else 'Close listed terminals and retry…')
+                label = ('Stop commands and sessions…' if state(home).get('side_terminals')
+                         else 'Stop listed sessions…')
                 t.expect(label)
                 assert not (home / 'terminal-closed').exists()
 
@@ -264,7 +305,7 @@ def check_managed_close(keep_side_loaded, individual=False):
                     t.expect('Stop the listed commands')
                     t.expect('Stop sleep 300')
                 else:
-                    t.expect('Close the listed Tracr terminals and retry release?')
+                    t.expect('Stop the listed sessions?')
                 t.expect('>[ Cancel ]')
                 assert not (home / 'terminal-closed').exists()
 
@@ -272,7 +313,7 @@ def check_managed_close(keep_side_loaded, individual=False):
                 review_release()
                 review_close()
                 t.send(b'\r')
-                t.expect('Close listed terminals and retry…')
+                t.expect('Stop listed sessions…')
                 assert not (home / 'terminal-closed').exists()
                 review_close()
                 settings(home, side_status=active)
@@ -282,7 +323,7 @@ def check_managed_close(keep_side_loaded, individual=False):
                 settings(home, side_status={'type': 'idle'})
 
                 t.send(b'\r')
-                t.wait(lambda: 'Release results' not in t.text())
+                t.wait(lambda: 'Stop results' not in t.text())
                 review_release()
                 review_close()
                 settings(home, terminals=True)
@@ -292,28 +333,28 @@ def check_managed_close(keep_side_loaded, individual=False):
                 settings(home, terminals=False)
 
                 t.send(b'\r')
-                t.wait(lambda: 'Release results' not in t.text())
+                t.wait(lambda: 'Stop results' not in t.text())
             if keep_side_loaded:
                 settings(home, side_terminals=True)
             review_release()
             review_close()
             before = resumes(home)
             t.send(b'\t\r')
-            t.expect('Tracr terminal closed.')
-            t.expect('Released.')
+            t.expect('Tracr stopped its Codex client.')
+            t.expect('Stopped.')
             if keep_side_loaded:
                 t.expect('Reviewed background commands cleared.')
                 t.expect('Side chat is still loaded.')
                 assert not state(home)['side_terminals']
             else:
-                t.expect('Side chat unloaded after closing the parent terminal.')
+                t.expect('Side chat stopped with the parent session.')
             assert (home / 'terminal-closed').exists()
             assert resumes(home) == before + 1
             assert not state(home)['loaded'] and state(home)['side_loaded'] == keep_side_loaded
             verify_conversations(saved, {home: project})
             assert (home / 'sessions/side-fixture.jsonl').read_bytes() == saved_side
             t.send(b'\r')
-            t.wait(lambda: 'Release results' not in t.text())
+            t.wait(lambda: 'Stop results' not in t.text())
             t.finish()
         finally:
             t.close()
@@ -334,7 +375,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-release-work-') as tmp:
         saved = snapshots([home])
 
         def review_turn(turn_id):
-            t.action('Release session…')
+            t.action('Stop session…')
             t.expect('>[ Cancel ]')
             t.send(b'\t\r')
             t.expect('Interrupt listed turns and retry…')
@@ -344,7 +385,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-release-work-') as tmp:
 
         review_turn('turn-reviewed')
         t.send(b'\r')
-        t.expect('Release results')
+        t.expect('Stop results')
         assert state(home)['active_turn'] == 'turn-reviewed'
         t.send(b'\t\r')
         t.expect('Interrupt the listed Codex turns?')
@@ -353,7 +394,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-release-work-') as tmp:
         t.expect('The active turn changed.')
         assert state(home)['active_turn'] == 'turn-replacement'
         t.send(b'\r')
-        t.wait(lambda: 'Release results' not in t.text())
+        t.wait(lambda: 'Stop results' not in t.text())
 
         review_turn('turn-replacement')
         t.send(b'\t\r')
@@ -368,8 +409,8 @@ with tempfile.TemporaryDirectory(prefix='tracr-release-work-') as tmp:
         t.expect('background command list changed.')
         assert state(home)['terminals'][0]['processId'] == 'p2'
         t.send(b'\r')
-        t.wait(lambda: 'Release results' not in t.text())
-        t.action('Release session…')
+        t.wait(lambda: 'Stop results' not in t.text())
+        t.action('Stop session…')
         t.expect('>[ Cancel ]')
         t.send(b'\t\r')
         t.expect('Stop listed commands and retry…')
@@ -380,7 +421,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-release-work-') as tmp:
         assert not state(home)['terminals'] and not state(home)['loaded']
         verify_conversations(saved, {home: project})
         t.send(b'\r')
-        t.wait(lambda: 'Release results' not in t.text())
+        t.wait(lambda: 'Stop results' not in t.text())
         t.finish()
     finally:
         t.close()

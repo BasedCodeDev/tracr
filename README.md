@@ -313,15 +313,15 @@ With fewer than 12 content rows, only the focused drawer panel is shown.
   Codex terminal is active. Inside Codex or a dialog, arrow keys retain their usual behavior.
 - **Escape** closes a dialog or search first, then focuses Sessions. The drawer stays
   visible beside the session list on wide screens.
-- In Folders, Up / Down or `k/j` visits every visible folder, session, and terminal
-  row. Left / `h` selects the owning folder from a session or terminal. On a
+- In Folders, Up / Down or `k/j` visits every visible folder and open session.
+  Left / `h` selects the owning folder from a session. On a
   folder header, Left collapses it or selects its parent, and `l` expands it.
-  Right from a session or terminal focuses its item in Sessions when available.
-- On a folder header, Enter opens the only existing session or attaches to its
-  sole terminal. With multiple choices, keyboard focus moves to Sessions. An open terminal can
-  appear there before its history is discovered. Enter starts a new session
-  automatically after discovery confirms there are no open terminals or
-  unarchived sessions in the folder. Press **n** to start another session.
+  Right from a session focuses its item in Sessions when available.
+- On a folder header, Enter opens a sole running session or a sole saved
+  session. With multiple choices, focus moves to Sessions. A new session can
+  appear there while Codex is still saving it. Enter starts a new session
+  automatically after discovery confirms the folder is empty. Press **n**
+  to start another session.
 - Drawer selection and scroll positions survive toggles and terminal resizes.
   Dialogs belong to the area that opened them: toggling preserves unfinished
   forms in both areas. Background operations continue and their results return
@@ -361,18 +361,15 @@ With fewer than 12 content rows, only the focused drawer panel is shown.
   changed paths, and full metadata. Switch tabs with Left/Right or `1`/`2`/`3`;
   use Up/Down, `j`/`k`, or Page Up/Down to scroll. Press `c` to copy all details,
   `y` to copy the full hash, and Escape or `i` to close.
-- Loaded sessions appear directly beneath their worktree's HEAD commit, including
+- Open sessions appear beneath their worktree's HEAD commit, including
   sessions in the main project folder and subfolders. Rows show the title and
-  live status, with worktree labels when several worktrees share a commit.
-  Waiting sessions appear first, followed by errors, running, and idle sessions;
-  newer sessions come first within each status. Unloaded and unknown sessions are
-  omitted. Updates use the same live-status feed as Sessions, without reloading Git.
-- Highlighting a Git session previews the full Codex UI in the Sessions panel.
-  Tracr reuses an existing local terminal when identified, or opens a temporary
-  Codex client attached to the running session. Input stays in Git while browsing;
-  Enter or clicking the preview makes that same terminal interactive.
-  Leaving the row immediately closes temporary clients without stopping the
-  original session. Existing local terminals remain running, as in folder browsing.
+  status, with worktree labels when several worktrees share a commit. Waiting
+  sessions appear first, followed by errors, running, and idle sessions. Newer
+  sessions come first within each status. Activity updates without reloading Git.
+- Highlighting a Git session previews its Codex UI in the Sessions panel.
+  Input stays in Git while browsing. Enter or clicking the preview makes the
+  session interactive. Leaving the row dismisses the preview and keeps the
+  session running.
   Returning to an external session reopens its UI after a short selection delay.
   If a preview is unavailable, the session stays highlighted in its folder's list.
   Moving to a commit or leaving Git restores the original folder, search, and
@@ -443,15 +440,14 @@ the current run and defaults to off on launch. Claude content search is not yet
 supported.
 
 
-Live activity appears to the right of session titles. **Running** is green and
-**Waiting for approval/input** is orange. In Folders, open terminal titles use
-the status color. Selection markers and focus borders remain visible
-independently of those colors.
+Live activity appears beside session titles. **Running** is green and
+**Approval** or **Input** is orange. Folders, Git, and **Open sessions**
+show the same status for each open session.
 
 Tracr checks each configured Codex home for live activity every two seconds.
 It reads the shared daemon's status and checks active local writers for standalone
-turns and unanswered input requests. Codex terminals hosted by Tracr also report
-activity directly to both the folder view and the Open terminals picker (`O`).
+turns and unanswered input requests. Tracr also tracks the sessions it opens
+across its windows.
 **Idle** means Codex still has the session open and is shown in pale yellow.
 **Unloaded** means the latest successful check found it released.
 Closing a Codex window may leave a session idle briefly before Codex releases it;
@@ -459,17 +455,16 @@ tracr tries to release detached idle sessions while the folder-move dialog is
 open and after you confirm an individual relink. Sessions still attached to another client remain protected;
 close that client and retry. Running or waiting sessions cannot be moved. Session details explain availability.
 
-Press **Shift+U** or choose **Release session…** from **?** with a session
-selected in Sessions, Git, or on a saved conversation or terminal row in
-Folders. Select a folder header in Folders to use **Release sessions…** for
-the folder and its displayed descendants, including linked worktrees. Released sessions remain saved and can be reopened.
+With an open session selected in Folders, Git, Sessions, or the **Open sessions**
+picker, press **Del**, **x**, or **Shift+U** to review stopping it. The panel
+action menus also offer **Stop session…**.
+Use **Shift+U** on a folder header to review stopping the open sessions in
+that folder and its displayed descendants. Saved conversations stay in folder
+history and return to the open lists when reopened.
 
-Tracr reviews the work keeping each session loaded. Confirm interruption
-separately for listed running or waiting turns. Review listed background
-commands before stopping them and review Tracr terminals before closing them.
-When releasing a side chat requires closing its parent terminal, Tracr asks
-to include the parent and affected chats first. Tracr checks live status
-again after cleanup and reports sessions still held open by a Codex client.
+Tracr checks for ongoing work and asks before interrupting active turns,
+stopping background commands, or stopping related chats. If another Codex
+client still has the session open, it stays in the list.
 
 The footer reports when the shared daemon is unavailable and retries every five
 seconds. Sessions with no verifiable runtime state may show **Status unknown**.
@@ -488,7 +483,7 @@ its actions in the main workspace. The focused panel’s border shows **? Action
 (or **?** when narrow), opening its actions and shortcuts. Current-tab actions come
 first, including item navigation, with available actions above dimmed unavailable
 ones. A divider separates these from **Global** actions such as switching panels,
-terminal management, search, refresh, and quit. Type to filter by action name,
+Open sessions, search, refresh, and quit. Type to filter by action name,
 section, or shortcut. All typed terms must match. Backspace edits the query and
 Ctrl+U clears it. Use arrows, Page Up/Down, or Home/End to select an action.
 Enter runs an available action. Escape clears the filter when it contains text
@@ -501,10 +496,10 @@ focused-folder status use one row when needed. Full-screen coding retains the dr
 reminder. Open the drawer’s action menu to find **Background session (Ctrl+B)**.
 The drawer shortcut and navigation behavior are unchanged.
 
-Press **i** in Sessions, or
-choose **Session information** in the action menu, to open a centered information
-modal. Use arrows, PageUp/PageDown, Home/End to scroll, **c** to copy the information,
-and **i**, Enter, or Escape to close it. The selected session and pane are preserved.
+Press **i** on a session in Folders, Git, Sessions, or the **Open sessions** picker
+to view its information. The panel action menus also offer **Session information**.
+Use arrows, PageUp/PageDown, or Home/End to scroll, **c** to copy, and **i**, Enter,
+or Escape to close. Closing information returns to the selected session.
 
 Information is grouped into Session, Location, and Technical details, with aligned
 labels and wrapped values. Narrow terminals stack labels above values. The title
@@ -535,8 +530,8 @@ If the destination changed since it was displayed, review it and press Enter aga
 Escape cancels preparation. Archived sessions and fixtures remain browse-only.
 
 Codex receives the selected source's `CODEX_HOME` and an explicit working directory.
-Enter opens the selected session. The open-terminals picker also uses Enter to
-reattach a running terminal. With the drawer closed, coding fills the screen
+Enter opens the selected session from the list or the **Open sessions** picker.
+With the drawer closed, coding fills the screen
 without Tracr borders or a footer. Until you use the drawer shortcut, a borderless
 `Alt+~` reminder appears for two seconds on the first coding screen of each launch,
 two rows down and four columns from the left. Using Alt+backtick or Alt+tilde
@@ -583,49 +578,32 @@ to interrupt the child. Selections stay with their folder's terminal, but clear 
 you type, resize, reset the screen, or the selected text changes or leaves history.
 
 
-Each folder remembers its Sessions panel for the current Tracr run. Navigating to
-another folder shows that folder's session list or its last displayed terminal;
-returning restores the same running process inline without changing keyboard focus.
-Parent folders and worktrees have independent views. If a terminal exits, its
-folder returns to the session list. Choosing an open terminal from the terminal
-picker navigates to its folder.
-**Ctrl+B** backgrounds the terminal and remembers the session-list view for that folder; selecting an
-open session reattaches without restarting it. **Ctrl+C** still interrupts Codex. **Alt+backtick** toggles the drawer without backgrounding the terminal; input belongs
-to the drawer while open and returns to the coding area when closed.
-From the browser, press **g** for Open terminals. The picker lists running terminals
-from every Tracr window under the same Linux user, including newly started sessions.
-For new and resumed Codex terminals, the title and activity follow the current
-conversation, including after a rename or a switch inside Codex. Tracr uses the
-conversation name or first prompt when available. Until then, the label shows
-`Untitled` and the folder name. For an older terminal without a session ID, Tracr
-uses the live conversation title when exactly one terminal and one live
-conversation share the same folder.
-Use ↑/↓ or j/k to select, Enter to attach, and g or Escape to return.
+Each folder remembers its Sessions panel for the current Tracr run. Returning
+to that folder restores its session list or the session you last displayed.
+Parent folders and worktrees have independent views. **Ctrl+B** returns to
+the folder’s history and keeps the session open. **Ctrl+C** still interrupts
+Codex. **Alt+backtick** toggles the drawer, and keyboard input follows focus.
 
-The Folders drawer shows loaded Codex conversations under their worktrees and
-shared terminals under their folders, including collapsed folders. Press
-**Enter** on a saved conversation to open it. On an unsaved conversation, Enter
-selects its worktree folder. Enter attaches from a terminal row or a folder with
-one terminal.
+Press **O**, **o**, or **g** for **Open sessions**. Folders groups those sessions
+by location, and Git shows them below each displayed worktree’s HEAD. A session
+appears once in each applicable view. Newly started sessions join the lists
+as soon as Tracr verifies their identity. Use the arrow keys or **j/k** to
+select a session, **Enter** to open it, or **Esc** to go back.
 
-Attaching from either view opens the same live terminal and scrollback. The latest
-attachment controls keyboard input, mouse reporting to the child, and terminal size.
-Earlier attachments can still watch, scroll, and select text. With the read-only
-terminal focused, press **Enter** to take control. Tracr consumes that press.
+Opening the same session from any of these views or from folder history reuses
+its running Codex UI and scrollback when available. Across Tracr windows, the
+latest attachment controls input and display size. Earlier attachments can
+still watch, scroll, and select text. Press **Enter** in a read-only view to
+take control.
 
-Quitting Tracr leaves terminals running in a per-user background process. Open a
-new Tracr window and use the Folders drawer or **g** to return to them. Use **x**
-from a selected terminal row or Sessions to close an individual terminal for
-all viewers. In the picker, use **Delete**.
-Press **Enter** to confirm or **Escape** to cancel. Exiting Codex also
-closes that terminal and refreshes session metadata. Terminals last as long as
-the background process runs, up to logout if the system ends user processes,
-a crash, or reboot.
+Quitting Tracr keeps its sessions open in a per-user background process.
+Use Folders, Git, or **O** in a new Tracr window to return to them. Selecting
+**Stop session** ends the running session after review. Exiting Codex also
+returns its folder to the session list. Open sessions last as long as their
+background process runs.
 
-Opening a saved session from Sessions reuses its running Tracr terminal across
-windows. If two windows enter an empty folder at once, they share the terminal
-created by the first window. Press **n** to deliberately start another session.
-Attach from the Folders drawer or **g** to open an exact running terminal.
+Opening an empty folder simultaneously in two Tracr windows shares the first
+session. Press **n** to deliberately start another session.
 Inside tmux with its default prefix, press
 Ctrl+B twice to send the background shortcut through to Tracr. Ctrl+C belongs to Codex while its terminal is
 focused.
@@ -953,7 +931,7 @@ confirmation or offer to release an eligible idle Codex session.
 
 ## Delete a Codex session
 
-Select a row in **Sessions** and press **Delete**, or choose **Delete session…**
+Select a row in **Sessions** and press **Shift+Del**, or choose **Delete session…**
 from `?`. Review the conversation and confirm **Delete session**. This
 permanently deletes the selected Codex conversation and preserves its folder,
 Git worktree, and other sessions. Use **a** to show archived sessions.
@@ -965,7 +943,7 @@ attached side chats or spawned conversations.
 
 ## Discard a Git worktree and its conversations
 
-Select a linked feature worktree in **Folders** and press **Delete**, or choose
+Select a linked feature worktree header in **Folders** and press **Del**, or choose
 **Discard worktree…** from `?`. The warning dialog previews local changes,
 unmerged commits, and saved Codex conversations, including archived sessions
 and side chats. Scroll to review the list, use Tab to focus the confirmation

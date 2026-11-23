@@ -94,6 +94,9 @@ if len(sys.argv) > 1 and sys.argv[1] in ('resume', '--cd'):
     launch_record.replace(home / f'launch-{os.getpid()}.json')
     launch_record.write_text((home / f'launch-{os.getpid()}.json').read_text())
     launch_record.replace(home / 'launch.json')
+    if settings.get('report_new_session_id') and sys.argv[1] == '--cd':
+        thread_id = f'{os.getpid():08x}-0000-4000-8000-abcdef000000'
+        os.write(1, f'\x1b]0;{thread_id}\x07'.encode())
     os.write(1, b'FAKE CODING SESSION\r\n')
     if settings.get('scroll_fixture'):
         height = os.get_terminal_size(0).lines
@@ -202,7 +205,7 @@ with (home / 'requests.jsonl').open('a', buffering=1) as log:
         elif method == 'thread/read':
             assert request['params']['includeTurns'] is False
             thread_id = request['params']['threadId']
-            if settings.get('session_title_fixture') and '-0000-4000-8000-' in thread_id:
+            if (settings.get('session_title_fixture') or settings.get('report_new_session_id')) and '-0000-4000-8000-' in thread_id:
                 metadata = settings.get('session_titles', {}).get(thread_id)
                 if metadata is None:
                     print(json.dumps({'id': request['id'], 'error': {

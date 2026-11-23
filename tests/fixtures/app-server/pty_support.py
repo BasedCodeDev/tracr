@@ -152,6 +152,19 @@ class Terminal:
     def drawer_focused(self):
         text = self.text()
         return "┏Folders" in text or "┏Git Worktrees" in text or "┏Git━" in text
+    def select_open_session(self, title):
+        self.expect(title)
+        self.send(b'\x1b[H')
+        def rendered_lines():
+            self.text()
+            return [''.join(self.cells.get((row, col), ' ') for col in range(self.dimensions[1]))
+                    for row in range(self.dimensions[0])]
+        lines = rendered_lines()
+        header = next(index for index, line in enumerate(lines) if 'Open sessions (' in line)
+        items = lines[header + 1:]
+        offset = next(index for index, line in enumerate(items) if title in line)
+        self.send(b'\x1b[B' * offset)
+        self.wait(lambda: any('> ' in line and title in line for line in rendered_lines()))
     def expect_focus(self, pane):
         self.wait(lambda: '┏' + pane in self.text() and self.output.endswith((b'\x1b[?25l', b'\x1b[?25h')))
     def expect_action(self, label, present=True):

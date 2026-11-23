@@ -205,14 +205,16 @@ pub struct SourceState {
     pub provider: Option<Arc<Provider>>,
 }
 impl SourceState {
+    fn summary(&self, key: &SessionKey) -> Option<&SessionSummary> {
+        self.staging
+            .get(key)
+            .or_else(|| self.committed.get(key))
+            .or_else(|| self.live_sessions.get(key))
+            .or_else(|| self.standalone.get(key)?.1.as_ref())
+    }
+
     pub(crate) fn contains(&self, key: &SessionKey) -> bool {
-        self.committed.contains_key(key)
-            || self.staging.contains_key(key)
-            || self.live_sessions.contains_key(key)
-            || self
-                .standalone
-                .get(key)
-                .is_some_and(|(_, summary)| summary.is_some())
+        self.summary(key).is_some()
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -266,6 +268,13 @@ pub struct SourceDiagnostic {
     pub warnings: Vec<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HostedSession {
+    pub folder: PathBuf,
+    pub title: String,
+    pub status: Option<RuntimeStatus>,
+}
+
 pub struct Browser {
     pub deep_search: bool,
     pub search_cache: BTreeMap<SessionKey, crate::search::CachedContent>,
@@ -286,7 +295,7 @@ pub struct Browser {
     pub specs: Vec<SourceSpec>,
     pub folders: BTreeMap<PathBuf, FolderStatus>,
     terminal_folders: BTreeSet<PathBuf>,
-    terminal_activity: BTreeMap<SessionKey, RuntimeStatus>,
+    hosted_sessions: BTreeMap<SessionKey, HostedSession>,
     pub folder: FolderFilter,
     pub initial_folder: Option<PathBuf>,
     pub focus_root: Option<PathBuf>,
@@ -319,7 +328,7 @@ impl Browser {
             specs,
             folders: BTreeMap::new(),
             terminal_folders: BTreeSet::new(),
-            terminal_activity: BTreeMap::new(),
+            hosted_sessions: BTreeMap::new(),
             folder: FolderFilter::All,
             initial_folder: None,
             focus_root: None,
@@ -713,39 +722,129 @@ impl Browser {
             .collect()
     }
     pub fn runtime_status(&self, key: &SessionKey) -> RuntimeStatus {
-        for (source, spec) in self.sources.iter().zip(&self.specs) {
-            if let Some(status) = source.live.get(key) {
-                return *status;
-            }
-            if let Some(status) = self.terminal_activity.get(key) {
-                return *status;
-            }
-            if let Some((status, _)) = source.standalone.get(key) {
-                return *status;
-            }
-            if matches!(spec, SourceSpec::Codex { source: config, .. }
+        if let Some(status) = self.sources.iter().find_map(|source| source.live.get(key)) {
+            return *status;
+        }
+        if let Some(status) = self
+            .hosted_sessions
+            .get(key)
+            .and_then(|session| session.status)
+        {
+            return status;
+        }
+        if let Some(status) = self.standalone_status(key) {
+            return status;
+        }
+        if self.sources.iter().zip(&self.specs).any(|(source, spec)| {
+            source.live_checked
+                && matches!(spec, SourceSpec::Codex { source: config, .. }
                 if key.provider.0 == "codex" && config.id == key.source_id)
-            {
-                return if source.live_checked {
-                    RuntimeStatus::Unloaded
-                } else {
-                    RuntimeStatus::Unknown
-                };
-            }
+        }) {
+            return RuntimeStatus::Unloaded;
         }
         RuntimeStatus::Unknown
     }
 
-    pub(crate) fn set_terminal_activity(
+    fn standalone_status(&self, key: &SessionKey) -> Option<RuntimeStatus> {
+        self.sources
+            .iter()
+            .find_map(|source| source.standalone.get(key).map(|(status, _)| *status))
+    }
+
+    pub(crate) fn saved_session(&self, key: &SessionKey) -> Option<SessionSummary> {
+        self.sources.iter().rev().find_map(|source| {
+            let mut session = source.summary(key)?.clone();
+            if let Some(title) = source.live_titles.get(key) {
+                session.title.clone_from(title);
+            }
+            Some(session)
+        })
+    }
+
+    pub(crate) fn set_hosted_sessions(
         &mut self,
-        activity: BTreeMap<SessionKey, RuntimeStatus>,
+        sessions: BTreeMap<SessionKey, HostedSession>,
     ) -> bool {
-        if self.terminal_activity == activity {
+        if self.hosted_sessions == sessions {
             return false;
         }
-        self.terminal_activity = activity;
+        self.hosted_sessions = sessions;
         true
     }
+
+    pub(crate) fn open_sessions(&self) -> Vec<(SessionSummary, RuntimeStatus)> {
+        let keys: BTreeSet<_> = self
+            .hosted_sessions
+            .keys()
+            .chain(self.sources.iter().flat_map(|source| {
+                source
+                    .live
+                    .keys()
+                    .chain(source.standalone.keys())
+                    .chain(source.unsaved_live_sessions.keys())
+            }))
+            .collect();
+        let mut rows: Vec<_> = keys
+            .into_iter()
+            .filter_map(|key| {
+                let hosted = self.hosted_sessions.get(key);
+                let mut status = self.runtime_status(key);
+                if matches!(status, RuntimeStatus::Unloaded | RuntimeStatus::Unknown) {
+                    status = hosted
+                        .and_then(|session| session.status)
+                        .filter(|status| *status != RuntimeStatus::Unloaded)
+                        .or(self
+                            .standalone_status(key)
+                            .filter(|status| *status != RuntimeStatus::Unloaded))
+                        .or_else(|| {
+                            (hosted.is_some()
+                                || (status == RuntimeStatus::Unknown
+                                    && self.is_unsaved_live_session(key)))
+                            .then_some(RuntimeStatus::Unknown)
+                        })?;
+                }
+                let mut session = self
+                    .saved_session(key)
+                    .or_else(|| {
+                        self.sources
+                            .iter()
+                            .find_map(|source| source.unsaved_live_sessions.get(key).cloned())
+                    })
+                    .or_else(|| {
+                        let hosted = hosted?;
+                        Some(SessionSummary {
+                            key: key.clone(),
+                            title: hosted.title.clone(),
+                            cwd: Some(hosted.folder.clone()),
+                            created_at: 0,
+                            updated_at: 0,
+                            archived: false,
+                            can_accept_direct_input: None,
+                            source_kind: None,
+                            git: None,
+                        })
+                    })?;
+                if let Some(hosted) = hosted {
+                    if self.live_context_title(key).is_none() {
+                        session.title.clone_from(&hosted.title);
+                    }
+                    if session.cwd.is_none() {
+                        session.cwd = Some(hosted.folder.clone());
+                    }
+                }
+                (self.include_archived || !session.archived).then_some((session, status))
+            })
+            .collect();
+        rows.sort_by(|(a, a_status), (b, b_status)| {
+            a_status
+                .open_priority()
+                .cmp(&b_status.open_priority())
+                .then(b.created_at.cmp(&a.created_at))
+                .then(a.key.cmp(&b.key))
+        });
+        rows
+    }
+
     pub fn folder_activity(&self, filter: &FolderFilter) -> RuntimeStatus {
         let mut status = RuntimeStatus::Unknown;
         for session in self
@@ -814,13 +913,9 @@ impl Browser {
     pub(crate) fn inventory_context_title(&self, key: &SessionKey) -> Option<&str> {
         self.sources
             .iter()
-            .find_map(|source| {
-                source
-                    .staging
-                    .get(key)
-                    .or_else(|| source.committed.get(key))
-            })?
-            .context_title()
+            .rev()
+            .find_map(|source| source.summary(key))
+            .and_then(SessionSummary::context_title)
     }
 
     pub(crate) fn sole_live_context_title(&self, folder: &std::path::Path) -> Option<&str> {
@@ -1627,16 +1722,19 @@ impl Discovery {
         }
     }
     pub fn detail(&mut self, browser: &Browser) {
-        let Some(key) = browser.selected.clone() else {
-            return;
-        };
-        if self.requested.contains(&key) {
+        if let Some(key) = browser.selected.as_ref() {
+            self.detail_for(browser, key);
+        }
+    }
+
+    pub(crate) fn detail_for(&mut self, browser: &Browser, key: &SessionKey) {
+        if self.requested.contains(key) {
             return;
         }
         let owner = browser
             .sources
             .iter()
-            .find(|s| s.committed.contains_key(&key) || s.staging.contains_key(&key));
+            .find(|s| s.committed.contains_key(key) || s.staging.contains_key(key));
         // Wait for this source's discovery so a detail request cannot delay its pagination.
         let Some(provider) = owner
             .filter(|s| !s.loading)
@@ -1644,6 +1742,7 @@ impl Discovery {
         else {
             return;
         };
+        let key = key.clone();
         self.requested.insert(key.clone());
         let tx = self.tx.clone();
         let generation = browser.generation;

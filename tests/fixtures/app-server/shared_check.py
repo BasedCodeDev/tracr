@@ -12,7 +12,7 @@ import threading
 import time
 
 from pty_support import Terminal, stop_terminal_host
-from real_check import history_visible, stop_daemons, submit_status, verify_status
+from real_check import stop_selected_session, history_visible, stop_daemons, submit_status, verify_status
 from real_status_check import Owner, probe
 from diagnostics import run_cli, scratch_dir
 
@@ -155,11 +155,10 @@ def main():
         assert len(turns) == 5
         result['checks'].append('Enter takes control before a second Enter resolves the approval')
         joining.send(b'\x02g')
-        joining.expect('Open terminals (1)')
+        joining.expect('Open sessions (1)')
         joining.send(b'\x1b[3~')
-        joining.expect('Close this terminal?')
-        joining.send(b'\r')
-        joining.expect('No open terminals')
+        stop_selected_session(joining)
+        joining.expect('No open sessions')
         first.wait(lambda: 'Read-only' not in first.text()
                    and 'SHARED_APPROVAL_DONE' not in first.text())
         result['checks'].append('confirmed closure reaches both windows')

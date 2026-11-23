@@ -52,10 +52,10 @@ with tempfile.TemporaryDirectory(prefix='tracr-reminder-') as directory:
                 assert 'Alt+~' not in t.text()
             t.send(b'\x02')
             t.expect('Open here')
-            t.send(b'x')
-            t.expect('Close this terminal?')
             t.send(b'\r')
-            t.wait(lambda: 'Close this terminal?' not in t.text())
+            t.expect('FAKE CODING SESSION')
+            t.send(b'x')
+            t.expect('Folders')
             t.send(b'q')
             t.wait(lambda: t.child.poll() is not None)
             assert t.child.returncode == 0
