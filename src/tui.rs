@@ -515,10 +515,23 @@ fn select_session_choice(
     let all_sessions = browser.visible();
     let terminals = session_terminal_rows(browser, view, &all_sessions);
     let (sessions, _) = session_tree(browser, all_sessions);
-    let index = position(
-        session_choice_index(browser, view, &sessions, &terminals).unwrap_or(0),
-        (sessions.len() + terminals.len()).saturating_sub(1),
-    );
+    let count = sessions.len() + terminals.len();
+    if count == 0 {
+        view.session_create_folder = None;
+        return;
+    }
+    let create_rows = usize::from(can_create(browser));
+    let current = if view.session_create_selected(browser) {
+        0
+    } else {
+        session_choice_index(browser, view, &sessions, &terminals).unwrap_or(0) + create_rows
+    };
+    let next = position(current, count + create_rows - 1);
+    let Some(index) = next.checked_sub(create_rows) else {
+        view.session_create_folder = Some(browser.folder.clone());
+        return;
+    };
+    view.session_create_folder = None;
     if let Some(session) = sessions.get(index) {
         browser.selected = Some(session.key.clone());
         view.selected_session_terminal = None;
@@ -544,6 +557,8 @@ pub struct View {
     pub folder_rows_snapshot: Option<std::rc::Rc<Vec<FolderPaneRow>>>,
     #[doc(hidden)]
     pub selected_session_terminal: Option<u64>,
+    #[doc(hidden)]
+    pub session_create_folder: Option<FolderFilter>,
     pub drawer_reminder: std::cell::Cell<DrawerReminder>,
     #[doc(hidden)]
     pub attention: attention::Attention,
@@ -640,6 +655,7 @@ impl Default for View {
             checkout_preview: Default::default(),
             folder_rows_snapshot: Default::default(),
             selected_session_terminal: None,
+            session_create_folder: None,
             drawer_reminder: Default::default(),
             attention: Default::default(),
             drawer_open: Default::default(),
@@ -828,6 +844,11 @@ impl View {
             .get(index.checked_sub(sessions.len())?)
             .map(|terminal| terminal.id)
     }
+
+    fn session_create_selected(&self, browser: &Browser) -> bool {
+        self.session_create_folder.as_ref() == Some(&browser.folder) && can_create(browser)
+    }
+
     fn coalesce_navigation(&self) -> bool {
         !self.modal_open() && !(self.terminal_focused() && self.terminals.borrow().active.is_some())
     }
@@ -933,6 +954,9 @@ impl View {
             self.git_details_tab = 0;
         }
         self.focus = if self.drawer_open { 0 } else { 1 };
+        if self.drawer_open {
+            self.session_create_folder = None;
+        }
         self.folders_hidden = false;
         self.git_hidden = false;
     }
@@ -3470,6 +3494,21 @@ enum Command {
     Refresh,
     Quit,
 }
+
+impl Command {
+    fn targets_session_row(self) -> bool {
+        matches!(
+            self,
+            Self::Resume
+                | Self::Info
+                | Self::Relink
+                | Self::ArchiveSession
+                | Self::DeleteSession
+                | Self::ReleaseSession
+        )
+    }
+}
+
 fn available_when_folders_hidden(command: Command) -> bool {
     matches!(
         command,
@@ -3628,17 +3667,15 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
             ]);
         }
     } else {
-        let enter_creates = can_create(browser)
-            && browser.visible().is_empty()
-            && view.selected_session_terminal(browser).is_none();
-        entries.push(if enter_creates {
-            (Create, "Sessions", "Enter / n", "Create new session")
-        } else {
-            (Resume, "Sessions", "Enter", "Open session")
-        });
-        if !enter_creates {
-            entries.push((Create, "Sessions", "n", "Create new session"));
+        let create_on_enter = view.session_create_selected(browser)
+            || (browser.visible().is_empty()
+                && empty_enter_creates(browser)
+                && view.selected_session_terminal(browser).is_none());
+        if !create_on_enter {
+            entries.push((Resume, "Sessions", "Enter", "Open session"));
         }
+        let create_shortcut = if create_on_enter { "Enter / n" } else { "n" };
+        entries.push((Create, "Sessions", create_shortcut, "Create new session"));
         entries.extend([
             (Info, "Sessions", "i", "Session information"),
             (Relink, "Sessions", "m", "Move session"),
@@ -4083,6 +4120,10 @@ fn worktree_unavailable(browser: &Browser, view: &View) -> Option<String> {
 }
 
 fn unavailable(command: Command, browser: &Browser, view: &View) -> Option<String> {
+    if command.targets_session_row() && view.context() == 1 && view.session_create_selected(browser)
+    {
+        return Some("Select a session first.".into());
+    }
     match command {
         Command::FolderFocus
             if browser.focus_root.is_none() && !matches!(browser.folder, FolderFilter::Path(_)) =>
@@ -5221,7 +5262,8 @@ fn draw_pane_targets(
                 draw_empty_sessions(frame, body, browser, focused);
                 return;
             }
-            let total_rows = count * 3;
+            let create_rows = usize::from(preview.is_none() && can_create(browser));
+            let total_rows = (count + create_rows) * 3;
             let visible_rows = usize::from(body.height);
             // Preserve eight columns for essential status labels in tiny panes.
             let right_padding = area
@@ -5289,10 +5331,21 @@ fn draw_pane_targets(
                 }
                 (line, status)
             };
-            let items: Vec<_> = sessions
-                .iter()
-                .zip(&families)
-                .map(|(s, family)| {
+            let create_item = (create_rows > 0).then(|| {
+                let label = if inner.width >= 24 {
+                    CREATE_SESSION_BUTTON
+                } else {
+                    "[ New session ]"
+                };
+                ListItem::new(vec![
+                    Line::styled(label, Style::default().add_modifier(Modifier::BOLD)),
+                    Line::from("Press n"),
+                    Line::default(),
+                ])
+            });
+            let items: Vec<_> = create_item
+                .into_iter()
+                .chain(sessions.iter().zip(&families).map(|(s, family)| {
                     ListItem::new(vec![
                         title_line(s, *family).0,
                         {
@@ -5310,7 +5363,7 @@ fn draw_pane_targets(
                         },
                         Line::default(),
                     ])
-                })
+                }))
                 .chain(terminals.iter().map(|terminal| {
                     ListItem::new(vec![
                         Line::styled(
@@ -5322,74 +5375,49 @@ fn draw_pane_targets(
                     ])
                 }))
                 .collect();
-            let mut state = ListState::default()
-                .with_offset(view.session_offset.get())
-                .with_selected(if preview.is_some() {
-                    sessions.iter().position(|s| Some(&s.key) == selected)
-                } else {
-                    session_choice_index(browser, view, &sessions, &terminals)
-                });
+            let mut state = ListState::default().with_selected(if preview.is_some() {
+                sessions.iter().position(|s| Some(&s.key) == selected)
+            } else if create_rows > 0 && view.session_create_selected(browser) {
+                Some(0)
+            } else {
+                session_choice_index(browser, view, &sessions, &terminals)
+                    .map(|index| index + create_rows)
+            });
             view.session_rows_drawn
                 .set(inner.height > 0 && inner.width > 0);
             view.session_page_size.set(visible_rows / 3);
-
-            if !hits.manual_list(
-                frame,
-                mouse::ListViewport::new(
-                    inner,
-                    scrollbar::border_track(body, body),
-                    mouse::Surface::Sessions,
-                ),
-                &items,
-                state.selected(),
-                selection_style(focused),
-                |i| {
-                    Some(match sessions.get(i) {
-                        Some(s) => mouse::Target::Session(s.key.clone()),
-                        None => mouse::Target::TerminalRow(terminals[i - sessions.len()].id),
-                    })
-                },
-            ) {
-                frame.render_stateful_widget(
-                    List::new(items)
-                        .highlight_style(selection_style(focused))
-                        .highlight_symbol("> "),
-                    inner,
-                    &mut state,
-                );
-                view.session_offset.set(state.offset());
-                for (line, index) in (state.offset()..count).take(visible_rows / 3).enumerate() {
-                    let target = match sessions.get(index) {
-                        Some(session) => mouse::Target::Session(session.key.clone()),
-                        None => mouse::Target::TerminalRow(terminals[index - sessions.len()].id),
-                    };
-                    hits.add(
-                        Rect::new(inner.x, inner.y + (line * 3) as u16, inner.width, 3),
-                        target,
+            frame.render_stateful_widget(
+                List::new(items)
+                    .highlight_style(selection_style(focused))
+                    .highlight_symbol("> "),
+                inner,
+                &mut state,
+            );
+            let marker = if state.selected().is_some() { 2 } else { 0 };
+            let sessions_above_view = state.offset().saturating_sub(create_rows);
+            let create_rows_in_view = create_rows.saturating_sub(state.offset());
+            for (i, session) in sessions
+                .iter()
+                .skip(sessions_above_view)
+                .take((visible_rows / 3).saturating_sub(create_rows_in_view))
+                .enumerate()
+            {
+                let (title, status) = title_line(session, families[sessions_above_view + i]);
+                if view.activity_animation.supports(status) {
+                    view.activity_animation.mark(
+                        &title,
+                        Rect::new(
+                            inner.x + marker,
+                            inner.y + ((i + create_rows_in_view) * 3) as u16,
+                            inner.width.saturating_sub(marker),
+                            1,
+                        ),
+                        0,
+                        (sessions_above_view + i) * 3,
                     );
                 }
-                let marker = if state.selected().is_some() { 2 } else { 0 };
-                for (i, session) in sessions
-                    .iter()
-                    .skip(state.offset())
-                    .take(visible_rows / 3)
-                    .enumerate()
-                {
-                    let (title, status) = title_line(session, families[state.offset() + i]);
-                    if view.activity_animation.supports(status) {
-                        view.activity_animation.mark(
-                            &title,
-                            Rect::new(
-                                inner.x + marker,
-                                inner.y + (i * 3) as u16,
-                                inner.width.saturating_sub(marker),
-                                1,
-                            ),
-                            0,
-                            (state.offset() + i) * 3,
-                        );
-                    }
-                }
+            }
+            {
                 hits.bar(
                     frame,
                     mouse::ListViewport::new(
@@ -5414,7 +5442,7 @@ fn draw_pane_targets(
                     let x = marker + family.indent();
                     if family.group.count > 0
                         && x < usize::from(inner.width)
-                        && let Some(y) = (i * 3).checked_sub(top).filter(|&y| y < visible_rows)
+                        && let Some(y) = ((i + create_rows) * 3).checked_sub(top).filter(|&y| y < visible_rows)
                     {
                         hits.add(
                             Rect::new(inner.x + x as u16, inner.y + y as u16, 1, 1),
@@ -5429,6 +5457,8 @@ fn draw_pane_targets(
         _ => {}
     }
 }
+
+const CREATE_SESSION_BUTTON: &str = "[ Create new session ]";
 
 fn draw_empty_sessions(frame: &mut Frame, body: Rect, browser: &Browser, focused: bool) {
     let margin = body.width.saturating_sub(9).min(4) / 2;
@@ -5453,6 +5483,7 @@ fn draw_empty_sessions(frame: &mut Frame, body: Rect, browser: &Browser, focused
     let muted = Style::default().fg(Color::DarkGray);
     let width = inner.width.min(40);
     let create = can_create(browser);
+    let enter_creates = empty_enter_creates(browser);
     let mut gaps = true;
     let mut hints = true;
     let mut compact = false;
@@ -5463,10 +5494,20 @@ fn draw_empty_sessions(frame: &mut Frame, body: Rect, browser: &Browser, focused
                 lines.push(Line::default());
             }
             if compact {
-                lines.push(Line::styled("Enter: new session", primary_style));
+                let label = if enter_creates {
+                    "[ n / Enter New ]"
+                } else {
+                    "[ n New session ]"
+                };
+                lines.push(Line::styled(label, primary_style));
             } else {
-                lines.push(Line::styled("Create new session", primary_style));
-                lines.push(Line::styled("Press Enter", primary_style));
+                let shortcut = if enter_creates {
+                    "Press Enter or n"
+                } else {
+                    "Press n"
+                };
+                lines.push(Line::styled(CREATE_SESSION_BUTTON, primary_style));
+                lines.push(Line::styled(shortcut, primary_style));
             }
         }
         if hints {
@@ -6141,6 +6182,7 @@ fn open_conversation(
     }
     browser.selected = Some(key);
     view.selected_session_terminal = None;
+    view.session_create_folder = None;
     view.git_focus = false;
     view.focus = 1;
     view.message = None;
@@ -6230,6 +6272,7 @@ fn focus_sessions_at_folder(browser: &mut Browser, view: &mut View, folder: &Pat
     browser.query.clear();
     browser.reconcile(0);
     view.selected_session_terminal = None;
+    view.session_create_folder = None;
     let mut terminals = view.terminals.borrow_mut();
     terminals.sync_folder(Some(folder));
     terminals.background();
@@ -6336,6 +6379,7 @@ fn open_terminal(view: &mut View, id: u64) {
     }
     view.focus = 1;
     view.git_focus = false;
+    view.session_create_folder = None;
     view.message = None;
 }
 
@@ -6400,6 +6444,12 @@ fn can_create(browser: &Browser) -> bool {
     !browser.loading()
         && matches!(browser.folder, FolderFilter::Path(_))
         && !creation_sources(browser).is_empty()
+}
+
+fn empty_enter_creates(browser: &Browser) -> bool {
+    can_create(browser)
+        && browser.query.trim().is_empty()
+        && !browser.diagnostics().iter().any(|source| !source.complete)
 }
 
 fn resume_hint(browser: &Browser, session: &crate::domain::SessionSummary) -> String {
@@ -6914,6 +6964,7 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
                     browser.selected = Some(session.key.clone());
                     browser.reconcile(0);
                     view.focus = 1;
+                    view.session_create_folder = None;
 
                     view.message = None;
                     view.editing = false;
@@ -7117,6 +7168,7 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
             Some(FolderChild::Conversation(_)) => Command::OpenFolderSession,
             None => Command::EnterFolder,
         },
+        KeyCode::Enter if view.session_create_selected(browser) => Command::Create,
         KeyCode::Enter
             if view.focus == 1
                 && view.selected_session_terminal(browser).is_none()
@@ -7131,6 +7183,10 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
 }
 
 fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> Action {
+    if command.targets_session_row() && view.context() == 1 && view.session_create_selected(browser)
+    {
+        return Action::Continue;
+    }
     if view.context() == 1
         && matches!(
             command,
@@ -8908,7 +8964,7 @@ pub async fn run_with_browser_settings(
                             view.focus = 1;
                             view.git_focus = false;
                             match result {
-                                Ok(()) => (),
+                                Ok(()) => view.session_create_folder = None,
                                 Err(error) => view.message = Some(format!("Could not start session: {error}")),
                             }
                         }
@@ -9241,12 +9297,13 @@ mod cleanup_tests {
                 .draw(|frame| draw_pane(frame, frame.area(), 1, &browser, &view))
                 .unwrap();
             press(&mut browser, &mut view, KeyCode::Home);
+            assert!(view.session_create_selected(&browser));
             press(&mut browser, &mut view, KeyCode::PageDown);
-            assert_eq!(browser.selected.as_ref(), Some(&sessions[step]));
+            assert_eq!(browser.selected.as_ref(), Some(&sessions[step - 1]));
             press(&mut browser, &mut view, KeyCode::PageDown);
-            assert_eq!(browser.selected.as_ref(), Some(&sessions[step * 2]));
+            assert_eq!(browser.selected.as_ref(), Some(&sessions[step * 2 - 1]));
             press(&mut browser, &mut view, KeyCode::PageUp);
-            assert_eq!(browser.selected.as_ref(), Some(&sessions[step]));
+            assert_eq!(browser.selected.as_ref(), Some(&sessions[step - 1]));
         }
         for _ in 0..sessions.len() {
             press(&mut browser, &mut view, KeyCode::PageDown);
@@ -9255,6 +9312,8 @@ mod cleanup_tests {
         for _ in 0..sessions.len() {
             press(&mut browser, &mut view, KeyCode::PageUp);
         }
+        assert!(view.session_create_selected(&browser));
+        press(&mut browser, &mut view, KeyCode::Down);
         assert_eq!(browser.selected.as_ref(), sessions.first());
 
         browser.open_folder("/empty".into());
@@ -10770,6 +10829,72 @@ mod cleanup_tests {
             .map(|c| c.symbol())
             .collect::<String>();
         assert!(steady.contains("[unattached]"), "{steady}");
+    }
+
+    #[test]
+    fn sessions_create_row_uses_existing_launch_and_preserves_session_navigation() {
+        for sources in 1..=2 {
+            let mut browser = entry_fixture(20, sources);
+            let mut view = View::default();
+            let first = browser.visible()[0].clone();
+            let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 12)).unwrap();
+            let rendered_rows = |terminal: &mut Terminal<ratatui::backend::TestBackend>,
+                                 browser: &Browser,
+                                 view: &View| {
+                terminal
+                    .draw(|frame| draw_pane(frame, frame.area(), 1, browser, view))
+                    .unwrap();
+                terminal
+                    .backend()
+                    .buffer()
+                    .content
+                    .chunks(80)
+                    .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+                    .collect::<Vec<_>>()
+            };
+            let rows = rendered_rows(&mut terminal, &browser, &view);
+            assert!(rows[2].contains(CREATE_SESSION_BUTTON));
+            assert!(rows[3].contains("Press n"));
+            assert!(rows[5].contains(&format!("> {}", first.title)));
+
+            press(&mut browser, &mut view, KeyCode::Up);
+            assert!(view.session_create_selected(&browser));
+            assert_eq!(
+                execute_command(Command::DeleteSession, &mut browser, &mut view),
+                Action::Continue
+            );
+            press(&mut browser, &mut view, KeyCode::Down);
+            assert_eq!(browser.selected.as_ref(), Some(&first.key));
+            assert_eq!(enter(&mut browser, &mut view), Action::ResumeSelected);
+
+            press(&mut browser, &mut view, KeyCode::End);
+            assert!(
+                !rendered_rows(&mut terminal, &browser, &view)
+                    .join("\n")
+                    .contains(CREATE_SESSION_BUTTON)
+            );
+            press(&mut browser, &mut view, KeyCode::Home);
+            assert!(
+                rendered_rows(&mut terminal, &browser, &view)[2]
+                    .contains(&format!("> {CREATE_SESSION_BUTTON}"))
+            );
+            let expected = if sources == 1 {
+                Action::CreateNew(0)
+            } else {
+                Action::Continue
+            };
+            assert_eq!(enter(&mut browser, &mut view), expected);
+            assert_eq!(view.source_picker, (sources > 1).then_some(0));
+            assert_eq!(view.creation_folder.as_deref(), Some(Path::new("/tmp")));
+            assert!(!view.automatic_creation);
+
+            browser.begin_refresh();
+            assert!(
+                !rendered_rows(&mut terminal, &browser, &View::default())
+                    .join("\n")
+                    .contains(CREATE_SESSION_BUTTON)
+            );
+        }
     }
 
     #[test]
@@ -13993,8 +14118,8 @@ mod empty_sessions_tests {
         assert!(lines[0].starts_with("┏Sessions━ "));
         assert_eq!(render(&browser, 12, 4)[0], "┏Sessions━ ?");
         assert!(lines[5].contains("No sessions currently shown"));
-        assert!(lines[7].contains("Create new session"));
-        assert!(lines[8].contains("Press Enter"));
+        assert!(lines[7].contains(CREATE_SESSION_BUTTON));
+        assert!(lines[8].contains("Press Enter or n"));
         for height in [14, 30, 50] {
             let resized = render(&browser, 60, height);
             assert!(resized[5].contains("No sessions currently shown"));
@@ -14024,8 +14149,28 @@ mod empty_sessions_tests {
         );
         let short = render(&browser, 60, 5).join("\n");
         assert!(short.contains("No sessions currently shown"));
-        assert!(short.contains("Press Enter"));
+        assert!(short.contains("Press Enter or n"));
         assert!(!short.contains("Search all sessions"));
+        assert!(
+            render(&browser, 60, 4)
+                .join("\n")
+                .contains("[ n / Enter New ]")
+        );
+        let mut browse_only = Browser::new(vec![SourceSpec::Fixture("/unused".into())]);
+        browse_only.folder = browser.folder.clone();
+        assert!(
+            !render(&browse_only, 60, 20)
+                .join("\n")
+                .contains(CREATE_SESSION_BUTTON)
+        );
+        let concrete_folder = std::mem::replace(&mut browser.folder, FolderFilter::Unknown);
+        assert!(
+            !render(&browser, 60, 20)
+                .join("\n")
+                .contains(CREATE_SESSION_BUTTON)
+        );
+        browser.folder = concrete_folder;
+
         browser.begin_refresh();
         let loading = render(&browser, 60, 20).join("\n");
         assert!(loading.contains("Loading sessions"));

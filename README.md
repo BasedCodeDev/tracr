@@ -239,8 +239,10 @@ start a new session in the selected folder, including folders with existing
 sessions. Starting creation focuses Sessions immediately;
 any harness picker or launch error appears there. The new coding session fills
 the screen and receives keyboard input.
-When no sessions are shown, Enter also creates a session; otherwise Enter resumes
-the selected session.
+In a populated Sessions list, press **Home** to highlight **Create new session**,
+then press **Enter** to activate it.
+When no sessions are shown, **Enter** also creates a session. With an existing
+session highlighted, **Enter** resumes it.
 This opens Codex interactively in that folder and returns to tracr when you exit.
 A single configured creation source launches directly. With multiple sources,
 **Choose harness** lets you select the configuration to use before launch.
