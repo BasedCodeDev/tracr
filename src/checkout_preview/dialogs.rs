@@ -36,6 +36,32 @@ impl Dialog {
         }
     }
 
+    pub fn draw_review(&self, frame: &mut Frame<'_>, name: &str, notes: &str, approved: bool) {
+        if let Self::Confirm(dialog) = self {
+            let text = if approved {
+                format!("{name}\n\nWhat to review\n{notes}")
+            } else {
+                let command = shell_words::join(&dialog.recipe.command);
+                let scope = match dialog.recipe.approval {
+                    Approval::Shared(..) => "this repository",
+                    Approval::Override(..) => "this checkout",
+                };
+                format!(
+                    "{name}\n\nPreview command\n{command}\nLaunch approves this command for {scope} during this Tracr run.\n\nWhat to review\n{notes}"
+                )
+            };
+            dialog.scroll.draw(
+                frame,
+                "Launch checkout preview?",
+                text,
+                &Confirmation::BUTTONS,
+                true,
+            );
+        } else {
+            self.draw(frame);
+        }
+    }
+
     pub fn input(&mut self, event: Event) -> Option<Action> {
         match (self, event) {
             (Self::Edit(dialog), Event::Paste(text)) => {

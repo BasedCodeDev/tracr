@@ -139,90 +139,115 @@ with tempfile.TemporaryDirectory(prefix='tracr-attention-legacy-') as directory:
         t.expect('Review the second checkout.')
         assert 'Launch checkout preview?' not in t.text()
 
-        def stop_preview():
+        def stop_preview(focused):
             t.send(F5)
-            t.wait(lambda: 'Preview running' not in t.text() and 'Stopping preview' not in t.text())
-            t.expect('F5 Preview')
+            t.wait(lambda: 'Preview running' not in t.text())
+            t.expect('Done & next' if focused else 'F5 Preview')
 
-        def focused_checkout(name):
-            t.text()
-            top = ''.join(t.cells.get((0, col), ' ') for col in range(t.dimensions[1]))
-            return top.rstrip().endswith(name) and not t.drawer_focused()
+        def settings_seen():
+            # Live snapshots poll every two seconds.
+            deadline = time.monotonic() + 2.4
+            t.wait(lambda: time.monotonic() >= deadline)
 
-        def toggle(label):
+        def toggle():
             t.send(DRAWER + b'?')
             t.expect('Search:')
             t.send(b'Attention mode')
-            t.expect(label)
+            t.expect('Attention mode: Off')
             t.send(b'\r')
             t.wait(lambda: 'Actions & shortcuts' not in t.text())
 
-        def expect_status(label):
-            t.send(DRAWER + b'O')
-            t.expect('Open sessions (2)')
-            t.expect(label)
-            t.send(b'\x1b')
-            t.wait(lambda: 'Open sessions (2)' not in t.text())
-            t.send(DRAWER)
-            t.wait(lambda: not t.drawer_focused())
+        def expect_review(id, notes):
+            t.expect('Launch checkout preview?')
+            t.expect(f'Legacy {id}')
+            t.expect('What to review')
+            t.expect(notes)
+            assert 'FAKE CODING SESSION' not in t.text()
+            assert 'Preview running' not in t.text()
 
-        stop_preview()
+        stop_preview(False)
         settings(first=waiting)
-        expect_status('Approval · Legacy first')
-        toggle('Attention mode: Off')
-        t.wait(lambda: focused_checkout('first'))
-        t.expect('Attention mode on')
+        settings_seen()
+        toggle()
+        t.expect('Approval needed Legacy first')
+        assert not t.drawer_focused()
 
-        # A submitted approval hands off to the completed turn, using F5's approval.
         t.send(b'\r')
         time.sleep(.2)
         settings(first=working)
-        t.expect('Review the second checkout.')
-        assert 'Launch checkout preview?' not in t.text()
-        stop_preview()
-        t.wait(lambda: focused_checkout('second'))
+        expect_review('second', 'Review the second checkout.')
+        t.send(b'\r')
+        t.expect('Preview running')
+        stop_preview(True)
+        t.expect('Request a revision Legacy second')
 
-        # Background readiness alone leaves the composer in focus.
+        # A new decision cannot interrupt a revision.
         settings(first=waiting)
-        expect_status('Approval · Legacy first')
-        assert focused_checkout('second')
-
-        # Keys queued with Enter cancel before any focus switch is applied.
+        settings_seen()
+        assert 'Request a revision Legacy second' in t.text()
         for tail in (b'draft', b'\x1b[13;1:2u', b'\x1b[O\x1b[I'):
             t.send(b'\r' + tail)
             time.sleep(.2)
             settings(first=waiting, second=working)
-            poll_seen = time.monotonic() + 2.5
-            t.wait(lambda: time.monotonic() >= poll_seen)
-            assert focused_checkout('second')
-            expect_status('Running · Legacy second')
+            settings_seen()
+            assert 'Request a revision Legacy second' in t.text()
             settings(first=waiting)
-            expect_status('Idle · Legacy second')
+            settings_seen()
 
         t.send(b'\r')
         expired = time.monotonic() + 6.3
         t.wait(lambda: time.monotonic() >= expired)
         settings(first=waiting, second=working)
-        poll_seen = time.monotonic() + 2.5
-        t.wait(lambda: time.monotonic() >= poll_seen)
-        assert focused_checkout('second')
+        settings_seen()
+        assert 'Request a revision Legacy second' in t.text()
         settings(first=waiting)
-        expect_status('Idle · Legacy second')
+        settings_seen()
 
-        # A plain prompt hands off to the waiting terminal.
-        t.send(b'prompt\r')
+        t.send(b'revise\r')
         time.sleep(.2)
         settings(first=waiting, second=working)
-        t.wait(lambda: focused_checkout('first'))
-
-        # With no eligible destination, stay here after confirmation.
+        t.expect('Approval needed Legacy first')
         t.send(b'\r')
         time.sleep(.2)
         settings(first=working, second=working)
-        t.expect('No other sessions waiting or ready for review')
-        assert focused_checkout('first')
-        toggle('Attention mode: On')
-        t.wait(lambda: 'Attention mode on' not in t.text())
-        print('legacy routing, shared preview approval, and attention handoffs: passed')
+        t.expect('Waiting for input or a result to review')
+
+        # A completed turn wakes the queue and opens a review immediately.
+        turns['first'] = [completed('ready-to-review', 'Check the revised result.')]
+        settings(second=working)
+        expect_review('first', 'Check the revised result.')
+        t.send(b'\r')
+        t.expect('Preview running')
+        stop_preview(True)
+
+        t.send(b'\x1b[18~')  # Done reviewing the first session.
+
+        second_config = folders['second'] / '.tracr-preview.toml'
+        second_config.unlink()
+        turns['second'] = [completed('ready-for-test', 'Check the second revision.')]
+        settings(first=working)
+        t.expect('Set up preview')
+        t.send(b'\x1b')
+        t.expect('Request a revision Legacy second')
+        second_config.write_text('command = ["false"]\n')
+        t.send(F5)
+        expect_review('second', 'Check the second revision.')
+        t.send(b'\r')
+        t.expect('Preview failed')
+        t.send(b'\x1b')
+        t.expect('Done & next')
+        t.send(b'\x1b[18~')  # F7 Done & next
+        t.expect('Waiting for input or a result to review')
+        settings_seen()
+        assert 'Waiting for input or a result to review' in t.text()
+
+        settings(first=working, second=working)
+        settings_seen()
+        turns['second'] = [completed('new-result', 'A new result after review.')]
+        settings(first=working)
+        expect_review('second', 'A new result after review.')
+        t.send(DRAWER)  # Exit Attention mode
+        t.wait(lambda: 'Exit Attention mode' not in t.text())
+        print('legacy routing and the focused review, approval, and revision loop: passed')
     finally:
         t.close()

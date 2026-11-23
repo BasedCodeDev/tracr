@@ -41,6 +41,14 @@ pub(super) struct Review {
 }
 
 impl Review {
+    pub fn notes(&self) -> &str {
+        match &self.summary {
+            Summary::Pending | Summary::Loading(_) => "Loading review notes…",
+            Summary::Ready(Some(reply)) => reply,
+            Summary::Ready(None) => "No review notes available",
+        }
+    }
+
     pub async fn poll(&mut self, browser: &Browser, key: Option<&SessionKey>) -> bool {
         match &self.summary {
             Summary::Pending => {
@@ -147,12 +155,7 @@ impl Review {
         let bordered = compact_width >= 19 && max_height >= 5 + title_rows;
         let vertical_pad = u16::from(bordered && max_height >= 12);
         let panel_rows = 2 * (u16::from(bordered) + vertical_pad);
-        let notes = match &self.summary {
-            Summary::Pending | Summary::Loading(_) => "Loading review notes…",
-            Summary::Ready(Some(reply)) => reply,
-            Summary::Ready(None) => "No review notes available",
-        };
-        let paragraph = modal::wrapped_body(notes);
+        let paragraph = modal::wrapped_body(self.notes());
         let height_at = |height| {
             let pad = modal::shell_padding(width, height);
             let content_width = shell_content_width(width, height);

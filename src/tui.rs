@@ -1781,6 +1781,11 @@ pub fn draw(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
     view.layout_mode
         .set(LayoutMode::for_size(area.width, area.height));
 
+    if view.attention.enabled && view.workflow_modal().is_none() {
+        attention::draw_focus(frame, browser, view);
+        return;
+    }
+
     let (fullscreen_terminal, modal) = {
         let terminals = view.terminals.borrow();
         let fullscreen_terminal =
@@ -6702,6 +6707,9 @@ pub async fn run_with_preview_config(
                 }
             }
             view.attention.update(&browser, view.terminals.get_mut()).await;
+            if attention::poll_focus(&browser, &mut view) {
+                idle.wake();
+            }
             if view.checkout_preview.needs_poll() {
                 let review_captures_input = view.review_captures_input();
                 let owner = view.checkout_preview_owner(&browser);
@@ -7201,13 +7209,21 @@ pub async fn run_with_preview_config(
             }
             guard.enhanced(input_reader.enhanced())?;
             let review_captures_input = view.review_captures_input();
-            let terminal_focus = outer_focused && view.terminal_focused() && !view.checkout_preview.has_dialog() && !review_captures_input;
+            let terminal_focus = outer_focused && view.terminal_focused()
+                && !view.checkout_preview.has_dialog() && !review_captures_input
+                && !attention::holds_terminal(&view);
             if let Err(error) = view.terminals.borrow_mut().sync_focus(terminal_focus) { view.message = Some(error.to_string()); }
             if view.attention.handoff_ready(&browser, view.terminals.get_mut(), terminal_focus)
                 && !input_reader.has_pending_input()?
             {
-                view.attention.cancel_handoff();
-                attention::next(&mut browser, &mut view);
+                attention::advance(&mut view);
+                idle.wake();
+                continue;
+            }
+            if view.attention.in_queue() && outer_focused && !view.modal_open()
+                && !input_reader.has_pending_input()?
+                && attention::focus_next(&mut browser, &mut view)
+            {
                 idle.wake();
                 continue;
             }
@@ -7226,6 +7242,9 @@ pub async fn run_with_preview_config(
                     if view.folder_navigation.pending() { view.folder_navigation.deadline = Some(std::time::Instant::now()); }
                     continue;
                 }
+                if attention::exit_shortcut(&incoming, &mut view) || !view.modal_open() && attention::focus_input(&incoming, &mut browser, &mut view) {
+                    continue;
+                }
                 if view.checkout_preview.has_dialog() {
                     view.checkout_preview.input(incoming, |owner| preview_runtime(&browser, owner));
                     continue;
@@ -7239,6 +7258,7 @@ pub async fn run_with_preview_config(
                 if let Event::Key(key) = &incoming
                     && key.code == KeyCode::F(5)
                     && matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT)
+                    && !view.attention.enabled
                     && view.terminal_focused()
                     && let Some(owner) = view.checkout_preview_owner(&browser)
                 {

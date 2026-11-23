@@ -97,6 +97,7 @@ pub struct Controller {
     errors: HashMap<u64, (Owner, String)>,
     next: Option<(Owner, Start)>,
     completion: Option<Completion>,
+    pending_review: Option<(Owner, Review)>,
 }
 
 struct Completion {
@@ -112,6 +113,7 @@ enum Outcome {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Start {
     Launch,
+    Review,
     Edit,
     ApprovedOnly,
 }
@@ -121,7 +123,7 @@ enum State {
     Dialog(Owner, Dialog),
     Saving(
         Owner,
-        Box<Editor>,
+        Option<Box<Editor>>,
         Option<(Change, bool)>,
         JoinHandle<Result<Settings, String>>,
     ),
@@ -149,6 +151,47 @@ impl Controller {
         self.request(owner, Start::ApprovedOnly);
     }
 
+    pub(crate) fn prepare_review(&mut self, owner: Owner) {
+        self.clear_pending_review();
+        self.pending_review = Some((owner.clone(), Review::default()));
+        self.request(owner, Start::Review);
+    }
+
+    pub(crate) fn clear_pending_review(&mut self) {
+        if let Some((_, mut review)) = self.pending_review.take() {
+            review.stop_loading();
+        }
+    }
+
+    pub(crate) fn leave_review(&mut self) {
+        if matches!(self.next, Some((_, Start::Review))) {
+            self.next = None;
+        }
+        let pending = self.pending_review.as_ref().map(|(owner, _)| owner);
+        if matches!(&self.state, Some(State::Resolving(owner, _, _) | State::Dialog(owner, _))
+            if Some(owner) == pending)
+        {
+            if let Some(State::Resolving(_, _, task)) = self.state.take() {
+                task.abort();
+            }
+        }
+        if let Some(State::Saving(owner, editor, _, _)) = &mut self.state
+            && Some(&*owner) == pending
+        {
+            // Finish the write without reopening the editor or launching the preview.
+            editor.take();
+        }
+        if let Some(State::Running { stop, review, .. }) = &mut self.state {
+            stop.take();
+            review.stop_loading();
+        }
+        self.clear_pending_review();
+    }
+
+    pub(crate) fn preparing_review(&self) -> bool {
+        matches!(&self.state, Some(State::Resolving(_, Start::Review, _)))
+    }
+
     fn request(&mut self, owner: Owner, start: Start) {
         self.completion = None;
         match &mut self.state {
@@ -161,7 +204,7 @@ impl Controller {
                 // Closing the sender wakes the worker. It retains the slot through cleanup.
                 stop.take();
                 review.stop_loading();
-                if *previous != owner {
+                if *previous != owner || start == Start::Review {
                     self.next = Some((owner, start));
                 }
             }
@@ -194,7 +237,10 @@ impl Controller {
     }
 
     pub(crate) fn has_dialog(&self) -> bool {
-        matches!(self.state, Some(State::Dialog(..) | State::Saving(..)))
+        matches!(
+            self.state,
+            Some(State::Dialog(..) | State::Saving(_, Some(_), ..))
+        )
     }
 
     pub(crate) fn owns_review(&self, terminal: Option<u64>) -> bool {
@@ -234,15 +280,31 @@ impl Controller {
                 review,
                 ..
             }) => review.poll(browser, owner.key.as_ref()).await,
-            _ => false,
+            _ => match &mut self.pending_review {
+                Some((owner, review)) => review.poll(browser, owner.key.as_ref()).await,
+                None => false,
+            },
         }
     }
 
     pub(crate) fn draw_dialog(&self, frame: &mut Frame<'_>) {
         match &self.state {
             Some(State::Dialog(_, dialog)) => dialog.draw(frame),
-            Some(State::Saving(_, editor, ..)) => editor.draw(frame, true),
+            Some(State::Saving(_, Some(editor), ..)) => editor.draw(frame, true),
             _ => {}
+        }
+    }
+
+    pub(crate) fn draw_attention_dialog(&self, frame: &mut Frame<'_>, title: &str) {
+        if let Some(State::Dialog(owner, dialog)) = &self.state
+            && let Some((target, review)) = &self.pending_review
+            && target == owner
+        {
+            let approved = matches!(dialog, Dialog::Confirm(confirmation)
+                if self.approved.contains(&confirmation.recipe.approval));
+            dialog.draw_review(frame, title, review.notes(), approved);
+        } else {
+            self.draw_dialog(frame);
         }
     }
 
@@ -278,18 +340,30 @@ impl Controller {
                 self.approved.insert(confirmation.recipe.approval.clone());
                 self.launch(owner, confirmation.recipe, runtime);
             }
-            (Action::Retry, _) => self.resolve(owner, Start::Launch),
+            (Action::Retry, _) => {
+                let start = if self.pending_review.is_some() {
+                    Start::Review
+                } else {
+                    Start::Launch
+                };
+                self.resolve(owner, start);
+            }
             (Action::Edit, _) => self.resolve(owner, Start::Edit),
             (Action::Save(change, launch), Dialog::Edit(editor)) => {
                 let settings = editor.settings.clone();
                 let requested = change.clone();
                 let task = tokio::task::spawn_blocking(move || settings.write(&requested));
-                self.state = Some(State::Saving(owner, editor, Some((change, launch)), task));
+                self.state = Some(State::Saving(
+                    owner,
+                    Some(editor),
+                    Some((change, launch)),
+                    task,
+                ));
             }
             (Action::Reload, Dialog::Edit(editor)) => {
                 let settings = editor.settings.clone();
                 let task = tokio::task::spawn_blocking(move || Ok(settings.reload()));
-                self.state = Some(State::Saving(owner, editor, None, task));
+                self.state = Some(State::Saving(owner, Some(editor), None, task));
             }
             _ => {}
         }
@@ -306,6 +380,14 @@ impl Controller {
         let (stop, stopped) = oneshot::channel();
         let root = recipe.root().to_owned();
         let task = tokio::spawn(run(recipe, stopped));
+        let review = match self.pending_review.take() {
+            Some((target, review)) if target == owner => review,
+            Some((_, mut review)) => {
+                review.stop_loading();
+                Review::default()
+            }
+            None => Review::default(),
+        };
         self.state = Some(State::Running {
             owner,
             root,
@@ -313,7 +395,7 @@ impl Controller {
             task,
             status,
             catalog_in_checkout: false,
-            review: Review::default(),
+            review,
         });
     }
 
@@ -348,7 +430,7 @@ impl Controller {
                             && let Ok(Some((scope, command))) = settings.effective()
                         {
                             let recipe = settings.checkout.recipe(scope, command);
-                            if self.approved.contains(&recipe.approval) {
+                            if start != Start::Review && self.approved.contains(&recipe.approval) {
                                 let status = status_for(&owner);
                                 self.launch(owner, recipe, status);
                             } else if start != Start::ApprovedOnly {
@@ -370,14 +452,17 @@ impl Controller {
                 self.state = None;
             }
             Some(State::Saving(_, _, _, task)) if task.is_finished() => {
-                let Some(State::Saving(owner, mut editor, change, task)) = self.state.take() else {
+                let Some(State::Saving(owner, editor, change, task)) = self.state.take() else {
                     unreachable!("finished save must own the task");
                 };
                 let result = match task.await {
                     Ok(result) => result,
                     Err(error) => Err(format!("Preview save failed: {error}")),
                 };
-                if active == Some(&owner) && interactive {
+                if let Some(mut editor) = editor
+                    && active == Some(&owner)
+                    && interactive
+                {
                     match (result, change) {
                         (Ok(settings), Some((Change::Command(scope, command), true))) => {
                             if settings
@@ -495,6 +580,7 @@ impl Controller {
     }
 
     pub async fn shutdown(&mut self) {
+        self.clear_pending_review();
         match self.state.take() {
             Some(State::Resolving(_, _, task)) => task.abort(),
             Some(State::Saving(_, _, _, task)) => {
@@ -664,6 +750,51 @@ async fn run(recipe: Recipe, mut stop: oneshot::Receiver<()>) -> Result<Outcome,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn leaving_review_during_a_save_clears_the_editor_and_skips_launch() {
+        let temp = tempfile::tempdir().unwrap();
+        let owner = Owner {
+            id: 1,
+            key: None,
+            folder: temp.path().into(),
+        };
+        std::fs::write(
+            temp.path().join(".tracr-preview.toml"),
+            "command = [\"false\"]",
+        )
+        .unwrap();
+        let settings = Settings::read(settings::test_checkout(temp.path()), None);
+        let (scope, command) = settings.effective().unwrap().unwrap();
+        let editor = Editor::new(settings.clone());
+        let task = tokio::spawn(async { Ok(settings) });
+        let mut controller = Controller {
+            pending_review: Some((owner.clone(), Review::default())),
+            state: Some(State::Saving(
+                owner.clone(),
+                Some(Box::new(editor)),
+                Some((Change::Command(scope, command), true)),
+                task,
+            )),
+            ..Controller::default()
+        };
+
+        controller.leave_review();
+        assert!(!controller.has_dialog());
+        tokio::task::yield_now().await;
+        assert!(
+            controller
+                .update(
+                    Some(&owner),
+                    true,
+                    true,
+                    |_| RuntimeStatus::Idle,
+                    |_, _| None
+                )
+                .await
+        );
+        assert!(controller.state.is_none());
+    }
 
     #[test]
     fn completion_waits_for_focus_and_expires_or_clears_on_switch() {

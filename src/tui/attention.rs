@@ -6,7 +6,16 @@ use crate::{
     inline_terminal::{Manager, Session},
     providers::codex::{LatestTurn, TurnState, latest_turn},
 };
+use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
+use ratatui::{
+    Frame,
+    layout::{Constraint, Layout, Rect},
+    style::{Color, Style},
+    text::{Line, Span},
+    widgets::Paragraph,
+};
 use std::{
+    cell::Cell,
     collections::BTreeMap,
     path::Path,
     time::{Duration, Instant},
@@ -24,6 +33,21 @@ pub struct Attention {
     notice: Option<(Instant, &'static str)>,
     pub(super) enabled: bool,
     handoff: Option<Handoff>,
+    focus: Option<FocusedItem>,
+    reviewed: BTreeMap<SessionKey, String>,
+    controls: Cell<Controls>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Controls {
+    exit: Rect,
+    done: Rect,
+}
+
+struct FocusedItem {
+    terminal: u64,
+    key: SessionKey,
+    turn: Option<String>,
 }
 
 struct Handoff {
@@ -32,7 +56,7 @@ struct Handoff {
     generation: u64,
     source: usize,
     submitted: Instant,
-    confirmed: bool,
+    confirmed: Option<Instant>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -146,6 +170,14 @@ impl Drop for SessionAttention {
 }
 
 impl Attention {
+    pub(super) fn in_queue(&self) -> bool {
+        self.enabled && self.focus.is_none()
+    }
+
+    pub(super) fn reviewing(&self) -> bool {
+        self.enabled && self.focus.as_ref().is_some_and(|item| item.turn.is_some())
+    }
+
     pub(super) fn cancel_handoff(&mut self) -> bool {
         self.handoff.take().is_some()
     }
@@ -154,7 +186,9 @@ impl Attention {
         if !self.enabled {
             return;
         }
-        let Some((key, terminal)) = focused_codex(browser, terminals) else {
+        let Some((key, terminal)) =
+            focused_codex(browser, terminals).filter(|(_, terminal)| terminal.writable())
+        else {
             return;
         };
         let Some((source, RuntimeStatus::Idle | RuntimeStatus::Waiting { .. })) =
@@ -168,7 +202,7 @@ impl Attention {
             generation: browser.generation,
             source,
             submitted: Instant::now(),
-            confirmed: false,
+            confirmed: None,
         });
     }
 
@@ -194,7 +228,8 @@ impl Attention {
                     | RuntimeStatus::Running),
                 ) if error.is_none() => {
                     if *poll_started > handoff.submitted {
-                        handoff.confirmed = *status == RuntimeStatus::Running;
+                        handoff.confirmed =
+                            (*status == RuntimeStatus::Running).then_some(*poll_started);
                     }
                 }
                 _ => self.handoff = None,
@@ -215,13 +250,15 @@ impl Attention {
             || browser.generation != handoff.generation
             || handoff.submitted.elapsed() >= HANDOFF_TIMEOUT
             || !focused_codex(browser, terminals).is_some_and(|(key, terminal)| {
-                terminal.id == handoff.terminal && *key == handoff.key
+                terminal.id == handoff.terminal && *key == handoff.key && terminal.writable()
             })
         {
-            self.handoff = None;
+            self.cancel_handoff();
             return false;
         }
-        handoff.confirmed
+        handoff
+            .confirmed
+            .is_some_and(|confirmed| confirmed > handoff.submitted)
     }
 
     pub(super) async fn update(&mut self, browser: &Browser, terminals: &Manager) {
@@ -292,13 +329,203 @@ impl Attention {
     }
 }
 
+pub(super) fn poll_focus(browser: &Browser, view: &mut View) -> bool {
+    if let Some(item) = &view.attention.focus
+        && !view.checkout_preview_owner(browser).is_some_and(|owner| {
+            owner.id == item.terminal
+                && owner.key.as_ref() == Some(&item.key)
+                && available_worktree(browser, &owner.folder)
+        })
+    {
+        advance(view);
+        return true;
+    }
+    false
+}
+
+fn active_title(browser: &Browser, view: &View) -> String {
+    let terminals = view.terminals.borrow();
+    terminals
+        .open_terminals()
+        .find(|terminal| Some(terminal.id) == terminals.active)
+        .map_or_else(String::new, |terminal| {
+            terminals.display_title(terminal, browser)
+        })
+}
+
+fn preview_has_control(view: &View) -> bool {
+    view.checkout_preview.has_dialog()
+        || view.checkout_preview.preparing_review()
+        || view
+            .checkout_preview
+            .owns_review(view.terminals.borrow().active)
+}
+
+pub(super) fn holds_terminal(view: &View) -> bool {
+    view.attention.in_queue() || view.checkout_preview.preparing_review()
+}
+
+pub(super) fn draw_focus(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
+    let attention = &view.attention;
+    let title = active_title(browser, view);
+    let area = frame.area();
+    let mut controls = Controls::default();
+    let preview_active = preview_has_control(view);
+    let heading = if attention.reviewing() {
+        "Request a revision"
+    } else {
+        match attention
+            .focus
+            .as_ref()
+            .map(|item| browser.runtime_status(&item.key))
+        {
+            Some(RuntimeStatus::Waiting { approval: true, .. }) => "Approval needed",
+            Some(RuntimeStatus::Waiting { input: true, .. }) => "Input needed",
+            _ => "Codex",
+        }
+    };
+
+    if attention.in_queue() {
+        let inner = crate::modal::shell(frame, "Attention mode", 56, 7);
+        crate::modal::static_body(frame, inner, "Waiting for input or a result to review");
+    } else if view.checkout_preview.has_dialog() {
+        view.checkout_preview.draw_attention_dialog(frame, &title);
+    } else if view
+        .checkout_preview
+        .shows_review(view.terminals.borrow().active)
+    {
+        view.checkout_preview.draw_review(frame, &title);
+    } else if view.checkout_preview.preparing_review() {
+        let inner = crate::modal::shell(frame, "Review", 52, 7);
+        crate::modal::static_body(frame, inner, "Preparing preview…");
+    } else {
+        let name = super::ellipsize(
+            title,
+            area.width.saturating_sub(heading.len() as u16 + 4).into(),
+        );
+        let feedback = if preview_active {
+            Some("Stopping preview…")
+        } else {
+            attention.notice()
+        };
+        let [header, status, terminal] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(u16::from(feedback.is_some())),
+            Constraint::Min(0),
+        ])
+        .areas(Rect {
+            height: area.height.saturating_sub(1),
+            ..area
+        });
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(heading, Style::default().fg(Color::Cyan)),
+                Span::raw(format!("  {name}")),
+            ])),
+            header,
+        );
+        if let Some(feedback) = feedback {
+            frame.render_widget(Paragraph::new(feedback), status);
+        }
+        view.terminals
+            .borrow_mut()
+            .draw(frame, terminal, !preview_active, false);
+    }
+
+    if area.height > 0 {
+        let footer = Rect::new(area.x, area.bottom() - 1, area.width, 1);
+        let mut left = footer;
+        let actions = attention.reviewing() && !preview_active;
+        let exit_label = if area.width >= 80 {
+            " Shift+F5 / Alt+` Exit Attention mode "
+        } else {
+            " Shift+F5 / Alt+` Exit "
+        };
+        for (label, hit) in [
+            (Some(exit_label), &mut controls.exit),
+            (actions.then_some(" F7 Done & next "), &mut controls.done),
+        ] {
+            let Some(label) = label else { continue };
+            let width = left.width.min(label.len() as u16);
+            *hit = Rect::new(left.x, left.y, width, 1);
+            frame.render_widget(
+                Paragraph::new(label).style(Style::default().fg(Color::Cyan)),
+                *hit,
+            );
+            left.x += width;
+            left.width -= width;
+        }
+    }
+    attention.controls.set(controls);
+}
+
+pub(super) fn exit_shortcut(event: &Event, view: &mut View) -> bool {
+    let Event::Key(key) = event else { return false };
+    if !view.attention.enabled
+        || !(super::drawer_shortcut(*key)
+            || key.code == KeyCode::F(5) && key.modifiers == KeyModifiers::SHIFT)
+    {
+        return false;
+    }
+    if key.kind == KeyEventKind::Press {
+        exit(view);
+    }
+    true
+}
+
+pub(super) fn focus_input(event: &Event, browser: &mut Browser, view: &mut View) -> bool {
+    if !view.attention.enabled {
+        return false;
+    }
+    let controls = view.attention.controls.get();
+    let key = match event {
+        Event::Key(key) if key.kind == KeyEventKind::Press => Some(*key),
+        _ => None,
+    };
+    let hit = |area: Rect| {
+        matches!(event, Event::Mouse(mouse)
+        if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+            && area.contains((mouse.column, mouse.row).into()))
+    };
+    let pressed =
+        |code| key.is_some_and(|key| key.code == code && key.modifiers == KeyModifiers::NONE);
+    if hit(controls.exit) || view.attention.in_queue() && pressed(KeyCode::Esc) {
+        toggle(browser, view);
+        return true;
+    }
+    if holds_terminal(view) {
+        return true;
+    }
+    if view.attention.reviewing() && !preview_has_control(view) {
+        if pressed(KeyCode::F(7)) || hit(controls.done) {
+            if let Some(item) = &view.attention.focus
+                && let Some(turn) = &item.turn
+            {
+                view.attention
+                    .reviewed
+                    .insert(item.key.clone(), turn.clone());
+            }
+            advance(view);
+            return true;
+        }
+    }
+    if pressed(KeyCode::F(5)) && view.attention.reviewing() && !preview_has_control(view) {
+        if let Some(owner) = view.checkout_preview_owner(browser) {
+            view.checkout_preview.prepare_review(owner);
+        }
+        return true;
+    }
+    matches!(event, Event::Key(key)
+        if super::attention_shortcut(*key)
+            || key.modifiers == KeyModifiers::NONE && key.code == KeyCode::F(7))
+}
+
 fn focused_codex<'a>(
     browser: &'a Browser,
     terminals: &'a Manager,
 ) -> Option<(&'a SessionKey, &'a Session)> {
     let id = terminals.active?;
-    codex_terminals(browser, terminals)
-        .find(|(_, terminal)| terminal.id == id && terminal.writable())
+    codex_terminals(browser, terminals).find(|(_, terminal)| terminal.id == id)
 }
 
 fn codex_terminals<'a>(
@@ -339,16 +566,59 @@ fn available_worktree(browser: &Browser, folder: &Path) -> bool {
     linked_root(browser, folder).is_some_and(|root| folder.is_dir() && root.join(".git").is_file())
 }
 
-pub(super) fn toggle(browser: &mut Browser, view: &mut View) {
-    view.attention.enabled = !view.attention.enabled;
+fn exit(view: &mut View) {
+    advance(view);
+    view.attention.enabled = false;
     view.attention.notice = None;
-    view.attention.cancel_handoff();
-    if view.attention.enabled {
-        next(browser, view);
-    }
 }
 
-pub(super) fn next(browser: &mut Browser, view: &mut View) {
+pub(super) fn toggle(browser: &mut Browser, view: &mut View) {
+    if view.attention.enabled {
+        exit(view);
+        return;
+    }
+    view.attention.enabled = true;
+    view.attention.notice = None;
+    focus_next(browser, view);
+}
+
+pub(super) fn advance(view: &mut View) {
+    if view.attention.reviewing() {
+        view.checkout_preview.leave_review();
+    }
+    view.attention.cancel_handoff();
+    view.attention.focus = None;
+}
+
+pub(super) fn focus_next(browser: &mut Browser, view: &mut View) -> bool {
+    let (targets, _) = targets(browser, view, true);
+    for (priority, _, key, id) in targets {
+        let turn = (priority == Priority::Review)
+            .then(|| view.attention.sessions.get(&key)?.latest.clone())
+            .flatten();
+        open_session_terminal(browser, view, id);
+        if let Some(owner) = view.checkout_preview_owner(browser)
+            && owner.id == id
+            && owner.key.as_ref() == Some(&key)
+        {
+            if turn.is_some() {
+                view.checkout_preview.prepare_review(owner);
+            }
+            view.attention.focus = Some(FocusedItem {
+                terminal: id,
+                key,
+                turn,
+            });
+            return true;
+        }
+        view.terminals.borrow_mut().input_error.take();
+    }
+    false
+}
+
+type Target = (Priority, Instant, SessionKey, u64);
+
+fn targets(browser: &Browser, view: &View, focus: bool) -> (Vec<Target>, bool) {
     let (targets, checking) = {
         let terminals = view.terminals.borrow();
         let current = terminals
@@ -358,8 +628,7 @@ pub(super) fn next(browser: &mut Browser, view: &mut View) {
         let mut targets = Vec::new();
         let mut checking = false;
         for (key, terminal) in eligible_terminals(browser, &terminals) {
-            if Some(terminal.id) == terminals.active
-                || Some(key) == current
+            if (!focus && (Some(terminal.id) == terminals.active || Some(key) == current))
                 || !available_worktree(browser, &terminal.folder)
             {
                 continue;
@@ -369,7 +638,11 @@ pub(super) fn next(browser: &mut Browser, view: &mut View) {
                 if session.status != status {
                     continue;
                 }
-                if let Some((priority, since)) = session.rank() {
+                if let Some((priority, since)) = session.rank()
+                    && !(focus
+                        && priority == Priority::Review
+                        && view.attention.reviewed.get(key) == session.latest.as_ref())
+                {
                     targets.push((priority, since, key.clone(), terminal.id));
                 }
                 checking |=
@@ -381,7 +654,14 @@ pub(super) fn next(browser: &mut Browser, view: &mut View) {
         targets.sort_unstable();
         (targets, checking)
     };
+    (targets, checking)
+}
 
+pub(super) fn next(browser: &mut Browser, view: &mut View) {
+    if view.attention.enabled {
+        return;
+    }
+    let (targets, checking) = targets(browser, view, false);
     let attempted = !targets.is_empty();
     for (priority, _, key, id) in targets {
         open_session_terminal(browser, view, id);
@@ -412,6 +692,28 @@ pub(super) fn next(browser: &mut Browser, view: &mut View) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crossterm::event::KeyEvent;
+
+    #[test]
+    fn exit_shortcuts_only_act_on_a_press_in_attention_mode() {
+        for (code, modifiers) in [
+            (KeyCode::F(5), KeyModifiers::SHIFT),
+            (KeyCode::Char('`'), KeyModifiers::ALT),
+        ] {
+            let mut view = View::default();
+            view.attention.enabled = true;
+            for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+                let event = Event::Key(KeyEvent::new_with_kind(code, modifiers, kind));
+                assert!(exit_shortcut(&event, &mut view));
+                assert!(view.attention.enabled);
+            }
+            let press = Event::Key(KeyEvent::new(code, modifiers));
+            assert!(exit_shortcut(&press, &mut view));
+            assert!(!view.attention.enabled);
+            assert!(!view.drawer_open);
+            assert!(!exit_shortcut(&press, &mut view));
+        }
+    }
 
     #[test]
     fn handoff_requires_a_fresh_running_snapshot_for_the_submitted_conversation() {
@@ -429,7 +731,7 @@ mod tests {
                 generation: 2,
                 source: 3,
                 submitted,
-                confirmed: false,
+                confirmed: None,
             }),
             ..Attention::default()
         };
@@ -453,11 +755,11 @@ mod tests {
         attention.observe_live(&snapshot(2, 3, submitted, running, None));
         attention.observe_live(&snapshot(1, 3, fresh, running, None));
         attention.observe_live(&snapshot(2, 4, fresh, running, None));
-        assert!(!attention.handoff.as_ref().unwrap().confirmed);
+        assert!(attention.handoff.as_ref().unwrap().confirmed.is_none());
         attention.observe_live(&snapshot(2, 3, fresh, running, None));
-        assert!(attention.handoff.as_ref().unwrap().confirmed);
+        assert!(attention.handoff.as_ref().unwrap().confirmed.is_some());
         attention.observe_live(&snapshot(2, 3, fresh, Some(RuntimeStatus::Idle), None));
-        assert!(!attention.handoff.as_ref().unwrap().confirmed);
+        assert!(attention.handoff.as_ref().unwrap().confirmed.is_none());
         attention.observe_live(&snapshot(2, 3, fresh, None, None));
         assert!(attention.handoff.is_none());
     }
