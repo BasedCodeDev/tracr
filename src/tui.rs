@@ -5332,14 +5332,16 @@ fn draw_pane_targets(
                 (line, status)
             };
             let create_item = (create_rows > 0).then(|| {
-                let label = if inner.width >= 24 {
-                    CREATE_SESSION_BUTTON
-                } else {
-                    "[ New session ]"
-                };
+                use unicode_width::UnicodeWidthStr;
+
+                let width = usize::from(inner.width.saturating_sub(2));
+                let label = [CREATE_SESSION_LIST_LABEL, "[ New session · n ]"]
+                    .into_iter()
+                    .find(|label| label.width() <= width)
+                    .unwrap_or("[ n New ]");
                 ListItem::new(vec![
-                    Line::styled(label, Style::default().add_modifier(Modifier::BOLD)),
-                    Line::from("Press n"),
+                    Line::styled(label, Style::default().add_modifier(Modifier::BOLD)).centered(),
+                    Line::default(),
                     Line::default(),
                 ])
             });
@@ -5459,6 +5461,7 @@ fn draw_pane_targets(
 }
 
 const CREATE_SESSION_BUTTON: &str = "[ Create new session ]";
+const CREATE_SESSION_LIST_LABEL: &str = "[ Create new session · n ]";
 
 fn draw_empty_sessions(frame: &mut Frame, body: Rect, browser: &Browser, focused: bool) {
     let margin = body.width.saturating_sub(9).min(4) / 2;
@@ -10844,17 +10847,18 @@ mod cleanup_tests {
                 terminal
                     .draw(|frame| draw_pane(frame, frame.area(), 1, browser, view))
                     .unwrap();
-                terminal
-                    .backend()
-                    .buffer()
+                let buffer = terminal.backend().buffer();
+                buffer
                     .content
-                    .chunks(80)
+                    .chunks(usize::from(buffer.area.width))
                     .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
                     .collect::<Vec<_>>()
             };
             let rows = rendered_rows(&mut terminal, &browser, &view);
-            assert!(rows[2].contains(CREATE_SESSION_BUTTON));
-            assert!(rows[3].contains("Press n"));
+            assert_eq!(rows[2].chars().position(|c| c == '['), Some(27));
+            assert!(rows[2].contains(CREATE_SESSION_LIST_LABEL));
+            assert!(!rows[3].contains("Press n"));
+            assert_eq!(rows[5].chars().skip(1).take(2).collect::<String>(), "> ");
             assert!(rows[5].contains(&format!("> {}", first.title)));
 
             press(&mut browser, &mut view, KeyCode::Up);
@@ -10871,13 +10875,20 @@ mod cleanup_tests {
             assert!(
                 !rendered_rows(&mut terminal, &browser, &view)
                     .join("\n")
-                    .contains(CREATE_SESSION_BUTTON)
+                    .contains(CREATE_SESSION_LIST_LABEL)
             );
             press(&mut browser, &mut view, KeyCode::Home);
-            assert!(
-                rendered_rows(&mut terminal, &browser, &view)[2]
-                    .contains(&format!("> {CREATE_SESSION_BUTTON}"))
-            );
+            for (width, label) in [
+                (80, CREATE_SESSION_LIST_LABEL),
+                (24, "[ New session · n ]"),
+                (16, "[ n New ]"),
+            ] {
+                terminal.backend_mut().resize(width, 12);
+                terminal.resize(Rect::new(0, 0, width, 12)).unwrap();
+                let rows = rendered_rows(&mut terminal, &browser, &view);
+                assert!(rows[2].contains(label), "{}", rows[2]);
+                assert_eq!(rows[2].chars().nth(1), Some('>'));
+            }
             let expected = if sources == 1 {
                 Action::CreateNew(0)
             } else {
@@ -10888,11 +10899,13 @@ mod cleanup_tests {
             assert_eq!(view.creation_folder.as_deref(), Some(Path::new("/tmp")));
             assert!(!view.automatic_creation);
 
+            terminal.backend_mut().resize(80, 12);
+            terminal.resize(Rect::new(0, 0, 80, 12)).unwrap();
             browser.begin_refresh();
             assert!(
                 !rendered_rows(&mut terminal, &browser, &View::default())
                     .join("\n")
-                    .contains(CREATE_SESSION_BUTTON)
+                    .contains(CREATE_SESSION_LIST_LABEL)
             );
         }
     }
