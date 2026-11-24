@@ -198,6 +198,8 @@ with tempfile.TemporaryDirectory(prefix='tracr-attention-legacy-') as directory:
         time.sleep(.2)
         settings(first=waiting, second=working)
         t.expect('Approval needed Legacy first')
+        # The heading may arrive before the previous waiting panel is erased.
+        t.wait(lambda: 'Waiting for input or a result to review' not in t.text())
         t.send(b'\r')
         time.sleep(.2)
         settings(first=working, second=working)
@@ -250,6 +252,8 @@ with tempfile.TemporaryDirectory(prefix='tracr-attention-legacy-') as directory:
         settings_seen()
         t.send(b'revise\r\x1b[<35;30;4M')
         t.expect('Approval needed Legacy first')
+        # The heading may arrive before the previous waiting panel is erased.
+        t.wait(lambda: 'Waiting for input or a result to review' not in t.text())
         t.send(b'\r')
         time.sleep(.2)
         settings(first=working)
