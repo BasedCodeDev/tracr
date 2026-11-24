@@ -30,7 +30,7 @@ handle child forwarding, scrollback, and text selection.
   the control under the pointer. Cancel gestures on focus loss, layout
   replacement, or target removal. Passive movement leaves keyboard focus and
   Attention mode alone.
-- [ ] **Connect browsing and actions.** Single-click to focus and select,
+- [x] **Connect browsing and actions.** Single-click to focus and select,
   click a folder disclosure to expand or collapse, and double-click the same
   row to invoke its Enter action. Right-click an item to open its Actions
   menu. Cover Sessions, Folders, Git history, search results, pickers, commit
@@ -70,3 +70,15 @@ handle child forwarding, scrollback, and text selection.
   existing keyboard and terminal regression tests.
 - [ ] Document the verified gestures in the README and record the automated
   and manual checks completed on this branch.
+
+## Browsing verification
+
+- The operator confirmed that a terminal drag selects text and stays bounded when
+  the pointer crosses the pane edge.
+- The mouse PTY fixture opens the drawer, inspects a Git commit, switches tabs,
+  opens a filtered search result, and inspects the right-clicked session by ID.
+  It also double-clicks a different session to launch it and opens preview setup
+  from the coding terminal. [Mouse browsing fixture](../tests/fixtures/app-server/mouse_browse_check.py)
+- Router tests cover expired and dragged clicks, removed session identities,
+  folder disclosures, disabled actions, the session deletion review request,
+  and modal blocking. [Mouse router tests](../src/tui/mouse.rs)

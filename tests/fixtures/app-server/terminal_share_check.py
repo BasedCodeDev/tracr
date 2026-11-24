@@ -116,7 +116,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         def size():
             return json.loads((root / f'terminal-size-{new_pid}.json').read_text())
 
-        second.wait(lambda: size()['columns'] == 145 and size()['rows'] == 80)
+        second.wait(lambda: size()['columns'] == 145 and size()['rows'] == 79)
         assert not exited(new_pid)
         assert len(list(root.rglob('launch-*.json'))) == 2
 
@@ -152,7 +152,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         inputs = root / 'terminal-input.bin'
         second.wait(lambda: inputs.exists() and inputs.read_bytes().endswith(b'r'))
         assert b'u' not in inputs.read_bytes()
-        assert (size()['rows'], size()['columns']) == (80, 145)
+        assert (size()['rows'], size()['columns']) == (79, 145)
 
         # Report all key events so even a leaked Enter release would reach the child.
         second.send(b'e')
@@ -163,7 +163,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         first.send(b'\r')
         second.expect('Read-only')
         first.wait(lambda: 'Read-only' not in first.text())
-        first.wait(lambda: size()['columns'] == 180 and size()['rows'] == 80)
+        first.wait(lambda: size()['columns'] == 180 and size()['rows'] == 79)
         assert inputs.read_bytes() == before
         first.send(b'\x1b[13;1:2u\x1b[13;1:3u\r')
         first.expect('KEY-EVENTS-DONE')

@@ -202,6 +202,45 @@ impl Picker {
         self.changed();
     }
     /// Returns true only when the user explicitly requests destination preview.
+    fn select_folder_path(&mut self, input: &mut String, path: &Path) {
+        self.selected = Some(path.to_path_buf());
+        self.changed();
+        if let Some(text) = path.to_str() {
+            *input = text.to_owned();
+            if self.move_source.is_some() && !input.ends_with('/') {
+                input.push('/');
+            }
+        } else {
+            input.clear();
+            self.error = Some("This folder name cannot be entered as UTF-8.".into());
+            self.loading = false;
+            self.requested = Some(self.generation);
+        }
+        self.caret = input.len();
+    }
+
+    pub(crate) fn click_path(&mut self, input: &mut String, path: &Path, worktrees: bool) -> bool {
+        if self.worktrees_active() != worktrees {
+            return false;
+        }
+        if let Some(w) = self.worktrees.as_mut().filter(|w| w.active) {
+            if w.loading || !w.entries.iter().any(|r| r.path == path) {
+                return false;
+            }
+            w.selected = Some(path.to_path_buf());
+            if w.fill(input) {
+                self.caret = input.len();
+            }
+        } else {
+            if !self.rows.iter().any(|r| r.path == path) {
+                return false;
+            }
+            self.select_folder_path(input, path);
+        }
+        self.focus = 1;
+        true
+    }
+
     pub fn key(&mut self, input: &mut String, key: KeyEvent) -> bool {
         if let Some(w) = self
             .worktrees
@@ -310,20 +349,7 @@ impl Picker {
                         .unwrap_or(0);
                     let next = self.page.borrow().select(key.code, index, self.rows.len());
                     let path = self.rows[next].path.clone();
-                    self.selected = Some(path.clone());
-                    self.changed();
-                    if let Some(text) = path.to_str() {
-                        *input = text.to_owned();
-                        if self.move_source.is_some() && !input.ends_with('/') {
-                            input.push('/');
-                        }
-                    } else {
-                        input.clear();
-                        self.error = Some("This folder name cannot be entered as UTF-8.".into());
-                        self.loading = false;
-                        self.requested = Some(self.generation);
-                    }
-                    self.caret = input.len();
+                    self.select_folder_path(input, &path);
                 }
             }
             KeyCode::Enter if self.focus == 1 => {

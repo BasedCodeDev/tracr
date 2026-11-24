@@ -153,18 +153,29 @@ class Terminal:
         text = self.text()
         return "┏Folders" in text or "┏Git Worktrees" in text or "┏Git━" in text
     def select_open_session(self, title):
-        self.expect(title)
-        self.send(b'\x1b[H')
-        def rendered_lines():
+        # The same session title can already be visible in the dimmed workspace.
+        def items():
             self.text()
-            return [''.join(self.cells.get((row, col), ' ') for col in range(self.dimensions[1]))
-                    for row in range(self.dimensions[0])]
-        lines = rendered_lines()
-        header = next(index for index, line in enumerate(lines) if 'Open sessions (' in line)
-        items = lines[header + 1:]
-        offset = next(index for index, line in enumerate(items) if title in line)
+            rows, cols = self.dimensions
+            lines = [''.join(self.cells.get((y, x), ' ') for x in range(cols)) for y in range(rows)]
+            for y, line in enumerate(lines):
+                left = line.find('╭ Open sessions (')
+                right = line.find('╮', left + 1)
+                if left >= 0 and right > left:
+                    visible = []
+                    for row in lines[y + 1:]:
+                        if row[left] != '│':
+                            break
+                        visible.append(row[left + 1:right])
+                    return visible
+            return []
+
+        self.wait(lambda: any(title in row for row in items()))
+        self.send(b'\x1b[H')
+        self.wait(lambda: any('> ' in row for row in items()[:1]))
+        offset = next(i for i, row in enumerate(items()) if title in row)
         self.send(b'\x1b[B' * offset)
-        self.wait(lambda: any('> ' in line and title in line for line in rendered_lines()))
+        self.wait(lambda: any('> ' in row and title in row for row in items()))
     def expect_focus(self, pane):
         self.wait(lambda: '┏' + pane in self.text() and self.output.endswith((b'\x1b[?25l', b'\x1b[?25h')))
     def expect_action(self, label, present=True):

@@ -596,10 +596,19 @@ current directory for plain `tracr`). A new explicit launch path starts focused
 on that folder; a new plain-launch context restores the last visited folder with
 the full tree. Clearing focus is remembered too.
 
+Click a session, folder, or Git history row to focus its pane and select the item.
+Double-click the same row to run its Enter action. Click ▸ or ▾ beside a folder
+to expand or collapse it. Right-click a row to open its Actions menu, then click
+a command. Search results and picker rows also accept a double-click. Click a
+commit tab to switch between Overview, Files, and Details.
+
+Click **[Drawer]** to switch between the drawer and Sessions. A fullscreen coding
+terminal reserves one bottom row for the drawer and checkout preview controls.
+
 Drawer dimensions depend on the terminal size, so tree expansion, selection,
 and scrolling do not move the divider. Resizing changes the existing terminal
-without restarting Codex. Mouse input reaches the coding terminal only while
-the drawer is closed. Up to 2,000 lines are kept per terminal. New output
+without restarting Codex. Mouse input reaches the coding terminal when the pointer is over it,
+including when it is beside the drawer. Up to 2,000 lines are kept per terminal. New output
 keeps your reading position; typing or pasting returns to the live screen. An
 indicator appears while viewing older output. CLIs that request mouse reporting
 receive wheel events themselves; their alternate-screen behavior is respected.

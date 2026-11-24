@@ -303,6 +303,12 @@ impl Dialog {
         self.tab
     }
 
+    pub(crate) fn select_tab(&mut self, tab: usize) {
+        self.scrolls[self.tab] = self.dialog.scroll;
+        self.tab = tab;
+        self.dialog.scroll = self.scrolls[tab];
+    }
+
     pub fn with_tab(mut self, tab: usize) -> Self {
         self.tab = tab.min(2);
         self
@@ -378,9 +384,7 @@ impl Dialog {
             _ => None,
         };
         if let Some(tab) = tab {
-            self.scrolls[self.tab] = self.dialog.scroll;
-            self.tab = tab;
-            self.dialog.scroll = self.scrolls[tab];
+            self.select_tab(tab);
             return Event::None;
         }
         match key.code {
@@ -414,9 +418,14 @@ impl Dialog {
         }
     }
     pub fn draw(&self, frame: &mut Frame<'_>) {
-        self.draw_with_hints(frame, &str::to_owned);
+        self.draw_with_hints(frame, &str::to_owned, &mut Default::default());
     }
-    pub(crate) fn draw_with_hints(&self, frame: &mut Frame<'_>, hint: &dyn Fn(&str) -> String) {
+    pub(crate) fn draw_with_hints(
+        &self,
+        frame: &mut Frame<'_>,
+        hint: &dyn Fn(&str) -> String,
+        hits: &mut crate::tui::mouse::HitMap,
+    ) {
         if frame.area().width < 36 || frame.area().height < 16 {
             let inner = crate::modal::shell(frame, "Commit", 96, 34);
             frame.render_widget(
@@ -429,17 +438,18 @@ impl Dialog {
             return;
         }
         let inner = crate::modal::shell(frame, "Commit information", 96, 34);
-        self.draw_content(frame, inner, false, hint);
+        self.draw_content(frame, inner, false, hint, hits);
     }
 
     pub fn draw_panel(&self, frame: &mut Frame<'_>, inner: Rect) {
-        self.draw_panel_with_hints(frame, inner, &str::to_owned);
+        self.draw_panel_with_hints(frame, inner, &str::to_owned, &mut Default::default());
     }
     pub(crate) fn draw_panel_with_hints(
         &self,
         frame: &mut Frame<'_>,
         inner: Rect,
         hint: &dyn Fn(&str) -> String,
+        hits: &mut crate::tui::mouse::HitMap,
     ) {
         if inner.width < 32 || inner.height < 14 {
             draw_placeholder(
@@ -449,7 +459,7 @@ impl Dialog {
             );
             return;
         }
-        self.draw_content(frame, inner, true, hint);
+        self.draw_content(frame, inner, true, hint, hits);
     }
 
     fn draw_content(
@@ -458,6 +468,7 @@ impl Dialog {
         inner: Rect,
         embedded: bool,
         hint: &dyn Fn(&str) -> String,
+        hits: &mut crate::tui::mouse::HitMap,
     ) {
         let width = usize::from(inner.width);
         let subject = self.details.as_ref().map_or(
@@ -536,6 +547,13 @@ impl Dialog {
         } else {
             ["1 Overview", "2 Files", "3 Details"]
         };
+        let mut x = areas[2].x;
+        for (i, label) in labels.iter().enumerate() {
+            let w = label.len() as u16 + 2;
+            let rect = Rect::new(x, areas[2].y, w, 1).intersection(areas[2]);
+            hits.commit_tab(rect, i);
+            x = x.saturating_add(w + 1);
+        }
         let tabs = labels
             .iter()
             .enumerate()

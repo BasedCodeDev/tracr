@@ -30,7 +30,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-reminder-') as directory:
                 assert t.line(0, 0, 19) == 'FAKE CODING SESSION'
                 assert t.line(1, 0, 20).strip() == ''
                 size = lambda: json.loads((home/'terminal-size.json').read_text())
-                t.wait(lambda: size()['columns'] == 240 and size()['rows'] == 80)
+                t.wait(lambda: size()['columns'] == 240 and size()['rows'] == 79)
             else:
                 assert 'Alt+`' not in t.text()
             if launch == 0:

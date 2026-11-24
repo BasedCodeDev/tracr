@@ -418,7 +418,7 @@ impl Presentation {
             .and_then(|r| r.oid.clone());
         self.history_oid = history_oid;
     }
-    fn key(&self, row: &Row, history: &History) -> Option<Selection> {
+    pub(crate) fn key(&self, row: &Row, history: &History) -> Option<Selection> {
         match row {
             Row::Graph(i) => history.rows.get(*i)?.oid.clone().map(Selection::Commit),
             Row::References { .. } => None,
@@ -537,6 +537,17 @@ impl Presentation {
             }
             target
         };
+        self.select_position(target, history);
+    }
+    pub(crate) fn select_key(&mut self, key: &Selection, history: &mut History) -> bool {
+        let Some(&target) = self.positions.get(key) else {
+            return false;
+        };
+        self.reference_offset = 0;
+        self.select_position(target, history);
+        true
+    }
+    fn select_position(&mut self, target: usize, history: &mut History) {
         self.selected = target;
         self.selection = self.key(&self.rows[target], history);
         if let Some(anchor) = self.anchor() {

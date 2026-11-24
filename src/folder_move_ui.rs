@@ -262,13 +262,14 @@ impl Modal {
         }
     }
     pub fn draw(&self, frame: &mut Frame<'_>, browser: &Browser) {
-        self.draw_with_hints(frame, browser, &str::to_owned);
+        self.draw_with_hints(frame, browser, &str::to_owned, &mut Default::default());
     }
     pub(crate) fn draw_with_hints(
         &self,
         frame: &mut Frame<'_>,
         browser: &Browser,
         hint: &dyn Fn(&str) -> String,
+        hits: &mut crate::tui::mouse::HitMap,
     ) {
         if self.plan.is_none() && !self.busy {
             if let Some(p) = &self.picker {
@@ -308,6 +309,7 @@ impl Modal {
                         error: self.message.as_deref(),
                         sidebar: Some((&readiness, self.scroll, &self.scroll_limit)),
                     },
+                    hits,
                 );
                 return;
             }
