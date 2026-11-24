@@ -167,6 +167,11 @@ while True:
             dict(id=turn_id, type='agentMessage', text=text, phase='final_answer')
         ])
 
+    def review_pid(terminal, gate):
+        waiting = home / f'review-{gate}.waiting'
+        terminal.wait(waiting.exists)
+        return int(waiting.read_text())
+
     def click(terminal, column, row):
         terminal.send(f'\x1b[<0;{column + 1};{row + 1}M\x1b[<0;{column + 1};{row + 1}m'.encode())
 
@@ -266,15 +271,22 @@ while True:
         terminal.send(b'\x1b')
         terminal.wait(lambda: 'Checkout override removed' not in terminal.text() and 'F5 Preview' in terminal.text())
 
-        settings(review_turns=[turn('approval', 'completed', '## **Check approval**')])
+        settings(review_turns=[
+            turn('working', 'inProgress', 'INCOMPLETE-REPLY'),
+            turn('approval', 'completed', '## **Check approval**'),
+        ])
         terminal.send(F5)
         terminal.expect('Launch checkout preview?')
-        terminal.send(b'\x1b[6~')
         terminal.expect('Check approval')
         assert '**Check approval**' not in terminal.text()
-        terminal.send(b'\x1b[5~')
+        assert 'INCOMPLETE-REPLY' not in terminal.text()
+        terminal.expect('python3 ./preview.py live')
         terminal.expect('>[ Launch ]')
         lines = [terminal.line(i) for i in range(terminal.dimensions[0])]
+        def row(text):
+            return next(i for i, line in enumerate(lines) if text in line)
+        assert row('What to review') < row('Check approval') < row('Launch details')
+        assert row('Launch details') < row('Checkout') < row('python3 ./preview.py live')
         heading_row = next(i for i, line in enumerate(lines) if 'Launch checkout preview?' in line)
         session_row = next(i for i, line in enumerate(lines) if 'Task first' in line and i > heading_row)
         border = lines[heading_row].index('╭')
@@ -287,6 +299,16 @@ while True:
         exit_attention(terminal)
         terminal.wait(lambda: 'Launch checkout preview?' not in terminal.text())
         assert not record.exists()
+
+        settings(review_gate='cancelled', review_turns=[])
+        terminal.send(F5)
+        terminal.expect('Launch checkout preview?')
+        terminal.expect('Loading review notes')
+        cancelled_pid = review_pid(terminal, 'cancelled')
+        exit_attention(terminal)
+        terminal.wait(lambda: not running(cancelled_pid))
+        assert not record.exists()
+
         settings(review_gate='first', review_turns=[
             turn('working', 'inProgress', 'INCOMPLETE-REPLY'),
             turn('done', 'completed',
@@ -298,6 +320,8 @@ while True:
         ])
         terminal.send(F5)
         terminal.expect('Launch checkout preview?')
+        terminal.expect('Loading review notes')
+        review_pid(terminal, 'first')
         approve(terminal)
         first = preview_moment(terminal, 'live')
 
@@ -306,7 +330,6 @@ while True:
         terminal.expect('Loading review notes')
         assert any('feature' in terminal.line(i).partition('Task first')[2] for i in range(terminal.dimensions[0]))
         assert running(first['leader'])
-        terminal.wait(lambda: (home / 'review-first.waiting').exists())
         (home / 'review-first.release').touch()
         terminal.expect('What to review')
         terminal.expect('CHECK REVIEW FILTER')
@@ -352,8 +375,7 @@ while True:
         assert not record.exists()
         approve(terminal)
         retired = preview_moment(terminal, 'live')
-        waiting = home / 'review-retired.waiting'
-        terminal.wait(waiting.exists)
+        retired_pid = review_pid(terminal, 'retired')
         terminal.resize(16, 40)
         terminal.expect('[ Stop preview ]')
         click_stop(terminal)
@@ -361,7 +383,7 @@ while True:
         stopped(terminal, retired)
         terminal.resize(24, 80)
         terminal.expect('F5 Preview')
-        assert not running(int(waiting.read_text()))
+        assert not running(retired_pid)
         (home / 'review-retired.release').touch()
 
         command_path.write_text('command = ["python3", "./preview.py", "complete"]\n')

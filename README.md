@@ -928,7 +928,9 @@ and prints the resolved worktree and saved argument array as JSON. Use
 saving, tell the user to press **F5** to review and approve the command.
 
 **Save & launch** approves the command for the current Tracr run. When F5
-finds a command that still needs approval, it shows the checkout and command.
+finds a command that still needs approval, **What to review** shows the latest
+completed Codex reply when available. Scroll to **Launch details** for the
+checkout, exact command, and approval scope. You can launch while the notes load.
 Shared approval applies across the repository’s checkouts. Override approval
 applies to its checkout. Changes to the argument list or executable require a
 new approval.

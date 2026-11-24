@@ -422,7 +422,7 @@ mod tests {
         review.summary = Summary::Ready(Some(Markdown::parse("# Ready\n\n**Bold** and `code`")));
         let temp = tempfile::tempdir().unwrap();
         let recipe = test_checkout(temp.path()).recipe(Scope::Local, vec!["**preview**".into()]);
-        let mut dialog = Dialog::Confirm(Confirmation::new(recipe));
+        let dialog = Dialog::Confirm(Confirmation::new(recipe));
         for running in [false, true] {
             let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
             let render = |terminal: &mut Terminal<TestBackend>, dialog: &Dialog| {
@@ -444,18 +444,9 @@ mod tests {
                     .unwrap();
             };
             render(&mut terminal, &dialog);
-            let initial = rows(terminal.backend().buffer());
-            assert!(initial.iter().any(|line| line.contains("**Title**")));
-            if !running {
-                assert!(initial.iter().any(|line| line.contains("**preview**")));
-                dialog.input(Event::Key(KeyEvent::new(
-                    KeyCode::PageDown,
-                    KeyModifiers::NONE,
-                )));
-                render(&mut terminal, &dialog);
-            }
             let buffer = terminal.backend().buffer();
             let lines = rows(buffer);
+            assert!(lines.iter().any(|line| line.contains("**Title**")));
             for (text, modifier, color) in [
                 ("Ready", Modifier::BOLD, Color::Reset),
                 ("Bold", Modifier::BOLD, Color::Reset),
@@ -476,6 +467,40 @@ mod tests {
                     .any(|line| line.contains("# Ready") || line.contains("**Bold**"))
             );
         }
+
+        let mut dialog = dialog;
+        review.summary = Summary::Ready(Some(Markdown::parse(
+            &("First review item.\n\n".to_owned() + &"More context.\n\n".repeat(30)),
+        )));
+        let mut terminal = Terminal::new(TestBackend::new(40, 16)).unwrap();
+        let render = |terminal: &mut Terminal<TestBackend>, dialog: &Dialog| {
+            terminal
+                .draw(|frame| {
+                    dialog.draw_review(
+                        frame,
+                        "Task first",
+                        Some("feature"),
+                        &review,
+                        false,
+                        &str::to_owned,
+                    )
+                })
+                .unwrap();
+            rows(terminal.backend().buffer()).join("\n")
+        };
+        let first_page = render(&mut terminal, &dialog);
+        assert!(first_page.contains("First review item."));
+        assert!(!first_page.contains("Launch details"));
+        assert!(first_page.contains(">[ Launch ]"));
+        for _ in 0..20 {
+            dialog.input(Event::Key(KeyEvent::new(
+                KeyCode::PageDown,
+                KeyModifiers::NONE,
+            )));
+        }
+        let last_page = render(&mut terminal, &dialog);
+        assert!(last_page.contains("**preview**"));
+        assert!(last_page.contains(">[ Launch ]"));
     }
 
     #[test]
