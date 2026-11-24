@@ -1109,12 +1109,19 @@ fn refresh_recovery(state: Option<&std::path::Path>, view: &mut View) -> Option<
     }
 }
 
-fn selection_style(focused: bool) -> Style {
-    Style::default().add_modifier(if focused {
-        Modifier::BOLD
-    } else {
-        Modifier::DIM
-    })
+fn selection_style(focused: bool, background: Option<[u8; 3]>) -> Style {
+    if !focused {
+        return Style::default().add_modifier(Modifier::DIM);
+    }
+    let style = Style::default().add_modifier(Modifier::BOLD);
+    let Some([r, g, b]) = background else {
+        return style;
+    };
+    let light = u32::from(r) * 212 + u32::from(g) * 715 + u32::from(b) * 73 >= 128_000;
+    let target = if light { 0 } else { 255 };
+    let [r, g, b] =
+        [r, g, b].map(|channel| ((u16::from(channel) * 91 + target * 9 + 50) / 100) as u8);
+    style.bg(Color::Rgb(r, g, b))
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2250,7 +2257,18 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
                 range = start..(start + visible).min(presentation.rows.len());
             }
             let commits_above = presentation.commits_above(range.start);
-            let selected = presentation.cursor().saturating_sub(range.start);
+            let cursor = presentation.cursor();
+            let selected = cursor.saturating_sub(range.start);
+            let selection_background = view.terminal_background.map(|background| {
+                if let Some(Row::Graph(index)) = presentation.rows.get(cursor)
+                    && let Some(Color::Rgb(r, g, b)) =
+                        view.history.row_background(&view.history.rows[*index])
+                {
+                    [r, g, b]
+                } else {
+                    background
+                }
+            });
             // Commit subjects, session annotations, and labels in very narrow panes can pan.
             let requested = view.history.horizontal.get();
             view.history.clamp_horizontal(width);
@@ -2366,6 +2384,7 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
                     .highlight_symbol("> ")
                     .highlight_style(selection_style(
                         view.context() == 2 && !view.git_details_focused,
+                        selection_background,
                     )),
                 git_area,
                 &mut state,
@@ -2600,10 +2619,10 @@ fn draw_modal(
             dialog.draw_with_animation(frame, None, &|s| view.bindings.footer(browser, view, s))
         }
         Modal::SessionRelease(modal) => modal.draw_with_hints(frame, &hint),
-        Modal::OpenSessions(picker) => picker.draw(frame, browser, &view.bindings, hits),
+        Modal::OpenSessions(picker) => picker.draw(frame, browser, &view.bindings, view.terminal_background, hits),
         Modal::Discard(modal) => modal.draw_with_hints(frame, &hint),
         Modal::WorktreeCreate(modal) => modal.draw_with_hints(frame, &hint),
-        Modal::FolderMove(modal) => modal.draw_with_hints(frame, browser, &hint, hits),
+        Modal::FolderMove(modal) => modal.draw_with_hints(frame, browser, &hint, view.terminal_background, hits),
         Modal::CommitInfo(info) => {
             info.draw_with_hints(frame, &|s| view.bindings.footer(browser, view, s), hits)
         }
@@ -2617,7 +2636,7 @@ fn draw_modal(
         Modal::Search => draw_search(frame, browser, view, hits),
         Modal::Harness(selected) => draw_source_picker(frame, browser, view, selected, hits),
         Modal::Help => draw_help(frame, browser, view, hits),
-        Modal::WorktreePicker(picker) => draw_worktree_picker(frame, picker, hits),
+        Modal::WorktreePicker(picker) => draw_worktree_picker(frame, picker, view.terminal_background, hits),
     }
 }
 
@@ -2645,6 +2664,7 @@ impl OpenSessionPicker {
         frame: &mut Frame<'_>,
         browser: &Browser,
         bindings: &bindings::Bindings,
+        terminal_background: Option<[u8; 3]>,
         hits: &mut mouse::HitMap,
     ) {
         let rows = browser.open_sessions();
@@ -2685,7 +2705,7 @@ impl OpenSessionPicker {
                 mouse::ListViewport::new(list_area, track, mouse::Surface::OpenSessions),
                 &items,
                 Some(self.selection(&rows)),
-                selection_style(true),
+                selection_style(true, terminal_background),
                 |i| Some(mouse::Target::OpenSession(rows[i].0.key.clone())),
             ) {
                 let mut state = ListState::default()
@@ -2694,7 +2714,7 @@ impl OpenSessionPicker {
                 frame.render_stateful_widget(
                     List::new(items)
                         .highlight_symbol("> ")
-                        .highlight_style(selection_style(true)),
+                        .highlight_style(selection_style(true, terminal_background)),
                     list_area,
                     &mut state,
                 );
@@ -2776,7 +2796,7 @@ fn open_session_line(
     line
 }
 
-fn draw_worktree_picker(frame: &mut Frame<'_>, picker: &WorktreePicker, hits: &mut mouse::HitMap) {
+fn draw_worktree_picker(frame: &mut Frame<'_>, picker: &WorktreePicker, terminal_background: Option<[u8; 3]>, hits: &mut mouse::HitMap) {
     let area = frame.area();
     if area.width < 12 || area.height < 4 {
         picker.page_size.set(0);
@@ -2834,7 +2854,7 @@ fn draw_worktree_picker(frame: &mut Frame<'_>, picker: &WorktreePicker, hits: &m
         ),
         &items,
         Some(picker.selected),
-        selection_style(true),
+        selection_style(true, terminal_background),
         |i| Some(mouse::Target::Worktree(picker.matches[i].path.clone())),
     ) {
         frame.render_stateful_widget(
@@ -2844,7 +2864,7 @@ fn draw_worktree_picker(frame: &mut Frame<'_>, picker: &WorktreePicker, hits: &m
                         .padding(ratatui::widgets::Padding::right(1)),
                 )
                 .highlight_symbol("> ")
-                .highlight_style(Style::default().add_modifier(Modifier::BOLD)),
+                .highlight_style(selection_style(true, terminal_background)),
             popup,
             &mut state,
         );
@@ -2942,13 +2962,13 @@ fn draw_source_picker(
         ),
         &items,
         Some(selected),
-        selection_style(view.source_control == 0),
+        selection_style(view.source_control == 0, view.terminal_background),
         |i| Some(mouse::Target::Source(source_ids[i])),
     ) {
         frame.render_stateful_widget(
             List::new(items)
                 .highlight_symbol("> ")
-                .highlight_style(selection_style(view.source_control == 0)),
+                .highlight_style(selection_style(view.source_control == 0, view.terminal_background)),
             body,
             &mut state,
         );
@@ -2985,7 +3005,7 @@ fn draw_relink(
     hits: &mut mouse::HitMap,
 ) {
     if !modal.reviewing() && modal.picker.is_some() {
-        draw_path_picker(frame, modal, hits);
+        draw_path_picker(frame, modal, view.terminal_background, hits);
         return;
     }
     let mut text = format!(
@@ -3098,7 +3118,7 @@ fn modal_actions(
     );
 }
 
-fn draw_path_picker(frame: &mut Frame<'_>, modal: &RelinkModal, hits: &mut mouse::HitMap) {
+fn draw_path_picker(frame: &mut Frame<'_>, modal: &RelinkModal, terminal_background: Option<[u8; 3]>, hits: &mut mouse::HitMap) {
     render_picker(
         frame,
         modal.picker.as_ref().expect("path picker"),
@@ -3121,6 +3141,7 @@ fn draw_path_picker(frame: &mut Frame<'_>, modal: &RelinkModal, hits: &mut mouse
             error: modal.error.as_deref(),
             sidebar: None,
         },
+        terminal_background,
         hits,
     );
 }
@@ -3138,6 +3159,7 @@ pub(crate) fn render_picker(
     picker: &crate::path_picker::Picker,
     input: &str,
     text: PickerText<'_>,
+    terminal_background: Option<[u8; 3]>,
     hits: &mut mouse::HitMap,
 ) {
     let inner = crate::modal::shell(
@@ -3331,7 +3353,7 @@ pub(crate) fn render_picker(
         ),
         &items,
         selected,
-        selection_style(picker.focus == 1),
+        selection_style(picker.focus == 1, terminal_background),
         |i| {
             (!text.busy).then(|| {
                 mouse::Target::Path(
@@ -3348,7 +3370,7 @@ pub(crate) fn render_picker(
             List::new(items)
                 .block(block(title, picker.focus == 1).padding(ratatui::widgets::Padding::right(1)))
                 .highlight_symbol("> ")
-                .highlight_style(selection_style(picker.focus == 1)),
+                .highlight_style(selection_style(picker.focus == 1, terminal_background)),
             tree_area,
             &mut state,
         );
@@ -4374,7 +4396,7 @@ fn draw_help(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mut m
         ),
         &items,
         state.selected(),
-        selection_style(view.help_control == 0),
+        selection_style(view.help_control == 0, view.terminal_background),
         |i| {
             entry_rows
                 .binary_search(&i)
@@ -4385,7 +4407,7 @@ fn draw_help(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mut m
         frame.render_stateful_widget(
             List::new(items)
                 .highlight_symbol("> ")
-                .highlight_style(selection_style(view.help_control == 0)),
+                .highlight_style(selection_style(view.help_control == 0, view.terminal_background)),
             body,
             &mut state,
         );
@@ -4737,13 +4759,13 @@ fn draw_search(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mut
         mouse::ListViewport::new(body, track, mouse::Surface::Search),
         &items,
         Some(index),
-        selection_style(view.search_control == 0),
+        selection_style(view.search_control == 0, view.terminal_background),
         |i| Some(mouse::Target::Search(results[i].key.clone())),
     ) {
         frame.render_stateful_widget(
             List::new(items)
                 .block(result_block)
-                .highlight_style(selection_style(view.help_control == 0))
+                .highlight_style(selection_style(view.search_control == 0, view.terminal_background))
                 .highlight_symbol("> "),
             sections[3],
             &mut state,
@@ -5113,7 +5135,10 @@ fn draw_pane_targets(
                 }));
             frame.render_stateful_widget(
                 List::new(items)
-                    .highlight_style(selection_style(view.context() == pane))
+                    .highlight_style(selection_style(
+                        view.context() == pane,
+                        view.terminal_background,
+                    ))
                     .highlight_spacing(HighlightSpacing::Always)
                     .highlight_symbol("> "),
                 list_area,
@@ -5269,6 +5294,7 @@ fn draw_pane_targets(
                 return;
             }
             let create_rows = usize::from(preview.is_none() && can_create(browser));
+            let create_selected = create_rows > 0 && view.session_create_selected(browser);
             let total_rows = (count + create_rows) * 3;
             let visible_rows = usize::from(body.height);
             // Preserve eight columns for essential status labels in tiny panes.
@@ -5346,7 +5372,7 @@ fn draw_pane_targets(
                     .find(|label| label.width() <= width)
                     .unwrap_or("[ n New ]");
                 ListItem::new(vec![
-                    Line::styled(label, Style::default().add_modifier(Modifier::BOLD)).centered(),
+                    Line::from(label).centered(),
                     Line::default(),
                     Line::default(),
                 ])
@@ -5387,7 +5413,7 @@ fn draw_pane_targets(
                 .collect();
             let mut state = ListState::default().with_selected(if preview.is_some() {
                 sessions.iter().position(|s| Some(&s.key) == selected)
-            } else if create_rows > 0 && view.session_create_selected(browser) {
+            } else if create_selected {
                 Some(count)
             } else {
                 session_choice_index(browser, view, &sessions, &terminals)
@@ -5395,9 +5421,13 @@ fn draw_pane_targets(
             view.session_rows_drawn
                 .set(inner.height > 0 && inner.width > 0);
             view.session_page_size.set(visible_rows / 3);
+            let mut highlight = selection_style(focused, view.terminal_background);
+            if create_selected {
+                highlight = highlight.remove_modifier(Modifier::BOLD);
+            }
             frame.render_stateful_widget(
                 List::new(items)
-                    .highlight_style(selection_style(focused))
+                    .highlight_style(highlight)
                     .highlight_symbol("> "),
                 inner,
                 &mut state,
@@ -9986,6 +10016,7 @@ mod cleanup_tests {
                     frame,
                     &browser,
                     &Default::default(),
+                    None,
                     &mut mouse::HitMap::default(),
                 )
             })
@@ -10906,6 +10937,54 @@ mod cleanup_tests {
                     .join("\n")
                     .contains(CREATE_SESSION_LIST_LABEL)
             );
+        }
+    }
+
+    #[test]
+    fn sessions_selection_tints_the_full_row_and_follows_focus() {
+        let mut browser = entry_fixture(2, 1);
+        let mut view = View::default();
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 12)).unwrap();
+        let session = browser.visible().pop().unwrap();
+        browser.sources[0]
+            .live
+            .insert(session.key, RuntimeStatus::Idle);
+        let render = |terminal: &mut Terminal<_>, browser: &Browser, view: &View| {
+            terminal
+                .draw(|frame| draw_pane(frame, frame.area(), 1, browser, view))
+                .unwrap();
+        };
+        for (terminal_background, tint) in [
+            (Some([0; 3]), Color::Rgb(23, 23, 23)),
+            (Some([255; 3]), Color::Rgb(232, 232, 232)),
+            (None, Color::Reset),
+        ] {
+            view.terminal_background = terminal_background;
+            press(&mut browser, &mut view, KeyCode::End);
+            render(&mut terminal, &browser, &view);
+            let buffer = terminal.backend().buffer();
+            let label = &buffer[(27, 8)];
+            assert_eq!(label.symbol(), "[");
+            assert_eq!(label.fg, Color::Reset);
+            assert!(!label.modifier.contains(Modifier::BOLD));
+            assert_eq!(buffer[(1, 8)].symbol(), ">");
+            assert!((1..78).all(|x| buffer[(x, 8)].bg == tint));
+            assert_eq!(buffer[(27, 5)].bg, Color::Reset);
+
+            press(&mut browser, &mut view, KeyCode::Up);
+            render(&mut terminal, &browser, &view);
+            let buffer = terminal.backend().buffer();
+            assert_eq!(buffer[(27, 8)].bg, Color::Reset);
+            assert!((1..78).all(|x| buffer[(x, 5)].bg == tint));
+            assert!((3..78).any(|x| buffer[(x, 5)].fg == IDLE_COLOR));
+
+            view.toggle_drawer();
+            render(&mut terminal, &browser, &view);
+            let marker = &terminal.backend().buffer()[(1, 5)];
+            assert_eq!(marker.symbol(), ">");
+            assert_eq!(marker.bg, Color::Reset);
+            assert!(marker.modifier.contains(Modifier::DIM));
+            view.toggle_drawer();
         }
     }
 
@@ -13989,10 +14068,11 @@ mod graph_viewport_tests {
             Span::styled("[tag: v1] ", Style::default().fg(Color::Yellow)),
             Span::raw("long subject 界界"),
         ];
-        for (focused, offset) in [true, false]
-            .into_iter()
-            .flat_map(|focused| [0, 2, 4, 20].map(|offset| (focused, offset)))
-        {
+        for (focused, offset, background) in [true, false].into_iter().flat_map(|focused| {
+            [0, 2, 4, 20].into_iter().flat_map(move |offset| {
+                [None, Some([40; 3])].map(|background| (focused, offset, background))
+            })
+        }) {
             terminal
                 .draw(|frame| {
                     frame.render_stateful_widget(
@@ -14003,23 +14083,26 @@ mod graph_viewport_tests {
                         ))])
                         .block(block("Git history", true))
                         .highlight_symbol("> ")
-                        .highlight_style(selection_style(focused)),
+                        .highlight_style(selection_style(focused, background)),
                         frame.area(),
                         &mut ListState::default().with_selected(Some(0)),
                     )
                 })
                 .unwrap();
             let buffer = terminal.backend().buffer();
+            let tint = (focused && background.is_some()).then_some(Color::Rgb(59, 59, 59));
             assert_eq!(buffer[(1, 1)].symbol(), ">");
-            assert_eq!(buffer[(1, 1)].bg, Color::Reset);
+            assert_eq!(buffer[(1, 1)].bg, tint.unwrap_or(Color::Reset));
             for x in 3..39 {
                 assert_eq!(
                     buffer[(x, 1)].bg,
-                    if usize::from(x - 3) + offset < 4 {
-                        Color::Rgb(40, 40, 40)
-                    } else {
-                        Color::Reset
-                    }
+                    tint.unwrap_or_else(|| {
+                        if usize::from(x - 3) + offset < 4 {
+                            Color::Rgb(40, 40, 40)
+                        } else {
+                            Color::Reset
+                        }
+                    })
                 );
             }
             assert!(buffer[(3, 1)].modifier.contains(if focused {
