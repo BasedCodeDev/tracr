@@ -245,8 +245,13 @@ while True:
         terminal.send(b'\x1b')
         terminal.expect('F5 Preview')
 
+        settings(review_turns=[turn('approval', 'completed', '## **Check approval**')])
         terminal.send(F5)
         terminal.expect('Launch checkout preview?')
+        terminal.send(b'\x1b[6~')
+        terminal.expect('Check approval')
+        assert '**Check approval**' not in terminal.text()
+        terminal.send(b'\x1b[5~')
         terminal.expect('>[ Launch ]')
         lines = [terminal.line(i) for i in range(terminal.dimensions[0])]
         heading_row = next(i for i, line in enumerate(lines) if 'Launch checkout preview?' in line)
@@ -261,7 +266,12 @@ while True:
         assert not record.exists()
         settings(review_gate='first', review_turns=[
             turn('working', 'inProgress', 'INCOMPLETE-REPLY'),
-            turn('done', 'completed', 'CHECK REVIEW FILTER\n' + 'Review line.\n' * 32 + 'REVIEW END'),
+            turn('done', 'completed',
+                 '# CHECK REVIEW FILTER\n\n'
+                 '| Component | Outcome | Verification | Follow-up |\n'
+                 '| --- | --- | --- | --- |\n'
+                 '| **Preview** | Passed | Verified | Ready |\n\n'
+                 + 'Review line.\n' * 32 + 'REVIEW END'),
         ])
         terminal.send(F5)
         terminal.expect('Launch checkout preview?')
@@ -276,11 +286,16 @@ while True:
         (home / 'review-first.release').touch()
         terminal.expect('What to review')
         terminal.expect('CHECK REVIEW FILTER')
+        terminal.expect('Preview │ Passed')
+        assert '# CHECK REVIEW FILTER' not in terminal.text()
+        assert '**Preview**' not in terminal.text()
         assert 'INCOMPLETE-REPLY' not in terminal.text()
         terminal.send(b'\x1b[6~' * 8)
         terminal.expect('REVIEW END')
         terminal.resize(16, 40)
         terminal.expect('What to review')
+        terminal.send(b'\x1b[5~' * 20)
+        terminal.expect('Component: Preview')
         terminal.expect('>[ Stop preview ]')
         assert 'feature' not in terminal.line(0)
         assert all(text not in terminal.text() for text in ('Session details', 'Checkout', 'window switcher'))

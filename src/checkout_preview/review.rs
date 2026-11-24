@@ -1,4 +1,5 @@
 //! The overlay owns input and history for one running preview.
+use super::markdown::Markdown;
 use crate::{
     browser::{Browser, SourceSpec},
     domain::SessionKey,
@@ -9,7 +10,7 @@ use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
     style::{Color, Style},
-    text::Span,
+    text::{Line, Span, Text},
     widgets::{Block, BorderType, Borders, Padding, Paragraph},
 };
 use std::cell::Cell;
@@ -28,7 +29,7 @@ enum Summary {
     #[default]
     Pending,
     Loading(JoinHandle<Option<String>>),
-    Ready(Option<String>),
+    Ready(Option<Markdown>),
 }
 
 #[derive(Default)]
@@ -41,12 +42,20 @@ pub(super) struct Review {
 }
 
 impl Review {
-    pub fn notes(&self) -> &str {
+    pub(super) fn append_notes(&self, lines: &mut Vec<Line<'static>>, width: u16) {
         match &self.summary {
-            Summary::Pending | Summary::Loading(_) => "Loading review notes…",
-            Summary::Ready(Some(reply)) => reply,
-            Summary::Ready(None) => "No review notes available",
+            Summary::Pending | Summary::Loading(_) => {
+                lines.push(Line::raw("Loading review notes…"))
+            }
+            Summary::Ready(Some(reply)) => reply.append_lines(lines, width),
+            Summary::Ready(None) => lines.push(Line::raw("No review notes available")),
         }
+    }
+
+    fn paragraph(&self, width: u16) -> Paragraph<'static> {
+        let mut lines = Vec::new();
+        self.append_notes(&mut lines, width);
+        modal::wrap_text(Text::from(lines))
     }
 
     pub async fn poll(&mut self, browser: &Browser, key: Option<&SessionKey>) -> bool {
@@ -74,7 +83,8 @@ impl Review {
                 let Summary::Loading(task) = std::mem::take(&mut self.summary) else {
                     unreachable!("finished history lookup owns its task");
                 };
-                self.summary = Summary::Ready(task.await.ok().flatten());
+                self.summary =
+                    Summary::Ready(task.await.ok().flatten().as_deref().map(Markdown::parse));
                 true
             }
             _ => false,
@@ -155,7 +165,6 @@ impl Review {
         let bordered = compact_width >= 19 && max_height >= 5 + title_rows;
         let vertical_pad = u16::from(bordered && max_height >= 12);
         let panel_rows = 2 * (u16::from(bordered) + vertical_pad);
-        let paragraph = modal::wrapped_body(self.notes());
         let height_at = |height| {
             let pad = modal::shell_padding(width, height);
             let content_width = shell_content_width(width, height);
@@ -167,7 +176,7 @@ impl Review {
             // The shell's top padding counts toward the gap above the title.
             let fixed_rows =
                 3 + title_rows + title_pad.max(pad.top) + title_pad + panel_rows + pad.bottom;
-            paragraph
+            self.paragraph(notes_width)
                 .line_count(notes_width)
                 .max(1)
                 .saturating_add(usize::from(fixed_rows))
@@ -221,14 +230,15 @@ impl Review {
         };
         if matches!(self.summary, Summary::Ready(Some(_))) {
             self.summary_area.set(reply);
-            self.scroll_limit.set(crate::scrollbar::paragraph(
-                frame,
-                reply,
-                paragraph,
-                self.scroll,
-            ));
+            self.scroll_limit
+                .set(crate::scrollbar::responsive_paragraph(
+                    frame,
+                    reply,
+                    self.scroll,
+                    |width| self.paragraph(width),
+                ));
         } else {
-            frame.render_widget(paragraph, reply);
+            frame.render_widget(self.paragraph(reply.width), reply);
         }
         modal::buttons(frame, footer, &[STOP], Some(0));
         self.stop_area.set(Rect::new(
@@ -291,9 +301,10 @@ mod tests {
         for (width, height) in [(120, 40), (80, 24), (60, 20), (40, 16)] {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             let mut review = Review::default();
-            review.summary = Summary::Ready(Some(
-                "First review line\n".to_owned() + &"Detail\n".repeat(30) + "Last review line",
-            ));
+            review.summary = Summary::Ready(Some(Markdown::parse(&format!(
+                "# First review line\n\n{}Last review line",
+                "Detail\n".repeat(30)
+            ))));
             draw(&mut terminal, &review, Some([32, 35, 38]));
             let buffer = terminal.backend().buffer();
             let lines = rows(buffer);
@@ -361,6 +372,66 @@ mod tests {
     }
 
     #[test]
+    fn both_attention_dialogs_style_only_the_reply() {
+        use crate::checkout_preview::{
+            dialogs::{Confirmation, Dialog},
+            settings::{Scope, test_checkout},
+        };
+
+        let mut review = Review::default();
+        review.summary = Summary::Ready(Some(Markdown::parse("# Ready\n\n**Bold** and `code`")));
+        let temp = tempfile::tempdir().unwrap();
+        let recipe = test_checkout(temp.path()).recipe(Scope::Local, vec!["**preview**".into()]);
+        let mut dialog = Dialog::Confirm(Confirmation::new(recipe));
+        for running in [false, true] {
+            let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            let render = |terminal: &mut Terminal<TestBackend>, dialog: &Dialog| {
+                terminal
+                    .draw(|frame| {
+                        if running {
+                            review.draw(frame, "**Title**");
+                        } else {
+                            dialog.draw_review(frame, "**Title**", &review, false);
+                        }
+                    })
+                    .unwrap();
+            };
+            render(&mut terminal, &dialog);
+            let initial = rows(terminal.backend().buffer());
+            assert!(initial.iter().any(|line| line.contains("**Title**")));
+            if !running {
+                assert!(initial.iter().any(|line| line.contains("**preview**")));
+                dialog.input(Event::Key(KeyEvent::new(
+                    KeyCode::PageDown,
+                    KeyModifiers::NONE,
+                )));
+                render(&mut terminal, &dialog);
+            }
+            let buffer = terminal.backend().buffer();
+            let lines = rows(buffer);
+            for (text, modifier, color) in [
+                ("Ready", Modifier::BOLD, Color::Reset),
+                ("Bold", Modifier::BOLD, Color::Reset),
+                ("code", Modifier::empty(), Color::Yellow),
+            ] {
+                let (y, x) = lines
+                    .iter()
+                    .enumerate()
+                    .find_map(|(y, line)| line.find(text).map(|x| (y, line[..x].chars().count())))
+                    .unwrap();
+                let cell = &buffer[(x as u16, y as u16)];
+                assert_eq!(cell.modifier, modifier, "{text}");
+                assert_eq!(cell.fg, color, "{text}");
+            }
+            assert!(
+                !lines
+                    .iter()
+                    .any(|line| line.contains("# Ready") || line.contains("**Bold**"))
+            );
+        }
+    }
+
+    #[test]
     fn short_notes_use_only_the_rows_they_need() {
         for (width, height, popup_rows) in [(120, 40, 11), (80, 24, 11), (40, 16, 11), (40, 12, 7)]
         {
@@ -370,7 +441,7 @@ mod tests {
                 (Summary::Pending, "Loading review notes"),
                 (Summary::Ready(None), "No review notes available"),
                 (
-                    Summary::Ready(Some("Check the Save button.".into())),
+                    Summary::Ready(Some(Markdown::parse("Check the Save button."))),
                     "Check the Save button.",
                 ),
             ] {
@@ -393,9 +464,9 @@ mod tests {
                 assert_eq!(review.scroll_limit.get(), 0);
             }
 
-            review.summary = Summary::Ready(Some(
-                "Check the Save button at the bottom of the preview. FINISH".into(),
-            ));
+            review.summary = Summary::Ready(Some(Markdown::parse(
+                "Check the Save button at the bottom of the preview. FINISH",
+            )));
             draw(&mut terminal, &review, None);
             assert_eq!(
                 review.summary_area.get().height,

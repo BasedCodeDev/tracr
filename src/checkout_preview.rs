@@ -1,5 +1,6 @@
 //! A review command belongs to the active terminal and this Tracr process.
 mod dialogs;
+mod markdown;
 mod review;
 mod settings;
 
@@ -302,7 +303,7 @@ impl Controller {
         {
             let approved = matches!(dialog, Dialog::Confirm(confirmation)
                 if self.approved.contains(&confirmation.recipe.approval));
-            dialog.draw_review(frame, title, review.notes(), approved);
+            dialog.draw_review(frame, title, review, approved);
         } else {
             self.draw_dialog(frame);
         }

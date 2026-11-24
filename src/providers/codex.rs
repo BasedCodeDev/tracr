@@ -137,7 +137,8 @@ fn review_excerpt(turns: &Value) -> Option<String> {
                 .rev()
                 .find(|item| item.kind == crate::search::ContentKind::Final)
         })?;
-    let mut chars = reply.text.trim().chars();
+    // Markdown uses leading spaces for code and trailing spaces for hard breaks.
+    let mut chars = reply.text.trim_matches(['\r', '\n']).chars();
     let mut excerpt: String = chars.by_ref().take(REVIEW_CHARACTERS).collect();
     if chars.next().is_some() {
         excerpt.pop();
@@ -149,6 +150,15 @@ fn review_excerpt(turns: &Value) -> Option<String> {
 #[cfg(test)]
 mod review_tests {
     use super::*;
+
+    #[test]
+    fn review_preserves_markdown_indentation() {
+        let turns = json!([{
+            "status": "completed",
+            "items": [{"type": "agentMessage", "phase": "final_answer", "text": "\n    code\n"}]
+        }]);
+        assert_eq!(review_excerpt(&turns).as_deref(), Some("    code"));
+    }
 
     #[test]
     fn review_uses_the_newest_completed_final_reply_in_the_bounded_page() {

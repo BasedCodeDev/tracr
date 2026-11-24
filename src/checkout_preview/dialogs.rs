@@ -1,5 +1,6 @@
 use super::{
     Approval, Recipe,
+    review::Review,
     settings::{Change, Scope, Settings, validate},
 };
 use crate::modal::{self, Button};
@@ -8,6 +9,7 @@ use ratatui::{
     Frame,
     layout::{Constraint, Layout, Margin},
     style::{Color, Style},
+    text::Text,
     widgets::{Paragraph, Wrap},
 };
 use std::{cell::Cell, sync::Arc};
@@ -36,10 +38,10 @@ impl Dialog {
         }
     }
 
-    pub fn draw_review(&self, frame: &mut Frame<'_>, name: &str, notes: &str, approved: bool) {
+    pub fn draw_review(&self, frame: &mut Frame<'_>, name: &str, review: &Review, approved: bool) {
         if let Self::Confirm(dialog) = self {
             let text = if approved {
-                format!("{name}\n\nWhat to review\n{notes}")
+                format!("{name}\n\nWhat to review")
             } else {
                 let command = shell_words::join(&dialog.recipe.command);
                 let scope = match dialog.recipe.approval {
@@ -47,13 +49,17 @@ impl Dialog {
                     Approval::Override(..) => "this checkout",
                 };
                 format!(
-                    "{name}\n\nPreview command\n{command}\nLaunch approves this command for {scope} during this Tracr run.\n\nWhat to review\n{notes}"
+                    "{name}\n\nPreview command\n{command}\nLaunch approves this command for {scope} during this Tracr run.\n\nWhat to review"
                 )
             };
             dialog.scroll.draw(
                 frame,
                 "Launch checkout preview?",
-                text,
+                |width| {
+                    let mut text = Text::raw(modal::body_text(&text));
+                    review.append_notes(&mut text.lines, width);
+                    modal::wrap_text(text)
+                },
                 &Confirmation::BUTTONS,
                 true,
             );
@@ -495,7 +501,7 @@ impl Scroll {
         &self,
         frame: &mut Frame<'_>,
         title: &str,
-        text: String,
+        layout: impl Fn(u16) -> Paragraph<'static>,
         buttons: &[Button<Choice>],
         pad_body: bool,
     ) {
@@ -512,7 +518,9 @@ impl Scroll {
         } else {
             regions.body
         };
-        self.limit.set(modal::body(frame, body, text, self.value));
+        self.limit.set(crate::scrollbar::responsive_paragraph(
+            frame, body, self.value, layout,
+        ));
         if buttons.len() == 3 && inner.width < 43 {
             let row = ratatui::layout::Rect {
                 y: regions.actions.y - 1,
@@ -579,11 +587,13 @@ impl Confirmation {
         self.scroll.draw(
             frame,
             "Launch checkout preview?",
-            format!(
-                "{}\n\n{}\n\n{scope}",
-                self.recipe.root().display(),
-                shell_words::join(&self.recipe.command)
-            ),
+            |_| {
+                modal::wrapped_body(format!(
+                    "{}\n\n{}\n\n{scope}",
+                    self.recipe.root().display(),
+                    shell_words::join(&self.recipe.command)
+                ))
+            },
             &Self::BUTTONS,
             true,
         );
@@ -617,7 +627,7 @@ impl Failure {
         self.scroll.draw(
             frame,
             "Preview failed",
-            self.error.clone(),
+            |_| modal::wrapped_body(&self.error),
             &Self::BUTTONS,
             false,
         );

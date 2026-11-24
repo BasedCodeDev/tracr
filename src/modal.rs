@@ -271,7 +271,7 @@ pub fn edit(value: &mut String, caret: &mut usize, key: KeyEvent) -> bool {
     }
     false
 }
-fn body_text(text: impl Into<String>) -> String {
+pub(crate) fn body_text(text: impl Into<String>) -> String {
     text.into()
         .split('\n')
         .map(crate::browser::safe_text)
@@ -280,7 +280,11 @@ fn body_text(text: impl Into<String>) -> String {
 }
 
 pub(crate) fn wrapped_body(text: impl Into<String>) -> Paragraph<'static> {
-    Paragraph::new(body_text(text)).wrap(Wrap { trim: false })
+    wrap_text(body_text(text))
+}
+
+pub(crate) fn wrap_text<'a>(text: impl Into<ratatui::text::Text<'a>>) -> Paragraph<'a> {
+    Paragraph::new(text).wrap(Wrap { trim: false })
 }
 
 /// Fixed summaries have no navigation and must not advertise scrolling.
