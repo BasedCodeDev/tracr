@@ -31,11 +31,11 @@ pub(super) enum Dialog {
 }
 
 impl Dialog {
-    pub fn draw(&self, frame: &mut Frame<'_>) {
+    pub fn draw(&self, frame: &mut Frame<'_>, keys: &dyn Fn(&str) -> String) {
         match self {
-            Self::Confirm(dialog) => dialog.draw(frame),
-            Self::Edit(dialog) => dialog.draw(frame, false),
-            Self::Failure(dialog) => dialog.draw(frame),
+            Self::Confirm(dialog) => dialog.draw(frame, keys),
+            Self::Edit(dialog) => dialog.draw(frame, false, keys),
+            Self::Failure(dialog) => dialog.draw(frame, keys),
         }
     }
 
@@ -46,6 +46,7 @@ impl Dialog {
         branch: Option<&str>,
         review: &Review,
         approved: bool,
+        keys: &dyn Fn(&str) -> String,
     ) {
         if let Self::Confirm(dialog) = self {
             let text = if approved {
@@ -71,9 +72,10 @@ impl Dialog {
                 &Confirmation::BUTTONS,
                 true,
                 Some((name, branch)),
+                keys,
             );
         } else {
-            self.draw(frame);
+            self.draw(frame, keys);
         }
     }
 
@@ -314,7 +316,7 @@ impl Editor {
         }
     }
 
-    pub fn draw(&self, frame: &mut Frame<'_>, busy: bool) {
+    pub fn draw(&self, frame: &mut Frame<'_>, busy: bool, keys: &dyn Fn(&str) -> String) {
         let title = if self.clear {
             "Use shared command?"
         } else if self.setup {
@@ -329,11 +331,11 @@ impl Editor {
             modal::static_body(
                 frame,
                 inner,
-                if busy {
+                keys(if busy {
                     "Saving…"
                 } else {
                     "Enlarge terminal · Esc cancel"
-                },
+                }),
             );
             return;
         }
@@ -348,7 +350,7 @@ impl Editor {
                 modal::static_body(frame, regions.actions, "Saving…");
             } else {
                 modal::buttons(frame, regions.actions, &CLEAR, Some(self.focus));
-                modal::static_body(frame, regions.hints, "Tab select · Esc back");
+                modal::static_body(frame, regions.hints, keys("Tab select · Esc back"));
             }
             return;
         }
@@ -477,7 +479,7 @@ impl Editor {
             } else {
                 "Tab select · Esc cancel"
             };
-            modal::static_body(frame, rows[5], hints);
+            modal::static_body(frame, rows[5], keys(hints));
         }
     }
 }
@@ -566,6 +568,7 @@ impl Scroll {
         buttons: &[Button<Choice>],
         pad_body: bool,
         header: Option<(&str, Option<&str>)>,
+        keys: &dyn Fn(&str) -> String,
     ) {
         let branch = header.and_then(|(_, branch)| branch);
         let inner = modal::shell_with_right_title(
@@ -578,7 +581,7 @@ impl Scroll {
         let fits = inner.width >= 28 && inner.height >= 7;
         self.fits.set(fits);
         if !fits {
-            modal::static_body(frame, inner, "Enlarge terminal · Esc close");
+            modal::static_body(frame, inner, keys("Enlarge terminal · Esc close"));
             return;
         }
         let regions = modal::regions(inner);
@@ -627,7 +630,7 @@ impl Scroll {
         } else {
             "Tab select · Esc close"
         };
-        modal::static_body(frame, regions.hints, hint);
+        modal::static_body(frame, regions.hints, keys(hint));
     }
 }
 
@@ -656,7 +659,7 @@ impl Confirmation {
         self.scroll.key(key, &Self::BUTTONS)
     }
 
-    fn draw(&self, frame: &mut Frame<'_>) {
+    fn draw(&self, frame: &mut Frame<'_>, keys: &dyn Fn(&str) -> String) {
         let scope = match self.recipe.approval {
             Approval::Shared(..) => {
                 "Approve this shared command for this repository during this Tracr run."
@@ -678,6 +681,7 @@ impl Confirmation {
             &Self::BUTTONS,
             true,
             None,
+            keys,
         );
     }
 }
@@ -705,7 +709,7 @@ impl Failure {
         self.scroll.key(key, &Self::BUTTONS)
     }
 
-    fn draw(&self, frame: &mut Frame<'_>) {
+    fn draw(&self, frame: &mut Frame<'_>, keys: &dyn Fn(&str) -> String) {
         self.scroll.draw(
             frame,
             "Preview failed",
@@ -713,6 +717,7 @@ impl Failure {
             &Self::BUTTONS,
             false,
             None,
+            keys,
         );
     }
 }
@@ -735,7 +740,14 @@ mod tests {
             let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
             terminal
                 .draw(|frame| {
-                    dialog.draw_review(frame, "Task first", Some(branch), &Review::default(), false)
+                    dialog.draw_review(
+                        frame,
+                        "Task first",
+                        Some(branch),
+                        &Review::default(),
+                        false,
+                        &str::to_owned,
+                    )
                 })
                 .unwrap();
             let buffer = terminal.backend().buffer();
@@ -766,7 +778,9 @@ mod tests {
 
         for (width, height) in [(120, 40), (80, 24), (60, 20), (40, 16)] {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-            terminal.draw(|frame| editor.draw(frame, false)).unwrap();
+            terminal
+                .draw(|frame| editor.draw(frame, false, &str::to_owned))
+                .unwrap();
             assert!(editor.fits.get());
             let buffer = terminal.backend().buffer();
             assert!((0..height).any(|y| {
@@ -781,11 +795,14 @@ mod tests {
         assert!(editor.key(key(KeyCode::Enter)).is_none());
         assert_eq!(editor.focus, Editor::LAUNCH_FOCUS);
         let mut tiny = Terminal::new(TestBackend::new(20, 8)).unwrap();
-        tiny.draw(|frame| editor.draw(frame, false)).unwrap();
+        tiny.draw(|frame| editor.draw(frame, false, &str::to_owned))
+            .unwrap();
         assert!(editor.key(key(KeyCode::Enter)).is_none());
         assert!(matches!(editor.key(key(KeyCode::Esc)), Some(Action::Close)));
         let mut regular = Terminal::new(TestBackend::new(80, 24)).unwrap();
-        regular.draw(|frame| editor.draw(frame, false)).unwrap();
+        regular
+            .draw(|frame| editor.draw(frame, false, &str::to_owned))
+            .unwrap();
         assert!(matches!(
             editor.key(key(KeyCode::Enter)),
             Some(Action::Save(Change::Command(Scope::Shared, args), true))

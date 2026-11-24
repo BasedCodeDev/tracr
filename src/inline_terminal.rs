@@ -1357,27 +1357,43 @@ impl Manager {
         event: &Event,
         rich: Option<&crate::terminal_input::Key>,
     ) -> io::Result<Input> {
-        let Some(id) = self.active else {
-            return Ok(Input::Pass);
-        };
-        if matches!(event, Event::Key(k) if k.kind != KeyEventKind::Release && k.code == KeyCode::Char('b') && k.modifiers.contains(KeyModifiers::CONTROL))
+        if self.active.is_some()
+            && matches!(event, Event::Key(k) if k.kind != KeyEventKind::Release && k.code == KeyCode::Char('b') && k.modifiers.contains(KeyModifiers::CONTROL))
         {
             if matches!(event, Event::Key(key) if key.kind == KeyEventKind::Press) {
                 self.background();
             }
             return Ok(Input::Consumed);
         }
+        if matches!(event, Event::Key(key) if matches!(key.code,KeyCode::Char('c'|'C')) && (key.modifiers==KeyModifiers::ALT || key.modifiers==KeyModifiers::CONTROL|KeyModifiers::SHIFT))
+            && let Some(selection) = self.active_selection()
+        {
+            if matches!(event,Event::Key(key) if key.kind!=KeyEventKind::Release) {
+                self.copy_request = Some(selection.to_owned());
+            }
+            return Ok(Input::Consumed);
+        }
+        self.forward_input(event, rich)
+    }
+
+    pub(crate) fn active_selection(&self) -> Option<&str> {
+        let session = self.sessions.iter().find(|s| Some(s.id) == self.active)?;
+        session
+            .selection
+            .as_ref()
+            .map(|selection| selection.text.as_str())
+    }
+
+    pub(crate) fn forward_input(
+        &mut self,
+        event: &Event,
+        rich: Option<&crate::terminal_input::Key>,
+    ) -> io::Result<Input> {
+        let Some(id) = self.active else {
+            return Ok(Input::Pass);
+        };
         if let Some(index) = self.sessions.iter().position(|s| s.id == id) {
             let s = &mut self.sessions[index];
-            if matches!(event, Event::Key(key) if matches!(key.code,KeyCode::Char('c'|'C')) && (key.modifiers==KeyModifiers::ALT || key.modifiers==KeyModifiers::CONTROL|KeyModifiers::SHIFT))
-            {
-                if let Some(selection) = &s.selection {
-                    if matches!(event,Event::Key(key) if key.kind!=KeyEventKind::Release) {
-                        self.copy_request = Some(selection.text.clone());
-                    }
-                    return Ok(Input::Consumed);
-                }
-            }
             if let Event::Key(key) = event
                 && key.code == KeyCode::Enter
                 && let Some(remote) = &mut s.remote

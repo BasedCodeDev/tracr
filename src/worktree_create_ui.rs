@@ -179,6 +179,9 @@ impl Modal {
         false
     }
     pub fn draw(&self, frame: &mut Frame<'_>) {
+        self.draw_with_hints(frame, &str::to_owned);
+    }
+    pub(crate) fn draw_with_hints(&self, frame: &mut Frame<'_>, hint: &dyn Fn(&str) -> String) {
         let area = frame.area();
         if area.width < 40 || area.height < 16 {
             frame.render_widget(Paragraph::new("Create worktree: enlarge terminal"), area);
@@ -287,7 +290,7 @@ impl Modal {
         ];
         crate::modal::buttons(frame, sections.actions, &buttons, self.focus.checked_sub(2));
         frame.render_widget(
-            Paragraph::new("Tab controls · Enter activate/next · Esc cancel"),
+            Paragraph::new(hint("Tab controls · Enter activate/next · Esc cancel")),
             sections.hints,
         );
     }

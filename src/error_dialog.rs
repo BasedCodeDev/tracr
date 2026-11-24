@@ -164,13 +164,14 @@ impl ErrorDialog {
         }
     }
     pub fn draw(&self, frame: &mut Frame<'_>) {
-        self.draw_with_animation(frame, None);
+        self.draw_with_animation(frame, None, &str::to_owned);
     }
 
     pub(crate) fn draw_with_animation(
         &self,
         frame: &mut Frame<'_>,
         animation: Option<&crate::activity_animation::ActivityAnimation>,
+        hint: &dyn Fn(&str) -> String,
     ) {
         let area = frame.area();
         if area.width < 12 || area.height < 4 {
@@ -212,7 +213,7 @@ impl ErrorDialog {
             Some(self.button_focus),
         );
         frame.render_widget(
-            Paragraph::new(if inner.width < 32 {
+            Paragraph::new(hint(if inner.width < 32 {
                 "Esc close · c Copy"
             } else if inner.width < 50 {
                 "c Copy message · Esc close"
@@ -222,7 +223,7 @@ impl ErrorDialog {
                 "c Copy · Enter activate · Esc close · ↑/↓ scroll"
             } else {
                 "c Copy message · Enter activate · Esc close · ↑/↓ scroll"
-            }),
+            })),
             regions.hints,
         );
     }

@@ -25,6 +25,7 @@ use std::{
 };
 
 mod attention;
+mod bindings;
 
 pub struct RelinkModal {
     pub session: crate::domain::SessionSummary,
@@ -500,6 +501,12 @@ fn select_session_choice(
 
 pub struct View {
     #[doc(hidden)]
+    pub bindings: bindings::Bindings,
+    #[doc(hidden)]
+    pub binding_editor: Option<bindings::Editor>,
+    #[doc(hidden)]
+    pub actions_hit: std::cell::Cell<Rect>,
+    #[doc(hidden)]
     pub open_sessions: Option<OpenSessionPicker>,
     pub folder_navigation: FolderNavigation,
     /// Scoped to the displayed frame and its next input; cleared before updates.
@@ -588,6 +595,9 @@ pub struct View {
 impl Default for View {
     fn default() -> Self {
         Self {
+            bindings: Default::default(),
+            binding_editor: None,
+            actions_hit: Default::default(),
             open_sessions: None,
             folder_navigation: Default::default(),
             checkout_preview: Default::default(),
@@ -893,6 +903,9 @@ impl View {
     }
 
     fn workflow_modal(&self) -> Option<Modal<'_>> {
+        if let Some(editor) = &self.binding_editor {
+            return Some(Modal::Bindings(editor));
+        }
         // Recovery and reports take precedence over the dialog that opened them.
         if let Some(dialog) = &self.terminal_recovery {
             Some(Modal::TerminalRecovery(dialog))
@@ -1502,22 +1515,22 @@ fn relative_time(updated_at: i64, now: i64) -> String {
 }
 
 // Hints occupy existing chrome, never a content row. Git leaves its scroll marker free.
-fn draw_action_hint(frame: &mut Frame<'_>, area: Rect, terminal: bool, git: bool) {
+fn draw_action_hint(frame: &mut Frame<'_>, area: Rect, terminal: bool, git: bool, view: &View) {
     if area.width == 0 || area.height == 0 {
         return;
     }
     let reserve = if git && area.width > 5 { 4 } else { 0 };
     let available = area.width.saturating_sub(2 + reserve);
-    let full = if terminal {
-        " Ctrl+B Browser "
+    let short = if terminal {
+        view.bindings.hint("session.background", "Ctrl+B")
     } else {
-        " ? Actions "
+        view.bindings.hint("actions.open", "?")
     };
-    let short = if terminal { "Ctrl+B" } else { "?" };
+    let full = format!(" {short} {} ", if terminal { "Browser" } else { "Actions" });
     let hint = if available >= full.len() as u16 {
-        full
+        full.as_str()
     } else {
-        short
+        short.as_str()
     };
     let width = (hint.len() as u16).min(area.width.saturating_sub(reserve));
     let x = if available >= hint.len() as u16 {
@@ -1525,6 +1538,10 @@ fn draw_action_hint(frame: &mut Frame<'_>, area: Rect, terminal: bool, git: bool
     } else {
         area.x
     };
+    if !terminal {
+        view.actions_hit
+            .set(Rect::new(x, area.bottom() - 1, width, 1));
+    }
     frame.render_widget(
         Paragraph::new(hint).style(Style::default().fg(Color::Cyan)),
         Rect::new(x, area.bottom() - 1, width, 1),
@@ -1753,6 +1770,7 @@ fn git_session_spans(
 }
 
 enum Modal<'a> {
+    Bindings(&'a bindings::Editor),
     CheckoutSetup,
     CheckoutReview,
     TerminalRecovery(&'a crate::terminal_recovery::Dialog),
@@ -1772,6 +1790,7 @@ enum Modal<'a> {
 }
 
 pub fn draw(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
+    view.actions_hit.set(Rect::default());
     let mut reminder = view.drawer_reminder.get();
     reminder.expire(std::time::Instant::now());
     view.drawer_reminder.set(reminder);
@@ -1828,14 +1847,14 @@ fn draw_fullscreen_terminal(frame: &mut Frame<'_>, browser: &Browser, view: &Vie
     let preview_hint = terminals
         .active
         .filter(|_| focused)
-        .map(|id| view.checkout_preview.label(id));
+        .map(|id| view.bindings.coding_footer(view.checkout_preview.label(id)));
     terminals.draw_with_worktree(
         frame,
         area,
         focused && !reviewing,
         false,
         label.as_ref(),
-        preview_hint,
+        preview_hint.as_deref(),
     );
     let mut reminder = view.drawer_reminder.get();
     let visible = reminder.visible(
@@ -1845,8 +1864,9 @@ fn draw_fullscreen_terminal(frame: &mut Frame<'_>, browser: &Browser, view: &Vie
     view.drawer_reminder.set(reminder);
     if visible {
         frame.render_widget(
-            Paragraph::new("Alt+`").style(Style::default().fg(Color::DarkGray).bg(Color::Black)),
-            Rect::new(area.x + 4, area.y + 2, 5, 1),
+            Paragraph::new(view.bindings.hint("drawer.toggle", "Alt+`"))
+                .style(Style::default().fg(Color::DarkGray).bg(Color::Black)),
+            Rect::new(area.x + 4, area.y + 2, area.width.saturating_sub(4), 1),
         );
     }
     if focused
@@ -1891,7 +1911,7 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
         let inner = block.inner(area);
         frame.render_widget(block, area);
         if let Some(info) = &view.git_details {
-            info.draw_panel(frame, inner);
+            info.draw_panel_with_hints(frame, inner, &|s| view.bindings.details_footer(s));
         } else {
             crate::commit_info::draw_placeholder(frame, inner, "Select a commit to view details");
         }
@@ -2114,6 +2134,7 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
             hint_area,
             view.terminal_focused() && view.terminals.borrow().active.is_some(),
             view.context() == 2 && expanded,
+            view,
         );
     }
     if view.git_zoomed && !view.git_details_focused {
@@ -2153,8 +2174,10 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
 }
 
 fn draw_modal(frame: &mut Frame<'_>, browser: &Browser, view: &View, modal: Modal<'_>) {
+    let hint = |s: &str| view.bindings.footer(browser, view, s);
     match modal {
-        Modal::CheckoutSetup => view.checkout_preview.draw_dialog(frame),
+        Modal::Bindings(editor) => editor.draw(frame, &view.bindings),
+        Modal::CheckoutSetup => view.checkout_preview.draw_dialog(frame, &hint),
         Modal::CheckoutReview => {
             let terminals = view.terminals.borrow();
             let title = terminals
@@ -2164,17 +2187,24 @@ fn draw_modal(frame: &mut Frame<'_>, browser: &Browser, view: &View, modal: Moda
             view.checkout_preview
                 .draw_review(frame, title.as_deref().unwrap_or(""), None);
         }
-        Modal::TerminalRecovery(dialog) => dialog.draw(frame),
-        Modal::Error(dialog) => dialog.draw(frame),
-        Modal::SessionRelease(modal) => modal.draw(frame),
-        Modal::OpenSessions(picker) => picker.draw(frame, browser),
-        Modal::Discard(modal) => modal.draw(frame),
-        Modal::WorktreeCreate(modal) => modal.draw(frame),
-        Modal::FolderMove(modal) => modal.draw(frame, browser),
-        Modal::CommitInfo(info) => info.draw(frame),
-        Modal::SessionInfo(info) => info
-            .dialog
-            .draw_with_animation(frame, Some(&view.activity_animation)),
+        Modal::TerminalRecovery(dialog) => dialog.draw_with_hints(frame, &hint),
+        Modal::Error(dialog) => {
+            dialog.draw_with_animation(frame, None, &|s| view.bindings.footer(browser, view, s))
+        }
+        Modal::SessionRelease(modal) => modal.draw_with_hints(frame, &hint),
+        Modal::OpenSessions(picker) => picker.draw(frame, browser, &view.bindings),
+        Modal::Discard(modal) => modal.draw_with_hints(frame, &hint),
+        Modal::WorktreeCreate(modal) => modal.draw_with_hints(frame, &hint),
+        Modal::FolderMove(modal) => modal.draw_with_hints(frame, browser, &hint),
+        Modal::CommitInfo(info) => {
+            info.draw_with_hints(frame, &|s| view.bindings.footer(browser, view, s))
+        }
+        Modal::SessionInfo(info) => {
+            info.dialog
+                .draw_with_animation(frame, Some(&view.activity_animation), &|s| {
+                    view.bindings.footer(browser, view, s)
+                })
+        }
         Modal::Relink(modal) => draw_relink(frame, browser, view, modal),
         Modal::Search => draw_search(frame, browser, view),
         Modal::Harness(selected) => draw_source_picker(frame, browser, view, selected),
@@ -2201,7 +2231,7 @@ impl OpenSessionPicker {
             .unwrap_or(0)
     }
 
-    fn draw(&self, frame: &mut Frame<'_>, browser: &Browser) {
+    fn draw(&self, frame: &mut Frame<'_>, browser: &Browser, bindings: &bindings::Bindings) {
         let rows = browser.open_sessions();
         let size = u16::try_from(rows.len())
             .unwrap_or(u16::MAX)
@@ -2209,7 +2239,11 @@ impl OpenSessionPicker {
         let title = format!("Open sessions ({})", rows.len());
         let body = crate::modal::shell(frame, &title, 78, size.clamp(5, 100));
         let hints = Paragraph::new(format!(
-            "Enter → Open  │  {STOP_SESSION_SHORTCUT} → Stop  │  i → Info  │  Esc → Close"
+            "{} → Open  │  {} → Stop  │  {} → Info  │  {} → Close",
+            bindings.hint("open.select", "Enter"),
+            bindings.hint("session.stop", STOP_SESSION_SHORTCUT),
+            bindings.hint("session.info", "i"),
+            bindings.hint("open.close", "Esc")
         ))
         .wrap(Wrap { trim: true });
         let footer = hints
@@ -2339,7 +2373,11 @@ fn draw_source_picker(frame: &mut Frame<'_>, browser: &Browser, view: &View, sel
         true,
     );
     frame.render_widget(
-        Paragraph::new("↑/↓ select · Enter creates · Esc cancels"),
+        Paragraph::new(view.bindings.footer(
+            browser,
+            view,
+            "↑/↓ select · Enter creates · Esc cancels",
+        )),
         regions.hints,
     );
     view.source_page_size.set(usize::from(regions.body.height));
@@ -2736,6 +2774,7 @@ pub(crate) fn render_picker(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Command {
+    Bindings,
     ToggleDrawer,
     NextAttention,
     OpenSessions,
@@ -2798,7 +2837,8 @@ enum Command {
 fn available_when_folders_hidden(command: Command) -> bool {
     matches!(
         command,
-        Command::FolderToggle
+        Command::Bindings
+            | Command::FolderToggle
             | Command::OpenSessions
             | Command::NextAttention
             | Command::BackgroundTerminal
@@ -2822,7 +2862,7 @@ pub struct MenuEntry {
     command: Command,
     section: &'static str,
     group: &'static str,
-    shortcut: &'static str,
+    shortcut: String,
     pub label: &'static str,
 }
 fn open_help(browser: &Browser, view: &mut View) {
@@ -3232,6 +3272,7 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
     if view.context() == 0 && view.folders_hidden {
         entries.retain(|entry| available_when_folders_hidden(entry.0));
     }
+    entries.push((Bindings, "General", "", "Keyboard shortcuts"));
     let tab_section = match view.context() {
         0 => "Folders",
         1 => "Sessions",
@@ -3251,7 +3292,7 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
             } else {
                 "Global"
             },
-            shortcut,
+            shortcut: view.bindings.menu_hint(browser, view, shortcut),
             label,
         })
         .collect();
@@ -3583,7 +3624,7 @@ fn draw_help(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
             ])]
         } else {
             let mut lines = vec![Line::styled(
-                entry.shortcut,
+                entry.shortcut.clone(),
                 style.add_modifier(Modifier::BOLD),
             )];
             let mut line = String::new();
@@ -3648,7 +3689,10 @@ fn draw_help(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
         "Esc clear"
     };
     frame.render_widget(
-        Paragraph::new(format!("{controls} · {escape}")),
+        Paragraph::new(
+            view.bindings
+                .footer(browser, view, &format!("{controls} · {escape}")),
+        ),
         sections[2],
     );
 }
@@ -3801,7 +3845,7 @@ fn draw_search(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
             },
             mode_style,
         ),
-        Span::raw(instructions),
+        Span::raw(view.bindings.footer(browser, view, instructions)),
     ])];
     if !compact {
         mode_lines.push(Line::from(if inner.width < 70 {
@@ -4165,16 +4209,25 @@ pub(crate) fn path_suffix(path: &std::path::Path, width: usize) -> String {
     format!("…{suffix}")
 }
 
-fn draw_session_frame(frame: &mut Frame<'_>, area: Rect, title: &str, focused: bool) -> Rect {
+fn draw_session_frame(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    title: &str,
+    focused: bool,
+    view: &View,
+) -> Rect {
     use unicode_width::UnicodeWidthStr;
 
-    let full_hint = "? Actions";
+    let short = view.bindings.hint("actions.open", "?");
+    let full_hint = format!("{short} Actions");
     let hint = if !focused || area.width < 12 {
         ""
     } else if usize::from(area.width) >= title.width() + full_hint.len() + 3 {
-        full_hint
+        full_hint.as_str()
+    } else if short.width() <= usize::from(area.width) {
+        short.as_str()
     } else {
-        "?"
+        "Actions"
     };
     let title_width =
         usize::from(area.width).saturating_sub(2 + hint.len() + usize::from(!hint.is_empty()));
@@ -4205,7 +4258,9 @@ fn draw_session_frame(frame: &mut Frame<'_>, area: Rect, title: &str, focused: b
         },
     );
     if !hint.is_empty() && area.height > 0 {
-        let width = hint.len() as u16;
+        let width = (hint.len() as u16).min(area.width);
+        view.actions_hit
+            .set(Rect::new(area.right() - width, area.y, width, 1));
         frame.render_widget(
             Paragraph::new(hint).style(Style::default().fg(Color::Cyan)),
             Rect::new(area.right() - width, area.y, width, 1),
@@ -4306,7 +4361,7 @@ fn draw_pane(frame: &mut Frame<'_>, area: Rect, pane: usize, browser: &Browser, 
                 None,
             ) {
                 if focused && !view.git_details_focused {
-                    draw_action_hint(frame, area, view.terminal_focused(), false);
+                    draw_action_hint(frame, area, view.terminal_focused(), false, view);
                 }
                 return;
             }
@@ -4320,7 +4375,7 @@ fn draw_pane(frame: &mut Frame<'_>, area: Rect, pane: usize, browser: &Browser, 
                     if preview_state.terminals.draw(frame, inner, false, false) {
                         frame.render_widget(border, area);
                         if focused && !view.git_details_focused {
-                            draw_action_hint(frame, area, false, false);
+                            draw_action_hint(frame, area, false, false, view);
                         }
                         return;
                     }
@@ -4375,7 +4430,7 @@ fn draw_pane(frame: &mut Frame<'_>, area: Rect, pane: usize, browser: &Browser, 
                     )
                 })
                 .unwrap_or_else(|| browser.scope_label());
-            let body = draw_session_frame(frame, area, &scope, focused);
+            let body = draw_session_frame(frame, area, &scope, focused, view);
             if count == 0 {
                 draw_empty_sessions(frame, body, browser, focused);
                 return;
@@ -5422,6 +5477,18 @@ fn stop_session_key(key: KeyEvent) -> bool {
 }
 
 pub fn handle_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Action {
+    if let Some(editor) = &mut view.binding_editor {
+        if editor.input(&mut view.bindings, Event::Key(key)) {
+            view.binding_editor = None;
+        }
+        return Action::Continue;
+    }
+    match view.bindings.translate(browser, view, key) {
+        Some(key) => handle_mapped_key(browser, view, key),
+        None => Action::Continue,
+    }
+}
+fn handle_mapped_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Action {
     if key.code == KeyCode::F(5) && key.modifiers == KeyModifiers::NONE {
         return if key.kind == KeyEventKind::Press {
             preview_shortcut(browser, view)
@@ -6277,6 +6344,9 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
             );
         }
 
+        Command::Bindings => {
+            view.binding_editor = Some(bindings::Editor::open(view));
+        }
         Command::Help => {
             open_help(browser, view);
         }
@@ -6611,6 +6681,9 @@ pub async fn run_with_preview_config(
         message: browser.state_warning.take(),
         ..View::default()
     };
+    let path = crate::config::Environment::capture()?.config_path(config.as_deref())?;
+    view.bindings =
+        bindings::Bindings::load(path.clone()).map_err(|e| format!("{}: {e}", path.display()))?;
     view.checkout_preview.set_config(config);
     let host = match crate::terminal_host::Client::connect() {
         Ok(host) => host,
@@ -7056,7 +7129,7 @@ pub async fn run_with_preview_config(
                         view.git_focus = false;
                         view.focus = 0;
                         view.folders_hidden = false;
-                        view.message = Some("Worktree created. Alt+` closes the drawer to start a session.".into());
+                        view.message = Some(format!("Worktree created. {} closes the drawer to start a session.",view.bindings.hint("drawer.toggle","Alt+`")));
                         discovery.refresh(&mut browser);
                     }
                     Err(error) => view.error_dialog = Some(crate::error_dialog::ErrorDialog::new("Couldn't create worktree", "Inspect creation state before retrying", error)),
@@ -7244,9 +7317,10 @@ pub async fn run_with_preview_config(
             view.folder_rows_snapshot = Some(folder_rows);
             view.session_rows_drawn.set(false);
             let mut animation_deadline = None;
-            terminal.draw(|frame| {
+            terminal.try_draw(|frame| {
                 draw(frame, &browser, &view);
                 animation_deadline = view.activity_animation.finish(frame, std::time::Instant::now());
+                guard.mouse_capture(!view.actions_hit.get().is_empty() || view.binding_editor.is_some() || view.terminals.borrow().active.is_some() || view.session_preview.borrow().terminals.visible)
             })?;
             frame_timing.finish("ok", None);
             if trace.enabled() {
@@ -7270,7 +7344,6 @@ pub async fn run_with_preview_config(
                     trace = Default::default();
                 }
             }
-            guard.mouse_capture(view.terminals.borrow().active.is_some() || view.session_preview.borrow().terminals.visible)?;
             idle.deadline = next_age_update(&browser, &view, size.height)
                 .into_iter().chain(view.drawer_reminder.get().deadline).chain(animation_deadline)
                 .chain(view.attention.deadline().filter(|deadline| *deadline > now)).min();
@@ -7311,7 +7384,23 @@ pub async fn run_with_preview_config(
             else if input_reader.poll(wait)? {
                 idle.wake();
                 let packet=if view.coalesce_navigation() { input_reader.read_navigation()? } else { input_reader.read()? };
-                let incoming=packet.event;
+                let mut incoming = packet.event;
+                if let Some(editor) = &mut view.binding_editor
+                    && matches!(incoming, Event::Key(_) | Event::Mouse(_) | Event::Paste(_))
+                {
+                    if editor.input(&mut view.bindings, incoming) {
+                        view.binding_editor = None;
+                    }
+                    continue;
+                }
+                let mut forward_released_key = false;
+                if let Event::Key(key) = incoming {
+                    match view.bindings.translate(&browser, &view, key) {
+                        Some(mapped) => incoming = Event::Key(mapped),
+                        None if terminal_focus => forward_released_key = true,
+                        None => continue,
+                    }
+                }
                 let interrupted_handoff = match &incoming {
                     Event::Resize(..) | Event::FocusGained => false,
                     Event::Key(key) if key.kind == KeyEventKind::Release => false,
@@ -7323,7 +7412,7 @@ pub async fn run_with_preview_config(
                     if view.folder_navigation.pending() { view.folder_navigation.deadline = Some(std::time::Instant::now()); }
                     continue;
                 }
-                if attention::exit_shortcut(&incoming, &mut view) || !view.modal_open() && attention::focus_input(&incoming, &mut browser, &mut view) {
+                if !forward_released_key && (attention::exit_shortcut(&incoming, &mut view) || !view.modal_open() && attention::focus_input(&incoming, &mut browser, &mut view)) {
                     continue;
                 }
                 if view.checkout_preview.has_dialog() {
@@ -7336,7 +7425,7 @@ pub async fn run_with_preview_config(
                     view.checkout_preview.review_input(incoming);
                     continue;
                 }
-                if let Event::Key(key) = &incoming
+                if !forward_released_key && let Event::Key(key) = &incoming
                     && key.code == KeyCode::F(5)
                     && key.modifiers == KeyModifiers::SHIFT
                     && view.terminal_focused()
@@ -7347,14 +7436,14 @@ pub async fn run_with_preview_config(
                     }
                     continue;
                 }
-                if let Event::Key(key) = &incoming {
+                if !forward_released_key && let Event::Key(key) = &incoming {
                     if attention_shortcut(*key) {
-                        handle_key(&mut browser, &mut view, *key);
+                        handle_mapped_key(&mut browser, &mut view, *key);
                         continue;
                     }
                     if drawer_shortcut(*key) {
                         let learned = view.drawer_reminder.get().learned;
-                        handle_key(&mut browser, &mut view, *key);
+                        handle_mapped_key(&mut browser, &mut view, *key);
                         if !learned && view.drawer_reminder.get().learned {
                             if let Some(path) = browser.state_path.as_deref() {
                                 if let Err(error) = crate::state::mark_drawer_shortcut_learned(path) {
@@ -7368,6 +7457,13 @@ pub async fn run_with_preview_config(
                     }
                 }
                 if let Event::Mouse(mouse) = &incoming {
+                    if !view.modal_open()
+                        && matches!(mouse.kind, event::MouseEventKind::Down(event::MouseButton::Left))
+                        && view.actions_hit.get().contains((mouse.column, mouse.row).into())
+                    {
+                        open_help(&browser, &mut view);
+                        continue;
+                    }
                     let preview_clicked = matches!(mouse.kind,crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left))
                         && !view.modal_open() && view.session_preview.borrow().terminals.visible
                         && view.session_preview.borrow().terminals.area.contains((mouse.column,mouse.row).into());
@@ -7392,7 +7488,9 @@ pub async fn run_with_preview_config(
                 let previous_terminal = view.terminals.borrow().active;
                 let wants_preview = matches!(&incoming, Event::Key(key)
                     if key.code == KeyCode::F(5) && key.modifiers == KeyModifiers::NONE);
-                let terminal_input = if view.terminal_focused() && !wants_preview {
+                let terminal_input = if forward_released_key {
+                    view.terminals.borrow_mut().forward_input(&incoming, packet.key.as_ref())
+                } else if view.terminal_focused() && !wants_preview {
                     view.terminals.borrow_mut().input_rich(&incoming, packet.key.as_ref())
                 } else { Ok(crate::inline_terminal::Input::Pass) };
                 match terminal_input {
@@ -7417,6 +7515,7 @@ pub async fn run_with_preview_config(
                         }
                         continue;
                     },
+                    Ok(crate::inline_terminal::Input::Pass) if forward_released_key => continue,
                     Ok(crate::inline_terminal::Input::Pass) => (),
                     Err(error) => { view.message = Some(error.to_string()); continue; }
                 }
@@ -7434,7 +7533,7 @@ pub async fn run_with_preview_config(
                     if let Some(code) = input_reader.take_navigation_release() {
                         view.folder_navigation.observe(KeyEvent::new_with_kind(code, KeyModifiers::NONE, KeyEventKind::Release), folder_focused, now);
                     }
-                    let action = handle_key(&mut browser, &mut view, key);
+                    let action = handle_mapped_key(&mut browser, &mut view, key);
                     if was_help && !view.help && key.code == KeyCode::Enter {
                         // An activation must not also accept a newly opened modal or
                         // resume the underlying session through queued Enter repeats.
@@ -8688,7 +8787,9 @@ mod cleanup_tests {
         let picker = view.open_sessions.as_ref().unwrap();
         assert_eq!(picker.selected.as_ref(), Some(&key));
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 12)).unwrap();
-        terminal.draw(|frame| picker.draw(frame, &browser)).unwrap();
+        terminal
+            .draw(|frame| picker.draw(frame, &browser, &Default::default()))
+            .unwrap();
         let rendered: String = terminal
             .backend()
             .buffer()
@@ -12973,7 +13074,7 @@ mod action_discovery_tests {
         for (width, height) in [(1, 20), (40, 1), (8, 4), (30, 10)] {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             terminal
-                .draw(|frame| draw_action_hint(frame, frame.area(), false, false))
+                .draw(|frame| draw_action_hint(frame, frame.area(), false, false, &View::default()))
                 .unwrap();
             assert!(lines(&terminal).last().unwrap().contains('?'));
         }
@@ -12981,14 +13082,14 @@ mod action_discovery_tests {
         terminal
             .draw(|frame| {
                 frame.render_widget(Paragraph::new(" ↓ "), Rect::new(36, 9, 3, 1));
-                draw_action_hint(frame, frame.area(), false, true);
+                draw_action_hint(frame, frame.area(), false, true, &View::default());
             })
             .unwrap();
         let rows = lines(&terminal);
         assert!(rows[9].contains("? Actions"));
         assert_eq!(terminal.backend().buffer()[(37, 9)].symbol(), "↓");
         terminal
-            .draw(|frame| draw_action_hint(frame, frame.area(), true, false))
+            .draw(|frame| draw_action_hint(frame, frame.area(), true, false, &View::default()))
             .unwrap();
         assert!(lines(&terminal)[9].contains("Ctrl+B Browser"));
     }

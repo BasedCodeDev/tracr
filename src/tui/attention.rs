@@ -500,6 +500,7 @@ pub(super) fn draw_focus(frame: &mut Frame<'_>, browser: &Browser, view: &View) 
             frame,
             &title,
             view.checkout_preview.attention_branch(browser),
+            &|text| view.bindings.footer(browser, view, text),
         );
     } else if view
         .checkout_preview
@@ -551,15 +552,24 @@ pub(super) fn draw_focus(frame: &mut Frame<'_>, browser: &Browser, view: &View) 
         let footer = Rect::new(area.x, area.bottom() - 1, area.width, 1);
         let mut left = footer;
         let actions = attention.reviewing() && !preview_active;
-        let exit_label = if area.width >= 80 {
-            " Shift+F5 / Alt+` Exit Attention mode "
-        } else {
-            " Shift+F5 / Alt+` Exit "
-        };
+        let exit_key = view.bindings.hint("attention.queue", "Shift+F5 / Alt+`");
+        let exit_label = format!(
+            " {exit_key} {} ",
+            if area.width >= 80 {
+                "Exit Attention mode"
+            } else {
+                "Exit"
+            }
+        );
+        let done_label = format!(
+            " {} Done & next ",
+            view.bindings.hint("attention.done", "F7")
+        );
+        let preview_label = format!(" {} Preview ", view.bindings.hint("preview.open", "F5"));
         for (label, hit) in [
             (Some(exit_label), &mut controls.exit),
-            (actions.then_some(" F7 Done & next "), &mut controls.done),
-            (actions.then_some(" F5 Preview "), &mut controls.preview),
+            (actions.then_some(done_label), &mut controls.done),
+            (actions.then_some(preview_label), &mut controls.preview),
         ] {
             let Some(label) = label else { continue };
             let width = left.width.min(label.len() as u16);
