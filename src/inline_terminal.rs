@@ -12,7 +12,7 @@ use ratatui::{
     layout::Rect,
     style::{Color, Modifier, Style},
     text::Span,
-    widgets::{Block, BorderType, Borders, Paragraph},
+    widgets::{Borders, Paragraph},
 };
 use std::{
     io::{self, Read, Write},
@@ -1398,18 +1398,8 @@ impl Manager {
         const TITLE: &str = " Codex ";
         // One cell for the corner and one for the stroke after the title.
         let frame_width = area.width.min(TITLE.len() as u16 + 2);
-        let border = Block::default()
+        let border = crate::tui::workspace_block(focused)
             .borders(Borders::LEFT | Borders::TOP)
-            .border_type(if focused {
-                BorderType::Thick
-            } else {
-                BorderType::Plain
-            })
-            .border_style(Style::default().fg(if focused {
-                Color::Cyan
-            } else {
-                Color::DarkGray
-            }))
             .title(TITLE);
         self.area = if framed { border.inner(area) } else { area };
         let Some(s) = self.sessions.iter_mut().find(|s| Some(s.id) == self.active) else {
@@ -2012,9 +2002,9 @@ mod tests {
             );
             if framed {
                 let (expected_heading, border_color, left_edge) = if focused {
-                    ("┏ Codex ━", Color::Cyan, "┃")
+                    ("┏ Codex ━", Color::Rgb(91, 124, 128), "┃")
                 } else {
-                    ("┌ Codex ─", Color::DarkGray, "│")
+                    ("┌ Codex ─", Color::Rgb(82, 82, 82), "│")
                 };
                 let heading = (0..9).map(|x| buffer[(x, 0)].symbol()).collect::<String>();
                 assert_eq!(heading, expected_heading);
@@ -3113,14 +3103,20 @@ time.sleep(60)
         assert_eq!(manager.sessions[0].size, (11, 29));
         assert_eq!(terminal.backend().buffer()[(0, 0)].symbol(), "O");
         assert_eq!(terminal.backend().buffer()[(10, 2)].symbol(), "┏");
-        assert_eq!(terminal.backend().buffer()[(10, 2)].fg, Color::Cyan);
+        assert_eq!(
+            terminal.backend().buffer()[(10, 2)].fg,
+            Color::Rgb(91, 124, 128)
+        );
         terminal
             .draw(|frame| {
                 manager.draw(frame, Rect::new(10, 2, 30, 12), false, true);
             })
             .unwrap();
         assert_eq!(terminal.backend().buffer()[(10, 2)].symbol(), "┌");
-        assert_eq!(terminal.backend().buffer()[(10, 2)].fg, Color::DarkGray);
+        assert_eq!(
+            terminal.backend().buffer()[(10, 2)].fg,
+            Color::Rgb(82, 82, 82)
+        );
 
         let reviewed = manager.session_terminals(&session_key);
         manager

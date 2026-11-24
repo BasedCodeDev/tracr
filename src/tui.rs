@@ -1164,7 +1164,7 @@ fn panel_layout(
     } else {
         let regions = Layout::vertical([Constraint::Ratio(1, 3), Constraint::Min(0)]).split(drawer);
         let folder_limit = regions[0];
-        let capacity = usize::from(block("", false).inner(folder_limit).height);
+        let capacity = usize::from(workspace_block(false).inner(folder_limit).height);
         let unused_rows = capacity.saturating_sub(view.folder_rows(browser).len()) as u16;
         let folders = Rect {
             height: folder_limit.height - unused_rows,
@@ -1182,13 +1182,13 @@ fn panel_layout(
 }
 
 fn draw_rail(frame: &mut Frame<'_>, area: Rect, mode: LayoutMode, title: &str) {
-    let mut rail = Block::default()
+    let mut rail = workspace_block(false)
         .borders(if mode == LayoutMode::Columns {
             Borders::LEFT
         } else {
             Borders::TOP
         })
-        .style(Style::default().fg(Color::DarkGray));
+        .title_style(Style::default().fg(Color::DarkGray));
     if mode != LayoutMode::Columns {
         rail = rail.title(title);
     }
@@ -1305,21 +1305,32 @@ impl Drop for TerminalGuard {
     }
 }
 fn block(title: &str, focused: bool) -> Block<'_> {
-    styled_block(focused).borders(Borders::ALL).title(title)
+    let color = if focused {
+        Color::Cyan
+    } else {
+        Color::DarkGray
+    };
+    bordered_block(focused, color).title(title)
 }
 
-fn styled_block<'a>(focused: bool) -> Block<'a> {
+pub(crate) fn workspace_block<'a>(focused: bool) -> Block<'a> {
+    let color = if focused {
+        Color::Rgb(91, 124, 128)
+    } else {
+        Color::Rgb(82, 82, 82)
+    };
+    bordered_block(focused, color)
+}
+
+fn bordered_block<'a>(focused: bool, color: Color) -> Block<'a> {
     Block::default()
+        .borders(Borders::ALL)
         .border_type(if focused {
             BorderType::Thick
         } else {
             BorderType::Plain
         })
-        .border_style(Style::default().fg(if focused {
-            Color::Cyan
-        } else {
-            Color::DarkGray
-        }))
+        .border_style(Style::default().fg(color))
 }
 
 /// Keep the counter inside the corners and reserve its columns before truncating the title.
@@ -1356,7 +1367,9 @@ fn git_history_block(
 }
 
 fn pane_block(title: &str, focused: bool) -> Block<'_> {
-    block(title, focused).padding(ratatui::widgets::Padding::new(0, 0, 1, 0))
+    workspace_block(focused)
+        .title(title)
+        .padding(ratatui::widgets::Padding::new(0, 0, 1, 0))
 }
 
 #[cfg(test)]
@@ -1383,6 +1396,14 @@ mod git_counter_tests {
                 assert_eq!(text, expected);
                 assert_eq!(buffer[(0, 0)].symbol(), if focused { "┏" } else { "┌" });
                 assert_eq!(buffer[(11, 0)].symbol(), if focused { "┓" } else { "┐" });
+                assert_eq!(
+                    buffer[(0, 0)].fg,
+                    if focused {
+                        Color::Rgb(91, 124, 128)
+                    } else {
+                        Color::Rgb(82, 82, 82)
+                    }
+                );
             }
         }
     }
@@ -4139,7 +4160,7 @@ fn draw_session_frame(frame: &mut Frame<'_>, area: Rect, title: &str, focused: b
         Line::from(title)
     };
     let frame_width = area.width.min(title.width() as u16 + 2);
-    let border = styled_block(focused)
+    let border = workspace_block(focused)
         .borders(Borders::LEFT | Borders::TOP)
         .title(title)
         .padding(ratatui::widgets::Padding::new(0, 0, 1, 0));
@@ -4167,7 +4188,7 @@ fn draw_pane(frame: &mut Frame<'_>, area: Rect, pane: usize, browser: &Browser, 
             let folders = view.folder_rows(browser);
             let selected = view.folder_selection(browser, &folders);
             let title = folder_title(browser, area.width.saturating_sub(2));
-            let block = block(&title, view.context() == 0);
+            let block = workspace_block(view.context() == 0).title(title);
             let list_body = block.inner(area);
             let visible_rows = usize::from(list_body.height);
             let scrolling = folders.len() > visible_rows;
@@ -11641,7 +11662,7 @@ mod cleanup_tests {
                 let cap = Layout::vertical([Constraint::Ratio(1, 3), Constraint::Min(0)])
                     .split(area)[0]
                     .height;
-                let visible = usize::from(block("", false).inner(folders).height);
+                let visible = usize::from(workspace_block(false).inner(folders).height);
                 let row_count = view.folder_rows(browser).len();
                 assert_eq!(folders.height, (row_count + 2).min(usize::from(cap)) as u16);
                 assert_eq!(git.y, folders.bottom());
@@ -12676,6 +12697,12 @@ mod action_discovery_tests {
                     _ => panels.git,
                 }
                 .unwrap();
+                if focus != 2 || panels.graph_visible {
+                    let corner = &terminal.backend().buffer()[(area.x, area.y)];
+                    assert_eq!(corner.symbol(), "┏");
+                    assert_eq!(corner.fg, Color::Rgb(91, 124, 128));
+                    assert_eq!(corner.bg, Color::Reset);
+                }
                 let rows = lines(&terminal);
                 let hint_y = if focus == 1 {
                     area.y
