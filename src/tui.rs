@@ -5372,8 +5372,8 @@ fn draw_pane_targets(
                     .find(|label| label.width() <= width)
                     .unwrap_or("[ n New ]");
                 ListItem::new(vec![
-                    Line::from(label).centered(),
                     Line::default(),
+                    Line::from(label).centered(),
                     Line::default(),
                 ])
             });
@@ -5428,10 +5428,19 @@ fn draw_pane_targets(
             frame.render_stateful_widget(
                 List::new(items)
                     .highlight_style(highlight)
-                    .highlight_symbol("> "),
+                    .highlight_symbol(if create_selected { "  " } else { "> " }),
                 inner,
                 &mut state,
             );
+            if create_selected
+                && inner.width > 0
+                && let Some(row) = count.checked_sub(state.offset())
+                && row < visible_rows / 3
+            {
+                // List puts its selection symbol on the first line of each item.
+                let y = inner.y + (row * 3 + 1) as u16;
+                frame.buffer_mut()[(inner.x, y)].set_symbol(">");
+            }
             let marker = if state.selected().is_some() { 2 } else { 0 };
             for (i, session) in sessions
                 .iter()
@@ -10915,9 +10924,11 @@ mod cleanup_tests {
                 terminal.backend_mut().resize(width, 12);
                 terminal.resize(Rect::new(0, 0, width, 12)).unwrap();
                 let rows = rendered_rows(&mut terminal, &browser, &view);
-                assert!(rows[8].contains(label), "{}", rows[8]);
-                assert_eq!(rows[8].chars().position(|c| c == '['), Some(start));
-                assert_eq!(rows[8].chars().nth(1), Some('>'));
+                assert!(rows[9].contains(label), "{}", rows[9]);
+                assert_eq!(rows[9].chars().position(|c| c == '['), Some(start));
+                assert_eq!(rows[9].chars().nth(1), Some('>'));
+                assert_eq!(rows[8].chars().nth(1), Some(' '));
+                assert_eq!(rows[10].chars().nth(1), Some(' '));
             }
             let expected = if sources == 1 {
                 Action::CreateNew(0)
@@ -10963,18 +10974,18 @@ mod cleanup_tests {
             press(&mut browser, &mut view, KeyCode::End);
             render(&mut terminal, &browser, &view);
             let buffer = terminal.backend().buffer();
-            let label = &buffer[(27, 8)];
+            let label = &buffer[(27, 9)];
             assert_eq!(label.symbol(), "[");
             assert_eq!(label.fg, Color::Reset);
             assert!(!label.modifier.contains(Modifier::BOLD));
-            assert_eq!(buffer[(1, 8)].symbol(), ">");
-            assert!((1..78).all(|x| buffer[(x, 8)].bg == tint));
+            assert_eq!(buffer[(1, 9)].symbol(), ">");
+            assert!((8..=10).all(|y| (1..78).all(|x| buffer[(x, y)].bg == tint)));
             assert_eq!(buffer[(27, 5)].bg, Color::Reset);
 
             press(&mut browser, &mut view, KeyCode::Up);
             render(&mut terminal, &browser, &view);
             let buffer = terminal.backend().buffer();
-            assert_eq!(buffer[(27, 8)].bg, Color::Reset);
+            assert_eq!(buffer[(27, 9)].bg, Color::Reset);
             assert!((1..78).all(|x| buffer[(x, 5)].bg == tint));
             assert!((3..78).any(|x| buffer[(x, 5)].fg == IDLE_COLOR));
 
