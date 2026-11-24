@@ -297,8 +297,9 @@ already approved.
 An older Codex terminal without a session ID can join the cycle when it and a
 live conversation are the only match in the same directory.
 
-Press **F5** to enter **Attention mode** and open the current session's preview
-dialog. Choose **Launch** to run the preview and **Stop preview** to return to
+Press **F5** to enter **Attention mode** and open the preview for the active
+terminal or the session selected in the focused panel. Choose **Launch** to
+run the preview and **Stop preview** to return to
 the revision prompt. **F5** reopens the preview from that prompt. Attention
 mode stays on between previews and when the queue is empty. In normal mode, **Shift+F5** edits
 the preview command.

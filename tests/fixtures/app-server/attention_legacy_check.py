@@ -258,6 +258,11 @@ with tempfile.TemporaryDirectory(prefix='tracr-attention-legacy-') as directory:
         assert 'Waiting for input or a result to review' in t.text()
         t.send(DRAWER)  # Exit Attention mode
         t.wait(lambda: 'Exit Attention mode' not in t.text())
+        t.send(DRAWER + b'O')
+        t.expect('Open sessions (2)')
+        t.select_open_session('Legacy second')
+        t.send(F5)
+        expect_review('second', 'A new result after review.')
         print('legacy routing and the focused review, approval, and revision loop: passed')
     finally:
         t.close()

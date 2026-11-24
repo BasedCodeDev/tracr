@@ -4840,6 +4840,7 @@ pub enum Action {
     Quit,
     Refresh,
     ResumeSelected,
+    ResumePreview,
     CancelResume,
     CreateNew(usize),
 }
@@ -5119,6 +5120,80 @@ fn open_conversation(
     execute_command(Command::Resume, browser, view)
 }
 
+fn preview_shortcut(browser: &mut Browser, view: &mut View) -> Action {
+    let selected = if let Some(Modal::OpenSessions(picker)) = view.workflow_modal() {
+        let rows = browser.open_sessions();
+        let Some((session, _)) = rows.get(picker.selection(&rows)) else {
+            return Action::Continue;
+        };
+        let key = session.key.clone();
+        view.open_sessions = None;
+        Some(key)
+    } else if view.modal_open() || view.checkout_preview.has_dialog() {
+        return Action::Continue;
+    } else if view.terminal_focused()
+        && let Some(owner) = view.checkout_preview_owner(browser)
+    {
+        attention::open_preview(view, owner);
+        return Action::Continue;
+    } else {
+        match view.context() {
+            0 => view
+                .folder_child(browser)
+                .map(|FolderChild::Conversation(key)| key.clone()),
+            1 => {
+                if let Some(id) = view.selected_session_terminal(browser) {
+                    open_session_terminal(browser, view, id);
+                    if view.message.is_none()
+                        && let Some(owner) = view.checkout_preview_owner(browser)
+                    {
+                        attention::open_preview(view, owner);
+                    }
+                    return Action::Continue;
+                }
+                selected_session(browser).map(|session| session.key)
+            }
+            _ => selected_git_session(browser, view).map(|annotation| annotation.session.key),
+        }
+    };
+    let key = match selected {
+        Some(key) => key,
+        None => {
+            if let Some(owner) = view.checkout_preview_owner(browser) {
+                attention::open_preview(view, owner);
+                return Action::Continue;
+            }
+            let Some(session) = selected_session(browser) else {
+                view.message = Some("Select a session to open its preview.".into());
+                return Action::Continue;
+            };
+            session.key
+        }
+    };
+    let hosted = {
+        let terminals = view.terminals.borrow();
+        terminals.hosted_session_id(&key).or_else(|| {
+            terminals
+                .open_terminals()
+                .find(|terminal| terminals.context_key(terminal, browser) == Some(&key))
+                .map(|terminal| terminal.id)
+        })
+    };
+    if let Some(id) = hosted {
+        open_session_terminal(browser, view, id);
+        if view.message.is_none()
+            && let Some(owner) = view.checkout_preview_owner(browser)
+        {
+            attention::open_preview(view, owner);
+        }
+        return Action::Continue;
+    }
+    match open_conversation(browser, view, key) {
+        Action::ResumeSelected => Action::ResumePreview,
+        action => action,
+    }
+}
+
 fn focus_sessions_at_folder(browser: &mut Browser, view: &mut View, folder: &Path) {
     if view.drawer_open {
         view.toggle_drawer();
@@ -5347,6 +5422,13 @@ fn stop_session_key(key: KeyEvent) -> bool {
 }
 
 pub fn handle_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Action {
+    if key.code == KeyCode::F(5) && key.modifiers == KeyModifiers::NONE {
+        return if key.kind == KeyEventKind::Press {
+            preview_shortcut(browser, view)
+        } else {
+            Action::Continue
+        };
+    }
     if attention_shortcut(key) {
         if key.kind == KeyEventKind::Press
             && !view.modal_open()
@@ -6430,6 +6512,7 @@ struct PendingResume {
     origin: FolderFilter,
     task: tokio::task::JoinHandle<Result<crate::domain::ResumeCommand, String>>,
     observed_cwd: Option<std::path::PathBuf>,
+    preview: bool,
 }
 impl Drop for PendingResume {
     fn drop(&mut self) {
@@ -7109,6 +7192,11 @@ pub async fn run_with_preview_config(
                                 if let Some(folder) = view.terminals.borrow().active_folder() {
                                     browser.open_folder(folder);
                                 }
+                                if ready.preview && let Some(owner) = view.checkout_preview_owner(&browser)
+                                    .filter(|owner| owner.key.as_ref() == Some(&command.session.key))
+                                {
+                                    attention::open_preview(&mut view, owner);
+                                }
                             }
                         } else {
                             save_folder(&mut browser, last_folder.as_deref(), &mut view);
@@ -7121,6 +7209,11 @@ pub async fn run_with_preview_config(
                                 view.terminals.borrow_mut().sync_folder(Some(&command.cwd));
                                 view.focus = 1;
                                 view.git_focus = false;
+                                if ready.preview && let Some(owner) = view.checkout_preview_owner(&browser)
+                                    .filter(|owner| owner.key.as_ref() == Some(&command.session.key))
+                                {
+                                    attention::open_preview(&mut view, owner);
+                                }
                             }
                             if let Err(error) = result { view.message = Some(format!("Could not resume Codex: {error}")); }
                         }
@@ -7245,18 +7338,12 @@ pub async fn run_with_preview_config(
                 }
                 if let Event::Key(key) = &incoming
                     && key.code == KeyCode::F(5)
-                    && matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT)
-                    && !view.modal_open()
+                    && key.modifiers == KeyModifiers::SHIFT
+                    && view.terminal_focused()
                     && let Some(owner) = view.checkout_preview_owner(&browser)
                 {
                     if key.kind == KeyEventKind::Press {
-                        if key.modifiers == KeyModifiers::SHIFT {
-                            if view.terminal_focused() {
-                                view.checkout_preview.press(owner, true);
-                            }
-                        } else {
-                            attention::open_preview(&mut view, owner);
-                        }
+                        view.checkout_preview.press(owner, true);
                     }
                     continue;
                 }
@@ -7303,7 +7390,9 @@ pub async fn run_with_preview_config(
                     || view.worktree_create.as_ref().is_some_and(|m| m.executing)
                     || view.hidden_dialogs.worktree_create.as_ref().is_some_and(|m| m.executing);
                 let previous_terminal = view.terminals.borrow().active;
-                let terminal_input = if view.terminal_focused() {
+                let wants_preview = matches!(&incoming, Event::Key(key)
+                    if key.code == KeyCode::F(5) && key.modifiers == KeyModifiers::NONE);
+                let terminal_input = if view.terminal_focused() && !wants_preview {
                     view.terminals.borrow_mut().input_rich(&incoming, packet.key.as_ref())
                 } else { Ok(crate::inline_terminal::Input::Pass) };
                 match terminal_input {
@@ -7659,11 +7748,17 @@ pub async fn run_with_preview_config(
                                 Err(error) => view.message = Some(format!("Could not start session: {error}")),
                             }
                         }
-                        Action::ResumeSelected => {
+                        Action::ResumeSelected | Action::ResumePreview => {
+                            let preview = matches!(action, Action::ResumePreview);
                             if browser.selected.as_ref().is_some_and(|key| reusable_terminal(&mut view, key)) {
                                 if view.message.is_none() {
                                     if let Some(folder) = view.terminals.borrow().active_folder() {
                                         browser.open_folder(folder);
+                                    }
+                                    if preview && let Some(owner) = view.checkout_preview_owner(&browser)
+                                        .filter(|owner| owner.key.as_ref() == browser.selected.as_ref())
+                                    {
+                                        attention::open_preview(&mut view, owner);
                                     }
                                 }
                                 continue;
@@ -7691,6 +7786,7 @@ pub async fn run_with_preview_config(
                                         pending[usize::from(view.dialog_area)] = Some(PendingResume {
                                             origin: browser.folder.clone(),
                                             observed_cwd,
+                                            preview,
                                             task: tokio::spawn(async move {
                                                 provider.prepare_resume(&session).await
                                             }),

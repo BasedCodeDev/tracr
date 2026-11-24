@@ -177,8 +177,11 @@ while True:
         path = home / 'terminal-input.bin'
         return path.read_bytes() if path.exists() else b''
 
-    terminal = open_terminal()
+    terminal = Terminal(args, start_in_sessions=False)
     try:
+        terminal.expect_focus('Folders')
+        terminal.expect('Task first')
+        assert not (home / 'launch.json').exists()
         command_path.unlink()
         terminal.send(F5)
         terminal.expect('Set up preview')
@@ -557,8 +560,10 @@ while True:
         terminal.close()
 
     git(main, 'worktree', 'add', '-q', str(checkout), 'feature')
-    terminal = open_terminal()
+    terminal = Terminal(args)
     try:
+        terminal.expect_focus('Sessions')
+        terminal.expect('Task first')
         terminal.send(F5)
         terminal.expect('Launch checkout preview?')
         approve(terminal)
