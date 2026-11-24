@@ -252,14 +252,33 @@ impl Controller {
         matches!(&self.state, Some(State::Running { owner, stop: Some(_), .. }) if terminal == Some(owner.id))
     }
 
-    pub(crate) fn draw_review(&self, frame: &mut Frame<'_>, title: &str) {
+    pub(crate) fn attention_branch<'a>(
+        &self,
+        browser: &'a crate::browser::Browser,
+    ) -> Option<&'a str> {
+        let root = match &self.state {
+            Some(State::Dialog(_, Dialog::Confirm(dialog))) => dialog.recipe.root(),
+            Some(State::Running { root, .. }) => root,
+            _ => return None,
+        };
+        browser
+            .repositories
+            .values()
+            .flat_map(|repo| &repo.worktrees)
+            .find(|tree| tree.path == root)?
+            .branch
+            .as_deref()?
+            .strip_prefix("refs/heads/")
+    }
+
+    pub(crate) fn draw_review(&self, frame: &mut Frame<'_>, title: &str, branch: Option<&str>) {
         if let Some(State::Running {
             stop: Some(_),
             review,
             ..
         }) = &self.state
         {
-            review.draw(frame, title);
+            review.draw(frame, title, branch);
         }
     }
 
@@ -296,14 +315,19 @@ impl Controller {
         }
     }
 
-    pub(crate) fn draw_attention_dialog(&self, frame: &mut Frame<'_>, title: &str) {
+    pub(crate) fn draw_attention_dialog(
+        &self,
+        frame: &mut Frame<'_>,
+        title: &str,
+        branch: Option<&str>,
+    ) {
         if let Some(State::Dialog(owner, dialog)) = &self.state
             && let Some((target, review)) = &self.pending_review
             && target == owner
         {
             let approved = matches!(dialog, Dialog::Confirm(confirmation)
                 if self.approved.contains(&confirmation.recipe.approval));
-            dialog.draw_review(frame, title, review, approved);
+            dialog.draw_review(frame, title, branch, review, approved);
         } else {
             self.draw_dialog(frame);
         }

@@ -143,7 +143,7 @@ impl Review {
             .min(self.scroll_limit.get());
     }
 
-    pub fn draw(&self, frame: &mut Frame<'_>, title: &str) {
+    pub fn draw(&self, frame: &mut Frame<'_>, title: &str, branch: Option<&str>) {
         let heading = "Preview running";
         self.stop_area.set(Rect::default());
         self.summary_area.set(Rect::default());
@@ -160,7 +160,7 @@ impl Review {
         }
 
         let title = title.trim();
-        let title_rows = u16::from(!title.is_empty() && max_height >= 5);
+        let title_rows = u16::from((!title.is_empty() || branch.is_some()) && max_height >= 5);
         let title_pad = title_rows * u16::from(max_height >= 14);
         let bordered = compact_width >= 19 && max_height >= 5 + title_rows;
         let vertical_pad = u16::from(bordered && max_height >= 12);
@@ -206,7 +206,7 @@ impl Review {
             width: title_area.width.saturating_sub(1),
             ..title_area
         };
-        frame.render_widget(Paragraph::new(crate::browser::safe_text(title)), title_area);
+        draw_header(frame, title_area, title, branch);
         let reply = if bordered {
             let panel = Block::default()
                 .borders(Borders::ALL)
@@ -250,6 +250,29 @@ impl Review {
     }
 }
 
+pub(super) fn draw_header(frame: &mut Frame<'_>, area: Rect, title: &str, branch: Option<&str>) {
+    use unicode_width::UnicodeWidthStr;
+    let width = usize::from(area.width);
+    let mut title_width = width;
+    if let Some(branch) = branch {
+        let reserved = if title.is_empty() { 0 } else { 2 };
+        let branch = crate::tui::ellipsize(
+            crate::browser::safe_text(branch),
+            width.saturating_sub(reserved),
+        );
+        title_width = width.saturating_sub(branch.width() + 1);
+        frame.render_widget(Paragraph::new(branch).right_aligned(), area);
+    }
+    let title = crate::tui::ellipsize(crate::browser::safe_text(title), title_width);
+    frame.render_widget(
+        Paragraph::new(title),
+        Rect {
+            width: title_width as u16,
+            ..area
+        },
+    );
+}
+
 fn shell_content_width(width: u16, height: u16) -> u16 {
     let pad = modal::shell_padding(width, height);
     width.saturating_sub(pad.left + pad.right + 2)
@@ -280,7 +303,7 @@ mod tests {
                     .add_modifier(Modifier::BOLD | Modifier::REVERSED);
                 frame.render_widget(Paragraph::new("Codex").style(bright), frame.area());
                 modal::draw_overlay(frame, background, None, |frame| {
-                    review.draw(frame, "Update review flow");
+                    review.draw(frame, "Update review flow", Some("topic"));
                 });
             })
             .unwrap();
@@ -294,6 +317,22 @@ mod tests {
                     .collect()
             })
             .collect()
+    }
+
+    #[test]
+    fn header_fits_the_title_around_the_right_aligned_branch() {
+        for (title, branch, expected) in [
+            ("Task", Some("fix/a"), "Task   fix/a"),
+            ("A long task title", Some("fix/a"), "A lon… fix/a"),
+            ("Task", Some("feature/long"), "… feature/l…"),
+            ("Task", None, "Task        "),
+        ] {
+            let mut terminal = Terminal::new(TestBackend::new(12, 1)).unwrap();
+            terminal
+                .draw(|frame| draw_header(frame, frame.area(), title, branch))
+                .unwrap();
+            assert_eq!(rows(terminal.backend().buffer()), [expected]);
+        }
     }
 
     #[test]
@@ -315,6 +354,7 @@ mod tests {
             let reply_text = row("First review line");
             let stop = review.stop_area.get();
 
+            assert_eq!(row("topic"), session_title);
             assert!(session_title < reply_title);
             assert!(reply_title < reply_text && reply_text < usize::from(stop.y));
             let screen = lines.join("\n");
@@ -389,9 +429,9 @@ mod tests {
                 terminal
                     .draw(|frame| {
                         if running {
-                            review.draw(frame, "**Title**");
+                            review.draw(frame, "**Title**", Some("feature"));
                         } else {
-                            dialog.draw_review(frame, "**Title**", &review, false);
+                            dialog.draw_review(frame, "**Title**", Some("feature"), &review, false);
                         }
                     })
                     .unwrap();

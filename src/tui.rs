@@ -2162,7 +2162,7 @@ fn draw_modal(frame: &mut Frame<'_>, browser: &Browser, view: &View, modal: Moda
                 .find(|terminal| Some(terminal.id) == terminals.active)
                 .map(|terminal| terminals.display_title(terminal, browser));
             view.checkout_preview
-                .draw_review(frame, title.as_deref().unwrap_or(""));
+                .draw_review(frame, title.as_deref().unwrap_or(""), None);
         }
         Modal::TerminalRecovery(dialog) => dialog.draw(frame),
         Modal::Error(dialog) => dialog.draw(frame),
@@ -3964,7 +3964,7 @@ fn draw_search(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
     );
 }
 
-fn ellipsize(mut text: String, width: usize) -> String {
+pub(crate) fn ellipsize(mut text: String, width: usize) -> String {
     use unicode_segmentation::UnicodeSegmentation;
     use unicode_width::UnicodeWidthStr;
 

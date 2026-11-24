@@ -39,10 +39,17 @@ impl Dialog {
         }
     }
 
-    pub fn draw_review(&self, frame: &mut Frame<'_>, name: &str, review: &Review, approved: bool) {
+    pub fn draw_review(
+        &self,
+        frame: &mut Frame<'_>,
+        name: &str,
+        branch: Option<&str>,
+        review: &Review,
+        approved: bool,
+    ) {
         if let Self::Confirm(dialog) = self {
             let text = if approved {
-                format!("{name}\n\nWhat to review")
+                "What to review".to_owned()
             } else {
                 let command = shell_words::join(&dialog.recipe.command);
                 let scope = match dialog.recipe.approval {
@@ -50,7 +57,7 @@ impl Dialog {
                     Approval::Override(..) => "this checkout",
                 };
                 format!(
-                    "{name}\n\nPreview command\n{command}\nLaunch approves this command for {scope} during this Tracr run.\n\nWhat to review"
+                    "Preview command\n{command}\nLaunch approves this command for {scope} during this Tracr run.\n\nWhat to review"
                 )
             };
             dialog.scroll.draw(
@@ -63,6 +70,7 @@ impl Dialog {
                 },
                 &Confirmation::BUTTONS,
                 true,
+                Some((name, branch)),
             );
         } else {
             self.draw(frame);
@@ -557,6 +565,7 @@ impl Scroll {
         layout: impl Fn(u16) -> Paragraph<'static>,
         buttons: &[Button<Choice>],
         pad_body: bool,
+        header: Option<(&str, Option<&str>)>,
     ) {
         let inner = modal::shell(frame, title, 68, 16);
         let fits = inner.width >= 28 && inner.height >= 7;
@@ -570,6 +579,18 @@ impl Scroll {
             regions.body.union(regions.status).inner(Margin::new(1, 1))
         } else {
             regions.body
+        };
+        let body = if let Some((title, branch)) = header {
+            let [header, _, notes] = Layout::vertical([
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Min(1),
+            ])
+            .areas(body);
+            super::review::draw_header(frame, header, title, branch);
+            notes
+        } else {
+            body
         };
         self.limit.set(crate::scrollbar::responsive_paragraph(
             frame, body, self.value, layout,
@@ -649,6 +670,7 @@ impl Confirmation {
             },
             &Self::BUTTONS,
             true,
+            None,
         );
     }
 }
@@ -683,6 +705,7 @@ impl Failure {
             |_| modal::wrapped_body(&self.error),
             &Self::BUTTONS,
             false,
+            None,
         );
     }
 }

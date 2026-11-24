@@ -496,12 +496,20 @@ pub(super) fn draw_focus(frame: &mut Frame<'_>, browser: &Browser, view: &View) 
         let inner = crate::modal::shell(frame, "Attention mode", 56, 7);
         crate::modal::static_body(frame, inner, "Waiting for input or a result to review");
     } else if view.checkout_preview.has_dialog() {
-        view.checkout_preview.draw_attention_dialog(frame, &title);
+        view.checkout_preview.draw_attention_dialog(
+            frame,
+            &title,
+            view.checkout_preview.attention_branch(browser),
+        );
     } else if view
         .checkout_preview
         .shows_review(view.terminals.borrow().active)
     {
-        view.checkout_preview.draw_review(frame, &title);
+        view.checkout_preview.draw_review(
+            frame,
+            &title,
+            view.checkout_preview.attention_branch(browser),
+        );
     } else if view.checkout_preview.preparing_review() {
         let inner = crate::modal::shell(frame, "Review", 52, 7);
         crate::modal::static_body(frame, inner, "Preparing preview…");

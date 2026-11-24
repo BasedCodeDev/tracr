@@ -277,6 +277,7 @@ while True:
         heading_row = next(i for i, line in enumerate(lines) if 'Launch checkout preview?' in line)
         session_row = next(i for i, line in enumerate(lines) if 'Task first' in line and i > heading_row)
         border = lines[heading_row].index('╭')
+        assert 'feature' in lines[session_row].split('Task first', 1)[1]
         assert session_row == heading_row + 2
         assert lines[session_row].index('Task first') == border + 3
         terminal.send(b'\x1b[19~\t')  # F8 leaves the review open.
@@ -301,6 +302,7 @@ while True:
         terminal.send(F5_REPEAT + F5_RELEASE + b'\x1b[O\x1b[I')
         terminal.expect('Preview running')
         terminal.expect('Loading review notes')
+        assert any('feature' in terminal.line(i).partition('Task first')[2] for i in range(terminal.dimensions[0]))
         assert running(first['leader'])
         terminal.wait(lambda: (home / 'review-first.waiting').exists())
         (home / 'review-first.release').touch()
