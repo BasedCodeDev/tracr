@@ -119,6 +119,9 @@ with tempfile.TemporaryDirectory(prefix='tracr-attention-legacy-') as directory:
         t.expect('Review the first checkout.')
         t.send(F5)
         t.wait(lambda: 'Preview running' not in t.text() and 'Stopping preview' not in t.text())
+        t.expect('Exit Attention mode')
+        t.send(DRAWER)
+        t.wait(lambda: 'Exit Attention mode' not in t.text())
 
         settings(second=working)
         t.send(DRAWER + b'o')
@@ -150,14 +153,6 @@ with tempfile.TemporaryDirectory(prefix='tracr-attention-legacy-') as directory:
             deadline = time.monotonic() + 2.4
             t.wait(lambda: time.monotonic() >= deadline)
 
-        def toggle():
-            t.send(DRAWER + b'?')
-            t.expect('Search:')
-            t.send(b'Attention mode')
-            t.expect('Attention mode: Off')
-            t.send(b'\r')
-            t.wait(lambda: 'Actions & shortcuts' not in t.text())
-
         def expect_review(id, notes):
             t.expect('Launch checkout preview?')
             t.expect(f'Legacy {id}')
@@ -169,14 +164,10 @@ with tempfile.TemporaryDirectory(prefix='tracr-attention-legacy-') as directory:
         stop_preview(False)
         settings(first=waiting)
         settings_seen()
-        toggle()
-        t.expect('Approval needed Legacy first')
-        assert not t.drawer_focused()
-
-        t.send(b'\r')
-        time.sleep(.2)
-        settings(first=working)
+        # F5 starts with this session even when another needs approval.
+        t.send(F5)
         expect_review('second', 'Review the second checkout.')
+        t.expect('Exit Attention mode')
         t.send(b'\r')
         t.expect('Preview running')
         stop_preview(True)

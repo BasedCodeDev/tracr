@@ -285,7 +285,7 @@ Stash rows are read-only: Enter describes the stash, and worktree creation is
 unavailable. Creating or removing stashes refreshes the history automatically.
 
 Sessions is the main workspace. Tracr starts with the drawer expanded and Folders
-focused so the current location is visible. Press
+focused so the current location is visible. In normal mode, press
 **Alt+backtick** (the key below Escape, no Shift needed) to toggle the drawer.
 The drawer shortcut works while coding and over dialogs.
 
@@ -293,15 +293,15 @@ Press **Alt+tilde** (Alt+Shift+backtick) or choose **Next attention** in the
 Actions menu to jump to an open Codex worktree terminal. Tracr prioritizes
 sessions waiting for approval or input, then idle sessions whose latest turn
 is complete. For a completed turn, Tracr starts a preview if its command is
-already approved. Press **F5** to set up or approve a preview from the terminal.
+already approved.
 An older Codex terminal without a session ID can join the cycle when it and a
 live conversation are the only match in the same directory.
 
-Turn on **Attention mode** in the Actions menu. From a full-screen terminal,
-open the drawer with **Alt+backtick** and press **?** for Actions. Attention
-mode opens an input or approval prompt first, then presents completed work
-in the preview launch dialog. Choose **Launch** to run the preview and
-**Stop preview** to return to the revision prompt.
+Press **F5** to enter **Attention mode** and open the current session's preview
+dialog. Choose **Launch** to run the preview and **Stop preview** to return to
+the revision prompt. **F5** reopens the preview from that prompt. Attention
+mode stays on between previews and when the queue is empty. In normal mode, **Shift+F5** edits
+the preview command.
 
 After you submit an answer or revision, Tracr advances when fresh activity
 confirms that the same Codex session started working within six seconds.
@@ -847,7 +847,7 @@ command = ["./scripts/preview", "--open"]
 ```
 
 **This checkout only** saves an override in the active Tracr config. Both
-choices take effect immediately. Press **Shift+F5** to edit the current command.
+choices take effect immediately. In normal mode, press **Shift+F5** to edit the current command.
 With a checkout override active, choose **Use shared command** with Ctrl+D to
 clear the override.
 

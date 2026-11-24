@@ -2738,7 +2738,6 @@ pub(crate) fn render_picker(
 enum Command {
     ToggleDrawer,
     NextAttention,
-    ToggleAttention,
     OpenSessions,
     OpenFolderSession,
     CreateWorktree,
@@ -2802,7 +2801,6 @@ fn available_when_folders_hidden(command: Command) -> bool {
         Command::FolderToggle
             | Command::OpenSessions
             | Command::NextAttention
-            | Command::ToggleAttention
             | Command::BackgroundTerminal
             | Command::Help
             | Command::Quit
@@ -3125,16 +3123,6 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
     }
     entries.push((ToggleDrawer, "Navigation", "Alt+`", "Toggle Tracr drawer"));
     entries.push((NextAttention, "Navigation", "Alt+~", "Next attention"));
-    entries.push((
-        ToggleAttention,
-        "Navigation",
-        "",
-        if view.attention.enabled {
-            "Attention mode: On"
-        } else {
-            "Attention mode: Off"
-        },
-    ));
     if view.browser_drawer_pinned() {
         for entry in &mut entries {
             if entry.0 == ToggleDrawer || (entry.0 == GitReturn && !view.git_zoomed) {
@@ -6065,7 +6053,6 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
     match command {
         Command::ToggleDrawer => view.toggle_drawer(),
         Command::NextAttention => attention::next(browser, view),
-        Command::ToggleAttention => attention::toggle(browser, view),
         Command::BackgroundTerminal => view.terminals.borrow_mut().background(),
         Command::GitSelectWorktree => {
             if view.git_hidden || view.git_size_limited {
@@ -7259,12 +7246,17 @@ pub async fn run_with_preview_config(
                 if let Event::Key(key) = &incoming
                     && key.code == KeyCode::F(5)
                     && matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT)
-                    && !view.attention.enabled
-                    && view.terminal_focused()
+                    && !view.modal_open()
                     && let Some(owner) = view.checkout_preview_owner(&browser)
                 {
                     if key.kind == KeyEventKind::Press {
-                        view.checkout_preview.press(owner, key.modifiers == KeyModifiers::SHIFT);
+                        if key.modifiers == KeyModifiers::SHIFT {
+                            if view.terminal_focused() {
+                                view.checkout_preview.press(owner, true);
+                            }
+                        } else {
+                            attention::open_preview(&mut view, owner);
+                        }
                     }
                     continue;
                 }

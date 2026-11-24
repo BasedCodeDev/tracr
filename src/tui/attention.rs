@@ -1,6 +1,7 @@
 use super::{View, open_session_terminal};
 use crate::{
     browser::{Browser, Update},
+    checkout_preview::Owner,
     domain::{RuntimeStatus, SessionKey},
     git_discovery::Outcome,
     inline_terminal::{Manager, Session, Submission},
@@ -43,11 +44,12 @@ pub struct Attention {
 struct Controls {
     exit: Rect,
     done: Rect,
+    preview: Rect,
 }
 
 struct FocusedItem {
-    terminal: u64,
-    key: SessionKey,
+    owner: Owner,
+    review: bool,
     turn: Option<String>,
 }
 
@@ -200,7 +202,7 @@ impl Attention {
     }
 
     pub(super) fn reviewing(&self) -> bool {
-        self.enabled && self.focus.as_ref().is_some_and(|item| item.turn.is_some())
+        self.enabled && self.focus.as_ref().is_some_and(|item| item.review)
     }
 
     pub(super) fn cancel_handoff(&mut self) -> bool {
@@ -418,16 +420,33 @@ pub(super) fn poll_focus(browser: &Browser, view: &mut View) -> bool {
         return true;
     }
     if let Some(item) = &view.attention.focus
-        && !view.checkout_preview_owner(browser).is_some_and(|owner| {
-            owner.id == item.terminal
-                && owner.key.as_ref() == Some(&item.key)
-                && available_worktree(browser, &owner.folder)
-        })
+        && !view
+            .checkout_preview_owner(browser)
+            .is_some_and(|owner| owner == item.owner && owner.folder.is_dir())
     {
         advance(view);
         return true;
     }
+    let attention = &mut view.attention;
+    if let Some(item) = &mut attention.focus
+        && item.review
+        && item.turn.is_none()
+        && let Some(turn) = latest_review(&attention.sessions, &item.owner)
+    {
+        item.turn = Some(turn);
+        return true;
+    }
     false
+}
+
+fn latest_review(
+    sessions: &BTreeMap<SessionKey, SessionAttention>,
+    owner: &Owner,
+) -> Option<String> {
+    let session = sessions.get(owner.key.as_ref()?)?;
+    (session.rank()?.0 == Priority::Review)
+        .then(|| session.latest.clone())
+        .flatten()
 }
 
 fn active_title(browser: &Browser, view: &View) -> String {
@@ -464,7 +483,8 @@ pub(super) fn draw_focus(frame: &mut Frame<'_>, browser: &Browser, view: &View) 
         match attention
             .focus
             .as_ref()
-            .map(|item| browser.runtime_status(&item.key))
+            .and_then(|item| item.owner.key.as_ref())
+            .map(|key| browser.runtime_status(key))
         {
             Some(RuntimeStatus::Waiting { approval: true, .. }) => "Approval needed",
             Some(RuntimeStatus::Waiting { input: true, .. }) => "Input needed",
@@ -531,6 +551,7 @@ pub(super) fn draw_focus(frame: &mut Frame<'_>, browser: &Browser, view: &View) 
         for (label, hit) in [
             (Some(exit_label), &mut controls.exit),
             (actions.then_some(" F7 Done & next "), &mut controls.done),
+            (actions.then_some(" F5 Preview "), &mut controls.preview),
         ] {
             let Some(label) = label else { continue };
             let width = left.width.min(label.len() as u16);
@@ -577,24 +598,24 @@ pub(super) fn focus_input(event: &Event, browser: &mut Browser, view: &mut View)
     let pressed =
         |code| key.is_some_and(|key| key.code == code && key.modifiers == KeyModifiers::NONE);
     if hit(controls.exit) || view.attention.in_queue() && pressed(KeyCode::Esc) {
-        toggle(browser, view);
+        exit(view);
         return true;
     }
     if holds_terminal(view) {
         return true;
     }
     if view.attention.reviewing() && !preview_has_control(view) {
+        if hit(controls.preview) {
+            if let Some(owner) = view.checkout_preview_owner(browser) {
+                open_preview(view, owner);
+            }
+            return true;
+        }
         if pressed(KeyCode::F(7)) || hit(controls.done) {
             retire_review(&mut view.attention);
             advance(view);
             return true;
         }
-    }
-    if pressed(KeyCode::F(5)) && view.attention.reviewing() && !preview_has_control(view) {
-        if let Some(owner) = view.checkout_preview_owner(browser) {
-            view.checkout_preview.prepare_review(owner);
-        }
-        return true;
     }
     matches!(event, Event::Key(key)
         if super::attention_shortcut(*key)
@@ -653,14 +674,21 @@ fn exit(view: &mut View) {
     view.attention.notice = None;
 }
 
-pub(super) fn toggle(browser: &mut Browser, view: &mut View) {
-    if view.attention.enabled {
-        exit(view);
-        return;
+pub(super) fn open_preview(view: &mut View, owner: Owner) {
+    if view.drawer_open {
+        view.toggle_drawer();
     }
+    view.focus = 1;
+    view.git_focus = false;
     view.attention.enabled = true;
     view.attention.notice = None;
-    focus_next(browser, view);
+    let turn = latest_review(&view.attention.sessions, &owner);
+    view.attention.focus = Some(FocusedItem {
+        owner: owner.clone(),
+        review: true,
+        turn,
+    });
+    view.checkout_preview.prepare_review(owner);
 }
 
 pub(super) fn advance(view: &mut View) {
@@ -686,8 +714,9 @@ pub(super) fn complete_handoff(view: &mut View) {
 fn retire_review(attention: &mut Attention) {
     if let Some(item) = &attention.focus
         && let Some(turn) = &item.turn
+        && let Some(key) = &item.owner.key
     {
-        attention.reviewed.insert(item.key.clone(), turn.clone());
+        attention.reviewed.insert(key.clone(), turn.clone());
     }
 }
 
@@ -703,11 +732,11 @@ pub(super) fn focus_next(browser: &mut Browser, view: &mut View) -> bool {
             && owner.key.as_ref() == Some(&key)
         {
             if turn.is_some() {
-                view.checkout_preview.prepare_review(owner);
+                view.checkout_preview.prepare_review(owner.clone());
             }
             view.attention.focus = Some(FocusedItem {
-                terminal: id,
-                key,
+                owner,
+                review: priority == Priority::Review,
                 turn,
             });
             return true;

@@ -314,14 +314,15 @@ impl Controller {
             Some(State::Running {
                 owner, stop: None, ..
             }) if owner.id == terminal => "Stopping preview…",
-            None if self.completion.as_ref().is_some_and(|completion| {
-                completion.owner.id == terminal && completion.expires.is_some()
-            }) =>
-            {
-                "Preview complete · F5 Preview"
-            }
+            None if self.completed_recently(terminal) => "Preview complete · F5 Preview",
             _ => "F5 Preview · Shift+F5 Edit",
         }
+    }
+
+    pub(crate) fn completed_recently(&self, terminal: u64) -> bool {
+        self.completion.as_ref().is_some_and(|completion| {
+            completion.owner.id == terminal && completion.expires.is_some()
+        })
     }
 
     pub(crate) fn input(&mut self, event: Event, status: impl FnOnce(&Owner) -> RuntimeStatus) {
