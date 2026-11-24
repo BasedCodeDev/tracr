@@ -13,6 +13,7 @@ use ratatui::{
     widgets::{Paragraph, Wrap},
 };
 use std::{cell::Cell, sync::Arc};
+use tokio::task::JoinHandle;
 
 pub(super) enum Action {
     Close,
@@ -92,6 +93,7 @@ pub(super) struct Editor {
     clear: bool,
     fits: Cell<bool>,
     feedback: Option<(String, bool)>,
+    copy_task: Option<JoinHandle<Result<(), String>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -102,6 +104,11 @@ enum EditButton {
 }
 
 impl Editor {
+    const COPY_FOCUS: usize = 1;
+    const SCOPE_FOCUS: usize = 2;
+    const FOOTER_FOCUS: usize = 3;
+    const LAUNCH_FOCUS: usize = 5;
+
     pub fn new(settings: Settings) -> Self {
         let effective = settings.effective();
         let setup = !matches!(effective, Ok(Some(_)));
@@ -121,6 +128,7 @@ impl Editor {
             clear: false,
             fits: Cell::new(false),
             feedback,
+            copy_task: None,
         }
     }
 
@@ -153,6 +161,23 @@ impl Editor {
         self.feedback = Some((error, true));
     }
 
+    pub async fn poll_copy(&mut self) -> bool {
+        if !self
+            .copy_task
+            .as_ref()
+            .is_some_and(|task| task.is_finished())
+        {
+            return false;
+        }
+        let task = self.copy_task.take().expect("finished copy");
+        self.feedback = Some(match task.await {
+            Ok(Ok(())) => ("Command copied.".into(), false),
+            Ok(Err(error)) => (error, true),
+            Err(error) => (format!("Copy failed: {error}"), true),
+        });
+        true
+    }
+
     fn arguments(&self) -> Result<Vec<String>, String> {
         let command = shell_words::split(&self.command)
             .map_err(|_| "Close the quote or finish the escaped character.".to_owned())?;
@@ -168,6 +193,10 @@ impl Editor {
             button(EditButton::Save, "Save", enabled, false),
             button(EditButton::SaveAndLaunch, "Save & launch", enabled, true),
         ]
+    }
+
+    fn copy_button(&self, busy: bool) -> Button<()> {
+        button((), "Copy", !busy && self.copy_task.is_none(), false)
     }
 
     fn paste(&mut self, text: &str) {
@@ -223,22 +252,30 @@ impl Editor {
         }
 
         let valid = self.arguments().is_ok();
-        let controls = [true, true, true, valid, valid];
+        let copy = self.copy_button(false);
+        let controls = [true, copy.enabled, true, true, valid, valid];
         if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) && key.kind == KeyEventKind::Press {
             modal::cycle(&mut self.focus, &controls, key.code == KeyCode::BackTab);
             return None;
         }
         if self.focus == 0 {
             if key.code == KeyCode::Enter && key.kind == KeyEventKind::Press {
-                if controls[4] {
-                    self.focus = 4;
+                if valid {
+                    self.focus = Self::LAUNCH_FOCUS;
                 }
             } else if modal::edit(&mut self.command, &mut self.caret, key) {
                 self.feedback = None;
             }
             return None;
         }
-        if self.focus == 1 {
+        if self.focus == Self::COPY_FOCUS {
+            if modal::activate(key, &[copy], 0).is_some() {
+                self.feedback = Some(("Copying command…".into(), false));
+                self.copy_task = Some(tokio::spawn(crate::clipboard::copy(self.command.clone())));
+            }
+            return None;
+        }
+        if self.focus == Self::SCOPE_FOCUS {
             if matches!(
                 key.code,
                 KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') | KeyCode::Enter
@@ -258,7 +295,7 @@ impl Editor {
             }
             return None;
         }
-        match modal::activate(key, &self.buttons(), self.focus - 2)? {
+        match modal::activate(key, &self.buttons(), self.focus - Self::FOOTER_FOCUS)? {
             EditButton::Cancel => Some(Action::Close),
             action => self.arguments().ok().map(|args| {
                 Action::Save(
@@ -326,14 +363,26 @@ impl Editor {
             rows[0],
         );
         let example = "e.g. ./scripts/preview --open";
+        let command_row = Layout::horizontal([
+            Constraint::Min(1),
+            Constraint::Length(1),
+            Constraint::Length(9),
+        ])
+        .split(rows[1]);
         modal::text_field(
             frame,
-            rows[1],
+            command_row[0],
             "Command",
             &self.command,
             self.caret,
             self.focus == 0 && !busy,
             !busy,
+        );
+        modal::buttons(
+            frame,
+            command_row[2].inner(Margin::new(0, 1)),
+            &[self.copy_button(busy)],
+            (self.focus == Self::COPY_FOCUS).then_some(0),
         );
         let scope = match self.scope {
             Scope::Shared => "Shared project",
@@ -342,9 +391,13 @@ impl Editor {
         frame.render_widget(
             Paragraph::new(format!(
                 "Save to  {scope}{}",
-                if self.focus == 1 { "  ‹ ›" } else { "" }
+                if self.focus == Self::SCOPE_FOCUS {
+                    "  ‹ ›"
+                } else {
+                    ""
+                }
             ))
-            .style(Style::default().fg(if self.focus == 1 {
+            .style(Style::default().fg(if self.focus == Self::SCOPE_FOCUS {
                 Color::Cyan
             } else {
                 Color::Gray
@@ -395,7 +448,7 @@ impl Editor {
         );
         if !busy {
             let buttons = self.buttons();
-            let selection = self.focus.checked_sub(2);
+            let selection = self.focus.checked_sub(Self::FOOTER_FOCUS);
             if compact {
                 let rows =
                     Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).split(rows[4]);
@@ -663,7 +716,7 @@ mod tests {
 
         editor.paste("demo '雪 with spaces' \"\"");
         assert!(editor.key(key(KeyCode::Enter)).is_none());
-        assert_eq!(editor.focus, 4);
+        assert_eq!(editor.focus, Editor::LAUNCH_FOCUS);
         let mut tiny = Terminal::new(TestBackend::new(20, 8)).unwrap();
         tiny.draw(|frame| editor.draw(frame, false)).unwrap();
         assert!(editor.key(key(KeyCode::Enter)).is_none());

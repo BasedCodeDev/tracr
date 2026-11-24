@@ -90,6 +90,10 @@ while True:
     args = [binary, '--config', str(config), '--codex-home', str(home), '--codex-bin', str(fake), str(nested)]
     record = checkout / 'preview.json'
     command_path = checkout / '.tracr-preview.toml'
+    clipboard = home / 'clipboard.txt'
+    copy = home / 'wl-copy'
+    copy.write_text('#!/bin/sh\ncat > "$TRACR_FIXTURE_CLIPBOARD"\n')
+    copy.chmod(0o755)
 
     def preview_cli(*extra, cwd=nested, check=True):
         return subprocess.run(
@@ -177,7 +181,12 @@ while True:
         path = home / 'terminal-input.bin'
         return path.read_bytes() if path.exists() else b''
 
-    terminal = Terminal(args, start_in_sessions=False)
+    terminal = Terminal(args, {
+        **os.environ,
+        'PATH': str(home) + os.pathsep + os.environ['PATH'],
+        'WAYLAND_DISPLAY': 'test-clipboard',
+        'TRACR_FIXTURE_CLIPBOARD': str(clipboard),
+    }, start_in_sessions=False)
     try:
         terminal.expect_focus('Folders')
         terminal.expect('Task first')
@@ -210,8 +219,19 @@ while True:
         terminal.expect('Edit preview')
         terminal.expect('python3 ./preview.py live')
         terminal.send(b'\x15')
+        draft = '  python3 ./preview.py "雪 ' + 'long argument ' * 6 + '  '
+        paste(terminal, draft)
+        terminal.expect('Close the quote')
+        terminal.send(b'\t')
+        terminal.expect('>[ Copy ]')
+        terminal.send(b'\r')
+        terminal.expect('Command copied.')
+        assert clipboard.read_bytes() == draft.encode()
+        assert command_path.read_bytes() == shared + b'# keep project comment\n'
+        assert not record.exists()
+        terminal.send(b'\x1b[Z\x15')
         paste(terminal, 'python3 ./preview.py local "one argument"')
-        terminal.send(b'\t\x1b[C')
+        terminal.send(b'\t\t\x1b[C')
         terminal.expect('This checkout only')
         terminal.send(b'\t\t\t')
         terminal.expect('>[ Save & launch ]')

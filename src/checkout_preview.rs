@@ -453,6 +453,9 @@ impl Controller {
             Some(State::Dialog(owner, _)) if active != Some(owner) || !interactive => {
                 self.state = None;
             }
+            Some(State::Dialog(_, Dialog::Edit(editor))) => {
+                return editor.poll_copy().await || completion_changed;
+            }
             Some(State::Saving(_, _, _, task)) if task.is_finished() => {
                 let Some(State::Saving(owner, editor, change, task)) = self.state.take() else {
                     unreachable!("finished save must own the task");
