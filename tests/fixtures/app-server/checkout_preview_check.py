@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -32,8 +33,21 @@ def running(pid):
 
 
 binary = str(Path(sys.argv[1]).resolve())
-with tempfile.TemporaryDirectory(prefix='tracr-checkout-preview-') as directory:
+with (
+    tempfile.TemporaryDirectory(prefix='tracr-checkout-preview-') as directory,
+    tempfile.TemporaryDirectory(prefix='pv-') as daemon_directory,
+    socket.socket(socket.AF_UNIX) as daemon,
+):
     home = Path(directory)
+    # Linked-worktree launches require a reachable control socket. The fake
+    # Codex executable continues to provide the terminal and app-server replies.
+    daemon_socket = Path(daemon_directory) / 's'
+    daemon.bind(str(daemon_socket))
+    daemon.listen(128)
+    control = home / 'app-server-control'
+    control.mkdir()
+    (control / 'app-server-control.sock').symlink_to(daemon_socket)
+
     main = home / 'main'
     main.mkdir()
     git(main, 'init', '-q')
@@ -213,6 +227,7 @@ while True:
         save_and_launch(terminal)
         setup = preview_moment(terminal, 'setup')
         assert setup['args'] == ['雪 and spaces', '']
+        assert '--remote' in json.loads((home / 'launch.json').read_text())['args']
         assert 'command = ["python3", "./preview.py", "setup", "雪 and spaces", ""]' in command_path.read_text()
         exit_attention(terminal, EDIT)
         stopped(terminal, setup)
@@ -610,6 +625,8 @@ while True:
         assert command_path.read_text() == 'invalid shared TOML'
         assert default_config.read_bytes() == previous
         terminal.send(F5)
+        terminal.expect('Launch details')
+        terminal.send(b'\x1b[6~')
         terminal.expect('Launch approves this command for this checkout')
         assert not record.exists()
         approve(terminal)
