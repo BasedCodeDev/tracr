@@ -1770,7 +1770,7 @@ fn git_session_spans(
 }
 
 enum Modal<'a> {
-    AttentionWaiting,
+    Attention,
     Bindings(&'a bindings::Editor),
     CheckoutSetup,
     CheckoutReview,
@@ -1805,8 +1805,8 @@ pub fn draw(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
     let fullscreen_terminal = !view.drawer_open && !view.preparing && active.is_some();
     let modal = if let Some(modal) = view.workflow_modal() {
         Some(modal)
-    } else if view.attention.in_queue() {
-        Some(Modal::AttentionWaiting)
+    } else if view.attention.enabled && attention::shows_modal(view) {
+        Some(Modal::Attention)
     } else if view.attention.enabled {
         attention::draw_focus(frame, browser, view);
         return;
@@ -2173,7 +2173,7 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
 fn draw_modal(frame: &mut Frame<'_>, browser: &Browser, view: &View, modal: Modal<'_>) {
     let hint = |s: &str| view.bindings.footer(browser, view, s);
     match modal {
-        Modal::AttentionWaiting => attention::draw_focus(frame, browser, view),
+        Modal::Attention => attention::draw_focus(frame, browser, view),
         Modal::Bindings(editor) => editor.draw(frame, &view.bindings),
         Modal::CheckoutSetup => view.checkout_preview.draw_dialog(frame, &hint),
         Modal::CheckoutReview => {

@@ -141,6 +141,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-attention-legacy-') as directory:
         t.expect('Preview running')
         t.expect('Legacy second')
         t.expect('Review the second checkout.')
+        t.expect('FAKE CODING SESSION')
         assert 'Launch checkout preview?' not in t.text()
 
         def stop_preview(focused):
@@ -158,7 +159,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-attention-legacy-') as directory:
             t.expect(f'Legacy {id}')
             t.expect('What to review')
             t.expect(notes)
-            assert 'FAKE CODING SESSION' not in t.text()
+            t.expect('FAKE CODING SESSION')
             assert 'Preview running' not in t.text()
 
         stop_preview(False)
@@ -220,6 +221,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-attention-legacy-') as directory:
         turns['second'] = [completed('ready-for-test', 'Check the second revision.')]
         settings(first=working)
         t.expect('Set up preview')
+        t.expect('FAKE CODING SESSION')
         t.send(b'\x1b')
         t.expect('Request a revision Legacy second')
         second_config.write_text('command = ["false"]\n')

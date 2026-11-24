@@ -471,6 +471,14 @@ pub(super) fn holds_terminal(view: &View) -> bool {
     view.attention.in_queue() || view.checkout_preview.preparing_review()
 }
 
+pub(super) fn shows_modal(view: &View) -> bool {
+    holds_terminal(view)
+        || view.checkout_preview.has_dialog()
+        || view
+            .checkout_preview
+            .shows_review(view.terminals.borrow().active)
+}
+
 pub(super) fn draw_focus(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
     let attention = &view.attention;
     let title = active_title(browser, view);
@@ -550,9 +558,7 @@ pub(super) fn draw_focus(frame: &mut Frame<'_>, browser: &Browser, view: &View) 
 
     if area.height > 0 {
         let footer = Rect::new(area.x, area.bottom() - 1, area.width, 1);
-        if attention.in_queue() {
-            frame.render_widget(ratatui::widgets::Clear, footer);
-        }
+        frame.render_widget(ratatui::widgets::Clear, footer);
         let mut left = footer;
         let actions = attention.reviewing() && !preview_active;
         let exit_key = view.bindings.hint("attention.queue", "Shift+F5 / Alt+`");
