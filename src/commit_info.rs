@@ -526,8 +526,8 @@ impl Dialog {
                         format!(" {label} "),
                         if i == self.tab {
                             Style::default()
-                                .fg(Color::Black)
-                                .bg(Color::Cyan)
+                                .fg(Color::Rgb(230, 230, 230))
+                                .bg(Color::Rgb(48, 65, 67))
                                 .add_modifier(Modifier::BOLD)
                         } else {
                             Style::default().add_modifier(Modifier::DIM)
@@ -895,8 +895,8 @@ mod tests {
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         for (width, height) in [(120, 40), (80, 24), (40, 18), (36, 16), (20, 8), (1, 1)] {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-            for tab in 0..3 {
-                info.tab = tab;
+            for (shortcut, label) in [('1', "1 "), ('2', "2 Files"), ('3', "3 Details")] {
+                info.key(key(KeyCode::Char(shortcut)));
                 terminal.draw(|frame| info.draw(frame)).unwrap();
                 let buffer = terminal.backend().buffer();
                 let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
@@ -908,6 +908,20 @@ mod tests {
                         "{width}x{height}: {text}"
                     );
                     assert!(text.contains("Close") && text.contains("y hash"), "{text}");
+                    let selected: String = buffer
+                        .content
+                        .iter()
+                        .filter(|cell| cell.bg == Color::Rgb(48, 65, 67))
+                        .map(|cell| {
+                            assert_eq!(cell.fg, Color::Rgb(230, 230, 230));
+                            assert!(cell.modifier.contains(Modifier::BOLD));
+                            cell.symbol()
+                        })
+                        .collect();
+                    assert!(
+                        selected.trim().starts_with(label),
+                        "{width}x{height}: selected tab {selected:?}"
+                    );
                 }
             }
         }
