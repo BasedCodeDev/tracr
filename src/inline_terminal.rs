@@ -1,5 +1,6 @@
 //! Terminal views and PTY management. Output is parsed before rendering.
 use crate::{
+    browser::Browser,
     domain::{LaunchCommand, RuntimeStatus, SessionKey},
     terminal_host::{self as host, Reply, Request},
 };
@@ -130,7 +131,7 @@ struct Pty {
     pending_input: std::cell::RefCell<std::collections::VecDeque<Vec<u8>>>,
     queued_bytes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     writer_status: mpsc::Receiver<String>,
-    output: mpsc::Receiver<Vec<u8>>,
+    output: mpsc::Receiver<(Option<u64>, Vec<u8>)>,
     io_stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     output_closed: bool,
     delivery_failed: bool,
@@ -153,6 +154,7 @@ pub(crate) struct Session {
     pub(crate) id: u64,
     pub(crate) key: Option<SessionKey>,
     pub(crate) codex_activity: Option<RuntimeStatus>,
+    pub(crate) codex_started_at: Option<u64>,
     pub(crate) title: String,
     title_thread: Option<titles::Thread>,
     tracks_title: bool,
@@ -201,6 +203,18 @@ impl Session {
         )
     }
 
+    fn has_legacy_codex_label(&self) -> bool {
+        self.key.is_none()
+            && !self.tracks_title
+            && self.title_thread.is_none()
+            && !self.switched_conversation
+            && (self.title == titles::untitled(&self.folder)
+                || self
+                    .title
+                    .strip_prefix("New session · ")
+                    .is_some_and(|path| path == self.folder.to_string_lossy()))
+    }
+
     fn status_span(&self, runtime: RuntimeStatus) -> Span<'static> {
         if self.stopping.is_some() {
             return Span::styled("closing", Style::default().fg(Color::DarkGray));
@@ -243,7 +257,7 @@ impl Session {
         self.pty.as_ref().expect("local PTY").write(bytes)
     }
 
-    fn writable(&self) -> bool {
+    pub(crate) fn writable(&self) -> bool {
         self.remote
             .as_ref()
             .is_none_or(|remote| remote.control.is_some())
@@ -411,7 +425,24 @@ pub struct ExitNotice {
 pub enum Input {
     Pass,
     Consumed,
+    Submitted(Submission),
     Reattached,
+}
+
+pub struct Submission {
+    pub(crate) started: Instant,
+    pub(crate) monotonic_ns: Option<u64>,
+}
+
+// CLOCK_MONOTONIC is shared by the UI and the terminal host.
+fn monotonic_ns() -> Option<u64> {
+    let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
+    // SAFETY: clock_gettime initializes the timespec on success.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, time.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let time = unsafe { time.assume_init() };
+    Some(u64::try_from(time.tv_sec).ok()? * 1_000_000_000 + u64::try_from(time.tv_nsec).ok()?)
 }
 fn tick_selection(s: &mut Session, visible: bool, height: u16) -> bool {
     if let Some(selection) = s.selection.as_ref().filter(|selection| {
@@ -484,6 +515,26 @@ impl Manager {
             .map(|session| session.id)
     }
 
+    pub(crate) fn context_key<'a>(
+        &'a self,
+        session: &'a Session,
+        browser: &'a Browser,
+    ) -> Option<&'a SessionKey> {
+        if let Some(key) = self.conversation_key(session) {
+            return Some(key);
+        }
+        // Older hosts give new Codex terminals a folder label but lack ID tracking.
+        if !session.has_legacy_codex_label() || session.is_closing() {
+            return None;
+        }
+        let key = browser.sole_live_context_key(&session.folder)?;
+        let ambiguous = self.open_terminals().any(|other| {
+            other.id != session.id
+                && (other.folder == session.folder || self.conversation_key(other) == Some(key))
+        });
+        (!ambiguous).then_some(key)
+    }
+
     pub(crate) fn display_status(
         &self,
         session: &Session,
@@ -497,7 +548,7 @@ impl Manager {
         session: &Session,
         browser: &crate::browser::Browser,
     ) -> RuntimeStatus {
-        self.conversation_key(session).map_or_else(
+        self.context_key(session, browser).map_or_else(
             || {
                 if session.title_thread.is_none() && !session.switched_conversation {
                     session.codex_activity.unwrap_or_default()
@@ -515,7 +566,7 @@ impl Manager {
         browser: &crate::browser::Browser,
     ) -> String {
         use crate::browser::safe_text;
-        let key = self.conversation_key(session);
+        let key = self.context_key(session, browser);
         if let Some(key) = key {
             let title = browser
                 .live_context_title(key)
@@ -535,24 +586,8 @@ impl Manager {
         if session.switched_conversation || session.title_thread.is_some() {
             return safe_text(&titles::untitled(&session.folder));
         }
-        if session.key.is_none() && !session.tracks_title && session.title_thread.is_none() {
-            let fallback = titles::untitled(&session.folder);
-            let legacy_label = session
-                .title
-                .strip_prefix("New session · ")
-                .is_some_and(|path| path == session.folder.to_string_lossy());
-            if legacy_label || session.title == fallback {
-                // Protocol v2 hosts predating session-ID capture only know the folder.
-                // Use this association for labels and require a one-to-one match.
-                if !self
-                    .open_terminals()
-                    .any(|other| other.id != session.id && other.folder == session.folder)
-                    && let Some(title) = browser.sole_live_context_title(&session.folder)
-                {
-                    return safe_text(title);
-                }
-                return safe_text(&fallback);
-            }
+        if session.has_legacy_codex_label() {
+            return safe_text(&titles::untitled(&session.folder));
         }
         safe_text(&session.title)
     }
@@ -857,7 +892,7 @@ impl Manager {
                     }
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        if tx.send(buffer[..n].to_vec()).is_err() {
+                        if tx.send((monotonic_ns(), buffer[..n].to_vec())).is_err() {
                             break;
                         }
                     }
@@ -915,6 +950,7 @@ impl Manager {
             id: self.next_id,
             key,
             codex_activity: None,
+            codex_started_at: None,
             title,
             title_thread: None,
             tracks_title: title_source.is_some(),
@@ -993,7 +1029,7 @@ impl Manager {
             }
             let mut received_output = false;
             for _ in 0..32 {
-                let bytes = match pty.output.try_recv() {
+                let (received_at, bytes) = match pty.output.try_recv() {
                     Ok(bytes) => bytes,
                     Err(mpsc::TryRecvError::Disconnected) => {
                         pty.output_closed = true;
@@ -1024,6 +1060,7 @@ impl Manager {
                             {
                                 // Activity emitted before the identity changed belongs to the old thread.
                                 s.codex_activity = None;
+                                s.codex_started_at = None;
                             }
                             // After an in-terminal switch, attach through the terminal ID.
                             s.switched_conversation |= leaves_launch;
@@ -1041,7 +1078,12 @@ impl Manager {
                     s.queries.advance(&mut queries, byte);
                     s.alternate_scroll = queries.alternate_scroll;
                     s.modes = queries.modes;
-                    s.codex_activity = queries.codex_activity;
+                    if s.codex_activity != queries.codex_activity {
+                        s.codex_activity = queries.codex_activity;
+                        if s.codex_activity == Some(RuntimeStatus::Running) {
+                            s.codex_started_at = received_at;
+                        }
+                    }
                     if queries.reset {
                         s.reset += 1;
                     }
@@ -1305,7 +1347,10 @@ impl Manager {
         Ok(Input::Consumed)
     }
     pub fn input(&mut self, event: &Event) -> io::Result<Input> {
-        self.input_rich(event, None)
+        self.input_rich(event, None).map(|result| match result {
+            Input::Submitted(_) => Input::Consumed,
+            other => other,
+        })
     }
     pub fn input_rich(
         &mut self,
@@ -1375,9 +1420,18 @@ impl Manager {
                 _ => Vec::new(),
             };
             if !bytes.is_empty() {
+                let submission = matches!(event, Event::Key(key) if key.code == KeyCode::Enter
+                    && key.kind == KeyEventKind::Press && key.modifiers == KeyModifiers::NONE)
+                .then(|| Submission {
+                    started: Instant::now(),
+                    monotonic_ns: monotonic_ns(),
+                });
                 s.write(bytes)?;
                 s.parser.set_scrollback(0);
                 s.selection = None;
+                if let Some(submission) = submission {
+                    return Ok(Input::Submitted(submission));
+                }
             }
         }
         Ok(Input::Consumed)
@@ -1768,6 +1822,7 @@ mod tests {
         let update =
             |browser: &mut Browser, entries: &[(&SessionKey, &str, RuntimeStatus)], error| {
                 browser.apply(Update::Live {
+                    poll_started: std::time::Instant::now(),
                     unsaved: Default::default(),
                     generation: browser.generation,
                     source: 0,
@@ -1779,6 +1834,7 @@ mod tests {
                         .iter()
                         .map(|(key, _, status)| ((*key).clone(), *status))
                         .collect(),
+                    folders: Default::default(),
                     sessions: BTreeMap::new(),
                     error,
                 });

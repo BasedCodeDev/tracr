@@ -10,6 +10,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     path::PathBuf,
     sync::Arc,
+    time::Instant,
 };
 use tokio::{
     sync::{Semaphore, mpsc},
@@ -115,7 +116,9 @@ pub enum Update {
     Live {
         generation: u64,
         source: usize,
+        poll_started: Instant,
         statuses: BTreeMap<SessionKey, RuntimeStatus>,
+        folders: BTreeMap<SessionKey, PathBuf>,
         sessions: BTreeMap<SessionKey, SessionSummary>,
         unsaved: BTreeMap<SessionKey, SessionSummary>,
         titles: BTreeMap<SessionKey, String>,
@@ -124,6 +127,7 @@ pub enum Update {
     StandaloneLive {
         generation: u64,
         source: usize,
+        poll_started: Instant,
         threads: BTreeMap<SessionKey, (RuntimeStatus, Option<SessionSummary>)>,
     },
     Ready {
@@ -193,6 +197,7 @@ pub struct SourceState {
     pub live: BTreeMap<SessionKey, RuntimeStatus>,
     pub live_error: Option<String>,
     pub live_checked: bool,
+    live_folders: BTreeMap<SessionKey, PathBuf>,
     live_sessions: BTreeMap<SessionKey, SessionSummary>,
     unsaved_live_sessions: BTreeMap<SessionKey, SessionSummary>,
     standalone: BTreeMap<SessionKey, (RuntimeStatus, Option<SessionSummary>)>,
@@ -633,6 +638,7 @@ impl Browser {
             // Preserve partial first-load observations through a cancelled refresh.
             source.committed.append(&mut source.staging);
             source.live.clear();
+            source.live_folders.clear();
             source.live_sessions.clear();
             source.unsaved_live_sessions.clear();
             source.standalone.clear();
@@ -655,6 +661,7 @@ impl Browser {
             source.committed.remove(key);
             source.staging.remove(key);
             source.live.remove(key);
+            source.live_folders.remove(key);
             source.live_sessions.remove(key);
             source.standalone.remove(key);
             source.live_titles.remove(key);
@@ -721,6 +728,13 @@ impl Browser {
             })
             .collect()
     }
+    pub(crate) fn live_status(&self, key: &SessionKey) -> Option<(usize, RuntimeStatus)> {
+        self.sources
+            .iter()
+            .enumerate()
+            .find_map(|(index, source)| Some((index, *source.live.get(key)?)))
+    }
+
     pub fn runtime_status(&self, key: &SessionKey) -> RuntimeStatus {
         if let Some(status) = self.sources.iter().find_map(|source| source.live.get(key)) {
             return *status;
@@ -745,7 +759,7 @@ impl Browser {
         RuntimeStatus::Unknown
     }
 
-    fn standalone_status(&self, key: &SessionKey) -> Option<RuntimeStatus> {
+    pub(crate) fn standalone_status(&self, key: &SessionKey) -> Option<RuntimeStatus> {
         self.sources
             .iter()
             .find_map(|source| source.standalone.get(key).map(|(status, _)| *status))
@@ -918,17 +932,38 @@ impl Browser {
             .and_then(SessionSummary::context_title)
     }
 
-    pub(crate) fn sole_live_context_title(&self, folder: &std::path::Path) -> Option<&str> {
+    pub(crate) fn sole_live_context_key(&self, folder: &std::path::Path) -> Option<&SessionKey> {
+        if self
+            .sources
+            .iter()
+            .zip(&self.specs)
+            .any(|(source, spec)| matches!(spec, SourceSpec::Codex { .. }) && !source.live_checked)
+        {
+            return None;
+        }
         let mut matches = self
             .sources
             .iter()
-            .flat_map(|source| source.live_sessions.values())
-            .filter(|session| session.cwd.as_deref() == Some(folder));
-        let session = matches.next()?;
-        if matches.next().is_some() || session.archived {
+            .flat_map(|source| {
+                source
+                    .live_folders
+                    .iter()
+                    .map(move |(key, path)| (source, key, path))
+            })
+            .filter(|(_, key, path)| key.provider.0 == "codex" && path.as_path() == folder);
+        let (source, key, _) = matches.next()?;
+        if matches.next().is_some() {
             return None;
         }
-        self.live_context_title(&session.key)
+        let live_archived = source
+            .live_sessions
+            .get(key)
+            .is_some_and(|session| session.archived);
+        (!live_archived
+            && self
+                .session_record(key)
+                .is_some_and(|session| !session.archived))
+        .then_some(key)
     }
 
     pub(crate) fn keys_with_prefix<'a>(
@@ -966,16 +1001,18 @@ impl Browser {
         })
     }
 
+    pub(crate) fn session_record(&self, key: &SessionKey) -> Option<&SessionSummary> {
+        self.sources.iter().find_map(|source| {
+            source
+                .staging
+                .get(key)
+                .or_else(|| source.committed.get(key))
+                .or_else(|| source.live_sessions.get(key))
+        })
+    }
+
     pub(crate) fn session_folder(&self, key: &SessionKey) -> Option<&std::path::Path> {
-        self.sources
-            .iter()
-            .find_map(|source| {
-                source
-                    .staging
-                    .get(key)
-                    .or_else(|| source.committed.get(key))
-                    .or_else(|| source.live_sessions.get(key))
-            })
+        self.session_record(key)
             .and_then(|session| session.cwd.as_deref())
     }
 
@@ -1349,6 +1386,7 @@ impl Browser {
             Update::Live {
                 source,
                 statuses,
+                folders,
                 sessions,
                 unsaved,
                 titles,
@@ -1360,10 +1398,12 @@ impl Browser {
                     || state.live_error != *error
                     || if error.is_some() {
                         !state.live.is_empty()
+                            || !state.live_folders.is_empty()
                             || !state.live_sessions.is_empty()
                             || !state.unsaved_live_sessions.is_empty()
                     } else {
                         state.live != *statuses
+                            || state.live_folders != *folders
                             || state.live_sessions != *sessions
                             || state.unsaved_live_sessions != *unsaved
                             || state.live_titles != *titles
@@ -1415,6 +1455,7 @@ impl Browser {
             Update::Live {
                 source,
                 statuses,
+                folders,
                 sessions,
                 unsaved,
                 titles,
@@ -1424,6 +1465,11 @@ impl Browser {
                 self.sources[source].live_checked = error.is_none();
                 self.sources[source].live = if error.is_none() {
                     statuses
+                } else {
+                    BTreeMap::new()
+                };
+                self.sources[source].live_folders = if error.is_none() {
+                    folders
                 } else {
                     BTreeMap::new()
                 };
@@ -1547,6 +1593,7 @@ impl Discovery {
                     )));
                     self.tasks.push(tokio::spawn(async move {
                         loop {
+                            let mut poll_started = Instant::now();
                             let error = match crate::providers::codex_live::LiveClient::connect(
                                 &binary,
                                 config.clone(),
@@ -1554,9 +1601,11 @@ impl Discovery {
                             .await
                             {
                                 Ok(mut client) => loop {
+                                    poll_started = Instant::now();
                                     match client.session_snapshot().await {
                                         Ok(snapshot) => {
                                             let mut statuses = BTreeMap::new();
+                                            let mut folders = BTreeMap::new();
                                             let mut sessions = BTreeMap::new();
                                             let mut unsaved = BTreeMap::new();
                                             let mut titles = BTreeMap::new();
@@ -1570,13 +1619,20 @@ impl Discovery {
                                                 if let Some(session) = thread.unsaved {
                                                     unsaved.insert(key.clone(), session);
                                                 }
+                                                if let Some(folder) =
+                                                    thread.cwd.filter(|path| path.is_absolute())
+                                                {
+                                                    folders.insert(key.clone(), folder);
+                                                }
                                                 statuses.insert(key, thread.status);
                                             }
                                             if tx
                                                 .send(Update::Live {
                                                     generation,
                                                     source,
+                                                    poll_started,
                                                     statuses,
+                                                    folders,
                                                     sessions,
                                                     unsaved,
                                                     titles,
@@ -1598,7 +1654,9 @@ impl Discovery {
                                 .send(Update::Live {
                                     generation,
                                     source,
+                                    poll_started,
                                     statuses: BTreeMap::new(),
+                                    folders: BTreeMap::new(),
                                     sessions: BTreeMap::new(),
                                     unsaved: BTreeMap::new(),
                                     titles: BTreeMap::new(),
@@ -1784,6 +1842,7 @@ async fn poll_standalone(
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         interval.tick().await;
+        let poll_started = Instant::now();
         let config_for_scan = config.clone();
         let statuses = tokio::task::spawn_blocking(move || {
             crate::providers::codex_standalone::snapshot(&config_for_scan)
@@ -1819,6 +1878,7 @@ async fn poll_standalone(
             .send(Update::StandaloneLive {
                 generation,
                 source,
+                poll_started,
                 threads,
             })
             .is_err()

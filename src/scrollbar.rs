@@ -80,12 +80,40 @@ pub(crate) fn paragraph(frame: &mut Frame<'_>, area: Rect, text: Paragraph<'_>, 
 }
 
 pub(crate) fn paragraph_in(buffer: &mut Buffer, area: Rect, text: Paragraph<'_>, top: u16) -> u16 {
+    paragraph_layout(buffer, area, text, top, |text, _| text)
+}
+
+/// Rebuild width-dependent content if the scrollbar takes a column.
+pub(crate) fn responsive_paragraph(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    top: u16,
+    layout: impl Fn(u16) -> Paragraph<'static>,
+) -> u16 {
+    paragraph_layout(
+        frame.buffer_mut(),
+        area,
+        layout(area.width),
+        top,
+        |_, width| layout(width),
+    )
+}
+
+fn paragraph_layout<'a>(
+    buffer: &mut Buffer,
+    area: Rect,
+    text: Paragraph<'a>,
+    top: u16,
+    resize: impl FnOnce(Paragraph<'a>, u16) -> Paragraph<'a>,
+) -> u16 {
     let full_total = text.line_count(area.width);
     let body = content_area(area, full_total);
-    let total = if body.width == area.width {
-        full_total
+    let (text, total) = if body.width == area.width {
+        (text, full_total)
     } else {
-        text.line_count(body.width)
+        let text = resize(text, body.width);
+        let total = text.line_count(body.width);
+        (text, total)
     };
     let max = total
         .saturating_sub(usize::from(body.height))

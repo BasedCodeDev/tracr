@@ -135,6 +135,8 @@ pub(crate) struct Terminal {
     pub backlogged: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_activity: Option<RuntimeStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_started_at: Option<u64>,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]

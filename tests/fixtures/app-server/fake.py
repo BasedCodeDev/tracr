@@ -71,7 +71,11 @@ if len(sys.argv) > 1 and sys.argv[1] in ('resume', '--cd'):
     if settings.get('ignore_term'):
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
     tty.setraw(0)
+    marker = sys.argv[-1] if settings.get('attention_terminal_marker') and sys.argv[1] == 'resume' else None
     def report_size(*_):
+        if marker and _:
+            height = os.get_terminal_size(0).lines
+            os.write(1, f'\x1b7\x1b[{height-1};1HCOMPOSER {marker}\x1b8'.encode())
         if settings.get('report_size'):
             # Rapid drawer/fullscreen changes can deliver nested SIGWINCH signals.
             previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGWINCH})
@@ -100,7 +104,8 @@ if len(sys.argv) > 1 and sys.argv[1] in ('resume', '--cd'):
     os.write(1, b'FAKE CODING SESSION\r\n')
     if settings.get('scroll_fixture'):
         height = os.get_terminal_size(0).lines
-        os.write(1, f'\x1b[{height-1};1HCOMPOSER\x1b[1;{height-2}r\x1b[{height-2};1H'.encode())
+        composer = f'COMPOSER {marker}' if marker else 'COMPOSER'
+        os.write(1, f'\x1b[{height-1};1H{composer}\x1b[1;{height-2}r\x1b[{height-2};1H'.encode())
         for index in range(200):
             os.write(1, f'\r\n\x1b[31mHISTORY-{index:04}\x1b[0m'.encode())
         os.write(1, f'\x1b[r\x1b[{height-1};9H'.encode())
@@ -110,6 +115,9 @@ if len(sys.argv) > 1 and sys.argv[1] in ('resume', '--cd'):
     report_key_events = False
     while True:
         key = os.read(0, 1)
+        if key == b'\r' and settings.get('attention_hosted_fixture'):
+            if json.loads((home / 'fake.json').read_text()).get('attention_hosted_turn') == Path.cwd().name:
+                os.write(1, b'\x1b]7501;state=working:app=codex\x07\x1b]7501;state=idle:app=codex\x07')
         if settings.get('session_title_fixture'):
             if key in (b'1', b'2', b'3'):
                 thread_id = f'{int(key):08d}-0000-4000-8000-abcdef000000'
@@ -190,11 +198,23 @@ with (home / 'requests.jsonl').open('a', buffering=1) as log:
                     item['name'] = 'Guardian review'  # Ordinary sessions with this name must remain visible.
             if settings.get('malformed'):
                 result['data'].append({'id':'invalid'})
+            for row in result['data']:
+                if folder := settings.get('db_folders', {}).get(row.get('id')):
+                    row['cwd'] = folder
             if params.get('useStateDbOnly') and settings.get('db_empty'):
                 result={'data':[],'nextCursor':None}
             if params.get('useStateDbOnly') and settings.get('db_cwd'):
                 for row in result['data']: row['cwd']=settings['db_cwd']
             print(json.dumps({'method':'thread/status/changed','params':{}}), flush=True)
+        elif method == 'thread/turns/list' and request['params'].get('itemsView') == 'notLoaded':
+            params = request['params']
+            thread = params['threadId']
+            assert params == dict(threadId=thread, itemsView='notLoaded', limit=1, sortDirection='desc')
+            if thread == 'second' and (gate := settings.get('attention_gate')):
+                (home / f'attention-{gate}.waiting').write_text(str(os.getpid()))
+                while not (home / f'attention-{gate}.release').exists():
+                    time.sleep(.01)
+            result = {'data': settings.get('attention_turns', {}).get(thread, [])[:1], 'nextCursor': None}
         elif method == 'thread/turns/list' and 'review_turns' in settings:
             assert request['params'] == dict(threadId='first', itemsView='full', limit=5, sortDirection='desc')
             if gate := settings.get('review_gate'):
@@ -202,6 +222,10 @@ with (home / 'requests.jsonl').open('a', buffering=1) as log:
                 while not (home / f'review-{gate}.release').exists():
                     time.sleep(.01)
             result = {'data': settings['review_turns'], 'nextCursor': None}
+        elif method == 'thread/turns/list' and 'attention_turns' in settings:
+            thread = request['params']['threadId']
+            assert request['params'] == dict(threadId=thread, itemsView='full', limit=5, sortDirection='desc')
+            result = {'data': settings['attention_turns'].get(thread, []), 'nextCursor': None}
         elif method == 'thread/read':
             assert request['params']['includeTurns'] is False
             thread_id = request['params']['threadId']

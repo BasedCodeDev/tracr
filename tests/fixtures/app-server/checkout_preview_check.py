@@ -12,6 +12,7 @@ import tomllib
 from pty_support import Terminal
 
 F5 = b'\x1b[15~'
+ALT_BACKTICK = b'\x1b`'
 EDIT = b'\x1b[15;2~'
 F5_REPEAT = b'\x1b[15;1:2~'
 F5_RELEASE = b'\x1b[15;1:3~'
@@ -73,11 +74,12 @@ while True:
     shutil.copyfile(Path(__file__).with_name('fake.py'), fake)
     fake.chmod(0o755)
 
-    def settings(status='idle', **options):
+    def settings(status='idle', *, live_threads=None, **options):
         path = home / 'fake.next.json'
         path.write_text(json.dumps(dict(
             db_cwd=str(nested), read_cwd=str(nested), scroll_fixture=True, review_mouse=True,
-            live_threads=dict(first=dict(type=status, activeFlags=[])),
+            attention_terminal_marker=True,
+            live_threads=live_threads if live_threads is not None else dict(first=dict(type=status, activeFlags=[])),
             **options,
         )))
         path.replace(home / 'fake.json')
@@ -88,6 +90,10 @@ while True:
     args = [binary, '--config', str(config), '--codex-home', str(home), '--codex-bin', str(fake), str(nested)]
     record = checkout / 'preview.json'
     command_path = checkout / '.tracr-preview.toml'
+    clipboard = home / 'clipboard.txt'
+    copy = home / 'wl-copy'
+    copy.write_text('#!/bin/sh\ncat > "$TRACR_FIXTURE_CLIPBOARD"\n')
+    copy.chmod(0o755)
 
     def preview_cli(*extra, cwd=nested, check=True):
         return subprocess.run(
@@ -145,6 +151,16 @@ while True:
         terminal.expect('>[ Save & launch ]')
         terminal.send(b'\r')
 
+    def exit_attention(terminal, key=ALT_BACKTICK):
+        terminal.expect('Exit Attention mode')
+        terminal.send(key)
+        terminal.wait(lambda: 'Exit Attention mode' not in terminal.text())
+
+    def launch_from_editor(terminal):
+        terminal.send(EDIT)
+        terminal.expect('Edit preview')
+        save_and_launch(terminal)
+
     def turn(turn_id, status, text):
         return dict(id=turn_id, status=status, items=[
             dict(id=turn_id, type='agentMessage', text=text, phase='final_answer')
@@ -165,13 +181,22 @@ while True:
         path = home / 'terminal-input.bin'
         return path.read_bytes() if path.exists() else b''
 
-    terminal = open_terminal()
+    terminal = Terminal(args, {
+        **os.environ,
+        'PATH': str(home) + os.pathsep + os.environ['PATH'],
+        'WAYLAND_DISPLAY': 'test-clipboard',
+        'TRACR_FIXTURE_CLIPBOARD': str(clipboard),
+    }, start_in_sessions=False)
     try:
+        terminal.expect_focus('Folders')
+        terminal.expect('Task first')
+        assert not (home / 'launch.json').exists()
         command_path.unlink()
         terminal.send(F5)
         terminal.expect('Set up preview')
         terminal.expect('Shared project')
-        terminal.expect('COMPOSER')
+        terminal.expect('Exit Attention mode')
+        assert 'COMPOSER' not in terminal.text()
         paste(terminal, '"unclosed')
         terminal.expect('Close the quote')
         terminal.send(b'\x15')
@@ -183,7 +208,7 @@ while True:
         setup = preview_moment(terminal, 'setup')
         assert setup['args'] == ['雪 and spaces', '']
         assert 'command = ["python3", "./preview.py", "setup", "雪 and spaces", ""]' in command_path.read_text()
-        terminal.send(F5)
+        exit_attention(terminal, EDIT)
         stopped(terminal, setup)
         terminal.expect('F5 Preview')
         record.unlink()
@@ -194,8 +219,19 @@ while True:
         terminal.expect('Edit preview')
         terminal.expect('python3 ./preview.py live')
         terminal.send(b'\x15')
+        draft = '  python3 ./preview.py "雪 ' + 'long argument ' * 6 + '  '
+        paste(terminal, draft)
+        terminal.expect('Close the quote')
+        terminal.send(b'\t')
+        terminal.expect('>[ Copy ]')
+        terminal.send(b'\r')
+        terminal.expect('Command copied.')
+        assert clipboard.read_bytes() == draft.encode()
+        assert command_path.read_bytes() == shared + b'# keep project comment\n'
+        assert not record.exists()
+        terminal.send(b'\x1b[Z\x15')
         paste(terminal, 'python3 ./preview.py local "one argument"')
-        terminal.send(b'\t\x1b[C')
+        terminal.send(b'\t\t\x1b[C')
         terminal.expect('This checkout only')
         terminal.send(b'\t\t\t')
         terminal.expect('>[ Save & launch ]')
@@ -229,42 +265,60 @@ while True:
         terminal.send(b'\x1b')
         terminal.expect('F5 Preview')
 
+        settings(review_turns=[turn('approval', 'completed', '## **Check approval**')])
         terminal.send(F5)
         terminal.expect('Launch checkout preview?')
+        terminal.send(b'\x1b[6~')
+        terminal.expect('Check approval')
+        assert '**Check approval**' not in terminal.text()
+        terminal.send(b'\x1b[5~')
         terminal.expect('>[ Launch ]')
         lines = [terminal.line(i) for i in range(terminal.dimensions[0])]
         heading_row = next(i for i, line in enumerate(lines) if 'Launch checkout preview?' in line)
-        checkout_row = next(i for i, line in enumerate(lines) if str(checkout)[:24] in line and i > heading_row)
+        session_row = next(i for i, line in enumerate(lines) if 'Task first' in line and i > heading_row)
         border = lines[heading_row].index('╭')
-        assert checkout_row == heading_row + 2
-        assert lines[checkout_row].index(str(checkout)[:24]) == border + 3
-        terminal.send(b'\t')
+        assert 'feature' in lines[heading_row].split('Launch checkout preview?', 1)[1]
+        assert 'feature' not in lines[session_row]
+        assert session_row == heading_row + 2
+        assert lines[session_row].index('Task first') == border + 3
+        terminal.send(b'\x1b[19~\t')  # F8 leaves the review open.
         terminal.expect('>[ Cancel ]')
-        terminal.send(b'\x1b')
+        exit_attention(terminal)
         terminal.wait(lambda: 'Launch checkout preview?' not in terminal.text())
         assert not record.exists()
-        terminal.send(F5)
-        terminal.expect('Launch checkout preview?')
         settings(review_gate='first', review_turns=[
             turn('working', 'inProgress', 'INCOMPLETE-REPLY'),
-            turn('done', 'completed', 'CHECK REVIEW FILTER\n' + 'Review line.\n' * 32 + 'REVIEW END'),
+            turn('done', 'completed',
+                 '# CHECK REVIEW FILTER\n\n'
+                 '| Component | Outcome | Verification | Follow-up |\n'
+                 '| --- | --- | --- | --- |\n'
+                 '| **Preview** | Passed | Verified | Ready |\n\n'
+                 + 'Review line.\n' * 32 + 'REVIEW END'),
         ])
+        terminal.send(F5)
+        terminal.expect('Launch checkout preview?')
         approve(terminal)
         first = preview_moment(terminal, 'live')
 
         terminal.send(F5_REPEAT + F5_RELEASE + b'\x1b[O\x1b[I')
         terminal.expect('Preview running')
         terminal.expect('Loading review notes')
+        assert any('feature' in terminal.line(i).partition('Task first')[2] for i in range(terminal.dimensions[0]))
         assert running(first['leader'])
         terminal.wait(lambda: (home / 'review-first.waiting').exists())
         (home / 'review-first.release').touch()
         terminal.expect('What to review')
         terminal.expect('CHECK REVIEW FILTER')
+        terminal.expect('Preview │ Passed')
+        assert '# CHECK REVIEW FILTER' not in terminal.text()
+        assert '**Preview**' not in terminal.text()
         assert 'INCOMPLETE-REPLY' not in terminal.text()
         terminal.send(b'\x1b[6~' * 8)
         terminal.expect('REVIEW END')
         terminal.resize(16, 40)
         terminal.expect('What to review')
+        terminal.send(b'\x1b[5~' * 20)
+        terminal.expect('Component: Preview')
         terminal.expect('>[ Stop preview ]')
         assert 'feature' not in terminal.line(0)
         assert all(text not in terminal.text() for text in ('Session details', 'Checkout', 'window switcher'))
@@ -274,13 +328,9 @@ while True:
         terminal.send(b'blocked-keys ' + ENTER_REPEAT + ENTER_RELEASE)
         paste(terminal, 'blocked-paste')
         click(terminal, 0, 0)
-        terminal.send(b'\x1b`')
-        terminal.expect_focus('Folders · ')
-        assert running(first['leader'])
-        terminal.send(b'\x1b[B')
-        assert running(first['leader'])
-        terminal.send(b'\x1b`')
         terminal.expect('Preview running')
+        assert not terminal.drawer_focused()
+        assert running(first['leader'])
         assert received() == before
         assert (checkout / 'launches').read_text().splitlines() == ['live']
 
@@ -297,6 +347,9 @@ while True:
         settings(review_gate='retired', review_turns=[turn('old', 'completed', 'RETIRED REPLY')])
         record.unlink()
         terminal.send(F5)
+        terminal.expect('Launch checkout preview?')
+        assert not record.exists()
+        approve(terminal)
         retired = preview_moment(terminal, 'live')
         waiting = home / 'review-retired.waiting'
         terminal.wait(waiting.exists)
@@ -325,6 +378,8 @@ while True:
         stopped(terminal, completed)
         terminal.expect('F5 Preview')
         assert 'Preview complete' not in terminal.text()
+        # The completion hint belongs to the normal terminal footer.
+        exit_attention(terminal)
         terminal.send(b'\x1b[I')
         terminal.expect('Preview complete · F5 Preview')
 
@@ -361,7 +416,8 @@ while True:
 
         settings()
         record.unlink()
-        terminal.send(F5)
+        exit_attention(terminal)
+        launch_from_editor(terminal)
         backgrounded = preview_moment(terminal, 'live')
         terminal.send(b'\x1b`')
         terminal.expect_focus('Folders · ')
@@ -380,7 +436,7 @@ while True:
         terminal.send(b'\r')
         terminal.expect('F5 Preview')
         record.unlink()
-        terminal.send(F5)
+        launch_from_editor(terminal)
         switched = preview_moment(terminal, 'live')
         terminal.expect('Preview running')
         terminal.send(b'\x1b`g')
@@ -389,6 +445,127 @@ while True:
         terminal.send(b'\x1b[F\r')
         stopped(terminal, switched)
         terminal.expect('F5 Preview')
+
+        # Both terminals need attention. Check their live status in the picker
+        # and identify the attached terminal by its visible composer.
+        approval = dict(type='active', activeFlags=['waitingOnApproval'])
+        user_input = dict(type='active', activeFlags=['waitingOnUserInput'])
+        titles = {session: {'name': f'Task {session}'} for session in ('first', 'second')}
+        settings(live_threads=dict(first=approval, second=user_input), live_metadata=titles)
+        terminal.resize(30, 120)
+
+        def expect_attached(session, waiting):
+            terminal.send(b'\x1b`o')
+            terminal.expect('Open sessions (2)')
+            terminal.expect('Approval · Task first')
+            if waiting == 2:
+                terminal.expect('Input · Task second')
+            terminal.expect(f'COMPOSER {session}')
+
+        def close_picker():
+            terminal.send(b'\x1b')
+            terminal.wait(lambda: 'Open sessions (2)' not in terminal.text())
+
+        expect_attached('second', 2)
+        inputs = received()
+        terminal.send(b'\x1b~')
+        close_picker()
+        terminal.action('Next attention')
+        terminal.wait(lambda: 'Actions & shortcuts' not in terminal.text() and not terminal.drawer_focused())
+        terminal.expect('F5 Preview')
+        expect_attached('first', 2)
+        close_picker()
+        terminal.send(b'\x1b`')
+        terminal.expect('F5 Preview')
+        # Shifted backtick in CSI-u with a press, repeat, and release.
+        terminal.send(b'\x1b[96;4u\x1b[96;4:2u\x1b[96;4:3u')
+        expect_attached('second', 2)
+        close_picker()
+        terminal.send(b'\x1b~')
+        terminal.expect('F5 Preview')
+        expect_attached('first', 2)
+        close_picker()
+
+        # An idle terminal is eligible once its latest completed turn is verified.
+        idle = dict(type='idle', activeFlags=[])
+        completed = turn('already-completed', 'completed', 'Check the ready checkout.')
+        idle_preview = dict(live_threads=dict(first=approval, second=idle),
+                            live_metadata=titles, attention_turns=dict(second=[completed]))
+        settings(**idle_preview, attention_gate='initial')
+        terminal.wait((home / 'attention-initial.waiting').exists)
+        terminal.send(b'o')
+        terminal.expect('Open sessions (2)')
+        terminal.expect('Idle · Task second')
+        close_picker()
+        terminal.send(b'\x1b`\x1b~')
+        terminal.expect('Checking for completed work')
+        record.unlink(missing_ok=True)
+        command_path.write_text('command = ["python3", "./preview.py", "live", "ready"]\n')
+        (home / 'attention-initial.release').touch()
+        terminal.wait(lambda: 'Checking for completed work' not in terminal.text(), timeout=4)
+        terminal.send(b'\x1b~')
+        expect_attached('second', 1)
+        assert 'Launch checkout preview?' not in terminal.text()
+        assert not record.exists()
+        close_picker()
+        terminal.send(b'\x1b`' + F5)
+        terminal.expect('Launch checkout preview?')
+        approve(terminal)
+        manual = preview_moment(terminal, 'live')
+        assert manual['args'] == ['ready']
+        terminal.expect('Preview running')
+        terminal.send(F5)
+        stopped(terminal, manual)
+        terminal.expect('F5 Preview')
+        exit_attention(terminal)
+
+        # With both destinations available, a waiting session takes precedence.
+        terminal.send(b'\x02')
+        terminal.expect('Sessions')
+        terminal.action('Next attention')
+        terminal.wait(lambda: 'Actions & shortcuts' not in terminal.text() and not terminal.drawer_focused())
+        expect_attached('first', 1)
+        close_picker()
+        assert received() == inputs, received()[len(inputs):]
+
+        # The completed turn stays eligible and the now-approved preview launches.
+        record.unlink()
+        terminal.send(b'\x1b~')
+        auto = preview_moment(terminal, 'live')
+        terminal.expect('Check the ready checkout.')
+        assert auto['args'] == ['ready']
+        terminal.send(F5)
+        stopped(terminal, auto)
+        terminal.expect('F5 Preview')
+
+        # Revisions followed by an interruption leave the session out of review.
+        active = dict(type='active', activeFlags=[])
+        settings(live_threads=dict(first=approval, second=active), live_metadata=titles)
+        expect_attached('second', 1)
+        terminal.expect('Running · Task second')
+        close_picker()
+        terminal.send(b'\x1b~')
+        expect_attached('first', 1)
+        close_picker()
+        interrupted = turn('revision', 'interrupted', 'Stopped')
+        settings(**{**idle_preview, 'attention_turns': dict(second=[interrupted, completed])})
+        terminal.send(b'o')
+        terminal.expect('Open sessions (2)')
+        terminal.expect('Idle · Task second')
+        close_picker()
+        terminal.send(b'\x1b`')
+        terminal.expect('F5 Preview')
+        terminal.send(b'\x1b~')
+        # If a request is still in flight, give it time to finish before retrying.
+        terminal.wait(lambda: 'Checking for completed work' in terminal.text()
+                      or 'No other sessions waiting or ready for review' in terminal.text())
+        if 'Checking for completed work' in terminal.text():
+            terminal.wait(lambda: 'Checking for completed work' not in terminal.text(), timeout=4)
+            terminal.send(b'\x1b~')
+        terminal.expect('No other sessions waiting or ready for review')
+        expect_attached('first', 1)
+        close_picker()
+        settings()
     finally:
         terminal.close()
 
@@ -410,20 +587,23 @@ while True:
         assert command_path.read_text() == 'invalid shared TOML'
         assert default_config.read_bytes() == previous
         terminal.send(F5)
-        terminal.expect('Approve this override for this checkout')
+        terminal.expect('Launch approves this command for this checkout')
         assert not record.exists()
         approve(terminal)
         overridden = preview_moment(terminal, 'override')
         assert overridden['args'] == preview_args[3:]
         git(main, 'worktree', 'remove', '--force', str(checkout))
         stopped(terminal, overridden)
-        terminal.expect('F5 Preview')
+        terminal.expect('Waiting for input or a result to review')
+        exit_attention(terminal)
     finally:
         terminal.close()
 
     git(main, 'worktree', 'add', '-q', str(checkout), 'feature')
-    terminal = open_terminal()
+    terminal = Terminal(args)
     try:
+        terminal.expect_focus('Sessions')
+        terminal.expect('Task first')
         terminal.send(F5)
         terminal.expect('Launch checkout preview?')
         approve(terminal)

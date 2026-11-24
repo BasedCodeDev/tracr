@@ -285,9 +285,33 @@ Stash rows are read-only: Enter describes the stash, and worktree creation is
 unavailable. Creating or removing stashes refreshes the history automatically.
 
 Sessions is the main workspace. Tracr starts with the drawer expanded and Folders
-focused so the current location is visible. Press
-**Alt+backtick** (the key below Escape, no Shift needed) to toggle the drawer. Alt+tilde
-also works. The shortcut works while coding and over dialogs.
+focused so the current location is visible. In normal mode, press
+**Alt+backtick** (the key below Escape, no Shift needed) to toggle the drawer.
+The drawer shortcut works while coding and over dialogs.
+
+Press **Alt+tilde** (Alt+Shift+backtick) or choose **Next attention** in the
+Actions menu to jump to an open Codex worktree terminal. Tracr prioritizes
+sessions waiting for approval or input, then idle sessions whose latest turn
+is complete. For a completed turn, Tracr starts a preview if its command is
+already approved.
+An older Codex terminal without a session ID can join the cycle when it and a
+live conversation are the only match in the same directory.
+
+Press **F5** to enter **Attention mode** and open the preview for the active
+terminal or the session selected in the focused panel. Choose **Launch** to
+run the preview and **Stop preview** to return to
+the revision prompt. **F5** reopens the preview from that prompt. Attention
+mode stays on between previews and when the queue is empty. In normal mode, **Shift+F5** edits
+the preview command.
+
+After you submit an answer or revision, Tracr advances when fresh activity
+confirms that the same Codex session started working within six seconds.
+Further typing or leaving the window cancels the handoff. If Tracr cannot
+confirm the change, it stays in the current session and shows a brief message.
+**F7 Done & next** dismisses the reviewed turn
+for this Tracr run. The waiting screen opens the next item
+when it arrives. Press **Shift+F5** or **Alt+backtick** to stop any running preview
+and exit Attention mode, which starts off each run.
 
 At 120 columns and 12 rows or larger, the drawer opens on the left and the coding
 area resizes beside it. While browsing sessions, the drawer stays visible and
@@ -533,9 +557,9 @@ Codex receives the selected source's `CODEX_HOME` and an explicit working direct
 Enter opens the selected session from the list or the **Open sessions** picker.
 With the drawer closed, coding fills the screen
 without Tracr borders or a footer. Until you use the drawer shortcut, a borderless
-`Alt+~` reminder appears for two seconds on the first coding screen of each launch,
-two rows down and four columns from the left. Using Alt+backtick or Alt+tilde
-retires this reminder across future launches. Opening the drawer shows the coding pane
+**Alt+backtick** reminder appears for two seconds on the first coding screen of each launch,
+two rows down and four columns from the left. Using Alt+backtick retires this
+reminder across future launches. Opening the drawer shows the coding pane
 beside it on wide terminals, or just the drawer on smaller terminals.
 **Ctrl+B** backgrounds the displayed session without stopping it. From the drawer,
 this keeps the drawer open and preserves its focus; from coding, it returns to
@@ -824,7 +848,7 @@ command = ["./scripts/preview", "--open"]
 ```
 
 **This checkout only** saves an override in the active Tracr config. Both
-choices take effect immediately. Press **Shift+F5** to edit the current command.
+choices take effect immediately. In normal mode, press **Shift+F5** to edit the current command.
 With a checkout override active, choose **Use shared command** with Ctrl+D to
 clear the override.
 

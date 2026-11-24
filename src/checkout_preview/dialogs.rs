@@ -1,5 +1,6 @@
 use super::{
     Approval, Recipe,
+    review::Review,
     settings::{Change, Scope, Settings, validate},
 };
 use crate::modal::{self, Button};
@@ -8,9 +9,11 @@ use ratatui::{
     Frame,
     layout::{Constraint, Layout, Margin},
     style::{Color, Style},
+    text::Text,
     widgets::{Paragraph, Wrap},
 };
 use std::{cell::Cell, sync::Arc};
+use tokio::task::JoinHandle;
 
 pub(super) enum Action {
     Close,
@@ -33,6 +36,44 @@ impl Dialog {
             Self::Confirm(dialog) => dialog.draw(frame),
             Self::Edit(dialog) => dialog.draw(frame, false),
             Self::Failure(dialog) => dialog.draw(frame),
+        }
+    }
+
+    pub fn draw_review(
+        &self,
+        frame: &mut Frame<'_>,
+        name: &str,
+        branch: Option<&str>,
+        review: &Review,
+        approved: bool,
+    ) {
+        if let Self::Confirm(dialog) = self {
+            let text = if approved {
+                "What to review".to_owned()
+            } else {
+                let command = shell_words::join(&dialog.recipe.command);
+                let scope = match dialog.recipe.approval {
+                    Approval::Shared(..) => "this repository",
+                    Approval::Override(..) => "this checkout",
+                };
+                format!(
+                    "Preview command\n{command}\nLaunch approves this command for {scope} during this Tracr run.\n\nWhat to review"
+                )
+            };
+            dialog.scroll.draw(
+                frame,
+                "Launch checkout preview?",
+                |width| {
+                    let mut text = Text::raw(modal::body_text(&text));
+                    review.append_notes(&mut text.lines, width);
+                    modal::wrap_text(text)
+                },
+                &Confirmation::BUTTONS,
+                true,
+                Some((name, branch)),
+            );
+        } else {
+            self.draw(frame);
         }
     }
 
@@ -60,6 +101,7 @@ pub(super) struct Editor {
     clear: bool,
     fits: Cell<bool>,
     feedback: Option<(String, bool)>,
+    copy_task: Option<JoinHandle<Result<(), String>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -70,6 +112,11 @@ enum EditButton {
 }
 
 impl Editor {
+    const COPY_FOCUS: usize = 1;
+    const SCOPE_FOCUS: usize = 2;
+    const FOOTER_FOCUS: usize = 3;
+    const LAUNCH_FOCUS: usize = 5;
+
     pub fn new(settings: Settings) -> Self {
         let effective = settings.effective();
         let setup = !matches!(effective, Ok(Some(_)));
@@ -89,6 +136,7 @@ impl Editor {
             clear: false,
             fits: Cell::new(false),
             feedback,
+            copy_task: None,
         }
     }
 
@@ -121,6 +169,23 @@ impl Editor {
         self.feedback = Some((error, true));
     }
 
+    pub async fn poll_copy(&mut self) -> bool {
+        if !self
+            .copy_task
+            .as_ref()
+            .is_some_and(|task| task.is_finished())
+        {
+            return false;
+        }
+        let task = self.copy_task.take().expect("finished copy");
+        self.feedback = Some(match task.await {
+            Ok(Ok(())) => ("Command copied.".into(), false),
+            Ok(Err(error)) => (error, true),
+            Err(error) => (format!("Copy failed: {error}"), true),
+        });
+        true
+    }
+
     fn arguments(&self) -> Result<Vec<String>, String> {
         let command = shell_words::split(&self.command)
             .map_err(|_| "Close the quote or finish the escaped character.".to_owned())?;
@@ -136,6 +201,10 @@ impl Editor {
             button(EditButton::Save, "Save", enabled, false),
             button(EditButton::SaveAndLaunch, "Save & launch", enabled, true),
         ]
+    }
+
+    fn copy_button(&self, busy: bool) -> Button<()> {
+        button((), "Copy", !busy && self.copy_task.is_none(), false)
     }
 
     fn paste(&mut self, text: &str) {
@@ -191,22 +260,30 @@ impl Editor {
         }
 
         let valid = self.arguments().is_ok();
-        let controls = [true, true, true, valid, valid];
+        let copy = self.copy_button(false);
+        let controls = [true, copy.enabled, true, true, valid, valid];
         if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) && key.kind == KeyEventKind::Press {
             modal::cycle(&mut self.focus, &controls, key.code == KeyCode::BackTab);
             return None;
         }
         if self.focus == 0 {
             if key.code == KeyCode::Enter && key.kind == KeyEventKind::Press {
-                if controls[4] {
-                    self.focus = 4;
+                if valid {
+                    self.focus = Self::LAUNCH_FOCUS;
                 }
             } else if modal::edit(&mut self.command, &mut self.caret, key) {
                 self.feedback = None;
             }
             return None;
         }
-        if self.focus == 1 {
+        if self.focus == Self::COPY_FOCUS {
+            if modal::activate(key, &[copy], 0).is_some() {
+                self.feedback = Some(("Copying command…".into(), false));
+                self.copy_task = Some(tokio::spawn(crate::clipboard::copy(self.command.clone())));
+            }
+            return None;
+        }
+        if self.focus == Self::SCOPE_FOCUS {
             if matches!(
                 key.code,
                 KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') | KeyCode::Enter
@@ -226,7 +303,7 @@ impl Editor {
             }
             return None;
         }
-        match modal::activate(key, &self.buttons(), self.focus - 2)? {
+        match modal::activate(key, &self.buttons(), self.focus - Self::FOOTER_FOCUS)? {
             EditButton::Cancel => Some(Action::Close),
             action => self.arguments().ok().map(|args| {
                 Action::Save(
@@ -294,14 +371,26 @@ impl Editor {
             rows[0],
         );
         let example = "e.g. ./scripts/preview --open";
+        let command_row = Layout::horizontal([
+            Constraint::Min(1),
+            Constraint::Length(1),
+            Constraint::Length(9),
+        ])
+        .split(rows[1]);
         modal::text_field(
             frame,
-            rows[1],
+            command_row[0],
             "Command",
             &self.command,
             self.caret,
             self.focus == 0 && !busy,
             !busy,
+        );
+        modal::buttons(
+            frame,
+            command_row[2].inner(Margin::new(0, 1)),
+            &[self.copy_button(busy)],
+            (self.focus == Self::COPY_FOCUS).then_some(0),
         );
         let scope = match self.scope {
             Scope::Shared => "Shared project",
@@ -310,9 +399,13 @@ impl Editor {
         frame.render_widget(
             Paragraph::new(format!(
                 "Save to  {scope}{}",
-                if self.focus == 1 { "  ‹ ›" } else { "" }
+                if self.focus == Self::SCOPE_FOCUS {
+                    "  ‹ ›"
+                } else {
+                    ""
+                }
             ))
-            .style(Style::default().fg(if self.focus == 1 {
+            .style(Style::default().fg(if self.focus == Self::SCOPE_FOCUS {
                 Color::Cyan
             } else {
                 Color::Gray
@@ -363,7 +456,7 @@ impl Editor {
         );
         if !busy {
             let buttons = self.buttons();
-            let selection = self.focus.checked_sub(2);
+            let selection = self.focus.checked_sub(Self::FOOTER_FOCUS);
             if compact {
                 let rows =
                     Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).split(rows[4]);
@@ -469,11 +562,19 @@ impl Scroll {
         &self,
         frame: &mut Frame<'_>,
         title: &str,
-        text: String,
+        layout: impl Fn(u16) -> Paragraph<'static>,
         buttons: &[Button<Choice>],
         pad_body: bool,
+        header: Option<(&str, Option<&str>)>,
     ) {
-        let inner = modal::shell(frame, title, 68, 16);
+        let branch = header.and_then(|(_, branch)| branch);
+        let inner = modal::shell_with_right_title(
+            frame,
+            title,
+            68,
+            16,
+            branch.map(|branch| (branch, Style::default().fg(crate::git_render::BRANCH_COLOR))),
+        );
         let fits = inner.width >= 28 && inner.height >= 7;
         self.fits.set(fits);
         if !fits {
@@ -486,7 +587,21 @@ impl Scroll {
         } else {
             regions.body
         };
-        self.limit.set(modal::body(frame, body, text, self.value));
+        let body = if let Some((name, _)) = header {
+            let [header, _, notes] = Layout::vertical([
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Min(1),
+            ])
+            .areas(body);
+            super::review::draw_header(frame, header, name, None);
+            notes
+        } else {
+            body
+        };
+        self.limit.set(crate::scrollbar::responsive_paragraph(
+            frame, body, self.value, layout,
+        ));
         if buttons.len() == 3 && inner.width < 43 {
             let row = ratatui::layout::Rect {
                 y: regions.actions.y - 1,
@@ -553,13 +668,16 @@ impl Confirmation {
         self.scroll.draw(
             frame,
             "Launch checkout preview?",
-            format!(
-                "{}\n\n{}\n\n{scope}",
-                self.recipe.root().display(),
-                shell_words::join(&self.recipe.command)
-            ),
+            |_| {
+                modal::wrapped_body(format!(
+                    "{}\n\n{}\n\n{scope}",
+                    self.recipe.root().display(),
+                    shell_words::join(&self.recipe.command)
+                ))
+            },
             &Self::BUTTONS,
             true,
+            None,
         );
     }
 }
@@ -591,9 +709,10 @@ impl Failure {
         self.scroll.draw(
             frame,
             "Preview failed",
-            self.error.clone(),
+            |_| modal::wrapped_body(&self.error),
             &Self::BUTTONS,
             false,
+            None,
         );
     }
 }
@@ -603,6 +722,39 @@ mod tests {
     use super::*;
     use crate::checkout_preview::settings::test_checkout;
     use ratatui::{Terminal, backend::TestBackend};
+
+    #[test]
+    fn launch_confirmation_colors_the_branch_on_the_title_row() {
+        let temp = tempfile::tempdir().unwrap();
+        let recipe = test_checkout(temp.path()).recipe(Scope::Shared, vec!["demo".into()]);
+        let dialog = Dialog::Confirm(Confirmation::new(recipe));
+        for (width, branch, shown) in [
+            (80, "feature", "feature"),
+            (40, "feature/界-long-branch", "feature/…"),
+        ] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+            terminal
+                .draw(|frame| {
+                    dialog.draw_review(frame, "Task first", Some(branch), &Review::default(), false)
+                })
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let title_row = (0..buffer.area.height)
+                .find(|y| {
+                    (0..width)
+                        .map(|x| buffer[(x, *y)].symbol())
+                        .collect::<String>()
+                        .contains("Launch checkout preview?")
+                })
+                .unwrap();
+            let branch_label = (0..width)
+                .map(|x| &buffer[(x, title_row)])
+                .filter(|cell| cell.fg == crate::git_render::BRANCH_COLOR)
+                .map(|cell| cell.symbol())
+                .collect::<String>();
+            assert_eq!(branch_label.trim(), shown);
+        }
+    }
 
     #[test]
     fn form_retains_quoted_unicode_draft_and_fits_supported_dimensions() {
@@ -627,7 +779,7 @@ mod tests {
 
         editor.paste("demo '雪 with spaces' \"\"");
         assert!(editor.key(key(KeyCode::Enter)).is_none());
-        assert_eq!(editor.focus, 4);
+        assert_eq!(editor.focus, Editor::LAUNCH_FOCUS);
         let mut tiny = Terminal::new(TestBackend::new(20, 8)).unwrap();
         tiny.draw(|frame| editor.draw(frame, false)).unwrap();
         assert!(editor.key(key(KeyCode::Enter)).is_none());

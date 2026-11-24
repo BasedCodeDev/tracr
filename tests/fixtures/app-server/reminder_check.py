@@ -26,30 +26,30 @@ with tempfile.TemporaryDirectory(prefix='tracr-reminder-') as directory:
             t.send(b'\r')
             t.expect('FAKE CODING SESSION')
             if launch < 2:
-                t.wait(lambda: t.line(2, 4, 9) == 'Alt+~')
+                t.wait(lambda: t.line(2, 4, 9) == 'Alt+`')
                 assert t.line(0, 0, 19) == 'FAKE CODING SESSION'
                 assert t.line(1, 0, 20).strip() == ''
                 size = lambda: json.loads((home/'terminal-size.json').read_text())
                 t.wait(lambda: size()['columns'] == 240 and size()['rows'] == 80)
             else:
-                assert 'Alt+~' not in t.text()
+                assert 'Alt+`' not in t.text()
             if launch == 0:
                 # No input or child output is needed to remove the reminder.
-                t.wait(lambda: 'Alt+~' not in t.text(), timeout=4)
+                t.wait(lambda: 'Alt+`' not in t.text(), timeout=4)
                 t.send(b'\x02')
                 t.expect('Open here')
                 t.send(b'\r')
                 t.expect('FAKE CODING SESSION')
-                assert 'Alt+~' not in t.text()
+                assert 'Alt+`' not in t.text()
             if launch == 1:
-                t.send(b'\x1b~')
+                t.send(b'\x1b`')
                 t.expect_action('Background session')
-                assert 'Alt+~' not in t.text()
+                assert 'Alt+`' not in t.text()
                 marker = state/'tracr/drawer-shortcut-learned'
                 t.wait(marker.exists)
                 t.send(b'\x1b`')
                 t.expect('FAKE CODING SESSION')
-                assert 'Alt+~' not in t.text()
+                assert 'Alt+`' not in t.text()
             t.send(b'\x02')
             t.expect('Open here')
             t.send(b'\r')
