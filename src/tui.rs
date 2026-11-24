@@ -5424,6 +5424,9 @@ fn draw_pane_targets(
             let mut highlight = selection_style(focused, view.terminal_background);
             if create_selected {
                 highlight = highlight.remove_modifier(Modifier::BOLD);
+                if focused && view.terminal_background.is_none() {
+                    highlight = highlight.add_modifier(Modifier::REVERSED);
+                }
             }
             frame.render_stateful_widget(
                 List::new(items)
@@ -5432,15 +5435,6 @@ fn draw_pane_targets(
                 inner,
                 &mut state,
             );
-            if create_selected
-                && inner.width > 0
-                && let Some(row) = count.checked_sub(state.offset())
-                && row < visible_rows / 3
-            {
-                // List puts its selection symbol on the first line of each item.
-                let y = inner.y + (row * 3 + 1) as u16;
-                frame.buffer_mut()[(inner.x, y)].set_symbol(">");
-            }
             let marker = if state.selected().is_some() { 2 } else { 0 };
             for (i, session) in sessions
                 .iter()
@@ -10926,7 +10920,7 @@ mod cleanup_tests {
                 let rows = rendered_rows(&mut terminal, &browser, &view);
                 assert!(rows[9].contains(label), "{}", rows[9]);
                 assert_eq!(rows[9].chars().position(|c| c == '['), Some(start));
-                assert_eq!(rows[9].chars().nth(1), Some('>'));
+                assert_eq!(rows[9].chars().nth(1), Some(' '));
                 assert_eq!(rows[8].chars().nth(1), Some(' '));
                 assert_eq!(rows[10].chars().nth(1), Some(' '));
             }
@@ -10978,8 +10972,12 @@ mod cleanup_tests {
             assert_eq!(label.symbol(), "[");
             assert_eq!(label.fg, Color::Reset);
             assert!(!label.modifier.contains(Modifier::BOLD));
-            assert_eq!(buffer[(1, 9)].symbol(), ">");
+            assert_eq!(buffer[(1, 9)].symbol(), " ");
             assert!((8..=10).all(|y| (1..78).all(|x| buffer[(x, y)].bg == tint)));
+            assert_eq!(
+                label.modifier.contains(Modifier::REVERSED),
+                terminal_background.is_none()
+            );
             assert_eq!(buffer[(27, 5)].bg, Color::Reset);
 
             press(&mut browser, &mut view, KeyCode::Up);

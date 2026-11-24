@@ -58,7 +58,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-create-') as directory:
         t.inspect('ID: created')
         assert '> New session' in t.text()
         t.send(b'\x1b[F')
-        t.expect('> [ Create new session · n ]')
+        t.expect('[ Create new session · n ]')
         t.send(b'\r')
         t.expect('Choose harness')
         t.send(b'\x1b');t.wait(lambda:'Choose harness' not in t.text())
@@ -77,7 +77,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-create-') as directory:
     try:
         t.inspect('ID: created')
         t.send(b'\x1b[F')
-        t.expect('> [ Create new session · n ]')
+        t.expect('[ Create new session · n ]')
         t.send(b'\r')
         t.wait(lambda:(homes[1]/'launch.json').exists())
         launch=json.loads((homes[1]/'launch.json').read_text())
