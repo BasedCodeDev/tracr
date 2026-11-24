@@ -1770,6 +1770,7 @@ fn git_session_spans(
 }
 
 enum Modal<'a> {
+    Attention,
     Bindings(&'a bindings::Editor),
     CheckoutSetup,
     CheckoutReview,
@@ -1800,25 +1801,21 @@ pub fn draw(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
     view.layout_mode
         .set(LayoutMode::for_size(area.width, area.height));
 
-    if view.attention.enabled && view.workflow_modal().is_none() {
+    let active = view.terminals.borrow().active;
+    let fullscreen_terminal = !view.drawer_open && !view.preparing && active.is_some();
+    let modal = if let Some(modal) = view.workflow_modal() {
+        Some(modal)
+    } else if view.attention.enabled && attention::shows_modal(view) {
+        Some(Modal::Attention)
+    } else if view.attention.enabled {
         attention::draw_focus(frame, browser, view);
         return;
-    }
-
-    let (fullscreen_terminal, modal) = {
-        let terminals = view.terminals.borrow();
-        let fullscreen_terminal =
-            !view.drawer_open && !view.preparing && terminals.active.is_some();
-        let modal = if let Some(modal) = view.workflow_modal() {
-            Some(modal)
-        } else if fullscreen_terminal && view.checkout_preview.has_dialog() {
-            Some(Modal::CheckoutSetup)
-        } else if fullscreen_terminal && view.checkout_preview.shows_review(terminals.active) {
-            Some(Modal::CheckoutReview)
-        } else {
-            None
-        };
-        (fullscreen_terminal, modal)
+    } else if fullscreen_terminal && view.checkout_preview.has_dialog() {
+        Some(Modal::CheckoutSetup)
+    } else if fullscreen_terminal && view.checkout_preview.shows_review(active) {
+        Some(Modal::CheckoutReview)
+    } else {
+        None
     };
 
     if fullscreen_terminal {
@@ -2176,6 +2173,7 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
 fn draw_modal(frame: &mut Frame<'_>, browser: &Browser, view: &View, modal: Modal<'_>) {
     let hint = |s: &str| view.bindings.footer(browser, view, s);
     match modal {
+        Modal::Attention => attention::draw_focus(frame, browser, view),
         Modal::Bindings(editor) => editor.draw(frame, &view.bindings),
         Modal::CheckoutSetup => view.checkout_preview.draw_dialog(frame, &hint),
         Modal::CheckoutReview => {
@@ -7974,6 +7972,31 @@ mod cleanup_tests {
     }
 
     #[test]
+    fn attention_waiting_dims_the_browser_and_keeps_controls_readable() {
+        let browser = entry_fixture(3, 1);
+        let mut view = folder_view();
+        view.attention.enabled = true;
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+        terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let assert_label = |label: &str, color, modifier| {
+            let cells = buffer
+                .content
+                .windows(label.len())
+                .find(|cells| cells.iter().map(|cell| cell.symbol()).collect::<String>() == label)
+                .unwrap();
+            assert!(
+                cells
+                    .iter()
+                    .all(|cell| cell.fg == color && cell.modifier == modifier)
+            );
+        };
+        assert_label("Folders", Color::DarkGray, Modifier::DIM);
+        assert_label("Attention mode", Color::Cyan, Modifier::empty());
+        assert_label("Exit Attention mode", Color::Cyan, Modifier::empty());
+    }
+
+    #[test]
     fn recovery_dialog_owns_the_foreground_during_relocation() {
         let browser = entry_fixture(1, 1);
         let view = View {
@@ -8058,9 +8081,9 @@ mod cleanup_tests {
         );
 
         view.open_sessions = Some(OpenSessionPicker::default());
-        let mut assert_overlay = |title| {
+        let mut assert_overlay = |view: &View, title| {
             terminal.set_cursor_position((1, 1)).unwrap();
-            terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
+            terminal.draw(|frame| draw(frame, &browser, view)).unwrap();
             terminal.backend_mut().assert_cursor_position((1, 1));
             assert_eq!(view.terminals.borrow().area, area);
             let buffer = terminal.backend().buffer();
@@ -8071,8 +8094,11 @@ mod cleanup_tests {
             assert_eq!(buffer[(0, 0)].bg, Color::Reset);
             assert!(buffer.content.iter().any(|cell| cell.fg == Color::Cyan));
         };
-        assert_overlay("Open sessions");
+        assert_overlay(&view, "Open sessions");
         view.open_sessions = None;
+        view.attention.enabled = true;
+        assert_overlay(&view, "Waiting for input or a result to review");
+        view.attention.enabled = false;
         terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
         assert_eq!(terminal.backend().buffer()[(0, 0)], original);
         terminal.backend_mut().assert_cursor_position((14, 0));

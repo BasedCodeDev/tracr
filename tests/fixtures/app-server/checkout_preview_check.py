@@ -196,7 +196,7 @@ while True:
         terminal.expect('Set up preview')
         terminal.expect('Shared project')
         terminal.expect('Exit Attention mode')
-        assert 'COMPOSER' not in terminal.text()
+        terminal.expect('COMPOSER first')
         paste(terminal, '"unclosed')
         terminal.expect('Close the quote')
         terminal.send(b'\x15')
