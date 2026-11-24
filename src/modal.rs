@@ -63,6 +63,16 @@ pub(crate) fn clear_popup(frame: &mut Frame<'_>, popup: Rect) {
 }
 
 pub fn shell(frame: &mut Frame<'_>, title: &str, width: u16, height: u16) -> Rect {
+    shell_with_right_title(frame, title, width, height, None)
+}
+
+pub(crate) fn shell_with_right_title(
+    frame: &mut Frame<'_>,
+    title: &str,
+    width: u16,
+    height: u16,
+    right_title: Option<(&str, Style)>,
+) -> Rect {
     let area = frame.area();
     let margin_x = if area.width > width + 4 { 2 } else { 0 };
     let margin_y = if area.height > height + 2 { 1 } else { 0 };
@@ -76,12 +86,22 @@ pub fn shell(frame: &mut Frame<'_>, title: &str, width: u16, height: u16) -> Rec
     );
     clear_popup(frame, popup);
     let padding = shell_padding(width, height);
-    let block = Block::default()
+    let title = format!(" {} ", crate::browser::safe_text(title));
+    // Leave both corners, padding around the right title, and a border cell between titles.
+    let right_width = usize::from(width).saturating_sub(title.width() + 5);
+    let mut block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(Color::Cyan))
-        .title(format!(" {} ", crate::browser::safe_text(title)))
+        .title(title)
         .padding(padding);
+    if let Some((right_title, style)) = right_title {
+        let text = crate::tui::ellipsize(crate::browser::safe_text(right_title), right_width);
+        if !text.is_empty() {
+            block = block
+                .title_top(Line::from(Span::styled(format!(" {text} "), style)).right_aligned());
+        }
+    }
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
     inner

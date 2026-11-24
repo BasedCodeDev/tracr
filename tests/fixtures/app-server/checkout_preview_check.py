@@ -277,7 +277,8 @@ while True:
         heading_row = next(i for i, line in enumerate(lines) if 'Launch checkout preview?' in line)
         session_row = next(i for i, line in enumerate(lines) if 'Task first' in line and i > heading_row)
         border = lines[heading_row].index('╭')
-        assert 'feature' in lines[session_row].split('Task first', 1)[1]
+        assert 'feature' in lines[heading_row].split('Launch checkout preview?', 1)[1]
+        assert 'feature' not in lines[session_row]
         assert session_row == heading_row + 2
         assert lines[session_row].index('Task first') == border + 3
         terminal.send(b'\x1b[19~\t')  # F8 leaves the review open.
@@ -377,6 +378,8 @@ while True:
         stopped(terminal, completed)
         terminal.expect('F5 Preview')
         assert 'Preview complete' not in terminal.text()
+        # The completion hint belongs to the normal terminal footer.
+        exit_attention(terminal)
         terminal.send(b'\x1b[I')
         terminal.expect('Preview complete · F5 Preview')
 

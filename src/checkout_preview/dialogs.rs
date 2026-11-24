@@ -567,7 +567,14 @@ impl Scroll {
         pad_body: bool,
         header: Option<(&str, Option<&str>)>,
     ) {
-        let inner = modal::shell(frame, title, 68, 16);
+        let branch = header.and_then(|(_, branch)| branch);
+        let inner = modal::shell_with_right_title(
+            frame,
+            title,
+            68,
+            16,
+            branch.map(|branch| (branch, Style::default().fg(crate::git_render::BRANCH_COLOR))),
+        );
         let fits = inner.width >= 28 && inner.height >= 7;
         self.fits.set(fits);
         if !fits {
@@ -580,14 +587,14 @@ impl Scroll {
         } else {
             regions.body
         };
-        let body = if let Some((title, branch)) = header {
+        let body = if let Some((name, _)) = header {
             let [header, _, notes] = Layout::vertical([
                 Constraint::Length(1),
                 Constraint::Length(1),
                 Constraint::Min(1),
             ])
             .areas(body);
-            super::review::draw_header(frame, header, title, branch);
+            super::review::draw_header(frame, header, name, None);
             notes
         } else {
             body
@@ -715,6 +722,39 @@ mod tests {
     use super::*;
     use crate::checkout_preview::settings::test_checkout;
     use ratatui::{Terminal, backend::TestBackend};
+
+    #[test]
+    fn launch_confirmation_colors_the_branch_on_the_title_row() {
+        let temp = tempfile::tempdir().unwrap();
+        let recipe = test_checkout(temp.path()).recipe(Scope::Shared, vec!["demo".into()]);
+        let dialog = Dialog::Confirm(Confirmation::new(recipe));
+        for (width, branch, shown) in [
+            (80, "feature", "feature"),
+            (40, "feature/界-long-branch", "feature/…"),
+        ] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+            terminal
+                .draw(|frame| {
+                    dialog.draw_review(frame, "Task first", Some(branch), &Review::default(), false)
+                })
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let title_row = (0..buffer.area.height)
+                .find(|y| {
+                    (0..width)
+                        .map(|x| buffer[(x, *y)].symbol())
+                        .collect::<String>()
+                        .contains("Launch checkout preview?")
+                })
+                .unwrap();
+            let branch_label = (0..width)
+                .map(|x| &buffer[(x, title_row)])
+                .filter(|cell| cell.fg == crate::git_render::BRANCH_COLOR)
+                .map(|cell| cell.symbol())
+                .collect::<String>();
+            assert_eq!(branch_label.trim(), shown);
+        }
+    }
 
     #[test]
     fn form_retains_quoted_unicode_draft_and_fits_supported_dimensions() {
