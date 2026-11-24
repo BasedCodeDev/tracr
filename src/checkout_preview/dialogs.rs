@@ -63,15 +63,14 @@ impl Dialog {
             };
             dialog.scroll.draw(
                 frame,
-                "Launch checkout preview?",
+                PreviewDialog::Launch {
+                    header: Some((name, branch)),
+                },
                 |width| {
                     let mut text = Text::raw(modal::body_text(&text));
                     review.append_notes(&mut text.lines, width);
                     modal::wrap_text(text)
                 },
-                &Confirmation::BUTTONS,
-                true,
-                Some((name, branch)),
                 keys,
             );
         } else {
@@ -527,6 +526,13 @@ struct Scroll {
     fits: Cell<bool>,
 }
 
+enum PreviewDialog<'a> {
+    Launch {
+        header: Option<(&'a str, Option<&'a str>)>,
+    },
+    Failure,
+}
+
 impl Scroll {
     fn key<const N: usize>(
         &mut self,
@@ -563,13 +569,18 @@ impl Scroll {
     fn draw(
         &self,
         frame: &mut Frame<'_>,
-        title: &str,
+        dialog: PreviewDialog<'_>,
         layout: impl Fn(u16) -> Paragraph<'static>,
-        buttons: &[Button<Choice>],
-        pad_body: bool,
-        header: Option<(&str, Option<&str>)>,
         keys: &dyn Fn(&str) -> String,
     ) {
+        let (title, buttons, header) = match dialog {
+            PreviewDialog::Launch { header } => (
+                "Launch checkout preview?",
+                Confirmation::BUTTONS.as_slice(),
+                header,
+            ),
+            PreviewDialog::Failure => ("Preview failed", Failure::BUTTONS.as_slice(), None),
+        };
         let branch = header.and_then(|(_, branch)| branch);
         let inner = modal::shell_with_right_title(
             frame,
@@ -585,7 +596,7 @@ impl Scroll {
             return;
         }
         let regions = modal::regions(inner);
-        let body = if pad_body {
+        let body = if matches!(dialog, PreviewDialog::Launch { .. }) {
             regions.body.union(regions.status).inner(Margin::new(1, 1))
         } else {
             regions.body
@@ -670,7 +681,7 @@ impl Confirmation {
         };
         self.scroll.draw(
             frame,
-            "Launch checkout preview?",
+            PreviewDialog::Launch { header: None },
             |_| {
                 modal::wrapped_body(format!(
                     "{}\n\n{}\n\n{scope}",
@@ -678,9 +689,6 @@ impl Confirmation {
                     shell_words::join(&self.recipe.command)
                 ))
             },
-            &Self::BUTTONS,
-            true,
-            None,
             keys,
         );
     }
@@ -712,11 +720,8 @@ impl Failure {
     fn draw(&self, frame: &mut Frame<'_>, keys: &dyn Fn(&str) -> String) {
         self.scroll.draw(
             frame,
-            "Preview failed",
+            PreviewDialog::Failure,
             |_| modal::wrapped_body(&self.error),
-            &Self::BUTTONS,
-            false,
-            None,
             keys,
         );
     }
