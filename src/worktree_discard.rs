@@ -877,7 +877,12 @@ fn under(cwd: &Path, root: &Path) -> Result<bool> {
 
 // Ordinary thread/list skips saved rollouts without a user message. Discover
 // those IDs from the first metadata record and let Codex resolve their current state.
-fn rollout_ids(home: &Path) -> Result<BTreeMap<String, bool>> {
+struct Rollout {
+    archived: bool,
+    parent: Option<String>,
+}
+
+fn rollout_ids(home: &Path) -> Result<BTreeMap<String, Rollout>> {
     let mut ids = BTreeMap::new();
     for (folder, archived) in [("sessions", false), ("archived_sessions", true)] {
         let root = home.join(folder);
@@ -936,11 +941,20 @@ fn rollout_ids(home: &Path) -> Result<BTreeMap<String, bool>> {
                     .as_str()
                     .filter(|id| crate::providers::codex::is_thread_id(id))
                     .ok_or("Codex rollout metadata has an invalid thread ID.")?;
+                let parent = match &row["payload"]["parent_thread_id"] {
+                    Value::Null => None,
+                    Value::String(id) if crate::providers::codex::is_thread_id(id) => {
+                        Some(id.clone())
+                    }
+                    _ => return Err(format!("Invalid rollout parent_thread_id for {id}.")),
+                };
                 if row["type"].as_str() != Some("session_meta")
                     || !name
                         .as_encoded_bytes()
                         .ends_with(format!("-{id}.jsonl").as_bytes())
-                    || ids.insert(id.to_owned(), archived).is_some()
+                    || ids
+                        .insert(id.to_owned(), Rollout { archived, parent })
+                        .is_some()
                 {
                     return Err(format!(
                         "Conflicting Codex rollout identity at {}.",
@@ -953,10 +967,12 @@ fn rollout_ids(home: &Path) -> Result<BTreeMap<String, bool>> {
     Ok(ids)
 }
 
-async fn catalog(
-    rpc: &mut Rpc,
-    home: &Path,
-) -> std::result::Result<BTreeMap<String, Chat>, ChatError> {
+struct Catalog {
+    chats: BTreeMap<String, Chat>,
+    saved_parents: BTreeMap<String, String>,
+}
+
+async fn catalog(rpc: &mut Rpc, home: &Path) -> std::result::Result<Catalog, ChatError> {
     let mut chats = BTreeMap::new();
     for (thread, archived) in page_threads(rpc, None, false).await? {
         let chat = parse_chat(&thread, archived)?;
@@ -968,7 +984,11 @@ async fn catalog(
     let rollouts = tokio::task::spawn_blocking(move || rollout_ids(&home))
         .await
         .map_err(error)??;
-    for (id, archived) in rollouts {
+    let mut saved_parents = BTreeMap::new();
+    for (id, Rollout { archived, parent }) in rollouts {
+        if let Some(parent) = parent {
+            saved_parents.insert(id.clone(), parent);
+        }
         if let Some(chat) = chats.get(&id) {
             if chat.archived != archived {
                 return Err(format!("Codex archive state changed for {id}.").into());
@@ -1004,14 +1024,18 @@ async fn catalog(
             }
         }
     }
-    Ok(chats)
+    Ok(Catalog {
+        chats,
+        saved_parents,
+    })
 }
 
 async fn select_chats(
     rpc: &mut Rpc,
-    all: &BTreeMap<String, Chat>,
+    catalog: &Catalog,
     root: &Path,
-) -> Result<Vec<Chat>> {
+) -> Result<BTreeMap<String, Chat>> {
+    let all = &catalog.chats;
     let mut selected = BTreeMap::new();
     for chat in all.values() {
         if under(&chat.cwd, root)? {
@@ -1029,6 +1053,12 @@ async fn select_chats(
                 return Err("Codex did not honor the spawned conversation filter.".into());
             }
             if let Some(existing) = selected.get(&chat.id) {
+                if existing.spawned_by.is_some() && existing.spawned_by != chat.spawned_by {
+                    return Err(format!(
+                        "Conflicting parentThreadId for Codex conversation {}.",
+                        chat.id
+                    ));
+                }
                 if existing == &chat {
                     continue;
                 }
@@ -1057,6 +1087,29 @@ async fn select_chats(
         }
     }
 
+    // The native parent filter can omit Guardian children. Read any outside
+    // candidate as well, so the caller can verify its parent before blocking.
+    let outside: Vec<_> = all
+        .values()
+        .filter(|chat| {
+            !selected.contains_key(&chat.id)
+                && [
+                    chat.spawned_by.as_ref(),
+                    catalog.saved_parents.get(&chat.id),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|id| selected.contains_key(id))
+        })
+        .cloned()
+        .collect();
+    for chat in outside {
+        selected.insert(chat.id.clone(), chat);
+    }
+    Ok(selected)
+}
+
+fn children_first(mut selected: BTreeMap<String, Chat>) -> Result<Vec<Chat>> {
     let mut ordered = Vec::new();
     while !selected.is_empty() {
         let parents: BTreeSet<_> = selected
@@ -1121,19 +1174,38 @@ async fn source_chats(
             return Ok((Vec::new(), vec![blocker]));
         }
     };
-    let selected = select_chats(&mut rpc, &all, root).await?;
+    let mut selected = select_chats(&mut rpc, &all, root).await?;
     let mut blockers = BTreeMap::new();
-    for chat in &selected {
-        let status = match read_status(&mut rpc, chat).await {
-            Ok(status) => status,
+    for chat in selected.values_mut() {
+        let (parent, status) = match read_status(&mut rpc, chat).await {
+            Ok(record) => record,
             Err(failure) => {
                 let blocker = Blocker::paused(failure, source, home_identity, Some(chat))?;
                 blockers.insert(chat.id.clone(), blocker);
                 // Rpc::call closes the transport after a failed request.
                 rpc.close().await;
-                return Ok((selected, blockers.into_values().collect()));
+                return Ok((
+                    selected.into_values().collect(),
+                    blockers.into_values().collect(),
+                ));
             }
         };
+        if let Some(saved) = all.saved_parents.get(&chat.id)
+            && parent.as_ref() != Some(saved)
+        {
+            return Err(format!(
+                "Saved parent_thread_id conflicts with parentThreadId for Codex conversation {}.",
+                chat.id
+            ));
+        }
+        chat.spawned_by = parent;
+        if !under(&chat.cwd, root)? {
+            return Err(format!(
+                "Conversation {} would also be deleted outside this worktree at {}.",
+                chat.id,
+                chat.cwd.display()
+            ));
+        }
         if status != RuntimeStatus::Unloaded {
             blockers.insert(
                 chat.id.clone(),
@@ -1152,6 +1224,7 @@ async fn source_chats(
             );
         }
     }
+    let selected = children_first(selected)?;
     rpc.close().await;
     // Independent app-servers still have to acquire Codex's native writer locks.
     // The shared daemon can also know about conversations with no saved rollout.
@@ -1211,7 +1284,10 @@ async fn source_chats(
     Ok((selected, blockers.into_values().collect()))
 }
 
-async fn read_status(rpc: &mut Rpc, chat: &Chat) -> std::result::Result<RuntimeStatus, ChatError> {
+async fn read_status(
+    rpc: &mut Rpc,
+    chat: &Chat,
+) -> std::result::Result<(Option<String>, RuntimeStatus), ChatError> {
     let record = rpc
         .call(
             "thread/read",
@@ -1226,15 +1302,31 @@ async fn read_status(rpc: &mut Rpc, chat: &Chat) -> std::result::Result<RuntimeS
         || actual.created != chat.created
         || actual.updated != chat.updated
         || actual.attached_to != chat.attached_to
-        || actual.spawned_by != chat.spawned_by
     {
         return Err(format!("Codex conversation {} changed. Review it again.", chat.id).into());
     }
-    Ok(RuntimeStatus::from_codex(thread.get("status")))
+    if chat.spawned_by.is_some() && chat.spawned_by != actual.spawned_by {
+        return Err(format!(
+            "Conflicting parentThreadId for Codex conversation {}.",
+            chat.id
+        )
+        .into());
+    }
+    Ok((
+        actual.spawned_by,
+        RuntimeStatus::from_codex(thread.get("status")),
+    ))
 }
 
 async fn ensure_unloaded(rpc: &mut Rpc, chat: &Chat) -> std::result::Result<(), ChatError> {
-    let status = read_status(rpc, chat).await?;
+    let (parent, status) = read_status(rpc, chat).await?;
+    if parent != chat.spawned_by {
+        return Err(format!(
+            "Codex conversation {} changed parentThreadId. Review it again.",
+            chat.id
+        )
+        .into());
+    }
     if status != RuntimeStatus::Unloaded {
         return Err(ChatError::Loaded {
             id: chat.id.clone(),

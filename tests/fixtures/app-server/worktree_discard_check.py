@@ -108,6 +108,8 @@ def fake():
         if method == 'thread/list':
             rows = []
             for chat in chats.values():
+                if chat['id'] == state.get('unlisted_parent'):
+                    chat = dict(chat, parentThreadId=None)
                 if chat['archived'] != params.get('archived', False):
                     continue
                 if 'attachedToThreadId' in params:
@@ -161,6 +163,8 @@ def fake():
                 state['deleted'].append(tid)
                 if state.get('delete_rollouts'):
                     (store.parent / 'sessions' / f'rollout-writer-{tid}.jsonl').unlink()
+                if tid == state.get('unlisted_parent'):
+                    (store.parent / 'archived_sessions' / f'rollout-{tid}.jsonl').unlink()
                 del chats[tid]
                 save_state(store, state)
         elif method != 'initialize':
@@ -520,7 +524,12 @@ def check_fake(root, binary):
     unrelated = chat(4, main, 'Unrelated conversation')
     extra = chat(5, main, 'Unrelated paginated conversation')
     state = dict(chats=dict([parent, side, spawned, unrelated, extra]), deleted=[],
-                 worktree=str(worktree), fail=spawned[0])
+                 worktree=str(worktree), fail=spawned[0], unlisted_parent=spawned[0])
+    archived_dir = home / 'archived_sessions'
+    archived_dir.mkdir()
+    (archived_dir / f'rollout-{spawned[0]}.jsonl').write_text(json.dumps({
+        'type': 'session_meta', 'payload': {'id': spawned[0], 'parent_thread_id': parent[0]}
+    }) + '\n')
     store.write_text(json.dumps(state))
 
     def launch(folder):
@@ -742,6 +751,18 @@ def check_fake(root, binary):
         t.expect('Type the branch name')
         t.send(b'\x1b[6~\x1b[6~')
         t.expect('3 Codex conversations remaining')
+        changed = json.loads(store.read_text())
+        changed['chats'][spawned[0]]['parentThreadId'] = unrelated[0]
+        save_state(store, changed)
+        confirm(t)
+        t.expect('parent_thread_id conflicts')
+        assert worktree.exists() and not json.loads(store.read_text())['deleted']
+        t.send(b'\x1b')
+        t.wait(lambda: 'Discard stopped' not in t.text())
+        save_state(store, state)
+
+        t.send(b'\x1b[3~')
+        t.expect('Type the branch name')
         git('symbolic-ref', 'HEAD', 'refs/heads/changed-after-review', cwd=bare)
         confirm(t)
         t.expect('reviewed worktree or its conversations changed')
