@@ -261,7 +261,11 @@ async fn perform(
                     .into(),
             );
         }
-        Err(error) if request.live => return Err(error),
+        Err(error) if request.live => {
+            return Err(format!(
+                "Cannot verify ownership through the shared Codex daemon: {error}"
+            ));
+        }
         _ => {}
     }
     // The exclusive path takes the same lock and checks for unresolved live updates again.

@@ -42,6 +42,16 @@ impl SourceSpec {
             Self::Fixture(_) => Err("Fixture data is browse-only.".into()),
         }
     }
+    pub async fn prepare_interactive_new(
+        &self,
+        cwd: &std::path::Path,
+    ) -> Result<LaunchCommand, String> {
+        let mut launch = self.prepare_new(cwd)?;
+        if let Self::Codex { source, .. } = self {
+            crate::providers::codex::ensure_worktree_daemon(&mut launch, &source.home).await?;
+        }
+        Ok(launch)
+    }
     pub fn label(&self) -> String {
         match self {
             Self::Codex { source, .. } => source.home.display().to_string(),
@@ -82,7 +92,7 @@ impl Provider {
     }
     pub async fn prepare_resume(&self, session: &SessionSummary) -> Result<ResumeCommand, String> {
         match self {
-            Self::Codex(p) => p.prepare_resume(session).await,
+            Self::Codex(p) => p.prepare_interactive_resume(session).await,
             Self::Fixture(p) => p.prepare_resume(session).await,
         }
         .map_err(|e| e.to_string())

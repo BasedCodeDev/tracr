@@ -693,9 +693,9 @@ existing destination directory:
 tracr move-session SESSION_ID /path/to/main-checkout --from /path/to/worktree
 ```
 
-This is the interface for a branch-closing skill. Finish the merge, attempt
-worktree synchronization, and resolve the main checkout through Git. Then move
-that conversation there. Use the current conversation's known ID; do not guess
+This is the interface for a branch-closing skill. Resolve the main checkout through Git. Move and verify associated conversations
+before merging. For the running closeout conversation, pass `--live`. Interactive
+worktree launches and resumes from Tracr start the local Codex daemon if needed. Use the current conversation's known ID; do not guess
 from titles or select the newest session. `--from` guards against moving a session
 that has changed directories, while allowing retries already at the destination.
 The command updates the session's directory association. Pass the path to a
