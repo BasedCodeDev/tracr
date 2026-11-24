@@ -2,7 +2,7 @@
 mod dialogs;
 mod markdown;
 mod review;
-mod settings;
+pub(crate) mod settings;
 
 use self::{
     dialogs::{Action, Confirmation, Dialog, Editor, Failure},
@@ -307,10 +307,10 @@ impl Controller {
         }
     }
 
-    pub(crate) fn draw_dialog(&self, frame: &mut Frame<'_>) {
+    pub(crate) fn draw_dialog(&self, frame: &mut Frame<'_>, keys: &dyn Fn(&str) -> String) {
         match &self.state {
-            Some(State::Dialog(_, dialog)) => dialog.draw(frame),
-            Some(State::Saving(_, Some(editor), ..)) => editor.draw(frame, true),
+            Some(State::Dialog(_, dialog)) => dialog.draw(frame, keys),
+            Some(State::Saving(_, Some(editor), ..)) => editor.draw(frame, true, keys),
             _ => {}
         }
     }
@@ -320,6 +320,7 @@ impl Controller {
         frame: &mut Frame<'_>,
         title: &str,
         branch: Option<&str>,
+        keys: &dyn Fn(&str) -> String,
     ) {
         if let Some(State::Dialog(owner, dialog)) = &self.state
             && let Some((target, review)) = &self.pending_review
@@ -327,9 +328,9 @@ impl Controller {
         {
             let approved = matches!(dialog, Dialog::Confirm(confirmation)
                 if self.approved.contains(&confirmation.recipe.approval));
-            dialog.draw_review(frame, title, branch, review, approved);
+            dialog.draw_review(frame, title, branch, review, approved, keys);
         } else {
-            self.draw_dialog(frame);
+            self.draw_dialog(frame, keys);
         }
     }
 

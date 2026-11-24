@@ -1189,7 +1189,7 @@ impl Modal {
         }
     }
 
-    pub(crate) fn draw(&self, frame: &mut Frame<'_>) {
+    pub(crate) fn draw_with_hints(&self, frame: &mut Frame<'_>, hint: &dyn Fn(&str) -> String) {
         let session = self.session_key().is_some();
         let title = if matches!(self.target, Target::Archive(_)) {
             "Archive session"
@@ -1210,13 +1210,13 @@ impl Modal {
             _ => String::new(),
         };
         if let Some(local) = &self.local {
-            self.draw_local(frame, inner, regions, local);
+            self.draw_local(frame, inner, regions, local, hint);
         } else if matches!(self.target, Target::Archive(_)) {
-            self.draw_archive(frame, inner, regions);
+            self.draw_archive(frame, inner, regions, hint);
         } else if let Some((_, body)) = &self.review {
             if !fits {
                 frame.render_widget(
-                    Paragraph::new("Enlarge terminal to review and confirm. Esc cancels.")
+                    Paragraph::new(hint("Enlarge terminal to review and confirm. Esc cancels."))
                         .wrap(Wrap { trim: true }),
                     inner,
                 );
@@ -1251,7 +1251,7 @@ impl Modal {
                 self.focus.checked_sub(1),
             );
             frame.render_widget(
-                Paragraph::new("↑↓ Scroll  •  Tab Focus  •  Esc Cancel")
+                Paragraph::new(hint("↑↓ Scroll  •  Tab Focus  •  Esc Cancel"))
                     .style(Style::default().fg(Color::DarkGray)),
                 regions.hints,
             );
@@ -1263,7 +1263,7 @@ impl Modal {
             self.fits.set(fits);
             if !fits {
                 frame.render_widget(
-                    Paragraph::new("Enlarge terminal for actions. Esc cancels.")
+                    Paragraph::new(hint("Enlarge terminal for actions. Esc cancels."))
                         .wrap(Wrap { trim: true }),
                     inner,
                 );
@@ -1285,7 +1285,7 @@ impl Modal {
             let buttons = self.blocker_buttons(inner.width < long_width);
             modal::buttons(frame, regions.actions, &buttons, self.focus.checked_sub(1));
             frame.render_widget(
-                Paragraph::new("↑↓ Scroll  •  Tab Focus  •  Esc Cancel")
+                Paragraph::new(hint("↑↓ Scroll  •  Tab Focus  •  Esc Cancel"))
                     .style(Style::default().fg(Color::DarkGray)),
                 regions.hints,
             );
@@ -1313,11 +1313,11 @@ impl Modal {
                 .set(modal::body(frame, regions.body, message, self.scroll));
             if !self.executing() {
                 frame.render_widget(
-                    Paragraph::new(if self.error.is_some() {
+                    Paragraph::new(hint(if self.error.is_some() {
                         "Esc / Enter Close"
                     } else {
                         "Esc Cancel"
-                    }),
+                    })),
                     regions.hints,
                 );
             }
@@ -1328,6 +1328,7 @@ impl Modal {
         frame: &mut Frame<'_>,
         inner: ratatui::layout::Rect,
         regions: modal::Regions,
+        hint: &dyn Fn(&str) -> String,
     ) {
         let label = self.archive_target_label();
         let Some(feedback) = &self.archive_feedback else {
@@ -1351,7 +1352,7 @@ impl Modal {
         self.fits.set(fits);
         if !fits {
             frame.render_widget(
-                Paragraph::new("Enlarge terminal for actions. Esc closes.")
+                Paragraph::new(hint("Enlarge terminal for actions. Esc closes."))
                     .wrap(Wrap { trim: true }),
                 inner,
             );
@@ -1380,7 +1381,7 @@ impl Modal {
             self.focus.checked_sub(1),
         );
         frame.render_widget(
-            Paragraph::new("↑↓ Scroll  •  Tab Focus  •  Esc Back")
+            Paragraph::new(hint("↑↓ Scroll  •  Tab Focus  •  Esc Back"))
                 .style(Style::default().fg(Color::DarkGray)),
             regions.hints,
         );
@@ -1391,12 +1392,13 @@ impl Modal {
         inner: ratatui::layout::Rect,
         regions: modal::Regions,
         local: &TerminalBlock,
+        hint: &dyn Fn(&str) -> String,
     ) {
         let fits = inner.width >= 34 && inner.height >= 9;
         self.fits.set(fits);
         if !fits {
             frame.render_widget(
-                Paragraph::new("Enlarge terminal for actions. Esc goes back.")
+                Paragraph::new(hint("Enlarge terminal for actions. Esc goes back."))
                     .wrap(Wrap { trim: true }),
                 inner,
             );
@@ -1446,7 +1448,7 @@ impl Modal {
             "↑↓ Scroll  •  Tab Focus  •  Esc Back"
         };
         frame.render_widget(
-            Paragraph::new(hints).style(Style::default().fg(Color::DarkGray)),
+            Paragraph::new(hint(hints)).style(Style::default().fg(Color::DarkGray)),
             regions.hints,
         );
     }

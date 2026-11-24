@@ -431,7 +431,14 @@ mod tests {
                         if running {
                             review.draw(frame, "**Title**", Some("feature"));
                         } else {
-                            dialog.draw_review(frame, "**Title**", Some("feature"), &review, false);
+                            dialog.draw_review(
+                                frame,
+                                "**Title**",
+                                Some("feature"),
+                                &review,
+                                false,
+                                &str::to_owned,
+                            );
                         }
                     })
                     .unwrap();

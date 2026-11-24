@@ -414,32 +414,51 @@ impl Dialog {
         }
     }
     pub fn draw(&self, frame: &mut Frame<'_>) {
+        self.draw_with_hints(frame, &str::to_owned);
+    }
+    pub(crate) fn draw_with_hints(&self, frame: &mut Frame<'_>, hint: &dyn Fn(&str) -> String) {
         if frame.area().width < 36 || frame.area().height < 16 {
             let inner = crate::modal::shell(frame, "Commit", 96, 34);
             frame.render_widget(
-                Paragraph::new("Enlarge terminal to view details.\nEsc close · y copy hash")
-                    .wrap(ratatui::widgets::Wrap { trim: false }),
+                Paragraph::new(hint(
+                    "Enlarge terminal to view details.\nEsc close · y copy hash",
+                ))
+                .wrap(ratatui::widgets::Wrap { trim: false }),
                 inner,
             );
             return;
         }
         let inner = crate::modal::shell(frame, "Commit information", 96, 34);
-        self.draw_content(frame, inner, false);
+        self.draw_content(frame, inner, false, hint);
     }
 
     pub fn draw_panel(&self, frame: &mut Frame<'_>, inner: Rect) {
+        self.draw_panel_with_hints(frame, inner, &str::to_owned);
+    }
+    pub(crate) fn draw_panel_with_hints(
+        &self,
+        frame: &mut Frame<'_>,
+        inner: Rect,
+        hint: &dyn Fn(&str) -> String,
+    ) {
         if inner.width < 32 || inner.height < 14 {
             draw_placeholder(
                 frame,
                 inner,
-                "Enlarge terminal to view details.\nEsc history · y copy hash",
+                &hint("Enlarge terminal to view details.\nEsc history · y copy hash"),
             );
             return;
         }
-        self.draw_content(frame, inner, true);
+        self.draw_content(frame, inner, true, hint);
     }
 
-    fn draw_content(&self, frame: &mut Frame<'_>, inner: Rect, embedded: bool) {
+    fn draw_content(
+        &self,
+        frame: &mut Frame<'_>,
+        inner: Rect,
+        embedded: bool,
+        hint: &dyn Fn(&str) -> String,
+    ) {
         let width = usize::from(inner.width);
         let subject = self.details.as_ref().map_or(
             if self.error.is_some() {
@@ -642,7 +661,7 @@ impl Dialog {
             "←/→ tabs · ↑/↓ scroll · c copy · y hash · Esc close"
         };
         frame.render_widget(
-            Paragraph::new(hints).style(Style::default().add_modifier(Modifier::DIM)),
+            Paragraph::new(hint(hints)).style(Style::default().add_modifier(Modifier::DIM)),
             areas[6],
         );
     }

@@ -64,14 +64,14 @@ pub(super) enum Change {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-struct Snapshot {
+pub(crate) struct Snapshot {
     filename: PathBuf,
     target: PathBuf,
     contents: Option<String>,
 }
 
 impl Snapshot {
-    fn read(filename: PathBuf) -> io::Result<Self> {
+    pub(crate) fn read(filename: PathBuf) -> io::Result<Self> {
         match fs::symlink_metadata(&filename) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self {
                 target: filename.clone(),
@@ -94,7 +94,7 @@ impl Snapshot {
         }
     }
 
-    fn document(&self) -> Result<DocumentMut, String> {
+    pub(crate) fn document(&self) -> Result<DocumentMut, String> {
         self.contents
             .as_deref()
             .unwrap_or_default()
@@ -116,7 +116,7 @@ impl Snapshot {
         }
     }
 
-    fn write(&self, document: DocumentMut) -> Result<(), String> {
+    pub(crate) fn write(&self, document: DocumentMut) -> Result<(), String> {
         // An advisory lock on the parent serializes Tracr writers without adding
         // a lockfile to a checkout. External edits are detected by the snapshot.
         let parent = self

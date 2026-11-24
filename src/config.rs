@@ -28,6 +28,8 @@ pub enum ConfigError {
 struct FileConfig {
     #[serde(default)]
     codex_homes: Vec<PathBuf>,
+    #[serde(default, rename = "keybindings")]
+    _keybindings: std::collections::BTreeMap<String, Vec<String>>,
     #[serde(default)]
     preview_overrides: PreviewOverrides,
 }

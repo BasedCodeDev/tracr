@@ -262,6 +262,14 @@ impl Modal {
         }
     }
     pub fn draw(&self, frame: &mut Frame<'_>, browser: &Browser) {
+        self.draw_with_hints(frame, browser, &str::to_owned);
+    }
+    pub(crate) fn draw_with_hints(
+        &self,
+        frame: &mut Frame<'_>,
+        browser: &Browser,
+        hint: &dyn Fn(&str) -> String,
+    ) {
         if self.plan.is_none() && !self.busy {
             if let Some(p) = &self.picker {
                 let heading = format!(
@@ -352,7 +360,7 @@ impl Modal {
         };
         self.scroll_limit
             .set(crate::modal::body(frame, regions.body, text, self.scroll));
-        frame.render_widget(Paragraph::new(controls), regions.status);
+        frame.render_widget(Paragraph::new(hint(controls)), regions.status);
         use crate::modal::Button;
         crate::modal::buttons(
             frame,
@@ -378,7 +386,7 @@ impl Modal {
             Some(usize::from(!self.action_back)),
         );
         frame.render_widget(
-            Paragraph::new("Tab buttons · Enter activate · Esc back"),
+            Paragraph::new(hint("Tab buttons · Enter activate · Esc back")),
             regions.hints,
         );
     }

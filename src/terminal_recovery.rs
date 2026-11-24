@@ -96,10 +96,13 @@ impl Dialog {
         Event::None
     }
     pub fn draw(&self, frame: &mut Frame<'_>) {
+        self.draw_with_hints(frame, &str::to_owned);
+    }
+    pub(crate) fn draw_with_hints(&self, frame: &mut Frame<'_>, hint: &dyn Fn(&str) -> String) {
         let area = frame.area();
         if area.width < 24 || area.height < 14 {
             frame.render_widget(Clear, area);
-            frame.render_widget(Paragraph::new("Enlarge terminal · Esc cancels"), area);
+            frame.render_widget(Paragraph::new(hint("Enlarge terminal · Esc cancels")), area);
             return;
         }
         let width = area.width.min(100);
@@ -178,7 +181,8 @@ impl Dialog {
             )
         };
         frame.render_widget(
-            Paragraph::new(controls).wrap(Wrap { trim: false }),
+            Paragraph::new(if self.busy { controls } else { hint(&controls) })
+                .wrap(Wrap { trim: false }),
             Rect::new(
                 inner.x,
                 body.bottom(),

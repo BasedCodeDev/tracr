@@ -515,6 +515,24 @@ and closes the menu when it is empty. Press **?** to close the menu at any time.
 Unavailable actions explain why they cannot run. Each opening starts unfiltered,
 and the drawer preserves its own search state when you switch areas.
 
+Choose **Keyboard shortcuts** from Actions to edit bindings. Type to filter by
+description, context, or key. Select a row and press Enter or click **Change**.
+**Replace primary** changes the main shortcut. **Add alternate** keeps the
+current shortcuts and captures another. Escape cancels capture. When another
+command uses the key in the same context, **Move key** transfers it.
+
+Each edit saves immediately in the active Tracr config, normally
+`~/.config/tracr/config.toml`. For example, these bindings let either
+Alt+backtick or Ctrl+Space open the drawer, including while coding:
+
+```toml
+[keybindings]
+"drawer.toggle" = ["Alt+`", "Ctrl+Space"]
+```
+
+The first key is primary. An empty list unbinds the command. **Restore defaults**
+removes its override and restores the shipped bindings.
+
 Normal browsing reserves no shortcut footer rows. Feedback, diagnostics, and
 focused-folder status use one row when needed. Full-screen coding retains the drawer
 reminder. Open the drawer’s action menu to find **Background session (Ctrl+B)**.

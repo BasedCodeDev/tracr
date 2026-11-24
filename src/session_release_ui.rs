@@ -233,10 +233,12 @@ impl Modal {
         Action::Continue
     }
 
-    pub(crate) fn draw(&self, frame: &mut Frame<'_>) {
+    pub(crate) fn draw_with_hints(&self, frame: &mut Frame<'_>, hint: &dyn Fn(&str) -> String) {
         let (title, body, buttons) = match (&self.page, &self.close_review) {
             (_, Some((body, label))) => (*label, body, confirm_buttons(label)),
-            (Page::Report(report), None) => return report.dialog.draw(frame),
+            (Page::Report(report), None) => {
+                return report.dialog.draw_with_animation(frame, None, hint);
+            }
             (Page::Review(body), None) => (
                 if self.folder {
                     "Stop sessions"
@@ -255,7 +257,7 @@ impl Modal {
         if !self.executing() {
             modal::buttons(frame, regions.actions, &buttons, Some(self.focus));
             frame.render_widget(
-                Paragraph::new("Tab selects · Enter activates · Esc cancels"),
+                Paragraph::new(hint("Tab selects · Enter activates · Esc cancels")),
                 regions.hints,
             );
         }
