@@ -2258,3 +2258,71 @@ async fn focused_folder_ui_shows_scope_and_blocks_navigation_above_root() {
     terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
     assert!(!text(&terminal).contains("Folders ·"));
 }
+
+#[tokio::test]
+async fn interactive_worktree_launch_requires_the_selected_daemon() {
+    use std::{
+        fs,
+        os::unix::{fs::PermissionsExt, net::UnixListener},
+        process::Command,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let git = |args: &[&str]| {
+        assert!(
+            Command::new("git")
+                .current_dir(root)
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    };
+    git(&["init", "-q"]);
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@localhost",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "base",
+    ]);
+    git(&["worktree", "add", "-b", "feature", "linked"]);
+    let cwd = root.join("linked/sub");
+    fs::create_dir(&cwd).unwrap();
+    let home = root.join("home");
+    fs::create_dir_all(home.join("app-server-control")).unwrap();
+    let binary = root.join("codex");
+    let spec = SourceSpec::Codex {
+        binary: binary.clone(),
+        source: SourceConfig {
+            id: source_id(&ProviderId("codex".into()), &home),
+            home: home.clone(),
+        },
+    };
+    assert!(spec.prepare_new(&cwd).is_ok());
+    assert!(spec.prepare_interactive_new(root).await.is_ok());
+    assert!(spec.prepare_interactive_new(&cwd).await.is_err());
+    // The fake start publishes the control socket in the selected home.
+    let _listener = UnixListener::bind(root.join("ready")).unwrap();
+    fs::write(&binary, r#"#!/bin/sh
+test "$*" = "app-server daemon start" && ln -s ../../ready "$CODEX_HOME/app-server-control/app-server-control.sock"
+"#).unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+    for _ in 0..2 {
+        let command = spec.prepare_interactive_new(&cwd).await.unwrap();
+        assert_eq!(
+            command
+                .args
+                .windows(2)
+                .filter(|a| a[0] == "--remote" && a[1] == "unix://")
+                .count(),
+            1
+        );
+    }
+}

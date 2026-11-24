@@ -7727,7 +7727,7 @@ pub async fn run_with_preview_config(
                                 continue;
                             }
                             let spec = &browser.specs[index];
-                            let command = match spec.prepare_new(&path) {
+                            let command = match spec.prepare_interactive_new(&path).await {
                                 Ok(command) => command,
                                 Err(error) => {
                                     view.message = Some(error);

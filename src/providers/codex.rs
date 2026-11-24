@@ -451,6 +451,17 @@ struct Position {
 }
 
 impl CodexProvider {
+    pub(crate) async fn prepare_interactive_resume(
+        &self,
+        session: &SessionSummary,
+    ) -> Result<ResumeCommand, ProviderError> {
+        let mut command = self.prepare_resume(session).await?;
+        ensure_worktree_daemon(&mut command.launch, &self.source.home)
+            .await
+            .map_err(ProviderError::Unavailable)?;
+        Ok(command)
+    }
+
     pub async fn connect(binary: &Path, source: SourceConfig) -> Result<Self, ProviderError> {
         Self::connect_with_trace(binary, source, Default::default()).await
     }
@@ -857,12 +868,67 @@ pub fn prepare_new(
 }
 
 fn attach_shared_daemon(args: &mut Vec<std::ffi::OsString>, source: &SourceConfig) {
-    let control_socket = source
-        .home
-        .join("app-server-control/app-server-control.sock");
-    // Codex skips implicit daemon attachment with config overrides.
-    // Resolve the socket alias before probing long home paths.
-    if std::fs::canonicalize(control_socket).is_ok_and(|path| UnixStream::connect(path).is_ok()) {
+    if daemon_ready(&source.home) {
         args.extend(["--remote".into(), "unix://".into()]);
     }
+}
+
+fn daemon_ready(home: &Path) -> bool {
+    let control_socket = home.join("app-server-control/app-server-control.sock");
+    // Codex skips implicit daemon attachment with config overrides.
+    // Resolve the socket alias before probing long home paths.
+    std::fs::canonicalize(control_socket).is_ok_and(|path| UnixStream::connect(path).is_ok())
+}
+
+pub(crate) async fn ensure_worktree_daemon(
+    launch: &mut LaunchCommand,
+    home: &Path,
+) -> Result<(), String> {
+    match crate::git::resolve_directory(&launch.cwd).await {
+        Ok(directory) if directory.common_dir == directory.git_dir => return Ok(()),
+        Err(error) if error.contains("not a git repository") => return Ok(()),
+        Err(error) => {
+            return Err(format!(
+                "Cannot identify worktree for Codex launch: {error}"
+            ));
+        }
+        Ok(_) => {}
+    }
+    timeout(Duration::from_secs(10), async {
+        if !daemon_ready(home) {
+            let output = Command::new(&launch.executable)
+                .args(["app-server", "daemon", "start"])
+                .env("CODEX_HOME", home)
+                .current_dir(home)
+                .stdin(Stdio::null())
+                .kill_on_drop(true)
+                .output()
+                .await
+                .map_err(|e| format!("Cannot start local Codex daemon: {e}"))?;
+            if !output.status.success() {
+                return Err(format!(
+                    "Local Codex daemon startup failed ({}): {}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
+            }
+            while !daemon_ready(home) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|_| {
+        format!(
+            "Timed out waiting for the local Codex daemon for {}",
+            home.display()
+        )
+    })??;
+    if !launch.args.iter().any(|arg| arg == "--remote") {
+        launch
+            .args
+            .splice(0..0, ["--remote".into(), "unix://".into()]);
+    }
+    Ok(())
 }

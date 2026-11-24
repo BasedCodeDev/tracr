@@ -49,8 +49,8 @@ On retry, Tracr checks the journal and verifies the session's identity, director
 and archive state through both a native read and the database-first listing.
 An unapplied or conflicting update stays unresolved for inspection. An active turn can
 retain its earlier tool context and existing processes retain their OS cwd, so
-branch-closing skills should relocate as their final step and use explicit paths
-for remaining work. Project-root/client sidebar changes are not part of this API.
+branch-closing skills should run subsequent Git commands with an explicit working
+directory in the surviving checkout and verify the feature tip again before merging. Project-root/client sidebar changes are not part of this API.
 
 `check_codex_live_move.py` verifies 12 combinations of legacy/paginated history,
 legacy/read-only/workspace permissions, and attached idle/active sessions with a

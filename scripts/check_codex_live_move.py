@@ -17,7 +17,7 @@ import probe_codex_profiles as profiles
 from check_codex_release import connect
 
 
-def check(binary, tracr, root, mode, profile, active):
+def check(binary, tracr, root, mode, profile, active, closeout=False):
     fixture = probe.prepare_fixture(binary, root, mode)
     env = fixture['env']
     tid = fixture['baseline']['id']
@@ -60,7 +60,27 @@ def check(binary, tracr, root, mode, profile, active):
     wrapper.chmod(0o755)
     target = root / 'new folder'
 
+    old = root / 'old'
+
+    def git(cwd, *args):
+        result = subprocess.run(['git', '-C', cwd, *args], env=env, text=True,
+                                capture_output=True, check=True)
+        return result.stdout.strip()
+
+    if closeout:
+        git(target, 'init', '-b', 'main')
+        git(target, 'config', 'user.name', 'Closeout probe')
+        git(target, 'config', 'user.email', 'probe@localhost')
+        git(target, 'commit', '--allow-empty', '-m', 'Base')
+        git(target, 'worktree', 'add', '-b', 'feature', str(old))
+        (old / 'feature.txt').write_text('Feature change')
+        git(old, 'add', 'feature.txt')
+        git(old, 'commit', '-m', 'Feature')
+        base = git(target, 'rev-parse', 'HEAD')
+
     def move(*extra, code=0):
+        if closeout:
+            extra = ('--live', *extra)
         result = subprocess.run([tracr, '--codex-bin', str(wrapper), 'move-session', tid, str(target), *extra], env=env, cwd=root, capture_output=True, text=True, timeout=160)
         assert result.returncode == code, result.stdout + result.stderr
         report = json.loads(result.stdout)
@@ -105,6 +125,29 @@ def check(binary, tracr, root, mode, profile, active):
         while owner.call('thread/read', {'threadId': tid})['thread']['status']['type'] != 'idle':
             assert time.monotonic() < deadline
             time.sleep(.1)
+        if closeout:
+            assert git(target, 'rev-parse', 'HEAD') == base
+            git(target, 'commit', '--allow-empty', '-m', 'Concurrent base advance')
+            git(old, 'rebase', 'main')
+            expected = [git(target, 'rev-parse', 'main'), git(old, 'rev-parse', 'HEAD')]
+            git(target, 'merge', '--no-ff', '--no-edit', 'feature')
+            assert git(target, 'show', '-s', '--format=%P', 'HEAD').split() == expected
+            git(target, 'worktree', 'remove', str(old))
+            git(target, 'branch', '-d', 'feature')
+            assert not old.exists() and not git(target, 'branch', '--list', 'feature')
+            received.clear()
+            turn = owner.call('turn/start', {'threadId': tid, 'input': [
+                {'type': 'text', 'text': 'Verify closeout cwd', 'text_elements': []}]})['turn']
+            assert received.wait(15), 'Next turn did not reach local model'
+            rollout = next((root / 'codex/sessions').rglob('*.jsonl'))
+            deadline = time.monotonic() + 15
+            while True:
+                records = [json.loads(line) for line in rollout.read_text().splitlines()]
+                if any(r['type'] == 'turn_context' and r['payload'].get('turn_id') == turn['id']
+                       and r['payload']['cwd'] == str(target) for r in records):
+                    break
+                assert time.monotonic() < deadline, 'Next turn did not record the main checkout'
+                time.sleep(.1)
         assert config.read_bytes() == original_config
     finally:
         release.set()
@@ -135,12 +178,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--codex', required=True)
     parser.add_argument('--tracr', required=True)
+    parser.add_argument('--closeout', action='store_true', help='Exercise an active chat through Git closeout and its next turn')
     parser.add_argument('--keep-temp', action='store_true')
     args = parser.parse_args()
     scratch = Path(__file__).resolve().parents[1] / '.tmp'
     scratch.mkdir(exist_ok=True)
     root = Path(scratch_dir(prefix='live-move-', dir=scratch))
     binary, tracr = (str(Path(p).resolve(strict=True)) for p in (args.codex, args.tracr))
+    if args.closeout:
+        check(binary, tracr, root / 'closeout', 'legacy', 'workspace', True, closeout=True)
+        print('Active session closeout verified')
+        return 0
     results = []
     for mode in ['legacy', 'paginated']:
         for profile in ['legacy', 'workspace', 'read-only']:
