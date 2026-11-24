@@ -7,7 +7,7 @@ use crate::{
     inline_terminal::{Manager, Session, Submission},
     providers::codex::{LatestTurn, TurnState, latest_turn},
 };
-use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
+use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
@@ -16,7 +16,6 @@ use ratatui::{
     widgets::Paragraph,
 };
 use std::{
-    cell::Cell,
     collections::BTreeMap,
     path::Path,
     time::{Duration, Instant},
@@ -37,14 +36,13 @@ pub struct Attention {
     handoff: Option<Handoff>,
     focus: Option<FocusedItem>,
     reviewed: BTreeMap<SessionKey, String>,
-    controls: Cell<Controls>,
 }
 
-#[derive(Clone, Copy, Default)]
-struct Controls {
-    exit: Rect,
-    done: Rect,
-    preview: Rect,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Control {
+    Exit,
+    Done,
+    Preview,
 }
 
 struct FocusedItem {
@@ -479,11 +477,16 @@ pub(super) fn shows_modal(view: &View) -> bool {
             .shows_review(view.terminals.borrow().active)
 }
 
-pub(super) fn draw_focus(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
+pub(super) fn draw_focus(
+    frame: &mut Frame<'_>,
+    browser: &Browser,
+    view: &View,
+    hits: &mut super::mouse::HitMap,
+) {
+    use super::mouse::Target;
     let attention = &view.attention;
     let title = active_title(browser, view);
     let area = frame.area();
-    let mut controls = Controls::default();
     let preview_active = preview_has_control(view);
     let heading = if attention.reviewing() {
         "Request a revision"
@@ -504,6 +507,7 @@ pub(super) fn draw_focus(frame: &mut Frame<'_>, browser: &Browser, view: &View) 
         let inner = crate::modal::shell(frame, "Attention mode", 56, 7);
         crate::modal::static_body(frame, inner, "Waiting for input or a result to review");
     } else if view.checkout_preview.has_dialog() {
+        hits.block(area, Target::Setup);
         view.checkout_preview.draw_attention_dialog(
             frame,
             &title,
@@ -514,6 +518,7 @@ pub(super) fn draw_focus(frame: &mut Frame<'_>, browser: &Browser, view: &View) 
         .checkout_preview
         .shows_review(view.terminals.borrow().active)
     {
+        hits.block(area, Target::Review);
         view.checkout_preview.draw_review(
             frame,
             &title,
@@ -554,6 +559,9 @@ pub(super) fn draw_focus(frame: &mut Frame<'_>, browser: &Browser, view: &View) 
         view.terminals
             .borrow_mut()
             .draw(frame, terminal, !preview_active, false);
+        if !preview_active {
+            hits.terminal(view);
+        }
     }
 
     if area.height > 0 {
@@ -575,23 +583,23 @@ pub(super) fn draw_focus(frame: &mut Frame<'_>, browser: &Browser, view: &View) 
             view.bindings.hint("attention.done", "F7")
         );
         let preview_label = format!(" {} Preview ", view.bindings.hint("preview.open", "F5"));
-        for (label, hit) in [
-            (Some(exit_label), &mut controls.exit),
-            (actions.then_some(done_label), &mut controls.done),
-            (actions.then_some(preview_label), &mut controls.preview),
+        for (label, control) in [
+            (Some(exit_label), Control::Exit),
+            (actions.then_some(done_label), Control::Done),
+            (actions.then_some(preview_label), Control::Preview),
         ] {
             let Some(label) = label else { continue };
             let width = left.width.min(label.len() as u16);
-            *hit = Rect::new(left.x, left.y, width, 1);
+            let hit = Rect::new(left.x, left.y, width, 1);
+            hits.add(hit, Target::Attention(control));
             frame.render_widget(
                 Paragraph::new(label).style(Style::default().fg(Color::Cyan)),
-                *hit,
+                hit,
             );
             left.x += width;
             left.width -= width;
         }
     }
-    attention.controls.set(controls);
 }
 
 pub(super) fn exit_shortcut(event: &Event, view: &mut View) -> bool {
@@ -608,41 +616,42 @@ pub(super) fn exit_shortcut(event: &Event, view: &mut View) -> bool {
     true
 }
 
-pub(super) fn focus_input(event: &Event, browser: &mut Browser, view: &mut View) -> bool {
+pub(super) fn click(control: Control, browser: &mut Browser, view: &mut View) {
+    match control {
+        Control::Exit => exit(view),
+        Control::Done => {
+            retire_review(&mut view.attention);
+            advance(view);
+        }
+        Control::Preview => {
+            if let Some(owner) = view.checkout_preview_owner(browser) {
+                open_preview(view, owner);
+            }
+        }
+    }
+}
+
+pub(super) fn focus_input(event: &Event, view: &mut View) -> bool {
     if !view.attention.enabled {
         return false;
     }
-    let controls = view.attention.controls.get();
     let key = match event {
         Event::Key(key) if key.kind == KeyEventKind::Press => Some(*key),
         _ => None,
     };
-    let hit = |area: Rect| {
-        matches!(event, Event::Mouse(mouse)
-        if mouse.kind == MouseEventKind::Down(MouseButton::Left)
-            && area.contains((mouse.column, mouse.row).into()))
-    };
     let pressed =
         |code| key.is_some_and(|key| key.code == code && key.modifiers == KeyModifiers::NONE);
-    if hit(controls.exit) || view.attention.in_queue() && pressed(KeyCode::Esc) {
+    if view.attention.in_queue() && pressed(KeyCode::Esc) {
         exit(view);
         return true;
     }
     if holds_terminal(view) {
         return true;
     }
-    if view.attention.reviewing() && !preview_has_control(view) {
-        if hit(controls.preview) {
-            if let Some(owner) = view.checkout_preview_owner(browser) {
-                open_preview(view, owner);
-            }
-            return true;
-        }
-        if pressed(KeyCode::F(7)) || hit(controls.done) {
-            retire_review(&mut view.attention);
-            advance(view);
-            return true;
-        }
+    if view.attention.reviewing() && !preview_has_control(view) && pressed(KeyCode::F(7)) {
+        retire_review(&mut view.attention);
+        advance(view);
+        return true;
     }
     matches!(event, Event::Key(key)
         if super::attention_shortcut(*key)

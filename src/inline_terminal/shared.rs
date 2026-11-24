@@ -42,7 +42,7 @@ impl Session {
             focused: None,
             selection: None,
             click: None,
-            mouse_down: false,
+            pending_mouse_release: None,
             alternate_scroll: true,
             pid: None,
             size: (0, 0),
@@ -92,7 +92,7 @@ impl Session {
             self.parser.set_scrollback(0);
             remote.control = terminal.control;
             self.focused = None;
-            self.mouse_down = false;
+            self.pending_mouse_release = None;
             // This window may have a different size from the outgoing controller.
             self.size = (0, 0);
         }

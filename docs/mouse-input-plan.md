@@ -15,15 +15,15 @@ each drag retains its original target and grab position. These choices let a
 user scroll one pane while typing in another or finish a drag outside its
 starting region. [herdr mouse dispatcher](https://github.com/herdrdev/herdr/blob/v0.9.5/src/client/shell/mouse.rs)
 
-Tracr already decodes mouse reports and handles child terminal forwarding,
-scrollback, and text selection. Capture currently depends on terminal state,
-and the main event loop discards drawer mouse events. Start with routing so
-each subsequent milestone can be exercised through the normal input path.
-[Tracr event loop](../src/tui.rs) · [Terminal mouse handling](../src/inline_terminal.rs)
+Tracr captures mouse reports for the lifetime of the interactive TUI. The
+router resolves a pointer location against the last completed draw. Sessions
+rows expose their identities for the browsing milestone. Embedded terminals
+handle child forwarding, scrollback, and text selection.
+[Mouse router](../src/tui/mouse.rs) · [Terminal mouse handling](../src/inline_terminal.rs)
 
 ## Implementation checklist
 
-- [ ] **Capture and route events.** Enable mouse capture throughout the
+- [x] **Capture and route events.** Enable mouse capture throughout the
   interactive TUI and restore the outer terminal on exit or handoff. Publish
   visible regions and stable target identities with each completed frame.
   Give the topmost dialog first access to input, then an active drag, then

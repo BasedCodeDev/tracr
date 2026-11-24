@@ -18,6 +18,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-scroll-') as directory:
     t = Terminal([binary, '--codex-home', str(home), '--codex-bin', str(fake), str(listed)])
     try:
         t.inspect('ID: first')
+        assert b'\x1b[?1006h' in t.output
         t.send(b'\r')
         t.expect('COMPOSER')
         t.expect('HISTORY-0199')
@@ -34,6 +35,12 @@ with tempfile.TemporaryDirectory(prefix='tracr-scroll-') as directory:
         t.send(b'\x1b[<64;200;10M' * 5)
         t.send(b'\x1b')
         t.wait(lambda: 'Actions & shortcuts' not in t.text())
+        # The wide drawer and live terminal are both visible. Only a wheel
+        # over the terminal changes its scrollback.
+        t.send(b'\x1b[<64;2;10M\x1b[<64;200;10M')
+        t.expect('63 lines')
+        t.send(b'\x1b[<65;200;10M')
+        t.expect('60 lines')
         t.send(b'\x1b`')
         t.expect('60 lines')
         t.resize(80, 180)

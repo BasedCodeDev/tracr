@@ -164,7 +164,8 @@ pub(crate) struct Session {
     focused: Option<bool>,
     selection: Option<crate::terminal_selection::Selection>,
     click: Option<(Instant, crate::terminal_selection::Point, u8)>,
-    mouse_down: bool,
+    // Release the child press even when its pane disappears mid-gesture.
+    pending_mouse_release: Option<Vec<u8>>,
     parser: vt100::Parser,
     queries: vte::Parser,
     alternate_scroll: bool,
@@ -979,7 +980,7 @@ impl Manager {
             focused: None,
             selection: None,
             click: None,
-            mouse_down: false,
+            pending_mouse_release: None,
             parser: vt100::Parser::new(rows, cols, 2000),
             queries: vte::Parser::new(),
             alternate_scroll: true,
@@ -1220,6 +1221,32 @@ impl Manager {
                     .is_some_and(|remote| remote.backlogged && remote.control.is_some())
         })
     }
+    pub(crate) fn mouse_pressed(&self, id: u64) -> bool {
+        self.sessions.iter().find(|s| s.id == id).is_some_and(|s| {
+            s.pending_mouse_release.is_some()
+                || s.selection
+                    .as_ref()
+                    .is_some_and(|selection| selection.dragging)
+        })
+    }
+
+    pub(crate) fn cancel_mouse(&mut self, id: u64) {
+        if let Some(session) = self.sessions.iter_mut().find(|s| s.id == id) {
+            if let Some(release) = session.pending_mouse_release.take()
+                && !release.is_empty()
+                && session.writable()
+                && let Err(error) = session.write(release)
+            {
+                self.input_error = Some(error.to_string());
+            }
+            session.click = None;
+            if let Some(selection) = &mut session.selection {
+                selection.dragging = false;
+                selection.edge = 0;
+            }
+        }
+    }
+
     pub fn mouse(&mut self, mut mouse: MouseEvent) -> io::Result<Input> {
         use crate::terminal_selection::Selection;
         if !self.visible || self.area.is_empty() {
@@ -1233,7 +1260,7 @@ impl Manager {
             .selection
             .as_ref()
             .is_some_and(|selection| selection.dragging);
-        if !inside && !selecting && !s.mouse_down {
+        if !inside && !selecting && s.pending_mouse_release.is_none() {
             return Ok(Input::Pass);
         }
         let edge = if mouse.row < self.area.y {
@@ -1248,8 +1275,9 @@ impl Manager {
         let screen = s.parser.screen();
         let local = !s.writable()
             || selecting
-            || mouse.modifiers.contains(KeyModifiers::SHIFT)
-            || screen.mouse_protocol_mode() == vt100::MouseProtocolMode::None;
+            || (s.pending_mouse_release.is_none()
+                && (mouse.modifiers.contains(KeyModifiers::SHIFT)
+                    || screen.mouse_protocol_mode() == vt100::MouseProtocolMode::None));
         let point = s.view_point(
             self.area.height,
             mouse.row - self.area.y,
@@ -1293,11 +1321,23 @@ impl Manager {
                 MouseEventKind::Up(_) => mode != vt100::MouseProtocolMode::Press,
                 _ => true,
             };
-            if matches!(mouse.kind, MouseEventKind::Down(_)) {
-                s.mouse_down = true;
+            if let MouseEventKind::Down(button) = mouse.kind {
+                let release = if mode == vt100::MouseProtocolMode::Press {
+                    Vec::new()
+                } else {
+                    encode_mouse(
+                        MouseEvent {
+                            kind: MouseEventKind::Up(button),
+                            ..mouse
+                        },
+                        self.area,
+                        screen.mouse_protocol_encoding(),
+                    )
+                };
+                s.pending_mouse_release = Some(release);
             }
             if matches!(mouse.kind, MouseEventKind::Up(_)) {
-                s.mouse_down = false;
+                s.pending_mouse_release = None;
             }
             if send {
                 s.write(encode_mouse(
@@ -2593,7 +2633,7 @@ mod tests {
 import os,tty,time
 tty.setraw(0)
 os.write(1,b'\x1b[>1u\x1b[?1004h\x1b[?1000h\x1b[?1006h\x1b[?2004hREADY')
-expected=b'\x1b[127;5u\x1b[200~hello\nworld\x1b[201~\x1b[<0;3;2M\x1b[<0;3;2m\x1b[I\x1b[O'
+expected=b'\x1b[127;5u\x1b[200~hello\nworld\x1b[201~\x1b[<0;3;2M\x1b[<0;3;2m\x1b[<0;3;2M\x1b[<0;3;2m\x1b[I\x1b[O'
 data=b''
 while len(data)<len(expected): data+=os.read(0,len(expected)-len(data))
 os.write(1,b'\r\nMATCH' if data==expected else b'\r\nMISMATCH:'+data.hex().encode())
@@ -2624,6 +2664,15 @@ time.sleep(60)
                 })
                 .unwrap();
         }
+        manager
+            .mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 12,
+                row: 6,
+                modifiers: KeyModifiers::NONE,
+            })
+            .unwrap();
+        manager.cancel_mouse(manager.active.unwrap());
         manager.sync_focus(true).unwrap();
         manager.sync_focus(false).unwrap();
         wait(&mut manager, |m| {

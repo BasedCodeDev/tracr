@@ -26,6 +26,7 @@ use std::{
 
 mod attention;
 mod bindings;
+mod mouse;
 
 pub struct RelinkModal {
     pub session: crate::domain::SessionSummary,
@@ -1268,23 +1269,11 @@ impl Drop for ShutdownSignals {
 
 struct TerminalGuard {
     active: bool,
-    mouse: bool,
 }
 impl TerminalGuard {
     fn enhanced(&mut self, supported: bool) -> io::Result<()> {
         if supported && !ENHANCED_INPUT.swap(true, std::sync::atomic::Ordering::Relaxed) {
             execute!(io::stdout(), crossterm::style::Print("\x1b[>31u"))?;
-        }
-        Ok(())
-    }
-    fn mouse_capture(&mut self, enabled: bool) -> io::Result<()> {
-        if enabled != self.mouse {
-            if enabled {
-                execute!(io::stdout(), event::EnableMouseCapture)?;
-            } else {
-                execute!(io::stdout(), event::DisableMouseCapture)?;
-            }
-            self.mouse = enabled;
         }
         Ok(())
     }
@@ -1294,6 +1283,7 @@ impl TerminalGuard {
         execute!(
             io::stdout(),
             EnterAlternateScreen,
+            event::EnableMouseCapture,
             event::EnableBracketedPaste,
             event::EnableFocusChange,
             crossterm::style::Print("\x1b[?u\x1b[c")
@@ -1311,7 +1301,6 @@ impl TerminalGuard {
             crossterm::cursor::Show
         )?;
         self.active = false;
-        self.mouse = false;
         Ok(())
     }
 }
@@ -1791,6 +1780,10 @@ enum Modal<'a> {
 }
 
 pub fn draw(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
+    draw_frame(frame, browser, view, &mut mouse::HitMap::default());
+}
+
+fn draw_frame(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mut mouse::HitMap) {
     view.actions_hit.set(Rect::default());
     let mut reminder = view.drawer_reminder.get();
     reminder.expire(std::time::Instant::now());
@@ -1808,7 +1801,7 @@ pub fn draw(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
     } else if view.attention.enabled && attention::shows_modal(view) {
         Some(Modal::Attention)
     } else if view.attention.enabled {
-        attention::draw_focus(frame, browser, view);
+        attention::draw_focus(frame, browser, view, hits);
         return;
     } else if fullscreen_terminal && view.checkout_preview.has_dialog() {
         Some(Modal::CheckoutSetup)
@@ -1821,14 +1814,28 @@ pub fn draw(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
     if fullscreen_terminal {
         draw_fullscreen_terminal(frame, browser, view, modal.is_none());
     } else {
-        draw_browser(frame, browser, view);
+        draw_browser(frame, browser, view, hits);
+    }
+    hits.terminal(view);
+    hits.add(view.actions_hit.get(), mouse::Target::Actions);
+    if view.preparing || view.review_captures_input() {
+        hits.block(area, mouse::Target::Barrier);
     }
     if let Some(modal) = modal {
+        hits.block(
+            area,
+            match modal {
+                Modal::Bindings(_) => mouse::Target::Bindings,
+                Modal::CheckoutSetup => mouse::Target::Setup,
+                Modal::CheckoutReview => mouse::Target::Review,
+                _ => mouse::Target::Barrier,
+            },
+        );
         crate::modal::draw_overlay(
             frame,
             view.terminal_background,
             Some(&view.activity_animation),
-            |frame| draw_modal(frame, browser, view, modal),
+            |frame| draw_modal(frame, browser, view, modal, hits),
         );
     }
 }
@@ -1884,7 +1891,7 @@ fn draw_fullscreen_terminal(frame: &mut Frame<'_>, browser: &Browser, view: &Vie
     }
 }
 
-fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
+fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mut mouse::HitMap) {
     let area = frame.area();
     if area.width < 12 || area.height < 4 {
         frame.render_widget(Paragraph::new("tracr: enlarge terminal"), area);
@@ -2113,11 +2120,11 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
             let title = folder_title(browser, area.width.saturating_sub(2));
             draw_rail(frame, area, panels.mode, &format!(" {title} "));
         } else {
-            draw_pane(frame, area, 0, browser, view);
+            draw_pane_targets(frame, area, 0, browser, view, hits);
         }
     }
     if let Some(area) = panels.sessions {
-        draw_pane(frame, area, 1, browser, view);
+        draw_pane_targets(frame, area, 1, browser, view, hits);
     }
     let focused_area = match view.context() {
         0 => panels.folders,
@@ -2170,10 +2177,10 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
     }
 }
 
-fn draw_modal(frame: &mut Frame<'_>, browser: &Browser, view: &View, modal: Modal<'_>) {
+fn draw_modal(frame: &mut Frame<'_>, browser: &Browser, view: &View, modal: Modal<'_>, hits: &mut mouse::HitMap) {
     let hint = |s: &str| view.bindings.footer(browser, view, s);
     match modal {
-        Modal::Attention => attention::draw_focus(frame, browser, view),
+        Modal::Attention => attention::draw_focus(frame, browser, view, hits),
         Modal::Bindings(editor) => editor.draw(frame, &view.bindings),
         Modal::CheckoutSetup => view.checkout_preview.draw_dialog(frame, &hint),
         Modal::CheckoutReview => {
@@ -4267,7 +4274,26 @@ fn draw_session_frame(
     inner
 }
 
+#[cfg(test)]
 fn draw_pane(frame: &mut Frame<'_>, area: Rect, pane: usize, browser: &Browser, view: &View) {
+    draw_pane_targets(
+        frame,
+        area,
+        pane,
+        browser,
+        view,
+        &mut mouse::HitMap::default(),
+    );
+}
+
+fn draw_pane_targets(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    pane: usize,
+    browser: &Browser,
+    view: &View,
+    hits: &mut mouse::HitMap,
+) {
     match pane {
         0 => {
             let folders = view.folder_rows(browser);
@@ -4371,6 +4397,10 @@ fn draw_pane(frame: &mut Frame<'_>, area: Rect, pane: usize, browser: &Browser, 
                     let inner = border.inner(area);
                     preview_state.terminals.area = inner;
                     if preview_state.terminals.draw(frame, inner, false, false) {
+                        hits.add(
+                            preview_state.terminals.area,
+                            mouse::Target::Preview(session.key.clone()),
+                        );
                         frame.render_widget(border, area);
                         if focused && !view.git_details_focused {
                             draw_action_hint(frame, area, false, false, view);
@@ -4507,6 +4537,16 @@ fn draw_pane(frame: &mut Frame<'_>, area: Rect, pane: usize, browser: &Browser, 
                 inner,
                 &mut state,
             );
+            for (line, index) in (state.offset()..count).take(visible_rows / 3).enumerate() {
+                let target = match sessions.get(index) {
+                    Some(session) => mouse::Target::Session(session.key.clone()),
+                    None => mouse::Target::TerminalRow(terminals[index - sessions.len()].id),
+                };
+                hits.add(
+                    Rect::new(inner.x, inner.y + (line * 3) as u16, inner.width, 3),
+                    target,
+                );
+            }
             let marker = if state.selected().is_some() { 2 } else { 0 };
             for (i, session) in sessions
                 .iter()
@@ -6649,10 +6689,7 @@ pub async fn run_with_preview_config(
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err("interactive browsing requires a terminal; use 'tracr list'".into());
     }
-    let mut guard = TerminalGuard {
-        active: false,
-        mouse: false,
-    };
+    let mut guard = TerminalGuard { active: false };
     let terminal_setup = trace.span("ui_terminal_setup");
     guard.activate()?;
     let mut input_reader = crate::terminal_input::Reader::default();
@@ -6759,6 +6796,7 @@ pub async fn run_with_preview_config(
     let mut history_folder = None;
     let mut candidates_dirty = true;
     let mut candidate_context = None;
+    let mut pointer = mouse::Router::default();
     let mut idle = IdleGate::default();
     idle.wake();
     let mut modal_deadline = std::time::Instant::now();
@@ -6922,6 +6960,7 @@ pub async fn run_with_preview_config(
             let modal_timer = view.folder_move.is_some() && now >= modal_deadline;
             if modal_timer { modal_deadline = now + Duration::from_millis(100); }
             let resized = signals.resize.swap(false, std::sync::atomic::Ordering::Relaxed);
+            if resized { pointer.invalidate(&mut view); }
             let reload_requested = dev_reload.requested();
             let input_waiting = view.folder_navigation.pending() && view.focus == 0 && !view.git_focus && input_reader.poll(Duration::ZERO)?;
             let defer_git = view.folder_navigation.pending() && !view.folder_navigation.ready(now, input_waiting);
@@ -7315,11 +7354,12 @@ pub async fn run_with_preview_config(
             view.folder_rows_snapshot = Some(folder_rows);
             view.session_rows_drawn.set(false);
             let mut animation_deadline = None;
-            terminal.try_draw(|frame| {
-                draw(frame, &browser, &view);
+            let mut hits = mouse::HitMap::default();
+            terminal.draw(|frame| {
+                draw_frame(frame, &browser, &view, &mut hits);
                 animation_deadline = view.activity_animation.finish(frame, std::time::Instant::now());
-                guard.mouse_capture(!view.actions_hit.get().is_empty() || view.binding_editor.is_some() || view.terminals.borrow().active.is_some() || view.session_preview.borrow().terminals.visible)
             })?;
+            pointer.publish(hits, &mut view);
             frame_timing.finish("ok", None);
             if trace.enabled() {
                 if !first_frame {
@@ -7380,12 +7420,12 @@ pub async fn run_with_preview_config(
             }
             if !review_captures_input && view.terminals.borrow().input_backlogged() {tokio::time::sleep(wait).await;}
             else if input_reader.poll(wait)? {
-                idle.wake();
                 let packet=if view.coalesce_navigation() { input_reader.read_navigation()? } else { input_reader.read()? };
                 let mut incoming = packet.event;
                 if let Some(editor) = &mut view.binding_editor
-                    && matches!(incoming, Event::Key(_) | Event::Mouse(_) | Event::Paste(_))
+                    && matches!(incoming, Event::Key(_) | Event::Paste(_))
                 {
+                    idle.wake();
                     if editor.input(&mut view.bindings, incoming) {
                         view.binding_editor = None;
                     }
@@ -7399,10 +7439,16 @@ pub async fn run_with_preview_config(
                         None => continue,
                     }
                 }
+                if let Event::Mouse(mouse) = incoming {
+                    let interrupted = mouse.kind != event::MouseEventKind::Moved && view.attention.cancel_handoff();
+                    if pointer.dispatch(mouse, &mut browser, &mut view) || interrupted { idle.wake(); }
+                    continue;
+                }
+                idle.wake();
+                if matches!(incoming, Event::FocusLost | Event::Resize(..)) { pointer.invalidate(&mut view); }
                 let interrupted_handoff = match &incoming {
                     Event::Resize(..) | Event::FocusGained => false,
                     Event::Key(key) if key.kind == KeyEventKind::Release => false,
-                    Event::Mouse(mouse) if mouse.kind == crossterm::event::MouseEventKind::Moved => false,
                     _ => view.attention.cancel_handoff(),
                 };
                 if matches!(incoming, Event::FocusGained | Event::FocusLost) {
@@ -7410,7 +7456,7 @@ pub async fn run_with_preview_config(
                     if view.folder_navigation.pending() { view.folder_navigation.deadline = Some(std::time::Instant::now()); }
                     continue;
                 }
-                if !forward_released_key && (attention::exit_shortcut(&incoming, &mut view) || !view.modal_open() && attention::focus_input(&incoming, &mut browser, &mut view)) {
+                if !forward_released_key && (attention::exit_shortcut(&incoming, &mut view) || !view.modal_open() && attention::focus_input(&incoming, &mut view)) {
                     continue;
                 }
                 if view.checkout_preview.has_dialog() {
@@ -7453,30 +7499,6 @@ pub async fn run_with_preview_config(
                         }
                         continue;
                     }
-                }
-                if let Event::Mouse(mouse) = &incoming {
-                    if !view.modal_open()
-                        && matches!(mouse.kind, event::MouseEventKind::Down(event::MouseButton::Left))
-                        && view.actions_hit.get().contains((mouse.column, mouse.row).into())
-                    {
-                        open_help(&browser, &mut view);
-                        continue;
-                    }
-                    let preview_clicked = matches!(mouse.kind,crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left))
-                        && !view.modal_open() && view.session_preview.borrow().terminals.visible
-                        && view.session_preview.borrow().terminals.area.contains((mouse.column,mouse.row).into());
-                    if preview_clicked {
-                        let _ = execute_command(Command::GitSelectWorktree, &mut browser, &mut view);
-                        continue;
-                    }
-                    if view.drawer_open { continue; }
-                    if !view.modal_open() {
-                        if matches!(mouse.kind,crossterm::event::MouseEventKind::Down(_)) && view.terminals.borrow().visible && view.terminals.borrow().area.contains((mouse.column,mouse.row).into()) {view.focus=1;view.git_focus=false;sync_terminal_view(&browser, &view);}
-                        if let Err(error) = view.terminals.borrow_mut().mouse(*mouse) {
-                            view.message = Some(error.to_string());
-                        }
-                    }
-                    continue;
                 }
                 let mutation_running = relink_task.iter().any(Option::is_some) || folder_task.iter().any(Option::is_some)
                     || view.session_release.as_ref().is_some_and(|m| m.executing())
@@ -7903,6 +7925,7 @@ pub async fn run_with_preview_config(
         Ok(())
     }
     .await;
+    pointer.invalidate(&mut view);
     view.checkout_preview.shutdown().await;
     view.session_preview.get_mut().shutdown().await;
     view.terminals.get_mut().shutdown().await;
@@ -8641,7 +8664,7 @@ mod cleanup_tests {
         );
     }
 
-    fn launch_folder_terminal(view: &View, folder: &Path, title: &str) -> u64 {
+    pub(super) fn launch_folder_terminal(view: &View, folder: &Path, title: &str) -> u64 {
         let mut terminals = view.terminals.borrow_mut();
         terminals
             .launch(
@@ -9372,7 +9395,7 @@ mod cleanup_tests {
         handle_key(browser, view, KeyEvent::new(code, KeyModifiers::NONE));
     }
 
-    fn entry_fixture(count: usize, sources: usize) -> Browser {
+    pub(super) fn entry_fixture(count: usize, sources: usize) -> Browser {
         use crate::browser::{SourceSpec, Update};
         let mut browser = Browser::new(
             (0..sources)
@@ -12350,10 +12373,7 @@ mod cleanup_tests {
     #[ignore]
     fn guard_child() {
         let result = std::panic::catch_unwind(|| -> io::Result<()> {
-            let mut guard = TerminalGuard {
-                active: false,
-                mouse: false,
-            };
+            let mut guard = TerminalGuard { active: false };
             guard.activate()?;
             guard.enhanced(true)?;
             guard.suspend()?;
