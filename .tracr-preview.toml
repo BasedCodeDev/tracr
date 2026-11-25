@@ -1,0 +1,1 @@
+command = ["ghostty", "--wait-after-command=false", "-e", "./dev.sh"]
