@@ -351,6 +351,22 @@ impl Controller {
         })
     }
 
+    pub(crate) fn focus_mouse_control(&mut self, control: &crate::modal::Control) -> bool {
+        if let Some(State::Dialog(_, dialog)) = &mut self.state {
+            dialog.mouse_focus(control)
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn scroll_to(&mut self, top: u16) {
+        match &mut self.state {
+            Some(State::Dialog(_, dialog)) => dialog.scroll_to(top),
+            Some(State::Running { review, .. }) => review.scroll = top,
+            _ => {}
+        }
+    }
+
     pub(crate) fn input(&mut self, event: Event, status: impl FnOnce(&Owner) -> RuntimeStatus) {
         let Some(State::Dialog(_, dialog)) = &mut self.state else {
             return;

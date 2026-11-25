@@ -596,10 +596,30 @@ current directory for plain `tracr`). A new explicit launch path starts focused
 on that folder; a new plain-launch context restores the last visited folder with
 the full tree. Clearing focus is remembered too.
 
-Drawer dimensions depend on the terminal size, so tree expansion, selection,
-and scrolling do not move the divider. Resizing changes the existing terminal
-without restarting Codex. Mouse input reaches the coding terminal only while
-the drawer is closed. Up to 2,000 lines are kept per terminal. New output
+Click a session, folder, or Git history row to focus its pane and select the item.
+Double-click the same row to run its Enter action. Click ▸ or ▾ beside a folder
+to expand or collapse it. Right-click a row to open its Actions menu, then click
+a command. Search results and picker rows also accept a double-click. Click a
+commit tab to switch between Overview, Files, and Details.
+
+Click **[Drawer]** to switch between the drawer and Sessions. A fullscreen coding
+terminal reserves one bottom row for the drawer and checkout preview controls.
+
+Click a dialog field to edit it, or press and release on a button to activate it.
+Clicking outside a confirmation keeps it open. Scroll the list or report under the
+pointer with the wheel. Click the scrollbar above or below its thumb to move one
+page, or drag the thumb to a position. Scrolling preserves the selected row and
+keyboard focus.
+
+Drag the border between the drawer and the main pane to change their widths.
+When Folders and Git are stacked, drag their horizontal border to change their
+heights. In expanded Git, drag the border between history and commit details.
+Tracr remembers each proportion for the current run and resizes the live terminal
+as you drag. Mouse input reaches the terminal beside the drawer, and a drag
+that starts inside the terminal stays with it until release. Click a session’s
+read-only terminal preview to open it.
+
+Up to 2,000 lines are kept per terminal. New output
 keeps your reading position; typing or pasting returns to the live screen. An
 indicator appears while viewing older output. CLIs that request mouse reporting
 receive wheel events themselves; their alternate-screen behavior is respected.

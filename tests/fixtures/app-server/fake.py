@@ -64,14 +64,18 @@ if sys.argv[1:] == ['app-server', 'proxy']:
             sys.stdout.buffer.write(prefix+response)
             sys.stdout.buffer.flush()
     sys.exit(0)
-if len(sys.argv) > 1 and sys.argv[1] in ('resume', '--cd'):
+launch_args = sys.argv[1:]
+if '--remote' in launch_args:
+    option = launch_args.index('--remote')
+    launch_args = launch_args[:option] + launch_args[option + 2:]
+if launch_args and launch_args[0] in ('resume', '--cd'):
     import signal
     import termios
     import tty
     if settings.get('ignore_term'):
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
     tty.setraw(0)
-    marker = sys.argv[-1] if settings.get('attention_terminal_marker') and sys.argv[1] == 'resume' else None
+    marker = launch_args[-1] if settings.get('attention_terminal_marker') and launch_args[0] == 'resume' else None
     def report_size(*_):
         if marker and _:
             height = os.get_terminal_size(0).lines
@@ -98,7 +102,7 @@ if len(sys.argv) > 1 and sys.argv[1] in ('resume', '--cd'):
     launch_record.replace(home / f'launch-{os.getpid()}.json')
     launch_record.write_text((home / f'launch-{os.getpid()}.json').read_text())
     launch_record.replace(home / 'launch.json')
-    if settings.get('report_new_session_id') and sys.argv[1] == '--cd':
+    if settings.get('report_new_session_id') and launch_args[0] == '--cd':
         thread_id = f'{os.getpid():08x}-0000-4000-8000-abcdef000000'
         os.write(1, f'\x1b]0;{thread_id}\x07'.encode())
     os.write(1, b'FAKE CODING SESSION\r\n')
@@ -144,7 +148,7 @@ if len(sys.argv) > 1 and sys.argv[1] in ('resume', '--cd'):
         if key == b'\x03':
             os.kill(os.getpid(), signal.SIGINT)
         if key == b'x':
-            if sys.argv[1] == '--cd':
+            if launch_args[0] == '--cd':
                 (home / 'created.json').write_text(json.dumps({'cwd': os.getcwd()}))
             sys.exit(settings.get('resume_exit', 0))
 with (home / 'requests.jsonl').open('a', buffering=1) as log:

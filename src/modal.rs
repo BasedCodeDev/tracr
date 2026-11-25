@@ -49,6 +49,7 @@ pub(crate) fn draw_overlay(
 pub(crate) fn clear_popup(frame: &mut Frame<'_>, popup: Rect) {
     let area = frame.area();
     let popup = popup.intersection(area);
+    control(popup, Control::Bounds);
     if !popup.is_empty() && popup.x > area.x {
         let buffer = frame.buffer_mut();
         for y in popup.top()..popup.bottom() {
@@ -131,6 +132,38 @@ pub fn regions(inner: Rect) -> Regions {
         hints: parts[3],
     }
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Control {
+    Button(usize, &'static str),
+    Field(usize, usize),
+    DeepSearch,
+    PathView(bool),
+    Bounds,
+    Scroll(crate::scrollbar::Metrics),
+}
+
+// Legacy dialog renderers share these widgets without owning the TUI router.
+// Collect only while drawing the foreground dialog on this thread.
+thread_local! {
+    static CONTROLS: std::cell::RefCell<Option<Vec<(Rect,Control)>>> = const {std::cell::RefCell::new(None)};
+}
+pub(crate) fn collect_controls(draw: impl FnOnce()) -> Vec<(Rect, Control)> {
+    CONTROLS.with(|slot| {
+        let prior = slot.replace(Some(Vec::new()));
+        draw();
+        slot.replace(prior).unwrap_or_default()
+    })
+}
+pub(crate) fn control(area: Rect, control: Control) {
+    CONTROLS.with_borrow_mut(|items| {
+        if let Some(items) = items
+            && !area.is_empty()
+        {
+            items.push((area, control));
+        }
+    });
+}
+
 #[derive(Clone, Copy)]
 pub struct Button<A> {
     pub action: A,
@@ -173,6 +206,17 @@ pub fn buttons<A: Copy>(
     if line.width() > usize::from(area.width) {
         frame.render_widget(Paragraph::new("Enlarge terminal for actions"), area);
     } else {
+        let mut x = area.right() - line.width() as u16;
+        for (i, b) in buttons.iter().enumerate() {
+            let width = b.label.width() as u16 + 4 + u16::from(selected == Some(i) && b.enabled);
+            if b.enabled {
+                control(
+                    Rect::new(x, area.y, width, area.height.min(1)),
+                    Control::Button(i, b.label),
+                );
+            }
+            x = x.saturating_add(width).saturating_add(2);
+        }
         frame.render_widget(Paragraph::new(line).alignment(Alignment::Right), area);
     }
 }
@@ -205,6 +249,17 @@ pub fn text_field(
     focused: bool,
     enabled: bool,
 ) {
+    indexed_text_field(frame, area, (0, label), value, caret, focused, enabled);
+}
+pub(crate) fn indexed_text_field(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    (field, label): (usize, &str),
+    value: &str,
+    caret: usize,
+    focused: bool,
+    enabled: bool,
+) {
     let style = Style::default().fg(if !enabled {
         Color::DarkGray
     } else if focused {
@@ -232,6 +287,26 @@ pub fn text_field(
         && start < caret
     {
         start += value[start..].chars().next().unwrap().len_utf8();
+    }
+    if enabled && !inner.is_empty() && CONTROLS.with_borrow(Option::is_some) {
+        use unicode_segmentation::UnicodeSegmentation;
+        let mut chars = value[start..].grapheme_indices(true);
+        let mut offset = start;
+        let mut end = 0;
+        for col in 0..inner.width {
+            while usize::from(col) >= end {
+                let Some((idx, ch)) = chars.next() else {
+                    offset = value.len();
+                    break;
+                };
+                offset = start + idx;
+                end += crate::browser::safe_text(ch).width();
+            }
+            control(
+                Rect::new(inner.x + col, inner.y, 1, 1),
+                Control::Field(field, offset),
+            );
+        }
     }
     frame.render_widget(block, area);
     frame.render_widget(
@@ -359,6 +434,7 @@ impl CachedBody {
                 frame_buffer[(area.x + x, area.y + y)].clone_from(&viewport.buffer[(x, y)]);
             }
         }
+        crate::scrollbar::report(area, scroll, viewport.limit);
         viewport.limit
     }
 }

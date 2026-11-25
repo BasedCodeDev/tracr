@@ -87,7 +87,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-drawer-') as directory:
         t.wait(lambda: size()['columns'] == 240)
         t.send(b'\t')
         inputs = root / 'terminal-input.bin'
-        assert size()['rows'] == 80
+        assert size()['rows'] == 79
         t.wait(lambda: inputs.exists() and inputs.read_bytes() == b'\t')
         t.send(toggle)
         t.wait(lambda: t.drawer_focused())
@@ -102,7 +102,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-drawer-') as directory:
         # Alt+F is ordinary child input, not a layout control.
         t.send(b'\x1bf')
         t.wait(lambda: inputs.read_bytes() == b'\ta\x1bf')
-        assert size()['columns'] == 240 and size()['rows'] == 80
+        assert size()['columns'] == 240 and size()['rows'] == 79
         assert 'Ctrl+B Browser' not in t.text() and 'Alt+`' not in t.text()
         t.send(toggle)
         t.expect_action('Background session')

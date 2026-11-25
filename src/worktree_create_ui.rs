@@ -24,7 +24,7 @@ pub struct Modal {
     pub executing: bool,
     task: Option<tokio::task::JoinHandle<Result<ResultStage, String>>>,
     edited_destination: bool,
-    caret: [usize; 2],
+    pub(crate) caret: [usize; 2],
 }
 impl Drop for Modal {
     fn drop(&mut self) {
@@ -244,10 +244,10 @@ impl Modal {
             self.focus == 0,
             self.task.is_none(),
         );
-        crate::modal::text_field(
+        crate::modal::indexed_text_field(
             frame,
             fields[4],
-            "Destination",
+            (1, "Destination"),
             &self.destination,
             self.caret[1],
             self.focus == 1,

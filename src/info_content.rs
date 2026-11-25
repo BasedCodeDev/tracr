@@ -182,6 +182,7 @@ impl Information {
             }
         }
         frame.render_widget(Paragraph::new(lines).scroll((scroll.min(max), 0)), body);
+        crate::scrollbar::report(parts[1], scroll, max);
         if body.width < parts[1].width {
             crate::scrollbar::draw(
                 frame,

@@ -12,6 +12,12 @@ for mode in ['error', 'panic']:
         assert terminal.output.count(b"\x1b[>31u") == 2
         assert terminal.output.count(b"\x1b[<u") == 2
         assert terminal.output.rfind(b"\x1b[<u") < terminal.output.rfind(b"\x1b[?1049l")
+        capture = b"\x1b[?1006h"
+        release = b"\x1b[?1006l"
+        assert terminal.output.count(capture) == 2
+        assert terminal.output.count(release) == 2
+        assert terminal.output.index(release) < terminal.output.rindex(capture)
+        assert terminal.output.rindex(capture) < terminal.output.rindex(release)
         assert termios.tcgetattr(terminal.slave) == terminal.original
     finally:
         terminal.close()

@@ -14,7 +14,7 @@ import tempfile
 import time
 from uuid import UUID
 
-from pty_support import Terminal
+from pty_support import Terminal, fixture_daemon
 
 
 def save_state(store, state):
@@ -237,6 +237,7 @@ def check_local_terminals(root, binary):
     _, worktree, git = setup(root, env)
     home = root / 'codex'
     home.mkdir()
+    fixture_daemon(home)
     store = home / 'threads.json'
     tid = str(UUID(int=1))
     title = 'Feature with an open terminal'
@@ -818,6 +819,7 @@ def check_selected_sessions(root, binary):
     branch = git('rev-parse', 'feature')
     home, other_home = root / 'codex', root / 'other-codex'
     home.mkdir()
+    fixture_daemon(home)
     other_home.mkdir()
     store, other_store = home / 'threads.json', other_home / 'threads.json'
 
@@ -1284,7 +1286,7 @@ def check_native(root, binary, codex):
 if __name__ == '__main__':
     if sys.argv[1] == 'app-server':
         fake()
-    elif sys.argv[1] in ('resume', '--cd'):
+    elif sys.argv[1] in ('resume', '--cd') or sys.argv[1:3] == ['--remote', 'unix://']:
         fake_terminal()
     else:
         scratch = Path('.tmp').resolve()

@@ -241,6 +241,7 @@ pub enum FolderFilter {
 }
 #[derive(Clone, Debug)]
 pub struct FolderRow {
+    pub has_children: bool,
     pub filter: FolderFilter,
     pub label: String,
     pub depth: usize,
@@ -1174,6 +1175,7 @@ impl Browser {
                 }
             }
             FolderRow {
+                has_children: false,
                 filter,
                 label,
                 depth,
@@ -1330,8 +1332,20 @@ impl Browser {
                 }
             }
         }
+        let parents: BTreeSet<_> = all_paths
+            .iter()
+            .filter(|path| !linked.iter().any(|w| w.path == **path))
+            .filter_map(|path| path.parent())
+            .chain(
+                self.repositories
+                    .values()
+                    .filter(|r| r.worktrees.len() > 1)
+                    .filter_map(|r| r.worktrees.first().map(|w| w.path.as_path())),
+            )
+            .collect();
         for row in &mut rows {
             if let FolderFilter::Path(path) = &row.filter {
+                row.has_children = parents.contains(path.as_path());
                 if self
                     .worktree_status
                     .get(path)

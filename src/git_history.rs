@@ -224,6 +224,7 @@ pub struct History {
     active: bool,
     refresh: bool,
     extend: bool,
+    viewport_end: Option<usize>,
     loaded: bool,
 }
 impl Default for History {
@@ -273,6 +274,7 @@ impl History {
             active: false,
             refresh: false,
             extend: false,
+            viewport_end: None,
             loaded: false,
         }
     }
@@ -746,6 +748,13 @@ impl History {
             && !self.exhausted
             && commits.len() - commits.partition_point(|i| *i <= self.selected) < self.page.get();
     }
+    /// Request one more history page when a detached viewport reaches the
+    /// loaded boundary. Repeated wheel reports for that page coalesce.
+    pub(crate) fn scroll_to_boundary(&mut self, at_end: bool) {
+        self.viewport_end = (at_end && self.loaded && !self.exhausted && self.error.is_none())
+            .then_some(self.limit);
+    }
+
     pub fn revision(&self) -> u64 {
         self.revision
     }
@@ -801,6 +810,7 @@ impl History {
             let _ = (&mut build.handle).await;
         }
         self.extend = false;
+        self.viewport_end = None;
     }
     #[cfg(test)]
     pub(crate) fn replace_records_for_test(&mut self, records: Vec<CommitRecord>) {
@@ -1093,7 +1103,12 @@ impl History {
                 && self.selectable.len() - self.selectable.partition_point(|i| *i <= self.selected)
                     < self.page.get();
         }
-        if self.task.is_none() && self.build.is_none() && (self.refresh || self.extend || seek) {
+        let viewport_wants_more =
+            self.viewport_end == Some(self.limit) && !self.exhausted && self.error.is_none();
+        if self.task.is_none()
+            && self.build.is_none()
+            && (self.refresh || self.extend || seek || viewport_wants_more)
+        {
             if let Some(path) = self.path.clone() {
                 let limit = if self.refresh {
                     self.limit.max(128).max(if self.loaded {
@@ -1131,6 +1146,7 @@ impl History {
                 self.error = None;
             }
             if !self.refresh {
+                self.viewport_end = None;
                 self.extend = false;
             }
             self.refresh = false;
@@ -1524,6 +1540,26 @@ mod tests {
         tick(&mut h).await;
         assert!(!h.loading());
     }
+    #[tokio::test]
+    async fn scrolling_to_the_loaded_boundary_requests_one_page_and_keeps_selection() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut h = History::with_backend(Arc::new(Controlled(tx)));
+        tick(&mut h).await;
+        rx.recv().await.unwrap().1.send(Ok(rows(128))).unwrap();
+        finish(&mut h).await;
+        let selected = h.selected;
+        h.scroll_to_boundary(true);
+        tick(&mut h).await;
+        let (limit, reply) = rx.recv().await.unwrap();
+        assert_eq!(limit, 256);
+        h.scroll_to_boundary(true);
+        reply.send(Ok(rows(256))).unwrap();
+        finish(&mut h).await;
+        tick(&mut h).await;
+        assert_eq!(h.selected, selected);
+        assert!(rx.try_recv().is_err());
+    }
+
     #[tokio::test]
     async fn navigation_during_refresh_retains_expansion_without_chaining() {
         let (tx, mut rx) = mpsc::unbounded_channel();

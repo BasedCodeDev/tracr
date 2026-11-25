@@ -1,0 +1,128 @@
+"""Drive browsing, contextual actions and an embedded terminal with SGR mouse input."""
+import json
+from pathlib import Path
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+from pty_support import Terminal
+
+
+def position(t, label):
+    t.expect(label)
+    t.text()
+    height, width = t.dimensions
+    for row in range(height):
+        line = ''.join(t.cells.get((row, col), ' ') for col in range(width))
+        if label in line:
+            return line.index(label) + 1, row + 1
+    raise AssertionError(f'No visible row contains {label!r}')
+
+
+def report(t, button, x, y, kind='M'):
+    t.send(f'\x1b[<{button};{x};{y}{kind}'.encode())
+
+
+def click(t, label, button=0, count=1):
+    x, y = position(t, label)
+    for _ in range(count):
+        report(t, button, x, y)
+        report(t, button, x, y, 'm')
+
+
+binary = str(Path(sys.argv[1]).resolve())
+with tempfile.TemporaryDirectory(prefix='tracr-pointer-') as directory:
+    home = Path(directory)
+    project = home / 'listed'
+    project.mkdir()
+    env = {**os.environ, 'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_CONFIG_NOSYSTEM': '1'}
+    for args in [('init', '-q'), ('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+                                 'commit', '--allow-empty', '-qm', 'Mouse fixture commit')]:
+        subprocess.run(['git', '-C', project, *args], check=True, env=env)
+    fake = home / 'fake'
+    shutil.copyfile(Path(__file__).with_name('fake.py'), fake)
+    fake.chmod(0o755)
+    (home / 'fake.json').write_text(json.dumps({'read_cwd': str(project), 'scroll_fixture': True, 'review_mouse': True, 'report_size': True}))
+    config = home / 'config.toml'
+    config.write_text('')
+    t = Terminal([binary, '--config', str(config), '--codex-home', str(home),
+                  '--codex-bin', str(fake), str(project)], env, start_in_sessions=False)
+    try:
+        t.expect_focus('Folders')
+        click(t, '> listed')
+        click(t, 'Mouse fixture commit', button=2)
+        click(t, 'Commit information')
+        t.expect('No extended commit message.')
+        click(t, '2 Files')
+        t.expect('No file changes in this commit.')
+        click(t, '3 Details')
+        t.expect('Committer')
+        click(t, '[ Close ]')
+        t.wait(lambda: 'Committer' not in t.text())
+        click(t, '[Drawer]')
+        t.expect_focus('Sessions')
+        click(t, '? Actions')
+        t.expect('Actions & shortcuts')
+        t.send(b'focused')
+        t.expect('Search: focused')
+        click(t, 'Search within focused folder')
+        t.expect('Search within folder')
+        t.send(b'second')
+        t.expect('┃second')
+        t.expect('Results — ↑/↓ select · Enter opens folder')
+        t.wait(lambda: '> Task second' in t.text())
+        click(t, '> Task second', count=2)
+        t.wait(lambda: 'Search within folder' not in t.text())
+        click(t, 'Task second', button=2)
+        t.expect('Actions & shortcuts')
+        click(t, 'Session information')
+        t.wait(lambda: 'Actions & shortcuts' not in t.text() and 'Session information' in t.text())
+        for _ in range(30):
+            report(t, 65, 120, 40)
+        t.expect('Session ID second')
+        click(t, '[ Close ]')
+        t.wait(lambda: 'Session information' not in t.text())
+        click(t, 'Task first', count=2)
+        t.expect('COMPOSER')
+        click(t, '[Drawer]')
+        t.wait(t.drawer_focused)
+        size = home / 'terminal-size.json'
+        inputs = home / 'terminal-input.bin'
+        t.wait(lambda: json.loads(size.read_text())['columns'] == 179)
+        # Drag the drawer's right border, then check the child sees its new size.
+        report(t, 0, 60, 2)
+        report(t, 32, 90, 2)
+        report(t, 0, 90, 2, 'm')
+        t.wait(lambda: json.loads(size.read_text())['columns'] == 149)
+        # Focus loss cancels a captured divider before later motion arrives.
+        report(t, 0, 90, 2)
+        t.send(b'\x1b[O\x1b[I')
+        report(t, 32, 110, 2)
+        report(t, 0, 110, 2, 'm')
+        report(t, 0, 94, 5)
+        report(t, 0, 5, 5, 'm')
+        report(t, 64, 94, 5)
+        expected = b'\x1b[<0;3;4M\x1b[<0;1;4m\x1b[<64;3;4M'
+        t.wait(lambda: inputs.exists() and expected in inputs.read_bytes())
+        # Shift takes local selection ownership even while the child requests reports.
+        report(t, 4, 94, 5)
+        report(t, 36, 100, 5)
+        report(t, 4, 100, 5, 'm')
+        report(t, 65, 94, 5)
+        t.wait(lambda: inputs.read_bytes().endswith(b'\x1b[<65;3;4M'))
+        assert inputs.read_bytes() == expected + b'\x1b[<65;3;4M'
+        assert t.drawer_focused()
+        click(t, '[Drawer]')
+        click(t, 'Shift+F5 Edit')
+        t.expect('Set up preview')
+        click(t, '[ Cancel ]')
+        t.wait(lambda: 'Set up preview' not in t.text())
+        t.send(b'x')
+        t.expect_focus('Sessions')
+        t.finish()
+        assert b'\x1b[?1006l' in t.output
+    finally:
+        t.close()
+print('mouse browsing, context actions, commit tabs, search, launch and preview setup: passed')

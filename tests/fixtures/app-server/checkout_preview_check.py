@@ -9,7 +9,7 @@ import sys
 import tempfile
 import tomllib
 
-from pty_support import Terminal
+from pty_support import Terminal, fixture_daemon
 
 F5 = b'\x1b[15~'
 ALT_BACKTICK = b'\x1b`'
@@ -69,6 +69,7 @@ while True:
     git(main, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'Preview fixture')
     checkout = home / 'checkout'
     git(main, 'worktree', 'add', '-qb', 'feature', str(checkout))
+    fixture_daemon(home)
     nested = checkout / 'nested'
     fake = home / 'fake'
     shutil.copyfile(Path(__file__).with_name('fake.py'), fake)
@@ -263,7 +264,7 @@ while True:
         assert 'one argument' not in config.read_text()
         assert '# external change' in config.read_text()
         terminal.send(b'\x1b')
-        terminal.expect('F5 Preview')
+        terminal.wait(lambda: 'Checkout override removed' not in terminal.text() and 'F5 Preview' in terminal.text())
 
         settings(review_turns=[turn('approval', 'completed', '## **Check approval**')])
         terminal.send(F5)

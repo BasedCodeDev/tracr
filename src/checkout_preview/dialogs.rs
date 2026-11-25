@@ -78,6 +78,54 @@ impl Dialog {
         }
     }
 
+    pub(super) fn mouse_focus(&mut self, control: &modal::Control) -> bool {
+        use modal::Control::{Button, Field};
+        match (self, control) {
+            (Self::Edit(e), Field(_, caret)) if !e.clear && e.command.is_char_boundary(*caret) => {
+                e.focus = 0;
+                e.caret = *caret;
+            }
+            (Self::Edit(e), Button(i, label)) => {
+                e.focus = if e.clear {
+                    *i
+                } else if *label == "Copy" {
+                    Editor::COPY_FOCUS
+                } else if *label == "Save to" {
+                    Editor::SCOPE_FOCUS
+                } else if let Some(i) = e
+                    .buttons()
+                    .iter()
+                    .position(|b| b.label == *label && b.enabled)
+                {
+                    Editor::FOOTER_FOCUS + i
+                } else {
+                    return false;
+                };
+            }
+            (Self::Confirm(d), Button(_, label)) => {
+                let Some(i) = Confirmation::BUTTONS.iter().position(|b| b.label == *label) else {
+                    return false;
+                };
+                d.scroll.focus = i;
+            }
+            (Self::Failure(d), Button(_, label)) => {
+                let Some(i) = Failure::BUTTONS.iter().position(|b| b.label == *label) else {
+                    return false;
+                };
+                d.scroll.focus = i;
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    pub(super) fn scroll_to(&mut self, top: u16) {
+        match self {
+            Self::Confirm(d) => d.scroll.value = top,
+            Self::Failure(d) => d.scroll.value = top,
+            Self::Edit(_) => {}
+        }
+    }
     pub fn input(&mut self, event: Event) -> Option<Action> {
         match (self, event) {
             (Self::Edit(dialog), Event::Paste(text)) => {
@@ -393,6 +441,9 @@ impl Editor {
             &[self.copy_button(busy)],
             (self.focus == Self::COPY_FOCUS).then_some(0),
         );
+        if !busy {
+            modal::control(rows[2], modal::Control::Button(0, "Save to"));
+        }
         let scope = match self.scope {
             Scope::Shared => "Shared project",
             Scope::Local => "This checkout only",

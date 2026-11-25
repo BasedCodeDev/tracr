@@ -19,8 +19,8 @@ pub struct Dialog {
     reason: Reason,
     pub busy: bool,
     pub progress: String,
-    choice: usize,
-    scroll: u16,
+    pub(crate) choice: usize,
+    pub(crate) scroll: u16,
     max_scroll: std::cell::Cell<u16>,
     context: String,
 }
@@ -163,32 +163,48 @@ impl Dialog {
         } else if self.reviewed().is_some() {
             buttons.push("Stop listed commands and retry move");
         }
-        let controls = if self.busy {
-            safe_text(&self.progress)
-        } else {
-            format!(
-                "{}\nTab/←/→ choose · Enter confirms · Esc cancels · ↑/↓ scroll",
-                buttons
-                    .iter()
-                    .enumerate()
-                    .map(|(i, b)| if i == self.choice {
-                        format!("[{b}]")
-                    } else {
-                        b.to_string()
-                    })
-                    .collect::<Vec<_>>()
-                    .join("  ")
-            )
-        };
-        frame.render_widget(
-            Paragraph::new(if self.busy { controls } else { hint(&controls) })
-                .wrap(Wrap { trim: false }),
-            Rect::new(
-                inner.x,
-                body.bottom(),
-                inner.width,
-                inner.height.saturating_sub(body.height),
-            ),
+        let controls = Rect::new(
+            inner.x,
+            body.bottom(),
+            inner.width,
+            inner.height.saturating_sub(body.height),
         );
+        if self.busy {
+            frame.render_widget(
+                Paragraph::new(safe_text(&self.progress)).wrap(Wrap { trim: false }),
+                controls,
+            );
+            return;
+        }
+        let mut x = controls.x;
+        let mut y = controls.y;
+        for (i, label) in buttons.iter().enumerate() {
+            let text = if i == self.choice {
+                format!("[{label}]")
+            } else {
+                label.to_string()
+            };
+            let width = text.len() as u16;
+            if x > controls.x && x.saturating_add(width) > controls.right() {
+                x = controls.x;
+                y += 1;
+            }
+            if y >= controls.bottom() {
+                break;
+            }
+            let rect = Rect::new(x, y, width.min(controls.width), 1);
+            frame.render_widget(Paragraph::new(text), rect);
+            crate::modal::control(rect, crate::modal::Control::Button(i, label));
+            x = rect.right().saturating_add(2);
+        }
+        if y + 1 < controls.bottom() {
+            frame.render_widget(
+                Paragraph::new(hint(
+                    "Tab/←/→ choose · Enter confirms · Esc cancels · ↑/↓ scroll",
+                ))
+                .wrap(Wrap { trim: false }),
+                Rect::new(controls.x, y + 1, controls.width, controls.bottom() - y - 1),
+            );
+        }
     }
 }

@@ -958,6 +958,7 @@ pub struct Editor {
     hits: std::cell::RefCell<Vec<(Rect, usize)>>,
     page: std::cell::Cell<usize>,
     offset: std::cell::Cell<usize>,
+    pub(super) mouse_top: Option<usize>,
 }
 impl Editor {
     pub(super) fn open(view: &View) -> Self {
@@ -1109,24 +1110,10 @@ impl Editor {
                     KeyModifiers::NONE,
                 )
             }
-            Event::Mouse(m)
-                if matches!(
-                    m.kind,
-                    MouseEventKind::ScrollDown | MouseEventKind::ScrollUp
-                ) && !matches!(self.screen, Screen::Capture(..)) =>
-            {
-                KeyEvent::new(
-                    if m.kind == MouseEventKind::ScrollDown {
-                        KeyCode::Down
-                    } else {
-                        KeyCode::Up
-                    },
-                    KeyModifiers::NONE,
-                )
-            }
             Event::Key(k) if k.kind == KeyEventKind::Press => k,
             _ => return false,
         };
+        self.mouse_top = None;
         self.message.clear();
         if key.code == KeyCode::Esc {
             match self.screen {
@@ -1240,7 +1227,12 @@ impl Editor {
         self.propose(b, i, keys);
         false
     }
-    pub(super) fn draw(&self, frame: &mut Frame<'_>, b: &Bindings) {
+    pub(super) fn draw(
+        &self,
+        frame: &mut Frame<'_>,
+        b: &Bindings,
+        mouse: &mut super::mouse::HitMap,
+    ) {
         use ratatui::widgets::Paragraph;
         let inner = crate::modal::shell(frame, "Keyboard shortcuts", 100, 32);
         self.hits.borrow_mut().clear();
@@ -1362,32 +1354,52 @@ impl Editor {
             }
         }
         self.offset.set(start);
-        let mut y = area.y;
-        for (i, line) in lines.iter().enumerate().skip(start) {
-            if y >= area.bottom() {
+        let heights: Vec<_> = lines
+            .iter()
+            .enumerate()
+            .map(|(i, line)| {
+                usize::from(height(line)) + usize::from(group_headers.contains_key(&i))
+            })
+            .collect();
+        let total = heights.iter().sum::<usize>();
+        let top = self
+            .mouse_top
+            .map(|n| n.min(total.saturating_sub(area.height.into())))
+            .unwrap_or_else(|| heights[..start.min(lines.len())].iter().sum());
+        let mut logical_y = 0;
+        for (i, line) in lines.iter().enumerate() {
+            let bottom = logical_y + heights[i];
+            if logical_y >= top + usize::from(area.height) {
                 break;
             }
-            if let Some(group) = group_headers.get(&i)
-                && area.bottom() - y > 1
-            {
-                frame.render_widget(
-                    Paragraph::new(*group).style(Style::default().fg(Color::Cyan)),
-                    Rect {
-                        x: area.x,
-                        y,
-                        width: area.width,
-                        height: 1,
-                    },
-                );
-                y += 1;
+            if bottom <= top {
+                logical_y = bottom;
+                continue;
             }
-            let h = height(line).min(area.bottom() - y);
+            if let Some(group) = group_headers.get(&i) {
+                if logical_y >= top {
+                    frame.render_widget(
+                        Paragraph::new(*group).style(Style::default().fg(Color::Cyan)),
+                        Rect {
+                            y: area.y + (logical_y - top) as u16,
+                            height: 1,
+                            ..area
+                        },
+                    );
+                }
+                logical_y += 1;
+            }
+            let y = area.y + logical_y.saturating_sub(top) as u16;
+            let skip = top.saturating_sub(logical_y) as u16;
             let row = Rect {
-                x: area.x,
                 y,
-                width: area.width,
-                height: h,
+                height: height(line).saturating_sub(skip).min(area.bottom() - y),
+                ..area
             };
+            logical_y = bottom;
+            if row.is_empty() {
+                continue;
+            }
             let style = if i == self.selected {
                 Style::default().fg(Color::Black).bg(Color::Cyan)
             } else {
@@ -1401,7 +1413,10 @@ impl Editor {
                     "[Change]",
                 ]) {
                     frame.render_widget(
-                        Paragraph::new(s).style(style).wrap(Wrap { trim: false }),
+                        Paragraph::new(s)
+                            .style(style)
+                            .wrap(Wrap { trim: false })
+                            .scroll((skip, 0)),
                         Rect {
                             x: c.x,
                             width: c.width.saturating_sub(1),
@@ -1413,25 +1428,14 @@ impl Editor {
                 frame.render_widget(Paragraph::new(line.0.as_str()).style(style), row);
             }
             hits.push((row, i));
-            y += h;
         }
-        let line_count = |index: usize, line: &(String, String, String)| {
-            usize::from(height(line)) + usize::from(group_headers.contains_key(&index))
-        };
-        let total = lines
-            .iter()
-            .enumerate()
-            .map(|(i, line)| line_count(i, line))
-            .sum();
-        let top = lines
-            .iter()
-            .take(start)
-            .enumerate()
-            .map(|(i, line)| line_count(i, line))
-            .sum();
-        scrollbar::draw(
+        mouse.bar(
             frame,
-            scrollbar::border_track(area, area),
+            super::mouse::ListViewport::new(
+                area,
+                scrollbar::border_track(area, area),
+                super::mouse::Surface::Bindings,
+            ),
             total,
             usize::from(area.height),
             top,

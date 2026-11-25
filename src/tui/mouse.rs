@@ -1,0 +1,1586 @@
+//! Mouse routing uses only geometry and identities from the last completed draw.
+use super::{Action, FolderFilter, FolderPaneRow};
+use super::{Browser, Command, View, attention, execute_command, preview_runtime};
+use crate::domain::SessionKey;
+use crossterm::event::{Event, MouseButton, MouseEvent, MouseEventKind as Kind};
+use ratatui::layout::Rect;
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Target {
+    Session(SessionKey),
+    TerminalRow(u64),
+    Folder(FolderFilter),
+    Child(FolderFilter, SessionKey),
+    Disclosure(FolderFilter),
+    Git(PathBuf, crate::git_sessions::Selection),
+    Divider(Split, Rect),
+    GitPane,
+    FolderPane,
+    Drawer,
+    Search(SessionKey),
+    Menu(Command),
+    Worktree(PathBuf),
+    OpenSession(SessionKey),
+    Source(usize),
+    Tab(usize),
+    Path(PathBuf, bool),
+    PreviewCommand(bool),
+    GitCommand(Command),
+    Terminal(u64),
+    Preview(SessionKey),
+    Attention(attention::Control),
+    Actions,
+    Bindings,
+    Dialog(super::DialogOwner, crate::modal::Control, u64),
+    Barrier,
+}
+
+pub(super) fn folder_target(row: &FolderPaneRow) -> Target {
+    match row {
+        FolderPaneRow::Folder(folder) => Target::Folder(folder.filter.clone()),
+        FolderPaneRow::Conversation { group, key, .. } => Target::Child(group.clone(), key.clone()),
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct HitMap {
+    targets: Vec<(Rect, Target)>,
+    regions: Vec<(Rect, Surface, crate::scrollbar::Metrics)>,
+    pub(super) offsets: Offsets,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Surface {
+    Dialog(super::DialogOwner),
+    Details,
+    Bindings,
+    Folders,
+    Git,
+    Sessions,
+    Menu,
+    Search,
+    Source,
+    OpenSessions,
+    Worktrees,
+    Paths,
+}
+#[derive(Clone, Default)]
+pub struct Offsets(Vec<(Surface, usize)>);
+impl Offsets {
+    pub(super) fn get(&self, s: Surface) -> Option<usize> {
+        self.0.iter().find(|(id, _)| *id == s).map(|(_, v)| *v)
+    }
+    pub(super) fn remove(&mut self, surface: Surface) {
+        self.0.retain(|(s, _)| *s != surface);
+    }
+    fn set(&mut self, s: Surface, top: usize) {
+        self.0.retain(|(id, _)| *id != s);
+        self.0.push((s, top));
+    }
+}
+#[derive(Clone, Copy)]
+pub(super) struct ListViewport {
+    body: Rect,
+    track: Rect,
+    surface: Surface,
+}
+
+impl ListViewport {
+    pub(super) fn new(body: Rect, track: Rect, surface: Surface) -> Self {
+        Self {
+            body,
+            track,
+            surface,
+        }
+    }
+}
+
+impl HitMap {
+    pub(super) fn bar(
+        &mut self,
+        frame: &mut ratatui::Frame,
+        viewport: ListViewport,
+        total: usize,
+        visible: usize,
+        top: usize,
+    ) {
+        let ListViewport {
+            body,
+            track,
+            surface,
+        } = viewport;
+        let m = crate::scrollbar::Metrics::new(track, total, visible, top);
+        self.surface(body, surface, m);
+        crate::scrollbar::draw(frame, track, total, visible, top);
+    }
+    /// Draw the wheel-controlled window without moving the list's keyboard cursor.
+    /// Only the two boundary items can require clipping.
+    pub(super) fn manual_list(
+        &mut self,
+        frame: &mut ratatui::Frame,
+        viewport: ListViewport,
+        items: &[ratatui::widgets::ListItem],
+        selected: Option<usize>,
+        style: ratatui::style::Style,
+        target: impl Fn(usize) -> Option<Target>,
+    ) -> bool {
+        use ratatui::{
+            buffer::Buffer,
+            widgets::{HighlightSpacing, List, ListState, StatefulWidget},
+        };
+        let ListViewport { body, surface, .. } = viewport;
+        let Some(top) = self.offsets.get(surface) else {
+            return false;
+        };
+        let lines = crate::scrollbar::ListLines::new(items);
+        let height = usize::from(body.height);
+        let top = top.min(lines.total().saturating_sub(height));
+        if body.is_empty() {
+            return true;
+        }
+        let first = lines.item_at(top);
+        for (i, item) in items.iter().enumerate().skip(first) {
+            let start = lines.top(i);
+            if start >= top + height {
+                break;
+            }
+            let skip = top.saturating_sub(start);
+            let y = start.saturating_sub(top);
+            let count = (item.height() - skip).min(height - y);
+            let rect = Rect::new(body.x, body.y + y as u16, body.width, count as u16);
+            let list = List::new([item.clone()])
+                .highlight_spacing(if selected.is_some() {
+                    HighlightSpacing::Always
+                } else {
+                    HighlightSpacing::Never
+                })
+                .highlight_symbol("> ")
+                .highlight_style(style);
+            let mut state = ListState::default().with_selected((selected == Some(i)).then_some(0));
+            if count == item.height() {
+                frame.render_stateful_widget(list, rect, &mut state);
+            } else {
+                let local = Rect::new(
+                    0,
+                    0,
+                    rect.width,
+                    item.height().min(u16::MAX as usize) as u16,
+                );
+                let mut buffer = Buffer::empty(local);
+                list.render(local, &mut buffer, &mut state);
+                for row in 0..rect.height {
+                    for col in 0..rect.width {
+                        frame.buffer_mut()[(rect.x + col, rect.y + row)]
+                            .clone_from(&buffer[(col, skip as u16 + row)]);
+                    }
+                }
+            }
+            if let Some(t) = target(i) {
+                self.add(rect, t);
+            }
+        }
+        self.bar(frame, viewport, lines.total(), height, top);
+        true
+    }
+    pub(super) fn surface(&mut self, body: Rect, s: Surface, m: crate::scrollbar::Metrics) {
+        if m.max > 0 && !body.is_empty() {
+            self.regions.push((body.union(m.track), s, m));
+        }
+    }
+}
+
+impl HitMap {
+    pub(super) fn add(&mut self, rect: Rect, target: Target) {
+        if !rect.is_empty() {
+            self.targets.push((rect, target));
+        }
+    }
+
+    pub(crate) fn commit_tab(&mut self, area: Rect, tab: usize) {
+        self.add(area, Target::Tab(tab));
+    }
+
+    pub(super) fn row(&mut self, area: Rect, y: usize, height: usize, target: Target) {
+        if y + height <= usize::from(area.height) {
+            self.add(
+                Rect::new(area.x, area.y + y as u16, area.width, height as u16),
+                target,
+            );
+        }
+    }
+    pub(super) fn block(&mut self, area: Rect, target: Target) {
+        self.regions.clear();
+        self.targets.clear();
+        self.add(area, target);
+    }
+
+    pub(super) fn terminal(&mut self, view: &View) {
+        let terminals = view.terminals.borrow();
+        if terminals.visible
+            && let Some(id) = terminals.active
+        {
+            self.add(terminals.area, Target::Terminal(id));
+        }
+    }
+
+    fn hit(&self, event: MouseEvent) -> Option<&Target> {
+        self.targets
+            .iter()
+            .rev()
+            .find(|(area, _)| area.contains((event.column, event.row).into()))
+            .map(|(_, target)| target)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Split {
+    Drawer,
+    Folders,
+    Details,
+}
+#[derive(Default)]
+pub struct Splits {
+    drawer: Option<(u16, u16)>,
+    folders: Option<(u16, u16)>,
+    details: Option<(u16, u16)>,
+}
+impl Split {
+    pub(super) fn size(self, splits: &Splits, total: u16, default: u16) -> u16 {
+        let saved = match self {
+            Self::Drawer => splits.drawer,
+            Self::Folders => splits.folders,
+            Self::Details => splits.details,
+        };
+        let Some((value, whole)) = saved else {
+            return default;
+        };
+        self.clamp(
+            ((u32::from(value) * u32::from(total)) / u32::from(whole)) as u16,
+            total,
+        )
+    }
+    fn clamp(self, value: u16, total: u16) -> u16 {
+        let (left, right) = match self {
+            Self::Folders => (3, 4),
+            Self::Details => (12, 38),
+            Self::Drawer => (22, 22),
+        };
+        let left = left.min(total / 2);
+        let right = right.min(total - left);
+        value.clamp(left, total - right)
+    }
+    fn set(self, splits: &mut Splits, area: Rect, event: MouseEvent) {
+        let (at, size) = match self {
+            Self::Folders => (event.row.saturating_sub(area.y), area.height),
+            _ => (event.column.saturating_sub(area.x), area.width),
+        };
+        let ratio = Some((self.clamp(at.saturating_add(1), size), size.max(1)));
+        match self {
+            Self::Drawer => splits.drawer = ratio,
+            Self::Folders => splits.folders = ratio,
+            Self::Details => splits.details = ratio,
+        }
+    }
+}
+#[derive(Default)]
+pub(super) struct Router {
+    hits: HitMap,
+    split: Option<(Split, Rect)>,
+    thumb: Option<(Surface, Rect, u16)>,
+    armed: Option<Target>,
+    down: Option<Target>,
+    // A completed click arms the second press on the same rendered item.
+    click: Option<(Target, Instant)>,
+    // Capture only a press that started a local selection or a child mouse gesture.
+    pressed: Option<(u64, MouseButton, Rect)>,
+}
+
+impl Router {
+    pub(super) fn clear_click(&mut self) {
+        self.split = None;
+        self.thumb = None;
+        self.armed = None;
+        self.down = None;
+        self.click = None;
+    }
+
+    pub(super) fn invalidate(&mut self, view: &mut View) {
+        self.clear_click();
+        self.publish(HitMap::default(), view);
+    }
+
+    pub(super) fn publish(&mut self, hits: HitMap, view: &mut View) {
+        if let Some((id, _, rect)) = self.pressed
+            && !hits.targets.contains(&(rect, Target::Terminal(id)))
+        {
+            self.pressed = None;
+            view.terminals.get_mut().cancel_mouse(id);
+        }
+        if self
+            .down
+            .as_ref()
+            .or_else(|| self.click.as_ref().map(|(t, _)| t))
+            .is_some_and(|t| !hits.targets.iter().any(|(_, target)| target == t))
+        {
+            self.clear_click();
+        }
+        if self
+            .armed
+            .as_ref()
+            .is_some_and(|t| !hits.targets.iter().any(|(_, hit)| hit == t))
+        {
+            self.armed = None;
+        }
+        if let Some((s, track, _)) = self.thumb
+            && !hits
+                .regions
+                .iter()
+                .any(|(_, id, m)| *id == s && m.track == track)
+        {
+            self.thumb = None;
+        }
+        if let Some((split, area)) = self.split
+            && !hits
+                .targets
+                .iter()
+                .any(|(_, t)| *t == Target::Divider(split, area))
+        {
+            self.split = None;
+        }
+        for (_, surface, _) in &self.hits.regions {
+            if matches!(
+                surface,
+                Surface::Menu
+                    | Surface::Search
+                    | Surface::Worktrees
+                    | Surface::OpenSessions
+                    | Surface::Paths
+                    | Surface::Source
+            ) && !hits.regions.iter().any(|(_, id, _)| id == surface)
+            {
+                view.mouse_scroll.remove(*surface);
+            }
+        }
+        self.hits = hits;
+    }
+
+    fn target(&self, event: MouseEvent) -> Option<Target> {
+        match event.kind {
+            Kind::Up(button) | Kind::Drag(button) => self
+                .pressed
+                .filter(|(_, pressed, _)| *pressed == button)
+                .map(|(id, _, _)| Target::Terminal(id)),
+            _ => self.hits.hit(event).cloned(),
+        }
+    }
+
+    /// Return the same action the event loop would receive from keyboard input.
+    pub(super) fn dispatch(
+        &mut self,
+        event: MouseEvent,
+        browser: &mut Browser,
+        view: &mut View,
+    ) -> Option<Action> {
+        if let Some((split, area)) = self.split {
+            match event.kind {
+                Kind::Drag(MouseButton::Left) | Kind::Up(MouseButton::Left) => {
+                    split.set(&mut view.splits, area, event);
+                    if matches!(event.kind, Kind::Up(_)) {
+                        self.split = None;
+                    }
+                    return Some(Action::Continue);
+                }
+                Kind::Down(_) => self.split = None,
+                _ => return None,
+            }
+        }
+        if let Some((surface, _, grab)) = self.thumb {
+            match event.kind {
+                Kind::Drag(MouseButton::Left) | Kind::Up(MouseButton::Left) => {
+                    let (_, _, m) = self.hits.regions.iter().find(|(_, s, _)| *s == surface)?;
+                    if matches!(event.kind, Kind::Up(_)) {
+                        self.thumb = None;
+                    }
+                    return scroll(surface, m.drag(event.row, grab), m.max, view);
+                }
+                Kind::Down(_) => self.thumb = None,
+                _ => return None,
+            }
+        }
+        if self.pressed.is_none()
+            && let Some(&(_, surface, m)) = self
+                .hits
+                .regions
+                .iter()
+                .rev()
+                .find(|(rect, _, _)| rect.contains((event.column, event.row).into()))
+        {
+            let top = match event.kind {
+                Kind::ScrollUp => Some(m.top.saturating_sub(3)),
+                Kind::ScrollDown => Some((m.top + 3).min(m.max)),
+                Kind::Down(MouseButton::Left)
+                    if m.track.contains((event.column, event.row).into()) =>
+                {
+                    self.clear_click();
+                    let thumb = m.thumb();
+                    if thumb.contains(&event.row) {
+                        self.thumb = Some((surface, m.track, event.row - thumb.start));
+                        return Some(Action::Continue);
+                    }
+                    Some(if event.row < thumb.start {
+                        m.top.saturating_sub(m.page)
+                    } else {
+                        (m.top + m.page).min(m.max)
+                    })
+                }
+                _ => None,
+            };
+            if let Some(top) = top {
+                self.clear_click();
+                return scroll(surface, top, m.max, view);
+            }
+        }
+        let hit = self.hits.hit(event);
+        if let Some(armed) = self.armed.take() {
+            if hit == Some(&armed) {
+                match event.kind {
+                    Kind::Up(MouseButton::Left) => return dialog_control(&armed, browser, view),
+                    Kind::Moved | Kind::Drag(MouseButton::Left) => {
+                        self.armed = Some(armed);
+                        return None;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if event.kind == Kind::Down(MouseButton::Left)
+            && let Some(t @ Target::Dialog(_, control, _)) = hit
+        {
+            self.down = None;
+            self.click = None;
+            if matches!(control, crate::modal::Control::Button(..)) {
+                self.armed = Some(t.clone());
+                return Some(Action::Continue);
+            }
+            return dialog_control(t, browser, view);
+        }
+        if event.kind == Kind::Up(MouseButton::Left) {
+            if let Some(first) = self.down.take()
+                && hit == Some(&first)
+            {
+                self.click = Some((first, Instant::now()));
+            }
+        } else if !matches!(event.kind, Kind::Moved | Kind::Down(MouseButton::Left)) {
+            self.clear_click();
+        }
+        let previous = if matches!(event.kind, Kind::Down(_)) {
+            self.down = None;
+            self.click.take()
+        } else {
+            None
+        };
+        if matches!(event.kind, Kind::Down(_))
+            && let Some((id, _, _)) = self.pressed.take()
+        {
+            view.terminals.get_mut().cancel_mouse(id);
+        }
+        let target = self.target(event);
+        if matches!(event.kind, Kind::Up(_)) && target.is_some() {
+            self.pressed = None;
+        }
+        match target {
+            Some(Target::Divider(split, area)) if event.kind == Kind::Down(MouseButton::Left) => {
+                self.clear_click();
+                self.split = Some((split, area));
+                Some(Action::Continue)
+            }
+            Some(Target::Drawer) if event.kind == Kind::Down(MouseButton::Left) => {
+                Some(execute_command(Command::ToggleDrawer, browser, view))
+            }
+            Some(Target::PreviewCommand(edit)) if event.kind == Kind::Down(MouseButton::Left) => {
+                if edit {
+                    if let Some(owner) = view.checkout_preview_owner(browser) {
+                        view.checkout_preview.press(owner, true);
+                    }
+                    Some(Action::Continue)
+                } else {
+                    Some(super::preview_shortcut(browser, view))
+                }
+            }
+            Some(Target::GitCommand(command))
+                if event.kind == Kind::Down(MouseButton::Left) && view.git_zoomed =>
+            {
+                Some(execute_command(command, browser, view))
+            }
+            Some(Target::Tab(i)) if event.kind == Kind::Down(MouseButton::Left) => {
+                if let Some(info) = view.commit_info.as_mut() {
+                    info.select_tab(i);
+                } else {
+                    view.git_details.as_mut()?.select_tab(i);
+                    view.git_details_focused = true;
+                    view.git_details_tab = i;
+                }
+                Some(Action::Continue)
+            }
+            Some(target)
+                if matches!(
+                    event.kind,
+                    Kind::Down(MouseButton::Left | MouseButton::Right)
+                ) && target.is_browse_target() =>
+            {
+                let context = matches!(event.kind, Kind::Down(MouseButton::Right));
+                if context && !target.has_context_menu() {
+                    return None;
+                }
+                if !select_target(&target, browser, view) {
+                    return Some(Action::Continue);
+                }
+                if context {
+                    super::open_help(browser, view);
+                } else if matches!(target, Target::Menu(_))
+                    || previous.is_some_and(|(t, at)| {
+                        t == target && at.elapsed() <= Duration::from_millis(400)
+                    })
+                {
+                    return Some(super::handle_mapped_key(
+                        browser,
+                        view,
+                        crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Enter),
+                    ));
+                } else if !matches!(
+                    target,
+                    Target::Disclosure(_) | Target::GitPane | Target::FolderPane
+                ) {
+                    self.down = Some(target);
+                }
+                Some(Action::Continue)
+            }
+            Some(Target::Actions) if event.kind == Kind::Down(MouseButton::Left) => {
+                super::open_help(browser, view);
+                Some(Action::Continue)
+            }
+            Some(Target::Bindings) if event.kind != Kind::Moved => {
+                if let Some(editor) = &mut view.binding_editor
+                    && editor.input(&mut view.bindings, Event::Mouse(event))
+                {
+                    view.binding_editor = None;
+                }
+                Some(Action::Continue)
+            }
+            Some(Target::Attention(control)) if event.kind == Kind::Down(MouseButton::Left) => {
+                attention::click(control, browser, view);
+                Some(Action::Continue)
+            }
+            Some(Target::Preview(key))
+                if event.kind == Kind::Down(MouseButton::Left)
+                    && super::preview_session(browser, view)
+                        .is_some_and(|session| session.key == key) =>
+            {
+                Some(execute_command(Command::GitSelectWorktree, browser, view))
+            }
+            Some(Target::Terminal(id)) if view.terminals.get_mut().active == Some(id) => {
+                let terminals = view.terminals.get_mut();
+                let result = terminals.mouse(event);
+                if let Err(error) = result {
+                    view.message = Some(error.to_string());
+                    return Some(Action::Continue);
+                }
+                if let Kind::Down(button) = event.kind
+                    && terminals.mouse_pressed(id)
+                {
+                    self.pressed = Some((id, button, terminals.area));
+                }
+                (event.kind != Kind::Moved).then_some(Action::Continue)
+            }
+            _ => None,
+        }
+    }
+}
+
+fn scroll(surface: Surface, top: usize, max: usize, view: &mut View) -> Option<Action> {
+    use super::DialogOwner::*;
+    let value = top.min(u16::MAX as usize) as u16;
+    match surface {
+        Surface::Dialog(owner) if view.dialog_owner() == Some(owner) => match owner {
+            Preview | Review => view.checkout_preview.scroll_to(value),
+            TerminalRecovery => view.terminal_recovery.as_mut()?.scroll = value,
+            Error => view.error_dialog.as_mut()?.scroll = value,
+            SessionRelease => view.session_release.as_mut()?.mouse_scroll(value),
+            Discard => view.discard.as_mut()?.scroll = value,
+            FolderMove => view.folder_move.as_mut()?.scroll = value,
+            Relink => view.relink_scroll = value,
+            SessionInfo => view.info.as_mut()?.dialog.scroll = value,
+            CommitInfo => view.commit_info.as_mut()?.dialog.scroll = value,
+            _ => return None,
+        },
+        Surface::Dialog(_) => return None,
+        Surface::Bindings => view.binding_editor.as_mut()?.mouse_top = Some(top),
+        Surface::Details => view.git_details.as_mut()?.dialog.scroll = value,
+        s => {
+            if s == Surface::Git {
+                view.history.scroll_to_boundary(top == max);
+            }
+            view.mouse_scroll.set(s, top);
+        }
+    }
+    Some(Action::Continue)
+}
+fn dialog_control(target: &Target, browser: &mut Browser, view: &mut View) -> Option<Action> {
+    use super::DialogOwner::*;
+    use crate::modal::Control::*;
+    let Target::Dialog(owner, control, _) = target else {
+        return None;
+    };
+    if view.dialog_owner() != Some(*owner) {
+        return None;
+    }
+    let i = match control {
+        Button(i, _) | Field(i, _) => *i,
+        DeepSearch | PathView(_) => 0,
+        Scroll(_) | Bounds => return None,
+    };
+    let caret = match control {
+        Field(_, offset) => *offset,
+        _ => 0,
+    };
+    let button = matches!(control, Button(..));
+    let mut key = crossterm::event::KeyCode::Enter;
+    match owner {
+        OpenSessions | Worktrees => {
+            key = match control {
+                Button(_, "Close") => crossterm::event::KeyCode::Esc,
+                Button(_, "Info") => crossterm::event::KeyCode::Char('i'),
+                Button(_, "Stop") => crossterm::event::KeyCode::Delete,
+                Button(_, "Open") => crossterm::event::KeyCode::Enter,
+                _ => return None,
+            };
+        }
+        Preview => {
+            if view.checkout_preview.focus_mouse_control(control) && button {
+                view.checkout_preview
+                    .input(Event::Key(key.into()), |owner| {
+                        preview_runtime(browser, owner)
+                    });
+            }
+            return Some(Action::Continue);
+        }
+        Review => {
+            if button {
+                view.checkout_preview.review_input(Event::Key(key.into()));
+            }
+            return Some(Action::Continue);
+        }
+        Help => view.help_control = if button { i + 1 } else { 0 },
+        Search => {
+            if matches!(control, DeepSearch) {
+                browser.deep_search = !browser.deep_search;
+                view.search_selected = None;
+                view.search_control = 3;
+            } else {
+                view.search_control = if button { i + 1 } else { 0 };
+            }
+        }
+        Harness => view.source_control = i + 1,
+        TerminalRecovery => view.terminal_recovery.as_mut()?.choice = i,
+        Error => view.error_dialog.as_mut()?.button_focus = i,
+        SessionInfo => view.info.as_mut()?.dialog.button_focus = i,
+        CommitInfo => view.commit_info.as_mut()?.dialog.button_focus = i,
+        SessionRelease => view.session_release.as_mut()?.focus_button(i),
+        Discard => {
+            let m = view.discard.as_mut()?;
+            m.focus = if button { i + 1 } else { 0 };
+            if !button {
+                m.caret = caret;
+            }
+        }
+        WorktreeCreate => {
+            let m = view.worktree_create.as_mut()?;
+            m.focus = if button { i + 2 } else { i };
+            if !button {
+                m.caret[i] = caret;
+            }
+        }
+        FolderMove | Relink => {
+            if matches!(control, Button(_, "Continue recovery")) {
+                key = crossterm::event::KeyCode::Char('u');
+            } else if matches!(control, Button(0, "Cancel" | "Close" | "Back")) {
+                key = crossterm::event::KeyCode::Esc;
+            }
+            let picker = if *owner == FolderMove {
+                let m = view.folder_move.as_mut()?;
+                if m.plan.is_some() {
+                    m.action_back = i == 0;
+                    None
+                } else {
+                    m.picker.as_mut()
+                }
+            } else {
+                let m = view.relink.as_mut()?;
+                if m.preview.is_some() {
+                    view.relink_back = i == 0;
+                    None
+                } else {
+                    m.picker.as_mut()
+                }
+            };
+            if let Some(p) = picker {
+                if let PathView(worktrees) = control {
+                    p.focus = 1;
+                    view.mouse_scroll.remove(Surface::Paths);
+                    let direction = if *worktrees {
+                        crossterm::event::KeyCode::Right
+                    } else {
+                        crossterm::event::KeyCode::Left
+                    };
+                    return Some(super::handle_mapped_key(browser, view, direction.into()));
+                }
+                p.focus = if !button {
+                    0
+                } else if i == 0 {
+                    3
+                } else {
+                    2
+                };
+                if !button {
+                    p.caret = caret;
+                }
+            }
+        }
+    }
+    Some(if button {
+        super::handle_mapped_key(browser, view, key.into())
+    } else {
+        Action::Continue
+    })
+}
+
+impl Target {
+    fn has_context_menu(&self) -> bool {
+        matches!(
+            self,
+            Self::Folder(_)
+                | Self::Child(..)
+                | Self::Session(_)
+                | Self::TerminalRow(_)
+                | Self::Git(..)
+        )
+    }
+    fn is_browse_target(&self) -> bool {
+        self.has_context_menu()
+            || matches!(
+                self,
+                Self::Disclosure(_)
+                    | Self::GitPane
+                    | Self::FolderPane
+                    | Self::Menu(_)
+                    | Self::Search(_)
+                    | Self::Worktree(_)
+                    | Self::OpenSession(_)
+                    | Self::Source(_)
+                    | Self::Path(..)
+            )
+    }
+}
+
+fn select_target(target: &Target, browser: &mut Browser, view: &mut View) -> bool {
+    let drawer = match target {
+        Target::Session(_) | Target::TerminalRow(_) => Some(false),
+        Target::Folder(_)
+        | Target::Child(..)
+        | Target::Disclosure(_)
+        | Target::Git(..)
+        | Target::GitPane
+        | Target::FolderPane => Some(true),
+        _ => None,
+    };
+    // A Git annotation can show a Sessions list for a different checkout.
+    // Resolve that list before changing focus, which closes the preview.
+    let preview_folder = if let Target::Session(key) = target {
+        super::preview_session(browser, view).and_then(|preview| {
+            let row = browser.all().into_iter().find(|s| {
+                &s.key == key
+                    && s.cwd == preview.cwd
+                    && (!s.archived || browser.include_archived || s.key == preview.key)
+            })?;
+            Some(
+                row.cwd
+                    .map(FolderFilter::Path)
+                    .unwrap_or(FolderFilter::Unknown),
+            )
+        })
+    } else {
+        None
+    };
+    if let Some(drawer) = drawer {
+        if view.drawer_open != drawer {
+            view.toggle_drawer();
+        }
+        if view.modal_open() {
+            return false;
+        }
+        if drawer {
+            view.drawer_git = matches!(target, Target::Git(..) | Target::GitPane);
+        }
+        view.git_details_focused = false;
+        view.normalize_focus();
+    }
+    if let Some(folder) = preview_folder {
+        browser.query.clear();
+        browser.select_folder(folder);
+    }
+    match target {
+        Target::Session(key) if browser.visible().iter().any(|s| s.key == *key) => {
+            browser.selected = Some(key.clone());
+            view.selected_session_terminal = None;
+        }
+        Target::TerminalRow(id)
+            if super::session_terminal_rows(browser, view, &browser.visible())
+                .iter()
+                .any(|t| t.id == *id) =>
+        {
+            view.selected_session_terminal = Some(*id)
+        }
+        Target::Folder(_) | Target::Child(..) | Target::Disclosure(_) => {
+            view.folder_rows_snapshot = None;
+            let wanted = match target {
+                Target::Disclosure(f) => Target::Folder(f.clone()),
+                other => other.clone(),
+            };
+            let rows = view.folder_rows(browser);
+            let Some(row) = rows.iter().find(|r| folder_target(r) == wanted) else {
+                return false;
+            };
+            view.mouse_folder_top = Some(view.folder_top.get());
+            view.select_folder_row(browser, row);
+            if let Target::Disclosure(FolderFilter::Path(p)) = target {
+                if !browser.expanded.remove(p) {
+                    browser.expanded.insert(p.clone());
+                }
+            }
+        }
+        Target::Git(repo, key)
+            if view.history.repository().as_ref() == Some(repo)
+                && !super::git_preview_blocked(browser, view) =>
+        {
+            let presentation = view.git_sessions.get_mut();
+            presentation.sync(browser, &view.history);
+            return presentation.select_key(key, &mut view.history);
+        }
+        Target::GitPane | Target::FolderPane => {}
+        Target::Search(key)
+            if view.editing
+                && browser
+                    .search_results(&view.search_query)
+                    .iter()
+                    .any(|s| s.key == *key) =>
+        {
+            view.search_selected = Some(key.clone());
+            view.search_control = 0;
+        }
+        Target::OpenSession(key) if browser.open_sessions().iter().any(|(s, _)| s.key == *key) => {
+            let Some(p) = view.open_sessions.as_mut() else {
+                return false;
+            };
+            p.selected = Some(key.clone());
+        }
+        Target::Worktree(path) => {
+            let Some(p) = view.worktree_picker.as_mut() else {
+                return false;
+            };
+            let Some(i) = p.matches.iter().position(|w| w.path == *path) else {
+                return false;
+            };
+            p.selected = i;
+        }
+        Target::Source(id) if view.source_picker.is_some() => {
+            let Some(i) = super::creation_sources(browser)
+                .iter()
+                .position(|s| s == id)
+            else {
+                return false;
+            };
+            view.source_picker = Some(i);
+            view.source_control = 0;
+        }
+        Target::Menu(command) if view.help => {
+            let Some(i) = super::filtered_menu_entries(browser, view)
+                .iter()
+                .position(|e| e.command == *command)
+            else {
+                return false;
+            };
+            view.help_selected = i;
+            view.help_control = 0;
+        }
+        Target::Path(path, worktrees) => {
+            let fields = if let Some(m) = &mut view.folder_move {
+                m.picker.as_mut().map(|picker| (picker, &mut m.input))
+            } else if let Some(m) = &mut view.relink {
+                m.picker.as_mut().map(|picker| (picker, &mut m.input))
+            } else {
+                None
+            };
+            return fields
+                .is_some_and(|(picker, input)| picker.click_path(input, path, *worktrees));
+        }
+        _ => return false,
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::{
+        cleanup_tests::{entry_fixture, launch_folder_terminal},
+        draw_frame,
+    };
+    use ratatui::{Terminal, backend::TestBackend};
+    use std::path::Path;
+
+    fn event(kind: Kind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        }
+    }
+
+    fn render(display: &mut Terminal<TestBackend>, browser: &Browser, view: &View) -> HitMap {
+        let mut hits = HitMap::default();
+        display
+            .draw(|frame| draw_frame(frame, browser, view, &mut hits))
+            .unwrap();
+        hits
+    }
+
+    #[test]
+    fn wheel_track_and_thumb_share_the_drawn_list_without_selecting_another_row() {
+        let mut browser = entry_fixture(30, 1);
+        let mut view = View::default();
+        let selected = browser.selected.clone();
+        let original_focus = view.context();
+        let mut display = Terminal::new(TestBackend::new(90, 24)).unwrap();
+        let mut router = Router::default();
+        router.publish(render(&mut display, &browser, &view), &mut view);
+        let metrics = |router: &Router| {
+            router
+                .hits
+                .regions
+                .iter()
+                .find(|(_, s, _)| *s == Surface::Sessions)
+                .unwrap()
+                .2
+        };
+        let m = metrics(&router);
+        let left = MouseButton::Left;
+        router.dispatch(
+            event(Kind::ScrollDown, m.track.x - 1, m.track.y),
+            &mut browser,
+            &mut view,
+        );
+        router.publish(render(&mut display, &browser, &view), &mut view);
+        let m = metrics(&router);
+        assert_eq!(m.top, 3);
+        router.dispatch(
+            event(Kind::Down(left), m.track.x, m.track.bottom() - 1),
+            &mut browser,
+            &mut view,
+        );
+        router.publish(render(&mut display, &browser, &view), &mut view);
+        let page = metrics(&router);
+        assert_eq!(page.top, (3 + m.page).min(m.max));
+        let grab = page.thumb().end - 1;
+        assert!(grab > page.thumb().start);
+        router.dispatch(
+            event(Kind::Down(left), m.track.x, grab),
+            &mut browser,
+            &mut view,
+        );
+        router.dispatch(event(Kind::Drag(left), 0, grab), &mut browser, &mut view);
+        assert_eq!(view.mouse_scroll.get(Surface::Sessions), Some(page.top));
+        router.dispatch(
+            event(Kind::Drag(left), 0, u16::MAX),
+            &mut browser,
+            &mut view,
+        );
+        router.publish(render(&mut display, &browser, &view), &mut view);
+        assert_eq!(metrics(&router).top, page.max);
+        router.dispatch(event(Kind::Up(left), 0, 0), &mut browser, &mut view);
+        assert_eq!(view.mouse_scroll.get(Surface::Sessions), Some(0));
+        assert!(router.thumb.is_none());
+        router.publish(render(&mut display, &browser, &view), &mut view);
+        router.dispatch(
+            event(Kind::Down(left), m.track.x, m.track.y),
+            &mut browser,
+            &mut view,
+        );
+        router.invalidate(&mut view);
+        assert!(
+            router
+                .dispatch(
+                    event(Kind::Drag(left), m.track.x, grab),
+                    &mut browser,
+                    &mut view
+                )
+                .is_none()
+        );
+        assert_eq!(
+            (browser.selected, view.context()),
+            (selected, original_focus)
+        );
+    }
+
+    #[test]
+    fn partially_visible_rows_own_only_their_rendered_lines() {
+        use ratatui::{text::Line, widgets::ListItem};
+        let mut hits = HitMap::default();
+        hits.offsets.set(Surface::Search, 1);
+        let rows = vec![
+            ListItem::new(vec![Line::from("head"), Line::from("tail")]),
+            ListItem::new(vec![
+                Line::from("next"),
+                Line::from("more"),
+                Line::from("last"),
+            ]),
+        ];
+        let mut display = Terminal::new(TestBackend::new(9, 3)).unwrap();
+        let frame = display
+            .draw(|f| {
+                assert!(hits.manual_list(
+                    f,
+                    ListViewport::new(
+                        Rect::new(0, 0, 8, 3),
+                        Rect::new(8, 0, 1, 3),
+                        Surface::Search
+                    ),
+                    &rows,
+                    None,
+                    Default::default(),
+                    |i| Some(Target::Source(i))
+                ));
+            })
+            .unwrap();
+        for (y, (symbol, index)) in [("t", 0), ("n", 1), ("m", 1)].into_iter().enumerate() {
+            assert_eq!(frame.buffer[(0, y as u16)].symbol(), symbol);
+            assert_eq!(
+                hits.hit(event(Kind::Moved, 0, y as u16)),
+                Some(&Target::Source(index))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn dividers_clamp_and_remember_their_proportions_across_hidden_layouts() {
+        let (mut browser, history) = crate::git_sessions::tests::fixture().await;
+        crate::tui::select_git_fixture(&mut browser, "/repo/.git");
+        let mut view = View {
+            history,
+            ..Default::default()
+        };
+        view.toggle_drawer();
+        let mut router = Router::default();
+        let mut wide = Terminal::new(TestBackend::new(160, 40)).unwrap();
+        let mut compact = Terminal::new(TestBackend::new(85, 25)).unwrap();
+        let left = MouseButton::Left;
+        for split in [Split::Drawer, Split::Folders, Split::Details] {
+            if split == Split::Details {
+                view.drawer_git = true;
+                view.git_zoomed = true;
+                view.normalize_focus();
+            }
+            router.publish(render(&mut wide, &browser, &view), &mut view);
+            let (edge, owner) = router
+                .hits
+                .targets
+                .iter()
+                .find_map(|(r, t)| match t {
+                    Target::Divider(id, owner) if *id == split => Some((*r, *owner)),
+                    _ => None,
+                })
+                .unwrap();
+            let press = event(
+                Kind::Down(left),
+                edge.x + edge.width / 2,
+                edge.y + edge.height / 2,
+            );
+            assert_eq!(router.hits.hit(press), Some(&Target::Divider(split, owner)));
+            router.dispatch(press, &mut browser, &mut view);
+            router.dispatch(event(Kind::Drag(left), 0, 0), &mut browser, &mut view);
+            let (total, min, other) = match split {
+                Split::Drawer => (owner.width, 22, 22),
+                Split::Folders => (owner.height, 3, 4),
+                Split::Details => (owner.width, 12, 38),
+            };
+            assert_eq!(split.size(&view.splits, total, 0), min);
+            router.publish(render(&mut wide, &browser, &view), &mut view);
+            router.dispatch(
+                event(Kind::Up(left), u16::MAX, u16::MAX),
+                &mut browser,
+                &mut view,
+            );
+            assert_eq!(split.size(&view.splits, total, 0), total - other);
+            assert!(router.split.is_none());
+            router.publish(render(&mut wide, &browser, &view), &mut view);
+            let edge = router
+                .hits
+                .targets
+                .iter()
+                .find(|(_, t)| *t == Target::Divider(split, owner))
+                .unwrap()
+                .0;
+            router.dispatch(
+                event(
+                    Kind::Down(left),
+                    edge.x + edge.width / 2,
+                    edge.y + edge.height / 2,
+                ),
+                &mut browser,
+                &mut view,
+            );
+            router.publish(render(&mut compact, &browser, &view), &mut view);
+            assert!(router.split.is_none());
+            assert_eq!(split.size(&view.splits, total, 0), total - other);
+        }
+    }
+
+    #[test]
+    fn a_button_requires_release_in_the_same_foreground_dialog() {
+        let mut browser = entry_fixture(1, 1);
+        let mut view = View {
+            help: true,
+            ..Default::default()
+        };
+        let mut router = Router::default();
+        let mut display = Terminal::new(TestBackend::new(100, 25)).unwrap();
+        router.publish(render(&mut display, &browser, &view), &mut view);
+        let close = router
+            .hits
+            .targets
+            .iter()
+            .find(|(_, t)| {
+                matches!(
+                    t,
+                    Target::Dialog(_, crate::modal::Control::Button(_, "Close"), _)
+                )
+            })
+            .unwrap()
+            .0;
+        let left = MouseButton::Left;
+        let press = event(Kind::Down(left), close.x, close.y);
+        let release = event(Kind::Up(left), close.x, close.y);
+        router.dispatch(press, &mut browser, &mut view);
+        router.dispatch(event(Kind::Drag(left), 0, 0), &mut browser, &mut view);
+        router.dispatch(release, &mut browser, &mut view);
+        assert!(view.help);
+        router.dispatch(press, &mut browser, &mut view);
+        view.error_dialog = Some(crate::error_dialog::ErrorDialog::new(
+            "Error", "Summary", "Details",
+        ));
+        router.publish(render(&mut display, &browser, &view), &mut view);
+        router.dispatch(release, &mut browser, &mut view);
+        assert!(view.help && view.error_dialog.is_some());
+        let close = router
+            .hits
+            .targets
+            .iter()
+            .find(|(_, t)| {
+                matches!(
+                    t,
+                    Target::Dialog(_, crate::modal::Control::Button(_, "Close"), _)
+                )
+            })
+            .unwrap()
+            .0;
+        for kind in [Kind::Down(left), Kind::Up(left)] {
+            router.dispatch(event(kind, close.x, close.y), &mut browser, &mut view);
+        }
+        assert!(view.help && view.error_dialog.is_none());
+    }
+
+    #[test]
+    fn stopping_a_session_requires_confirming_the_session_still_on_screen() {
+        use crate::tui::handle_mapped_key;
+        use crossterm::event::KeyCode;
+        let mut browser = entry_fixture(2, 1);
+        let mut view = View::default();
+        let mut display = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        let mut router = Router::default();
+        let review = |index: usize| {
+            let target =
+                super::super::codex_target(&browser, browser.visible()[index].clone()).unwrap();
+            crate::session_release_ui::Modal::new("state".into(), vec![target], false)
+        };
+        view.session_release = Some(review(0usize));
+        let next = review(1);
+        router.publish(render(&mut display, &browser, &view), &mut view);
+        let stop = router
+            .hits
+            .targets
+            .iter()
+            .find(|(_, t)| {
+                matches!(
+                    t,
+                    Target::Dialog(_, crate::modal::Control::Button(_, "Stop"), _)
+                )
+            })
+            .unwrap()
+            .0;
+        let press = event(Kind::Down(MouseButton::Left), stop.x, stop.y);
+        let release = event(Kind::Up(MouseButton::Left), stop.x, stop.y);
+        assert!(
+            router
+                .dispatch(
+                    event(Kind::Down(MouseButton::Left), 0, 0),
+                    &mut browser,
+                    &mut view
+                )
+                .is_none()
+        );
+        assert!(view.session_release.is_some());
+        router.dispatch(press, &mut browser, &mut view);
+        view.session_release = Some(next);
+        router.publish(render(&mut display, &browser, &view), &mut view);
+        assert!(router.dispatch(release, &mut browser, &mut view).is_none());
+        assert_eq!(
+            handle_mapped_key(&mut browser, &mut view, KeyCode::Enter.into()),
+            Action::CloseSessionRelease
+        );
+        handle_mapped_key(&mut browser, &mut view, KeyCode::Tab.into());
+        assert_eq!(
+            handle_mapped_key(&mut browser, &mut view, KeyCode::Enter.into()),
+            Action::ApplySessionRelease
+        );
+        router.publish(render(&mut display, &browser, &view), &mut view);
+        router.dispatch(press, &mut browser, &mut view);
+        assert_eq!(
+            router.dispatch(release, &mut browser, &mut view),
+            Some(Action::ApplySessionRelease)
+        );
+    }
+
+    #[tokio::test]
+    async fn clicking_a_rendered_git_session_preview_promotes_its_child() {
+        use crate::git_sessions::tests::{add_session, fixture};
+        let (mut browser, history) = fixture().await;
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().to_str().unwrap();
+        let key = add_session(
+            &mut browser,
+            "Selected preview",
+            path,
+            "/worktree",
+            "/repo/.git",
+            crate::domain::RuntimeStatus::Running,
+            1,
+        );
+        crate::tui::select_git_fixture(&mut browser, "/repo/.git");
+        let mut view = View {
+            history,
+            drawer_open: true,
+            drawer_git: true,
+            ..Default::default()
+        };
+        view.normalize_focus();
+        super::super::handle_mapped_key(
+            &mut browser,
+            &mut view,
+            crossterm::event::KeyCode::Down.into(),
+        );
+        let preview = view.session_preview.get_mut();
+        preview.key = Some(key.clone());
+        preview
+            .terminals
+            .launch_preview(
+                &crate::domain::LaunchCommand {
+                    executable: "/bin/sleep".into(),
+                    args: vec!["30".into()],
+                    cwd: folder.path().into(),
+                    env: vec![],
+                },
+                key.clone(),
+                "Preview".into(),
+            )
+            .unwrap();
+        let mut display = Terminal::new(TestBackend::new(160, 40)).unwrap();
+        let mut router = Router::default();
+        router.publish(render(&mut display, &browser, &view), &mut view);
+        let area = router
+            .hits
+            .targets
+            .iter()
+            .find(|(_, t)| *t == Target::Preview(key.clone()))
+            .unwrap()
+            .0;
+        router.dispatch(
+            event(Kind::Down(MouseButton::Left), area.x, area.y),
+            &mut browser,
+            &mut view,
+        );
+        assert_eq!(browser.selected, Some(key));
+        assert!(view.session_preview.get_mut().terminals.is_empty());
+        assert_eq!(view.terminals.get_mut().open_terminals().count(), 1);
+        view.terminals.get_mut().shutdown().await;
+    }
+
+    #[test]
+    fn scrolled_rows_resolve_to_the_identity_that_was_drawn() {
+        let mut browser = entry_fixture(12, 1);
+        let mut view = View::default();
+        let id = launch_folder_terminal(&view, Path::new("/tmp"), "Only terminal");
+        view.terminals.get_mut().active = None;
+        view.selected_session_terminal = Some(id);
+        let mut display = Terminal::new(TestBackend::new(90, 15)).unwrap();
+        let mut pointer = Router::default();
+        let hits = render(&mut display, &browser, &view);
+        let terminal_row = hits
+            .targets
+            .iter()
+            .find(|(_, t)| t == &Target::TerminalRow(id))
+            .unwrap()
+            .0;
+        let last = browser.visible().last().unwrap().key.clone();
+        let row = event(
+            Kind::Down(MouseButton::Left),
+            terminal_row.x + 1,
+            terminal_row.y - 1,
+        );
+        assert_eq!(hits.hit(row), Some(&Target::Session(last.clone())));
+        assert_eq!(
+            hits.hit(event(row.kind, terminal_row.x, terminal_row.y + 2)),
+            Some(&Target::TerminalRow(id))
+        );
+        for x in [terminal_row.x - 1, terminal_row.right()] {
+            assert_eq!(hits.hit(event(row.kind, x, row.row)), None);
+        }
+        assert_eq!(
+            hits.hit(event(row.kind, row.column, terminal_row.bottom())),
+            None
+        );
+        pointer.publish(hits, &mut view);
+        browser.remove_session(&last);
+        assert_eq!(pointer.target(row), Some(Target::Session(last)));
+        let selected = browser.selected.clone();
+        assert!(
+            !pointer
+                .dispatch(
+                    event(Kind::Moved, row.column, row.row),
+                    &mut browser,
+                    &mut view
+                )
+                .is_some()
+        );
+        assert_eq!(browser.selected, selected);
+        assert!(matches!(
+            pointer.dispatch(row, &mut browser, &mut view),
+            Some(Action::Continue)
+        ));
+        assert_eq!(browser.selected, selected);
+        assert!(pointer.down.is_none());
+        view.help = true;
+        pointer.publish(render(&mut display, &browser, &view), &mut view);
+        assert_eq!(pointer.target(row), Some(Target::Barrier));
+        assert_eq!(pointer.target(event(row.kind, 0, 0)), Some(Target::Barrier));
+        pointer.invalidate(&mut view);
+        assert_eq!(pointer.target(row), None);
+    }
+
+    #[test]
+    fn activation_requires_two_clicks_on_the_same_current_session() {
+        let mut browser = entry_fixture(2, 1);
+        let mut view = View::default();
+        let mut pointer = Router::default();
+        let mut display = Terminal::new(TestBackend::new(90, 24)).unwrap();
+        pointer.publish(render(&mut display, &browser, &view), &mut view);
+        let second = browser.visible()[1].key.clone();
+        let rect = pointer
+            .hits
+            .targets
+            .iter()
+            .find(|(_, t)| *t == Target::Session(second.clone()))
+            .unwrap()
+            .0;
+        let send = |router: &mut Router, b: &mut Browser, v: &mut View, kind| {
+            router.dispatch(event(kind, rect.x + 2, rect.y), b, v)
+        };
+        let down = Kind::Down(MouseButton::Left);
+        let up = Kind::Up(MouseButton::Left);
+        assert!(matches!(
+            send(&mut pointer, &mut browser, &mut view, down),
+            Some(Action::Continue)
+        ));
+        assert_eq!(browser.selected.as_ref(), Some(&second));
+        send(
+            &mut pointer,
+            &mut browser,
+            &mut view,
+            Kind::Drag(MouseButton::Left),
+        );
+        send(&mut pointer, &mut browser, &mut view, up);
+        assert!(pointer.click.is_none());
+        send(&mut pointer, &mut browser, &mut view, down);
+        send(&mut pointer, &mut browser, &mut view, up);
+        pointer.click.as_mut().unwrap().1 -= Duration::from_secs(1);
+        assert!(matches!(
+            send(&mut pointer, &mut browser, &mut view, down),
+            Some(Action::Continue)
+        ));
+        send(&mut pointer, &mut browser, &mut view, up);
+        pointer.publish(render(&mut display, &browser, &view), &mut view);
+        assert!(matches!(
+            send(&mut pointer, &mut browser, &mut view, down),
+            Some(Action::ResumeSelected)
+        ));
+    }
+
+    #[test]
+    fn disclosure_toggles_only_its_folder_and_disabled_menu_entries_stay_open() {
+        let mut browser = entry_fixture(2, 1);
+        browser.open_folder("/tmp/child".into());
+        let mut view = View::default();
+        view.toggle_drawer();
+        let mut pointer = Router::default();
+        let mut display = Terminal::new(TestBackend::new(140, 35)).unwrap();
+        let parent = FolderFilter::Path("/tmp".into());
+        for expanded in [false, true] {
+            pointer.publish(render(&mut display, &browser, &view), &mut view);
+            let rect = pointer
+                .hits
+                .targets
+                .iter()
+                .find(|(_, t)| *t == Target::Disclosure(parent.clone()))
+                .unwrap()
+                .0;
+            pointer.dispatch(
+                event(Kind::Down(MouseButton::Left), rect.x, rect.y),
+                &mut browser,
+                &mut view,
+            );
+            assert_eq!(browser.folder, parent);
+            assert_eq!(browser.expanded.contains(Path::new("/tmp")), expanded);
+            assert!(view.drawer_open);
+        }
+        browser.select_folder(FolderFilter::Unknown);
+        super::super::open_help(&browser, &mut view);
+        view.help_query = "Create new session".into();
+        pointer.publish(render(&mut display, &browser, &view), &mut view);
+        let rect = pointer
+            .hits
+            .targets
+            .iter()
+            .find(|(_, t)| *t == Target::Menu(Command::Create))
+            .unwrap()
+            .0;
+        assert!(matches!(
+            pointer.dispatch(
+                event(Kind::Down(MouseButton::Left), rect.x, rect.y),
+                &mut browser,
+                &mut view
+            ),
+            Some(Action::Continue)
+        ));
+        assert!(view.help);
+    }
+
+    #[test]
+    fn delete_menu_click_requests_review_for_the_clicked_session() {
+        let mut browser = entry_fixture(2, 1);
+        browser.state_path = Some("/example/state.json".into());
+        let key = browser.visible()[1].key.clone();
+        let mut view = View::default();
+        let mut pointer = Router::default();
+        let mut display = Terminal::new(TestBackend::new(140, 35)).unwrap();
+        pointer.publish(render(&mut display, &browser, &view), &mut view);
+        let row = pointer
+            .hits
+            .targets
+            .iter()
+            .find(|(_, t)| *t == Target::Session(key.clone()))
+            .unwrap()
+            .0;
+        pointer.dispatch(
+            event(Kind::Down(MouseButton::Right), row.x, row.y),
+            &mut browser,
+            &mut view,
+        );
+        assert!(view.help);
+        view.help_query = "Delete session".into();
+        pointer.publish(render(&mut display, &browser, &view), &mut view);
+        let row = pointer
+            .hits
+            .targets
+            .iter()
+            .find(|(_, t)| *t == Target::Menu(Command::DeleteSession))
+            .unwrap()
+            .0;
+        assert!(matches!(
+            pointer.dispatch(
+                event(Kind::Down(MouseButton::Left), row.x, row.y),
+                &mut browser,
+                &mut view
+            ),
+            Some(Action::OpenSessionDelete)
+        ));
+        assert_eq!(browser.selected, Some(key.clone()));
+        assert!(browser.saved_session(&key).is_some());
+    }
+
+    #[test]
+    fn attention_footer_only_activates_on_left_press() {
+        let mut browser = entry_fixture(1, 1);
+        let mut view = View::default();
+        view.attention.enabled = true;
+        let mut pointer = Router::default();
+        let mut display = Terminal::new(TestBackend::new(90, 15)).unwrap();
+        pointer.publish(render(&mut display, &browser, &view), &mut view);
+        assert!(
+            !pointer
+                .dispatch(event(Kind::Moved, 1, 14), &mut browser, &mut view)
+                .is_some()
+        );
+        assert!(view.attention.enabled);
+        assert!(
+            pointer
+                .dispatch(
+                    event(Kind::Down(MouseButton::Left), 1, 14),
+                    &mut browser,
+                    &mut view
+                )
+                .is_some()
+        );
+        assert!(!view.attention.enabled);
+    }
+
+    #[test]
+    fn terminal_drag_survives_repaint_and_ends_at_the_owner() {
+        let mut browser = entry_fixture(1, 1);
+        let mut view = View::default();
+        let id = launch_folder_terminal(&view, Path::new("/tmp"), "Coding");
+        view.toggle_drawer();
+        let mut display = Terminal::new(TestBackend::new(140, 35)).unwrap();
+        let mut pointer = Router::default();
+        pointer.publish(render(&mut display, &browser, &view), &mut view);
+        let area = view.terminals.get_mut().area;
+        assert!(area.x > 0);
+        let press = event(Kind::Down(MouseButton::Left), area.x + 1, area.y + 1);
+        let drag = event(Kind::Drag(MouseButton::Left), 0, 0);
+        let release = event(Kind::Up(MouseButton::Left), 0, 0);
+        assert!(pointer.dispatch(press, &mut browser, &mut view).is_some());
+        pointer.publish(render(&mut display, &browser, &view), &mut view);
+        assert_eq!(pointer.target(drag), Some(Target::Terminal(id)));
+        assert!(pointer.dispatch(drag, &mut browser, &mut view).is_some());
+        assert!(pointer.dispatch(release, &mut browser, &mut view).is_some());
+        assert!(!view.terminals.get_mut().mouse_pressed(id));
+        assert!(!pointer.dispatch(release, &mut browser, &mut view).is_some());
+
+        assert!(pointer.dispatch(press, &mut browser, &mut view).is_some());
+        view.help = true;
+        pointer.publish(render(&mut display, &browser, &view), &mut view);
+        assert!(!view.terminals.get_mut().mouse_pressed(id));
+        assert!(!pointer.dispatch(release, &mut browser, &mut view).is_some());
+    }
+}
