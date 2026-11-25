@@ -37,7 +37,7 @@ pub(super) struct Review {
     summary: Summary,
     stop_area: Cell<Rect>,
     summary_area: Cell<Rect>,
-    scroll: u16,
+    pub(super) scroll: u16,
     scroll_limit: Cell<u16>,
 }
 

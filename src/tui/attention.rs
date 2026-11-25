@@ -507,7 +507,7 @@ pub(super) fn draw_focus(
         let inner = crate::modal::shell(frame, "Attention mode", 56, 7);
         crate::modal::static_body(frame, inner, "Waiting for input or a result to review");
     } else if view.checkout_preview.has_dialog() {
-        hits.block(area, Target::Setup);
+        hits.block(area, Target::Barrier);
         view.checkout_preview.draw_attention_dialog(
             frame,
             &title,
@@ -518,7 +518,7 @@ pub(super) fn draw_focus(
         .checkout_preview
         .shows_review(view.terminals.borrow().active)
     {
-        hits.block(area, Target::Review);
+        hits.block(area, Target::Barrier);
         view.checkout_preview.draw_review(
             frame,
             &title,

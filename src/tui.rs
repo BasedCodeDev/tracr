@@ -566,6 +566,8 @@ pub struct View {
     pub relink_scroll: u16,
     pub relink_scroll_limit: std::cell::Cell<u16>,
     pub folder_top: std::cell::Cell<usize>,
+    pub splits: mouse::Splits,
+    pub mouse_scroll: mouse::Offsets,
     pub mouse_folder_top: Option<usize>,
     pub folder_page_size: std::cell::Cell<usize>,
     pub session_offset: std::cell::Cell<usize>,
@@ -652,6 +654,8 @@ impl Default for View {
             relink_scroll: Default::default(),
             relink_scroll_limit: Default::default(),
             folder_top: Default::default(),
+            splits: Default::default(),
+            mouse_scroll: Default::default(),
             mouse_folder_top: None,
             folder_page_size: Default::default(),
             session_offset: Default::default(),
@@ -950,6 +954,49 @@ impl View {
         }
     }
 
+    fn dialog_owner(&self) -> Option<DialogOwner> {
+        if let Some(modal) = self.workflow_modal() {
+            return modal.control_owner(self);
+        }
+        if self.attention.enabled {
+            return Modal::Attention.control_owner(self);
+        }
+        if self.terminal_focused() {
+            if self.checkout_preview.has_dialog() {
+                return Some(DialogOwner::Preview);
+            }
+            if self
+                .checkout_preview
+                .shows_review(self.terminals.borrow().active)
+            {
+                return Some(DialogOwner::Review);
+            }
+        }
+        None
+    }
+
+    fn list_surface(&self) -> Option<mouse::Surface> {
+        use mouse::Surface;
+        Some(match self.workflow_modal() {
+            Some(Modal::Help) => Surface::Menu,
+            Some(Modal::Search) => Surface::Search,
+            Some(Modal::Harness(_)) => Surface::Source,
+            Some(Modal::OpenSessions(_)) => Surface::OpenSessions,
+            Some(Modal::WorktreePicker(_)) => Surface::Worktrees,
+            Some(Modal::Relink(_) | Modal::FolderMove(_)) => Surface::Paths,
+            Some(_) => return None,
+            None if self.terminal_focused() && self.terminals.borrow().active.is_some() => {
+                return None;
+            }
+            None if self.git_details_focused => return None,
+            None => match self.context() {
+                0 => Surface::Folders,
+                1 => Surface::Sessions,
+                _ => Surface::Git,
+            },
+        })
+    }
+
     fn terminal_focused(&self) -> bool {
         !self.drawer_open && self.context() == 1 && !self.modal_open()
     }
@@ -1155,13 +1202,13 @@ fn panel_layout(
         // Details need 32 content columns plus six for borders and padding.
         let details_width = (area.width / 3).clamp(38, 50).min(area.width / 2);
         let git = Rect {
-            width: area.width - details_width,
+            width: mouse::Split::Details.size(&view.splits, area.width, area.width - details_width),
             ..area
         };
         result.git = Some(git);
         result.details = Some(Rect {
             x: git.right(),
-            width: details_width,
+            width: area.width - git.width,
             ..area
         });
         result.graph_visible = git.height >= 4 && git.width >= 12;
@@ -1172,7 +1219,11 @@ fn panel_layout(
         return result;
     }
     let drawer = if mode == LayoutMode::Columns {
-        let width = (area.width * 2 / 5).min(60);
+        let width = mouse::Split::Drawer.size(
+            &view.splits,
+            area.width,
+            (area.width / 5 * 2 + area.width % 5 * 2 / 5).min(60),
+        );
         result.sessions = Some(Rect::new(
             area.x + width,
             area.y,
@@ -1197,7 +1248,11 @@ fn panel_layout(
         let capacity = usize::from(workspace_block(false).inner(folder_limit).height);
         let unused_rows = capacity.saturating_sub(view.folder_rows(browser).len()) as u16;
         let folders = Rect {
-            height: folder_limit.height - unused_rows,
+            height: mouse::Split::Folders.size(
+                &view.splits,
+                drawer.height,
+                folder_limit.height - unused_rows,
+            ),
             ..folder_limit
         };
         result.folders = Some(folders);
@@ -1789,12 +1844,66 @@ enum Modal<'a> {
     Help,
     WorktreePicker(&'a WorktreePicker),
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DialogOwner {
+    OpenSessions,
+    Worktrees,
+    Preview,
+    Review,
+    TerminalRecovery,
+    Error,
+    SessionRelease,
+    Discard,
+    WorktreeCreate,
+    FolderMove,
+    CommitInfo,
+    SessionInfo,
+    Relink,
+    Search,
+    Harness,
+    Help,
+}
+impl Modal<'_> {
+    fn control_owner(&self, view: &View) -> Option<DialogOwner> {
+        Some(match self {
+            Self::OpenSessions(_) => DialogOwner::OpenSessions,
+            Self::WorktreePicker(_) => DialogOwner::Worktrees,
+            Self::CheckoutSetup => DialogOwner::Preview,
+            Self::CheckoutReview => DialogOwner::Review,
+            Self::Attention if !view.attention.in_queue() && view.checkout_preview.has_dialog() => {
+                DialogOwner::Preview
+            }
+            Self::Attention
+                if !view.attention.in_queue()
+                    && view
+                        .checkout_preview
+                        .shows_review(view.terminals.borrow().active) =>
+            {
+                DialogOwner::Review
+            }
+            Self::TerminalRecovery(_) => DialogOwner::TerminalRecovery,
+            Self::Error(_) => DialogOwner::Error,
+            Self::SessionRelease(_) => DialogOwner::SessionRelease,
+            Self::Discard(_) => DialogOwner::Discard,
+            Self::WorktreeCreate(_) => DialogOwner::WorktreeCreate,
+            Self::FolderMove(_) => DialogOwner::FolderMove,
+            Self::CommitInfo(_) => DialogOwner::CommitInfo,
+            Self::SessionInfo(_) => DialogOwner::SessionInfo,
+            Self::Relink(_) => DialogOwner::Relink,
+            Self::Search => DialogOwner::Search,
+            Self::Harness(_) => DialogOwner::Harness,
+            Self::Help => DialogOwner::Help,
+            _ => return None,
+        })
+    }
+}
 
 pub fn draw(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
     draw_frame(frame, browser, view, &mut mouse::HitMap::default());
 }
 
 fn draw_frame(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mut mouse::HitMap) {
+    hits.offsets = view.mouse_scroll.clone();
     view.actions_hit.set(Rect::default());
     let mut reminder = view.drawer_reminder.get();
     reminder.expire(std::time::Instant::now());
@@ -1837,8 +1946,6 @@ fn draw_frame(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mut 
             area,
             match modal {
                 Modal::Bindings(_) => mouse::Target::Bindings,
-                Modal::CheckoutSetup => mouse::Target::Setup,
-                Modal::CheckoutReview => mouse::Target::Review,
                 _ => mouse::Target::Barrier,
             },
         );
@@ -1846,7 +1953,49 @@ fn draw_frame(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mut 
             frame,
             view.terminal_background,
             Some(&view.activity_animation),
-            |frame| draw_modal(frame, browser, view, modal, hits),
+            |frame| {
+                if let Some(owner) = modal.control_owner(view) {
+                    let controls = crate::modal::collect_controls(|| {
+                        draw_modal(frame, browser, view, modal, hits)
+                    });
+                    let mut guard = 0;
+                    if matches!(
+                        owner,
+                        DialogOwner::OpenSessions
+                            | DialogOwner::Preview
+                            | DialogOwner::Discard
+                            | DialogOwner::SessionRelease
+                            | DialogOwner::WorktreeCreate
+                            | DialogOwner::FolderMove
+                            | DialogOwner::Relink
+                            | DialogOwner::TerminalRecovery
+                    ) {
+                        use std::hash::{Hash, Hasher};
+                        let mut hash = std::hash::DefaultHasher::new();
+                        for (rect, c) in &controls {
+                            if matches!(c, crate::modal::Control::Bounds) {
+                                for y in rect.y..rect.bottom() {
+                                    for x in rect.x..rect.right() {
+                                        frame.buffer_mut()[(x, y)].symbol().hash(&mut hash);
+                                    }
+                                }
+                            }
+                        }
+                        guard = hash.finish();
+                    }
+                    for (rect, control) in controls {
+                        match control {
+                            crate::modal::Control::Bounds => {}
+                            crate::modal::Control::Scroll(metrics) => {
+                                hits.surface(rect, mouse::Surface::Dialog(owner), metrics)
+                            }
+                            _ => hits.add(rect, mouse::Target::Dialog(owner, control, guard)),
+                        }
+                    }
+                } else {
+                    draw_modal(frame, browser, view, modal, hits);
+                }
+            },
         );
     }
 }
@@ -1981,7 +2130,14 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
         let inner = block.inner(area);
         frame.render_widget(block, area);
         if let Some(info) = &view.git_details {
-            info.draw_panel_with_hints(frame, inner, &|s| view.bindings.details_footer(s), hits);
+            let controls = crate::modal::collect_controls(|| {
+                info.draw_panel_with_hints(frame, inner, &|s| view.bindings.details_footer(s), hits)
+            });
+            for (rect, c) in controls {
+                if let crate::modal::Control::Scroll(m) = c {
+                    hits.surface(rect, mouse::Surface::Details, m);
+                }
+            }
         } else {
             crate::commit_info::draw_placeholder(frame, inner, "Select a commit to view details");
         }
@@ -2021,6 +2177,12 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
                 presentation.width = Some(width);
                 presentation.sync(browser, &view.history);
                 range = presentation.range(height);
+            }
+            let manual = view.mouse_scroll.get(mouse::Surface::Git);
+            let visible = height.saturating_sub(1);
+            if let Some(top) = manual {
+                let start = top.min(presentation.rows.len().saturating_sub(visible));
+                range = start..(start + visible).min(presentation.rows.len());
             }
             let commits_above = presentation.commits_above(range.start);
             let selected = presentation.cursor().saturating_sub(range.start);
@@ -2121,7 +2283,9 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
                     }
                 })
                 .collect();
-            let mut state = ListState::default().with_selected(Some(selected));
+            let mut state = ListState::default().with_selected(
+                (manual.is_none() || range.contains(&presentation.cursor())).then_some(selected),
+            );
             frame.render_stateful_widget(
                 List::new(items)
                     .block(
@@ -2178,12 +2342,16 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
             if !view.history.loading() && view.history.error.is_none() {
                 cache_git_preview(frame, git_area, view);
             }
-            scrollbar::draw(
+            hits.bar(
                 frame,
-                scrollbar::inside_border_track(git_area, inner),
+                mouse::ListViewport::new(
+                    inner,
+                    scrollbar::inside_border_track(git_area, inner),
+                    mouse::Surface::Git,
+                ),
                 presentation.rows.len(),
-                range.len(),
-                range.start,
+                visible,
+                range.start + state.offset(),
             );
             if range.end < presentation.rows.len()
                 || (!view.history.exhausted && !presentation.rows.is_empty())
@@ -2213,6 +2381,26 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
     }
     if let Some(area) = panels.sessions {
         draw_pane_targets(frame, area, 1, browser, view, hits);
+    }
+    if let (Some(left), Some(right)) = (panels.folders.or(panels.git), panels.sessions)
+        && left.right() == right.x
+    {
+        hits.add(
+            Rect::new(right.x - 1, layout[0].y, 1, layout[0].height),
+            mouse::Target::Divider(mouse::Split::Drawer, layout[0]),
+        );
+    }
+    if let (Some(top), Some(bottom)) = (panels.folders, panels.git) {
+        hits.add(
+            Rect::new(top.x, top.bottom() - 1, top.width, 1),
+            mouse::Target::Divider(mouse::Split::Folders, top.union(bottom)),
+        );
+    }
+    if let (Some(left), Some(right)) = (panels.git, panels.details) {
+        hits.add(
+            Rect::new(left.right() - 1, left.y, 1, left.height),
+            mouse::Target::Divider(mouse::Split::Details, left.union(right)),
+        );
     }
     let focused_area = match view.context() {
         0 => panels.folders,
@@ -2305,7 +2493,7 @@ fn draw_modal(
     let hint = |s: &str| view.bindings.footer(browser, view, s);
     match modal {
         Modal::Attention => attention::draw_focus(frame, browser, view, hits),
-        Modal::Bindings(editor) => editor.draw(frame, &view.bindings),
+        Modal::Bindings(editor) => editor.draw(frame, &view.bindings, hits),
         Modal::CheckoutSetup => view.checkout_preview.draw_dialog(frame, &hint),
         Modal::CheckoutReview => {
             let terminals = view.terminals.borrow();
@@ -2371,7 +2559,7 @@ impl OpenSessionPicker {
         let rows = browser.open_sessions();
         let size = u16::try_from(rows.len())
             .unwrap_or(u16::MAX)
-            .saturating_add(4);
+            .saturating_add(5);
         let title = format!("Open sessions ({})", rows.len());
         let body = crate::modal::shell(frame, &title, 78, size.clamp(5, 100));
         let hints = Paragraph::new(format!(
@@ -2385,8 +2573,9 @@ impl OpenSessionPicker {
         let footer = hints
             .line_count(body.width)
             .min(usize::from(body.height.saturating_sub(1))) as u16;
+        let actions = u16::from(body.height > footer + 1);
         let list_area = Rect {
-            height: body.height.saturating_sub(footer),
+            height: body.height.saturating_sub(footer + actions),
             ..body
         };
         self.page.set(usize::from(list_area.height));
@@ -2418,30 +2607,63 @@ impl OpenSessionPicker {
                     ))
                 })
                 .collect();
-            let mut state = ListState::default()
-                .with_offset(self.offset.get())
-                .with_selected(Some(self.selection(&rows)));
-            frame.render_stateful_widget(
-                List::new(items)
-                    .highlight_symbol("> ")
-                    .highlight_style(selection_style(true)),
-                list_area,
-                &mut state,
-            );
-            self.offset.set(state.offset());
-            for (y, (session, _)) in rows
-                .iter()
-                .skip(state.offset())
-                .take(list_area.height.into())
-                .enumerate()
-            {
-                hits.row(
+            let list_area = scrollbar::content_area(list_area, rows.len());
+            let track = scrollbar::border_track(body, list_area);
+            if !hits.manual_list(
+                frame,
+                mouse::ListViewport::new(list_area, track, mouse::Surface::OpenSessions),
+                &items,
+                Some(self.selection(&rows)),
+                selection_style(true),
+                |i| Some(mouse::Target::OpenSession(rows[i].0.key.clone())),
+            ) {
+                let mut state = ListState::default()
+                    .with_offset(self.offset.get())
+                    .with_selected(Some(self.selection(&rows)));
+                frame.render_stateful_widget(
+                    List::new(items)
+                        .highlight_symbol("> ")
+                        .highlight_style(selection_style(true)),
                     list_area,
-                    y,
-                    1,
-                    mouse::Target::OpenSession(session.key.clone()),
+                    &mut state,
                 );
+                hits.bar(
+                    frame,
+                    mouse::ListViewport::new(list_area, track, mouse::Surface::OpenSessions),
+                    rows.len(),
+                    list_area.height.into(),
+                    state.offset(),
+                );
+                self.offset.set(state.offset());
+                for (y, (session, _)) in rows
+                    .iter()
+                    .skip(state.offset())
+                    .take(list_area.height.into())
+                    .enumerate()
+                {
+                    hits.row(
+                        list_area,
+                        y,
+                        1,
+                        mouse::Target::OpenSession(session.key.clone()),
+                    );
+                }
             }
+        }
+        if actions > 0 {
+            let row = Rect::new(body.x, body.bottom() - footer - 1, body.width, 1);
+            let actions = ["Close", "Info", "Stop", "Open"].map(|label| crate::modal::Button {
+                action: (),
+                label,
+                enabled: label == "Close" || !rows.is_empty(),
+                primary: label == "Open",
+            });
+            let buttons = if row.width >= 38 {
+                &actions[..]
+            } else {
+                &actions[..1]
+            };
+            crate::modal::buttons(frame, row, buttons, None);
         }
         if footer > 0 {
             frame.render_widget(
@@ -2493,43 +2715,86 @@ fn draw_worktree_picker(frame: &mut Frame<'_>, picker: &WorktreePicker, hits: &m
     let mut state = ListState::default()
         .with_offset(picker.offset.get())
         .with_selected(Some(picker.selected));
-    frame.render_stateful_widget(
-        List::new(items)
-            .block(
-                block("Choose worktree — ↑/↓ · Enter selects · Esc cancels", true)
-                    .padding(ratatui::widgets::Padding::right(1)),
-            )
-            .highlight_symbol("> ")
-            .highlight_style(Style::default().add_modifier(Modifier::BOLD)),
-        popup,
-        &mut state,
-    );
-    picker.offset.set(state.offset());
     let body = block("", true).inner(popup);
-    for (i, w) in picker
-        .matches
-        .iter()
-        .skip(state.offset())
-        .take(usize::from(body.height) / 2)
-        .enumerate()
-    {
-        hits.row(
-            Rect {
-                width: body.width.saturating_sub(1),
-                ..body
-            },
-            i * 2,
-            2,
-            mouse::Target::Worktree(w.path.clone()),
+    let content = Rect {
+        width: body.width.saturating_sub(1),
+        ..body
+    };
+    let manual = hits.offsets.get(mouse::Surface::Worktrees).is_some();
+    if manual {
+        frame.render_widget(
+            block("Choose worktree — ↑/↓ · Enter selects · Esc cancels", true),
+            popup,
         );
     }
-    scrollbar::draw(
+    if !hits.manual_list(
         frame,
-        scrollbar::inside_border_track(popup, body),
-        lines.total(),
-        usize::from(body.height),
-        lines.top(state.offset()),
-    );
+        mouse::ListViewport::new(
+            content,
+            scrollbar::inside_border_track(popup, body),
+            mouse::Surface::Worktrees,
+        ),
+        &items,
+        Some(picker.selected),
+        selection_style(true),
+        |i| Some(mouse::Target::Worktree(picker.matches[i].path.clone())),
+    ) {
+        frame.render_stateful_widget(
+            List::new(items)
+                .block(
+                    block("Choose worktree — ↑/↓ · Enter selects · Esc cancels", true)
+                        .padding(ratatui::widgets::Padding::right(1)),
+                )
+                .highlight_symbol("> ")
+                .highlight_style(Style::default().add_modifier(Modifier::BOLD)),
+            popup,
+            &mut state,
+        );
+        picker.offset.set(state.offset());
+        let body = block("", true).inner(popup);
+        for (i, w) in picker
+            .matches
+            .iter()
+            .skip(state.offset())
+            .take(usize::from(body.height) / 2)
+            .enumerate()
+        {
+            hits.row(
+                Rect {
+                    width: body.width.saturating_sub(1),
+                    ..body
+                },
+                i * 2,
+                2,
+                mouse::Target::Worktree(w.path.clone()),
+            );
+        }
+        hits.bar(
+            frame,
+            mouse::ListViewport::new(
+                content,
+                scrollbar::inside_border_track(popup, body),
+                mouse::Surface::Worktrees,
+            ),
+            lines.total(),
+            usize::from(body.height),
+            lines.top(state.offset()),
+        );
+    }
+    if popup.width >= 12 {
+        let row = Rect::new(popup.x + 1, popup.bottom() - 1, popup.width - 2, 1);
+        crate::modal::buttons(
+            frame,
+            row,
+            &[crate::modal::Button {
+                action: (),
+                label: "Close",
+                enabled: true,
+                primary: false,
+            }],
+            None,
+        );
+    }
 }
 
 fn draw_source_picker(
@@ -2568,30 +2833,49 @@ fn draw_source_picker(
     let mut state = ListState::default()
         .with_offset(view.source_offset.get())
         .with_selected(Some(selected));
-    frame.render_stateful_widget(
-        List::new(items)
-            .highlight_symbol("> ")
-            .highlight_style(selection_style(view.source_control == 0)),
-        body,
-        &mut state,
-    );
-    view.source_offset.set(state.offset());
-    for (y, i) in creation_sources(browser)
-        .into_iter()
-        .skip(state.offset())
-        .take(body.height.into())
-        .enumerate()
-    {
-        hits.row(body, y, 1, mouse::Target::Source(i));
-    }
-    if body.width < regions.body.width {
-        scrollbar::draw(
-            frame,
+    let source_ids = creation_sources(browser);
+
+    if !hits.manual_list(
+        frame,
+        mouse::ListViewport::new(
+            body,
             scrollbar::border_track(regions.body, body),
-            total,
-            usize::from(body.height),
-            state.offset(),
+            mouse::Surface::Source,
+        ),
+        &items,
+        Some(selected),
+        selection_style(view.source_control == 0),
+        |i| Some(mouse::Target::Source(source_ids[i])),
+    ) {
+        frame.render_stateful_widget(
+            List::new(items)
+                .highlight_symbol("> ")
+                .highlight_style(selection_style(view.source_control == 0)),
+            body,
+            &mut state,
         );
+        view.source_offset.set(state.offset());
+        for (y, i) in creation_sources(browser)
+            .into_iter()
+            .skip(state.offset())
+            .take(body.height.into())
+            .enumerate()
+        {
+            hits.row(body, y, 1, mouse::Target::Source(i));
+        }
+        if body.width < regions.body.width {
+            hits.bar(
+                frame,
+                mouse::ListViewport::new(
+                    body,
+                    scrollbar::border_track(regions.body, body),
+                    mouse::Surface::Source,
+                ),
+                total,
+                usize::from(body.height),
+                state.offset(),
+            );
+        }
     }
 }
 
@@ -2902,6 +3186,13 @@ pub(crate) fn render_picker(
     } else {
         "Folders"
     };
+    if picker.worktrees.is_some() && !text.busy {
+        for (label, active) in [("Folders", false), ("Worktrees", true)] {
+            let x = tree_area.x + 1 + title.find(label).unwrap() as u16;
+            let rect = Rect::new(x, tree_area.y, label.len() as u16, 1).intersection(tree_area);
+            crate::modal::control(rect, crate::modal::Control::PathView(active));
+        }
+    }
     let page = worktrees.map_or(&picker.page, |w| &w.page);
     page.borrow_mut()
         .set_items(usize::from(tree_area.height.saturating_sub(2)), &items);
@@ -2909,47 +3200,83 @@ pub(crate) fn render_picker(
     let mut state = state.borrow_mut();
     state.select(selected);
     let lines = scrollbar::ListLines::new(&items);
-    frame.render_stateful_widget(
-        List::new(items)
-            .block(block(title, picker.focus == 1).padding(ratatui::widgets::Padding::right(1)))
-            .highlight_symbol("> ")
-            .highlight_style(selection_style(picker.focus == 1)),
-        tree_area,
-        &mut state,
-    );
     let body = block("", false).inner(tree_area);
-    if !text.busy {
-        let count = worktrees.map_or(picker.rows.len(), |w| w.entries.len());
-        let content = Rect {
-            width: body.width.saturating_sub(1),
-            ..body
-        };
-        let top = lines.top(state.offset());
-        for i in state.offset()..count {
-            let y = lines.top(i) - top;
-            let end = lines.top(i + 1) - top;
-            if end > usize::from(body.height) {
-                break;
-            }
-            let path = match worktrees {
-                Some(w) => &w.entries[i].path,
-                None => &picker.rows[i].path,
-            };
-            hits.row(
-                content,
-                y,
-                end - y,
-                mouse::Target::Path(path.clone(), worktrees.is_some()),
-            );
-        }
+    let content = Rect {
+        width: body.width.saturating_sub(1),
+        ..body
+    };
+    let manual = hits.offsets.get(mouse::Surface::Paths).is_some();
+    if manual {
+        frame.render_widget(block(title, picker.focus == 1), tree_area);
     }
-    scrollbar::draw(
+    if !hits.manual_list(
         frame,
-        scrollbar::inside_border_track(tree_area, body),
-        lines.total(),
-        usize::from(body.height),
-        lines.top(state.offset()),
-    );
+        mouse::ListViewport::new(
+            content,
+            scrollbar::inside_border_track(tree_area, body),
+            mouse::Surface::Paths,
+        ),
+        &items,
+        selected,
+        selection_style(picker.focus == 1),
+        |i| {
+            (!text.busy).then(|| {
+                mouse::Target::Path(
+                    worktrees.map_or_else(
+                        || picker.rows[i].path.clone(),
+                        |w| w.entries[i].path.clone(),
+                    ),
+                    worktrees.is_some(),
+                )
+            })
+        },
+    ) {
+        frame.render_stateful_widget(
+            List::new(items)
+                .block(block(title, picker.focus == 1).padding(ratatui::widgets::Padding::right(1)))
+                .highlight_symbol("> ")
+                .highlight_style(selection_style(picker.focus == 1)),
+            tree_area,
+            &mut state,
+        );
+        let body = block("", false).inner(tree_area);
+        if !text.busy {
+            let count = worktrees.map_or(picker.rows.len(), |w| w.entries.len());
+            let content = Rect {
+                width: body.width.saturating_sub(1),
+                ..body
+            };
+            let top = lines.top(state.offset());
+            for i in state.offset()..count {
+                let y = lines.top(i) - top;
+                let end = lines.top(i + 1) - top;
+                if end > usize::from(body.height) {
+                    break;
+                }
+                let path = match worktrees {
+                    Some(w) => &w.entries[i].path,
+                    None => &picker.rows[i].path,
+                };
+                hits.row(
+                    content,
+                    y,
+                    end - y,
+                    mouse::Target::Path(path.clone(), worktrees.is_some()),
+                );
+            }
+        }
+        hits.bar(
+            frame,
+            mouse::ListViewport::new(
+                content,
+                scrollbar::inside_border_track(tree_area, body),
+                mouse::Surface::Paths,
+            ),
+            lines.total(),
+            usize::from(body.height),
+            lines.top(state.offset()),
+        );
+    }
     let ready = picker.valid && !picker.loading && !text.busy;
     modal_actions(
         frame,
@@ -3768,6 +4095,7 @@ fn draw_help(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mut m
         return;
     }
     let search_area = Rect::new(inner.x, inner.y, inner.width, 1);
+    crate::modal::control(search_area, crate::modal::Control::Field(0, 0));
     let query = format!("Search: {}", view.help_query);
     // Keep the end of a long query visible while editing.
     let overflow =
@@ -3875,33 +4203,56 @@ fn draw_help(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mut m
     );
     let mut state =
         ListState::default().with_selected((!entries.is_empty()).then_some(selected_row));
-    frame.render_stateful_widget(
-        List::new(items)
-            .highlight_symbol("> ")
-            .highlight_style(selection_style(view.help_control == 0)),
-        body,
-        &mut state,
-    );
-    for (entry, i) in entries
-        .iter()
-        .zip(entry_rows)
-        .filter(|(_, i)| *i >= state.offset())
-    {
-        let y = lines.top(i) - lines.top(state.offset());
-        let end = lines.top(i + 1) - lines.top(state.offset());
-        if end > usize::from(body.height) {
-            break;
-        }
-        hits.row(body, y, end - y, mouse::Target::Menu(entry.command));
-    }
-    if body.width < sections[0].width {
-        scrollbar::draw(
-            frame,
+
+    if !hits.manual_list(
+        frame,
+        mouse::ListViewport::new(
+            body,
             scrollbar::border_track(sections[0], body),
-            lines.total(),
-            usize::from(body.height),
-            lines.top(state.offset()),
+            mouse::Surface::Menu,
+        ),
+        &items,
+        state.selected(),
+        selection_style(view.help_control == 0),
+        |i| {
+            entry_rows
+                .binary_search(&i)
+                .ok()
+                .map(|j| mouse::Target::Menu(entries[j].command))
+        },
+    ) {
+        frame.render_stateful_widget(
+            List::new(items)
+                .highlight_symbol("> ")
+                .highlight_style(selection_style(view.help_control == 0)),
+            body,
+            &mut state,
         );
+        for (entry, i) in entries
+            .iter()
+            .zip(entry_rows)
+            .filter(|(_, i)| *i >= state.offset())
+        {
+            let y = lines.top(i) - lines.top(state.offset());
+            let end = lines.top(i + 1) - lines.top(state.offset());
+            if end > usize::from(body.height) {
+                break;
+            }
+            hits.row(body, y, end - y, mouse::Target::Menu(entry.command));
+        }
+        if body.width < sections[0].width {
+            hits.bar(
+                frame,
+                mouse::ListViewport::new(
+                    body,
+                    scrollbar::border_track(sections[0], body),
+                    mouse::Surface::Menu,
+                ),
+                lines.total(),
+                usize::from(body.height),
+                lines.top(state.offset()),
+            );
+        }
     }
     if let Some(reason) = entries
         .get(selected)
@@ -4090,7 +4441,17 @@ fn draw_search(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mut
             "Metadata only. Enable deep search to find conversation content."
         }));
     }
+    crate::modal::control(
+        Rect::new(
+            sections[2].x,
+            sections[2].y,
+            sections[2].width.min(mode_lines[0].spans[0].width() as u16),
+            sections[2].height.min(1),
+        ),
+        crate::modal::Control::DeepSearch,
+    );
     if short {
+        crate::modal::control(sections[1], crate::modal::Control::Field(0, 0));
         let text = safe_text(&format!("Search: {}", view.search_query));
         let width = usize::from(sections[1].width);
         let text_width = unicode_width::UnicodeWidthStr::width(text.as_str());
@@ -4201,57 +4562,79 @@ fn draw_search(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mut
     view.search_page
         .borrow_mut()
         .set_items(result_height, &items);
-    frame.render_stateful_widget(
-        List::new(items)
-            .block(result_block)
-            .highlight_style(selection_style(view.help_control == 0))
-            .highlight_symbol("> "),
-        sections[3],
-        &mut state,
-    );
-    view.search_offset.set(state.offset());
-    let top = lines.top(state.offset());
-    for (i, session) in results.iter().enumerate().skip(state.offset()) {
-        let y = lines.top(i) - top;
-        if lines.top(i + 1) - top > usize::from(body.height) {
-            break;
-        }
-        hits.row(
-            Rect {
-                width: body.width.saturating_sub(1),
-                ..body
-            },
-            y,
-            lines.top(i + 1) - lines.top(i),
-            mouse::Target::Search(session.key.clone()),
-        );
-        let status = browser.runtime_status(&session.key);
-        if view.activity_animation.supports(status) {
-            let title = session_title(session, status, sections[3].width.saturating_sub(6));
-            view.activity_animation.mark(
-                &title,
-                Rect::new(
-                    body.x + 2,
-                    body.y + y as u16,
-                    body.width.saturating_sub(2),
-                    1,
-                ),
-                0,
-                lines.top(i),
-            );
-        }
+    let track = if sections[3].height >= 4 {
+        scrollbar::inside_border_track(sections[3], body)
+    } else {
+        scrollbar::border_track(sections[3], body)
+    };
+    let manual = hits.offsets.get(mouse::Surface::Search).is_some();
+    if manual {
+        frame.render_widget(result_block.clone(), sections[3]);
     }
-    scrollbar::draw(
+    if !hits.manual_list(
         frame,
-        if sections[3].height >= 4 {
-            scrollbar::inside_border_track(sections[3], body)
-        } else {
-            scrollbar::border_track(sections[3], body)
-        },
-        lines.total(),
-        usize::from(body.height),
-        lines.top(state.offset()),
-    );
+        mouse::ListViewport::new(body, track, mouse::Surface::Search),
+        &items,
+        Some(index),
+        selection_style(view.search_control == 0),
+        |i| Some(mouse::Target::Search(results[i].key.clone())),
+    ) {
+        frame.render_stateful_widget(
+            List::new(items)
+                .block(result_block)
+                .highlight_style(selection_style(view.help_control == 0))
+                .highlight_symbol("> "),
+            sections[3],
+            &mut state,
+        );
+        view.search_offset.set(state.offset());
+        let top = lines.top(state.offset());
+        for (i, session) in results.iter().enumerate().skip(state.offset()) {
+            let y = lines.top(i) - top;
+            if lines.top(i + 1) - top > usize::from(body.height) {
+                break;
+            }
+            hits.row(
+                Rect {
+                    width: body.width.saturating_sub(1),
+                    ..body
+                },
+                y,
+                lines.top(i + 1) - lines.top(i),
+                mouse::Target::Search(session.key.clone()),
+            );
+            let status = browser.runtime_status(&session.key);
+            if view.activity_animation.supports(status) {
+                let title = session_title(session, status, sections[3].width.saturating_sub(6));
+                view.activity_animation.mark(
+                    &title,
+                    Rect::new(
+                        body.x + 2,
+                        body.y + y as u16,
+                        body.width.saturating_sub(2),
+                        1,
+                    ),
+                    0,
+                    lines.top(i),
+                );
+            }
+        }
+        hits.bar(
+            frame,
+            mouse::ListViewport::new(
+                body,
+                if sections[3].height >= 4 {
+                    scrollbar::inside_border_track(sections[3], body)
+                } else {
+                    scrollbar::border_track(sections[3], body)
+                },
+                mouse::Surface::Search,
+            ),
+            lines.total(),
+            usize::from(body.height),
+            lines.top(state.offset()),
+        );
+    }
 }
 
 pub(crate) fn ellipsize(mut text: String, width: usize) -> String {
@@ -4588,12 +4971,17 @@ fn draw_pane_targets(
                 })
                 .unwrap_or(0);
             let top = view
-                .mouse_folder_top
+                .mouse_scroll
+                .get(mouse::Surface::Folders)
+                .or(view.mouse_folder_top)
                 .unwrap_or(top)
                 .min(folders.len().saturating_sub(visible_rows));
             let mut state = ListState::default()
                 .with_offset(top)
-                .with_selected(selected);
+                .with_selected(selected.filter(|i| {
+                    view.mouse_scroll.get(mouse::Surface::Folders).is_none()
+                        || (top..top + visible_rows).contains(i)
+                }));
             frame.render_stateful_widget(
                 List::new(items)
                     .highlight_style(selection_style(view.context() == pane))
@@ -4637,9 +5025,13 @@ fn draw_pane_targets(
                     );
                 }
             }
-            scrollbar::draw(
+            hits.bar(
                 frame,
-                scrollbar::inside_border_track(area, list_body),
+                mouse::ListViewport::new(
+                    list_area,
+                    scrollbar::inside_border_track(area, list_body),
+                    mouse::Surface::Folders,
+                ),
                 folders.len(),
                 visible_rows,
                 state.offset(),
@@ -4807,53 +5199,76 @@ fn draw_pane_targets(
             view.session_rows_drawn
                 .set(inner.height > 0 && inner.width > 0);
             view.session_page_size.set(visible_rows / 3);
-            frame.render_stateful_widget(
-                List::new(items)
-                    .highlight_style(selection_style(focused))
-                    .highlight_symbol("> "),
-                inner,
-                &mut state,
-            );
-            view.session_offset.set(state.offset());
-            for (line, index) in (state.offset()..count).take(visible_rows / 3).enumerate() {
-                let target = match sessions.get(index) {
-                    Some(session) => mouse::Target::Session(session.key.clone()),
-                    None => mouse::Target::TerminalRow(terminals[index - sessions.len()].id),
-                };
-                hits.add(
-                    Rect::new(inner.x, inner.y + (line * 3) as u16, inner.width, 3),
-                    target,
+
+            if !hits.manual_list(
+                frame,
+                mouse::ListViewport::new(
+                    inner,
+                    scrollbar::border_track(body, body),
+                    mouse::Surface::Sessions,
+                ),
+                &items,
+                state.selected(),
+                selection_style(focused),
+                |i| {
+                    Some(match sessions.get(i) {
+                        Some(s) => mouse::Target::Session(s.key.clone()),
+                        None => mouse::Target::TerminalRow(terminals[i - sessions.len()].id),
+                    })
+                },
+            ) {
+                frame.render_stateful_widget(
+                    List::new(items)
+                        .highlight_style(selection_style(focused))
+                        .highlight_symbol("> "),
+                    inner,
+                    &mut state,
                 );
-            }
-            let marker = if state.selected().is_some() { 2 } else { 0 };
-            for (i, session) in sessions
-                .iter()
-                .skip(state.offset())
-                .take(visible_rows / 3)
-                .enumerate()
-            {
-                let (title, status) = title_line(session);
-                if view.activity_animation.supports(status) {
-                    view.activity_animation.mark(
-                        &title,
-                        Rect::new(
-                            inner.x + marker,
-                            inner.y + (i * 3) as u16,
-                            inner.width.saturating_sub(marker),
-                            1,
-                        ),
-                        0,
-                        (state.offset() + i) * 3,
+                view.session_offset.set(state.offset());
+                for (line, index) in (state.offset()..count).take(visible_rows / 3).enumerate() {
+                    let target = match sessions.get(index) {
+                        Some(session) => mouse::Target::Session(session.key.clone()),
+                        None => mouse::Target::TerminalRow(terminals[index - sessions.len()].id),
+                    };
+                    hits.add(
+                        Rect::new(inner.x, inner.y + (line * 3) as u16, inner.width, 3),
+                        target,
                     );
                 }
+                let marker = if state.selected().is_some() { 2 } else { 0 };
+                for (i, session) in sessions
+                    .iter()
+                    .skip(state.offset())
+                    .take(visible_rows / 3)
+                    .enumerate()
+                {
+                    let (title, status) = title_line(session);
+                    if view.activity_animation.supports(status) {
+                        view.activity_animation.mark(
+                            &title,
+                            Rect::new(
+                                inner.x + marker,
+                                inner.y + (i * 3) as u16,
+                                inner.width.saturating_sub(marker),
+                                1,
+                            ),
+                            0,
+                            (state.offset() + i) * 3,
+                        );
+                    }
+                }
+                hits.bar(
+                    frame,
+                    mouse::ListViewport::new(
+                        inner,
+                        scrollbar::border_track(body, body),
+                        mouse::Surface::Sessions,
+                    ),
+                    total_rows,
+                    visible_rows,
+                    state.offset() * 3,
+                );
             }
-            scrollbar::draw(
-                frame,
-                scrollbar::border_track(body, body),
-                total_rows,
-                visible_rows,
-                state.offset() * 3,
-            );
         }
         _ => {}
     }
@@ -5821,6 +6236,9 @@ fn handle_mapped_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> A
             return execute_command(Command::NextAttention, browser, view);
         }
         return Action::Continue;
+    }
+    if view.error_dialog.is_some() || view.terminal_recovery.is_some() {
+        return handle_area_key(browser, view, key);
     }
     if let Some(modal) = &mut view.session_release {
         return modal.key(key);
@@ -7714,6 +8132,7 @@ pub async fn run_with_preview_config(
                     action
                 } else {
                     pointer.clear_click();
+                    if matches!(incoming, Event::Key(_)) && let Some(surface) = view.list_surface() {view.mouse_scroll.remove(surface);}
                     view.mouse_folder_top=None;
                     if let Some(editor) = &mut view.binding_editor
                         && matches!(incoming, Event::Key(_) | Event::Paste(_))

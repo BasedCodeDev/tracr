@@ -4,7 +4,7 @@ use ratatui::{
     buffer::Buffer,
     layout::Rect,
     style::{Color, Modifier, Style},
-    widgets::{ListItem, Paragraph, Scrollbar, ScrollbarState, StatefulWidget, Widget},
+    widgets::{ListItem, Paragraph, Widget},
 };
 
 /// The rightmost column of an unbordered region, alongside its scrolling body.
@@ -47,36 +47,76 @@ fn draw_in(buffer: &mut Buffer, track: Rect, total: usize, visible: usize, top: 
     if track.is_empty() || visible == 0 || total <= visible {
         return;
     }
-    let max = total - visible;
-    Scrollbar::default()
-        .begin_symbol(None)
-        .end_symbol(None)
-        .track_symbol(Some("🮇"))
-        .track_style(
+    let metrics = Metrics::new(track, total, visible, top);
+    let thumb = metrics.thumb();
+    for y in track.y..track.bottom() {
+        let color = if thumb.contains(&y) { 112 } else { 56 };
+        buffer[(track.x, y)].set_symbol("🮇").set_style(
             Style::default()
-                .fg(Color::Rgb(56, 56, 56))
+                .fg(Color::Rgb(color, color, color))
                 .remove_modifier(Modifier::BOLD),
-        )
-        .thumb_symbol("🮇")
-        .thumb_style(
-            Style::default()
-                .fg(Color::Rgb(112, 112, 112))
-                .remove_modifier(Modifier::BOLD),
-        )
-        .render(
-            track,
-            buffer,
-            // Ratatui expects the number of possible viewport positions, not rows.
-            &mut ScrollbarState::new(max.saturating_add(1))
-                .position(top.min(max))
-                .viewport_content_length(visible),
         );
+    }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Metrics {
+    pub track: Rect,
+    pub max: usize,
+    pub page: usize,
+    pub top: usize,
+}
+impl Metrics {
+    pub fn new(track: Rect, total: usize, page: usize, top: usize) -> Self {
+        let max = total.saturating_sub(page);
+        Self {
+            track,
+            max,
+            page,
+            top: top.min(max),
+        }
+    }
+    fn length(self) -> usize {
+        ((self.track.height as usize * self.page) / self.max.saturating_add(self.page).max(1))
+            .clamp(1, self.track.height.max(1) as usize)
+    }
+    pub fn thumb(self) -> std::ops::Range<u16> {
+        let travel = (self.track.height as usize).saturating_sub(self.length());
+        let start = self.track.y + ((self.top * travel + self.max / 2) / self.max.max(1)) as u16;
+        start..start.saturating_add(self.length() as u16)
+    }
+    pub fn drag(self, y: u16, grab: u16) -> usize {
+        if y < self.track.y {
+            return 0;
+        }
+        if y >= self.track.bottom() {
+            return self.max;
+        }
+        let travel = (self.track.height as usize).saturating_sub(self.length());
+        let at = usize::from(y.saturating_sub(self.track.y).saturating_sub(grab)).min(travel);
+        if at == usize::from(self.thumb().start - self.track.y) {
+            return self.top;
+        }
+        (at * self.max + travel / 2) / travel.max(1)
+    }
+}
+pub(crate) fn report(area: Rect, top: u16, max: u16) {
+    if max > 0 && !area.is_empty() {
+        let metrics = Metrics::new(
+            border_track(area, area),
+            usize::from(max) + usize::from(area.height),
+            area.height.into(),
+            top.into(),
+        );
+        crate::modal::control(area, crate::modal::Control::Scroll(metrics));
+    }
+}
 /// Render a wrapped or unwrapped paragraph with a private scrollbar column.
 /// Return the clamped maximum for the existing u16 keyboard scroll state.
 pub(crate) fn paragraph(frame: &mut Frame<'_>, area: Rect, text: Paragraph<'_>, top: u16) -> u16 {
-    paragraph_in(frame.buffer_mut(), area, text, top)
+    let limit = paragraph_in(frame.buffer_mut(), area, text, top);
+    report(area, top, limit);
+    limit
 }
 
 pub(crate) fn paragraph_in(buffer: &mut Buffer, area: Rect, text: Paragraph<'_>, top: u16) -> u16 {
@@ -90,13 +130,15 @@ pub(crate) fn responsive_paragraph(
     top: u16,
     layout: impl Fn(u16) -> Paragraph<'static>,
 ) -> u16 {
-    paragraph_layout(
+    let limit = paragraph_layout(
         frame.buffer_mut(),
         area,
         layout(area.width),
         top,
         |_, width| layout(width),
-    )
+    );
+    report(area, top, limit);
+    limit
 }
 
 fn paragraph_layout<'a>(
@@ -144,6 +186,9 @@ impl ListLines {
         Self(offsets)
     }
 
+    pub(crate) fn item_at(&self, line: usize) -> usize {
+        self.0.partition_point(|&at| at <= line).saturating_sub(1)
+    }
     pub(crate) fn total(&self) -> usize {
         *self.0.last().unwrap()
     }

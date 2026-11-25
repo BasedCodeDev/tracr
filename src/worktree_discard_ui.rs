@@ -254,9 +254,9 @@ pub struct Modal {
     copy_status: Option<String>,
     error: Option<String>,
     input: String,
-    caret: usize,
-    focus: usize,
-    scroll: u16,
+    pub(crate) caret: usize,
+    pub(crate) focus: usize,
+    pub(crate) scroll: u16,
     limit: Cell<u16>,
     fits: Cell<bool>,
 }

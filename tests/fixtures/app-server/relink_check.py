@@ -57,6 +57,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-relink-ui-') as tmp:
         reopened.send(b'r');reopened.expect_action('Inspect/recover relocation')
         data['phase']='complete';journal.write_text(json.dumps(data))
         reopened.send(b'u');reopened.expect_action('Inspect/recover relocation', False)
+        reopened.expect_focus('Sessions')
         assert 'Inspect/recover relocation' not in reopened.text()
         assert 'No unfinished relocations' not in reopened.text()
         data['phase']='rejected';journal.write_text(json.dumps(data))

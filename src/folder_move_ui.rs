@@ -66,7 +66,7 @@ pub struct Modal {
     pub executing: bool,
     pub message: Option<String>,
     pub scroll: u16,
-    action_back: bool,
+    pub(crate) action_back: bool,
     scroll_limit: std::cell::Cell<u16>,
     release_task: Option<tokio::task::JoinHandle<()>>,
     release_attempts: std::collections::BTreeMap<crate::domain::SessionKey, std::time::Instant>,

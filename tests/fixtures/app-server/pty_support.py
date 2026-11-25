@@ -11,6 +11,7 @@ import subprocess
 import termios
 import time
 import tempfile
+import threading
 from pathlib import Path
 
 _runtime = None
@@ -22,6 +23,27 @@ def terminal_runtime():
         _runtime = tempfile.TemporaryDirectory(prefix='tracr-pty-runtime-')
         atexit.register(stop_terminal_host)
     return _runtime.name
+
+
+def fixture_daemon(home):
+    """Serve Codex readiness probes for a disposable linked checkout."""
+    # The canonical socket path must fit Linux's AF_UNIX limit even when the
+    # fixture places its Codex home several directories inside a worktree.
+    ready = Path(terminal_runtime()) / 'ready.sock'
+    if not ready.exists():
+        listener = socket.socket(socket.AF_UNIX)
+        listener.bind(str(ready))
+        listener.listen()
+
+        def accept_probes():
+            while True:
+                peer, _ = listener.accept()
+                peer.close()
+
+        threading.Thread(target=accept_probes, daemon=True).start()
+    control = home / 'app-server-control'
+    control.mkdir()
+    (control / 'app-server-control.sock').symlink_to(ready)
 
 
 def stop_terminal_host():

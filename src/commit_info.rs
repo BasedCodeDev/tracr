@@ -620,6 +620,7 @@ impl Dialog {
         self.dialog.scroll_limit.set(max);
         let scroll = self.dialog.scroll.min(max);
         frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)), body);
+        crate::scrollbar::report(areas[3], scroll, max);
         if body.width < areas[3].width {
             crate::scrollbar::draw(
                 frame,

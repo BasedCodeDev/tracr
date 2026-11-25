@@ -191,6 +191,24 @@ impl Modal {
         }
     }
 
+    pub(crate) fn mouse_scroll(&mut self, top: u16) {
+        if self.close_review.is_none()
+            && let Page::Report(r) = &mut self.page
+        {
+            r.dialog.scroll = top;
+        } else {
+            self.scroll = top;
+        }
+    }
+    pub(crate) fn focus_button(&mut self, i: usize) {
+        if self.close_review.is_none()
+            && let Page::Report(r) = &mut self.page
+        {
+            r.dialog.button_focus = i;
+        } else {
+            self.focus = i;
+        }
+    }
     pub(crate) fn key(&mut self, key: KeyEvent) -> Action {
         if key.kind == KeyEventKind::Release {
             return Action::Continue;

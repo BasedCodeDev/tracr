@@ -230,7 +230,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-attention-legacy-') as directory:
         t.send(b'\r')
         t.expect('Preview failed')
         t.send(b'\x1b')
-        t.expect('Done & next')
+        t.wait(lambda: 'Preview failed' not in t.text() and 'Done & next' in t.text())
         t.send(b'\x1b[18~')  # F7 Done & next
         t.expect('Waiting for input or a result to review')
         settings_seen()
