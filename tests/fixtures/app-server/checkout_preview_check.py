@@ -4,7 +4,6 @@ import os
 from pathlib import Path
 import shutil
 import signal
-import socket
 import subprocess
 import sys
 import tempfile
@@ -33,21 +32,8 @@ def running(pid):
 
 
 binary = str(Path(sys.argv[1]).resolve())
-with (
-    tempfile.TemporaryDirectory(prefix='tracr-checkout-preview-') as directory,
-    tempfile.TemporaryDirectory(prefix='pv-') as daemon_directory,
-    socket.socket(socket.AF_UNIX) as daemon,
-):
+with tempfile.TemporaryDirectory(prefix='tracr-checkout-preview-') as directory:
     home = Path(directory)
-    # Linked-worktree launches require a reachable control socket. The fake
-    # Codex executable continues to provide the terminal and app-server replies.
-    daemon_socket = Path(daemon_directory) / 's'
-    daemon.bind(str(daemon_socket))
-    daemon.listen(128)
-    control = home / 'app-server-control'
-    control.mkdir()
-    (control / 'app-server-control.sock').symlink_to(daemon_socket)
-
     main = home / 'main'
     main.mkdir()
     git(main, 'init', '-q')

@@ -13,6 +13,7 @@ use std::{
 pub(super) enum Target {
     Session(SessionKey),
     TerminalRow(u64),
+    CreateSession(FolderFilter),
     Folder(FolderFilter),
     Child(FolderFilter, SessionKey),
     Disclosure(FolderFilter),
@@ -87,6 +88,7 @@ pub(super) struct ListViewport {
     body: Rect,
     track: Rect,
     surface: Surface,
+    symbol: &'static str,
 }
 
 impl ListViewport {
@@ -95,7 +97,13 @@ impl ListViewport {
             body,
             track,
             surface,
+            symbol: "> ",
         }
+    }
+
+    pub(super) fn with_symbol(mut self, symbol: &'static str) -> Self {
+        self.symbol = symbol;
+        self
     }
 }
 
@@ -112,6 +120,7 @@ impl HitMap {
             body,
             track,
             surface,
+            ..
         } = viewport;
         let m = crate::scrollbar::Metrics::new(track, total, visible, top);
         self.surface(body, surface, m);
@@ -158,7 +167,7 @@ impl HitMap {
                 } else {
                     HighlightSpacing::Never
                 })
-                .highlight_symbol("> ")
+                .highlight_symbol(viewport.symbol)
                 .highlight_style(style);
             let mut state = ListState::default().with_selected((selected == Some(i)).then_some(0));
             if count == item.height() {
@@ -779,7 +788,8 @@ impl Target {
         self.has_context_menu()
             || matches!(
                 self,
-                Self::Disclosure(_)
+                Self::CreateSession(_)
+                    | Self::Disclosure(_)
                     | Self::GitPane
                     | Self::FolderPane
                     | Self::Menu(_)
@@ -794,7 +804,7 @@ impl Target {
 
 fn select_target(target: &Target, browser: &mut Browser, view: &mut View) -> bool {
     let drawer = match target {
-        Target::Session(_) | Target::TerminalRow(_) => Some(false),
+        Target::Session(_) | Target::TerminalRow(_) | Target::CreateSession(_) => Some(false),
         Target::Folder(_)
         | Target::Child(..)
         | Target::Disclosure(_)
@@ -839,7 +849,14 @@ fn select_target(target: &Target, browser: &mut Browser, view: &mut View) -> boo
         browser.select_folder(folder);
     }
     match target {
+        Target::CreateSession(folder)
+            if browser.folder == *folder && super::can_create(browser) =>
+        {
+            view.selected_session_terminal = None;
+            view.session_create_folder = Some(folder.clone());
+        }
         Target::Session(key) if browser.visible().iter().any(|s| s.key == *key) => {
+            view.session_create_folder = None;
             browser.selected = Some(key.clone());
             view.selected_session_terminal = None;
         }
@@ -848,6 +865,7 @@ fn select_target(target: &Target, browser: &mut Browser, view: &mut View) -> boo
                 .iter()
                 .any(|t| t.id == *id) =>
         {
+            view.session_create_folder = None;
             view.selected_session_terminal = Some(*id)
         }
         Target::Folder(_) | Target::Child(..) | Target::Disclosure(_) => {
@@ -1394,6 +1412,56 @@ mod tests {
         assert_eq!(pointer.target(event(row.kind, 0, 0)), Some(Target::Barrier));
         pointer.invalidate(&mut view);
         assert_eq!(pointer.target(row), None);
+    }
+
+    #[test]
+    fn create_target_uses_the_rendered_folder_and_activates_on_double_click() {
+        for count in [0, 2, 30] {
+            let mut browser = entry_fixture(count, 1);
+            let mut view = View::default();
+            if count == 30 {
+                view.mouse_scroll.set(Surface::Sessions, usize::MAX);
+            }
+            let mut display = Terminal::new(TestBackend::new(80, 18)).unwrap();
+            let mut router = Router::default();
+            router.publish(render(&mut display, &browser, &view), &mut view);
+            let folder = browser.folder.clone();
+            let row = router
+                .hits
+                .targets
+                .iter()
+                .find(|(_, t)| *t == Target::CreateSession(folder.clone()))
+                .unwrap()
+                .0;
+            let down = event(Kind::Down(MouseButton::Left), row.x + 1, row.y);
+            let up = event(Kind::Up(MouseButton::Left), down.column, down.row);
+            assert_eq!(
+                router.dispatch(down, &mut browser, &mut view),
+                Some(Action::Continue)
+            );
+            assert!(view.session_create_selected(&browser));
+            router.dispatch(up, &mut browser, &mut view);
+            router.publish(render(&mut display, &browser, &view), &mut view);
+            assert_eq!(
+                router.dispatch(down, &mut browser, &mut view),
+                Some(Action::CreateNew(0))
+            );
+            if count > 0 {
+                let key = browser.visible()[0].key.clone();
+                assert!(select_target(
+                    &Target::Session(key),
+                    &mut browser,
+                    &mut view
+                ));
+                assert!(!view.session_create_selected(&browser));
+            }
+            browser.select_folder(FolderFilter::Unknown);
+            assert!(!select_target(
+                &Target::CreateSession(folder),
+                &mut browser,
+                &mut view
+            ));
+        }
     }
 
     #[test]

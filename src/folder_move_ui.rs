@@ -262,7 +262,13 @@ impl Modal {
         }
     }
     pub fn draw(&self, frame: &mut Frame<'_>, browser: &Browser) {
-        self.draw_with_hints(frame, browser, &str::to_owned, None, &mut Default::default());
+        self.draw_with_hints(
+            frame,
+            browser,
+            &str::to_owned,
+            None,
+            &mut Default::default(),
+        );
     }
     pub(crate) fn draw_with_hints(
         &self,

@@ -2619,10 +2619,18 @@ fn draw_modal(
             dialog.draw_with_animation(frame, None, &|s| view.bindings.footer(browser, view, s))
         }
         Modal::SessionRelease(modal) => modal.draw_with_hints(frame, &hint),
-        Modal::OpenSessions(picker) => picker.draw(frame, browser, &view.bindings, view.terminal_background, hits),
+        Modal::OpenSessions(picker) => picker.draw(
+            frame,
+            browser,
+            &view.bindings,
+            view.terminal_background,
+            hits,
+        ),
         Modal::Discard(modal) => modal.draw_with_hints(frame, &hint),
         Modal::WorktreeCreate(modal) => modal.draw_with_hints(frame, &hint),
-        Modal::FolderMove(modal) => modal.draw_with_hints(frame, browser, &hint, view.terminal_background, hits),
+        Modal::FolderMove(modal) => {
+            modal.draw_with_hints(frame, browser, &hint, view.terminal_background, hits)
+        }
         Modal::CommitInfo(info) => {
             info.draw_with_hints(frame, &|s| view.bindings.footer(browser, view, s), hits)
         }
@@ -2636,7 +2644,9 @@ fn draw_modal(
         Modal::Search => draw_search(frame, browser, view, hits),
         Modal::Harness(selected) => draw_source_picker(frame, browser, view, selected, hits),
         Modal::Help => draw_help(frame, browser, view, hits),
-        Modal::WorktreePicker(picker) => draw_worktree_picker(frame, picker, view.terminal_background, hits),
+        Modal::WorktreePicker(picker) => {
+            draw_worktree_picker(frame, picker, view.terminal_background, hits)
+        }
     }
 }
 
@@ -2796,7 +2806,12 @@ fn open_session_line(
     line
 }
 
-fn draw_worktree_picker(frame: &mut Frame<'_>, picker: &WorktreePicker, terminal_background: Option<[u8; 3]>, hits: &mut mouse::HitMap) {
+fn draw_worktree_picker(
+    frame: &mut Frame<'_>,
+    picker: &WorktreePicker,
+    terminal_background: Option<[u8; 3]>,
+    hits: &mut mouse::HitMap,
+) {
     let area = frame.area();
     if area.width < 12 || area.height < 4 {
         picker.page_size.set(0);
@@ -2968,7 +2983,10 @@ fn draw_source_picker(
         frame.render_stateful_widget(
             List::new(items)
                 .highlight_symbol("> ")
-                .highlight_style(selection_style(view.source_control == 0, view.terminal_background)),
+                .highlight_style(selection_style(
+                    view.source_control == 0,
+                    view.terminal_background,
+                )),
             body,
             &mut state,
         );
@@ -3118,7 +3136,12 @@ fn modal_actions(
     );
 }
 
-fn draw_path_picker(frame: &mut Frame<'_>, modal: &RelinkModal, terminal_background: Option<[u8; 3]>, hits: &mut mouse::HitMap) {
+fn draw_path_picker(
+    frame: &mut Frame<'_>,
+    modal: &RelinkModal,
+    terminal_background: Option<[u8; 3]>,
+    hits: &mut mouse::HitMap,
+) {
     render_picker(
         frame,
         modal.picker.as_ref().expect("path picker"),
@@ -4407,7 +4430,10 @@ fn draw_help(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mut m
         frame.render_stateful_widget(
             List::new(items)
                 .highlight_symbol("> ")
-                .highlight_style(selection_style(view.help_control == 0, view.terminal_background)),
+                .highlight_style(selection_style(
+                    view.help_control == 0,
+                    view.terminal_background,
+                )),
             body,
             &mut state,
         );
@@ -4765,7 +4791,10 @@ fn draw_search(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mut
         frame.render_stateful_widget(
             List::new(items)
                 .block(result_block)
-                .highlight_style(selection_style(view.search_control == 0, view.terminal_background))
+                .highlight_style(selection_style(
+                    view.search_control == 0,
+                    view.terminal_background,
+                ))
                 .highlight_symbol("> "),
             sections[3],
             &mut state,
@@ -5290,7 +5319,7 @@ fn draw_pane_targets(
                 .unwrap_or_else(|| browser.scope_label());
             let body = draw_session_frame(frame, area, &scope, focused, view, hits);
             if count == 0 {
-                draw_empty_sessions(frame, body, browser, focused);
+                draw_empty_sessions(frame, body, browser, focused, hits);
                 return;
             }
             let create_rows = usize::from(preview.is_none() && can_create(browser));
@@ -5411,13 +5440,15 @@ fn draw_pane_targets(
                 }))
                 .chain(create_item)
                 .collect();
-            let mut state = ListState::default().with_selected(if preview.is_some() {
-                sessions.iter().position(|s| Some(&s.key) == selected)
-            } else if create_selected {
-                Some(count)
-            } else {
-                session_choice_index(browser, view, &sessions, &terminals)
-            });
+            let mut state = ListState::default()
+                .with_offset(view.session_offset.get())
+                .with_selected(if preview.is_some() {
+                    sessions.iter().position(|s| Some(&s.key) == selected)
+                } else if create_selected {
+                    Some(count)
+                } else {
+                    session_choice_index(browser, view, &sessions, &terminals)
+                });
             view.session_rows_drawn
                 .set(inner.height > 0 && inner.width > 0);
             view.session_page_size.set(visible_rows / 3);
@@ -5428,43 +5459,67 @@ fn draw_pane_targets(
                     highlight = highlight.add_modifier(Modifier::REVERSED);
                 }
             }
-            frame.render_stateful_widget(
-                List::new(items)
-                    .highlight_style(highlight)
-                    .highlight_symbol(if create_selected { "  " } else { "> " }),
+            let symbol = if create_selected { "  " } else { "> " };
+            let viewport = mouse::ListViewport::new(
                 inner,
-                &mut state,
-            );
-            let marker = if state.selected().is_some() { 2 } else { 0 };
-            for (i, session) in sessions
-                .iter()
-                .skip(state.offset())
-                .take(visible_rows / 3)
-                .enumerate()
-            {
-                let (title, status) = title_line(session, families[state.offset() + i]);
-                if view.activity_animation.supports(status) {
-                    view.activity_animation.mark(
-                        &title,
-                        Rect::new(
-                            inner.x + marker,
-                            inner.y + (i * 3) as u16,
-                            inner.width.saturating_sub(marker),
-                            1,
-                        ),
-                        0,
-                        (state.offset() + i) * 3,
+                scrollbar::border_track(body, body),
+                mouse::Surface::Sessions,
+            )
+            .with_symbol(symbol);
+            let target = |i: usize| {
+                if let Some(s) = sessions.get(i) {
+                    mouse::Target::Session(s.key.clone())
+                } else if let Some(t) = terminals.get(i - sessions.len()) {
+                    mouse::Target::TerminalRow(t.id)
+                } else {
+                    mouse::Target::CreateSession(browser.folder.clone())
+                }
+            };
+            if !hits.manual_list(frame, viewport, &items, state.selected(), highlight, |i| {
+                Some(target(i))
+            }) {
+                frame.render_stateful_widget(
+                    List::new(items)
+                        .highlight_style(highlight)
+                        .highlight_symbol(symbol),
+                    inner,
+                    &mut state,
+                );
+                view.session_offset.set(state.offset());
+                for (line, i) in (state.offset()..count + create_rows)
+                    .take(visible_rows / 3)
+                    .enumerate()
+                {
+                    hits.add(
+                        Rect::new(inner.x, inner.y + (line * 3) as u16, inner.width, 3),
+                        target(i),
                     );
                 }
-            }
-            {
+                let marker = if state.selected().is_some() { 2 } else { 0 };
+                for (i, session) in sessions
+                    .iter()
+                    .skip(state.offset())
+                    .take(visible_rows / 3)
+                    .enumerate()
+                {
+                    let (title, status) = title_line(session, families[state.offset() + i]);
+                    if view.activity_animation.supports(status) {
+                        view.activity_animation.mark(
+                            &title,
+                            Rect::new(
+                                inner.x + marker,
+                                inner.y + (i * 3) as u16,
+                                inner.width.saturating_sub(marker),
+                                1,
+                            ),
+                            0,
+                            (state.offset() + i) * 3,
+                        );
+                    }
+                }
                 hits.bar(
                     frame,
-                    mouse::ListViewport::new(
-                        inner,
-                        scrollbar::border_track(body, body),
-                        mouse::Surface::Sessions,
-                    ),
+                    viewport,
                     total_rows,
                     visible_rows,
                     state.offset() * 3,
@@ -5501,7 +5556,13 @@ fn draw_pane_targets(
 const CREATE_SESSION_BUTTON: &str = "[ Create new session ]";
 const CREATE_SESSION_LIST_LABEL: &str = "[ Create new session · n ]";
 
-fn draw_empty_sessions(frame: &mut Frame, body: Rect, browser: &Browser, focused: bool) {
+fn draw_empty_sessions(
+    frame: &mut Frame,
+    body: Rect,
+    browser: &Browser,
+    focused: bool,
+    hits: &mut mouse::HitMap,
+) {
     let margin = body.width.saturating_sub(9).min(4) / 2;
     let inner = Rect {
         x: body.x + margin,
@@ -5593,6 +5654,32 @@ fn draw_empty_sessions(frame: &mut Frame, body: Rect, browser: &Browser, focused
         width,
         height,
     );
+    if create {
+        let wrapped = |text: &str| {
+            Paragraph::new(text)
+                .wrap(Wrap { trim: true })
+                .line_count(width) as u16
+        };
+        let offset = wrapped(status) + u16::from(gaps);
+        let label = match (compact, enter_creates) {
+            (false, _) => CREATE_SESSION_BUTTON,
+            (true, true) => "[ n / Enter New ]",
+            (true, false) => "[ n New session ]",
+        };
+        let rows = wrapped(label).min(height.saturating_sub(offset));
+        if rows > 0 {
+            let label_width = width.min(label.len() as u16);
+            hits.add(
+                Rect::new(
+                    content.x + (width - label_width) / 2,
+                    content.y + offset,
+                    label_width,
+                    rows,
+                ),
+                mouse::Target::CreateSession(browser.folder.clone()),
+            );
+        }
+    }
     frame.render_widget(paragraph, content);
 }
 
