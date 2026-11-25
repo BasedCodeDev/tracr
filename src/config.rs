@@ -1,3 +1,6 @@
+mod recovery;
+pub use recovery::{BrowserSettings, resolve_browser};
+
 use crate::domain::{ProviderId, SourceId};
 use serde::Deserialize;
 use std::path::{Component, Path, PathBuf};
@@ -179,6 +182,15 @@ pub fn resolve(
             });
         }
     };
+    finish(env, config_path, cli_homes, file)
+}
+
+fn finish(
+    env: &Environment,
+    config_path: PathBuf,
+    cli_homes: &[PathBuf],
+    file: FileConfig,
+) -> Result<ResolvedConfig, ConfigError> {
     file.validate_preview_paths()?;
     let (homes, base) = if !cli_homes.is_empty() {
         (cli_homes.to_vec(), env.cwd.clone())
