@@ -41,15 +41,33 @@ pub struct SessionSummary {
     #[serde(default)]
     pub can_accept_direct_input: Option<bool>,
     pub source_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent: Option<Subagent>,
     pub git: Option<GitMetadata>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Subagent {
+    pub parent_id: Option<String>,
+    pub task: Option<String>,
+    pub nickname: Option<String>,
 }
 
 impl SessionSummary {
     pub(crate) fn context_title(&self) -> Option<&str> {
         // Codex falls back to a shortened ID when it has neither a name nor a prompt preview.
         (!self.title.trim().is_empty()
+            && self.title != "Untitled session"
             && !self.title.chars().eq(self.key.native_id.chars().take(12)))
         .then_some(self.title.as_str())
+    }
+
+    pub(crate) fn parent_key(&self) -> Option<SessionKey> {
+        let native_id = self.subagent.as_ref()?.parent_id.as_ref()?;
+        Some(SessionKey {
+            native_id: native_id.clone(),
+            ..self.key.clone()
+        })
     }
 }
 

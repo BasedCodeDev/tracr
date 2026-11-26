@@ -1189,6 +1189,7 @@ async fn source_chats(
                     archived: false,
                     can_accept_direct_input: None,
                     source_kind: None,
+                    subagent: None,
                     git: None,
                 });
             blockers.insert(

@@ -26,6 +26,7 @@ pub struct Annotation {
     pub root: PathBuf,
     pub label: Option<String>,
     pub(crate) branch: Option<String>,
+    pub(crate) family: crate::subagents::Row,
 }
 
 pub(crate) struct WorktreeConversation {
@@ -39,7 +40,7 @@ pub(crate) fn worktree_conversations(
     browser: &Browser,
 ) -> impl Iterator<Item = WorktreeConversation> + '_ {
     browser
-        .open_sessions()
+        .open_conversation_families()
         .into_iter()
         .filter_map(|(session, status)| {
             let owner = browser.ownership.get(session.cwd.as_ref()?)?;
@@ -117,6 +118,7 @@ pub fn annotations(browser: &Browser, history: &History) -> Vec<Annotation> {
                 .as_deref()
                 .and_then(|name| name.strip_prefix("refs/heads/"))
                 .map(crate::browser::safe_text),
+            family: Default::default(),
         });
     }
     result.sort_by(|a, b| {
@@ -126,7 +128,18 @@ pub fn annotations(browser: &Browser, history: &History) -> Vec<Annotation> {
             .then(b.session.created_at.cmp(&a.session.created_at))
             .then(a.session.key.cmp(&b.session.key))
     });
-    result
+    crate::subagents::layout(
+        &result,
+        |row| (&row.session, row.status, Some(row.root.as_path())),
+        &browser.subagent_groups,
+    )
+    .into_iter()
+    .map(|family| {
+        let mut row = result[family.index].clone();
+        row.family = family;
+        row
+    })
+    .collect()
 }
 
 #[derive(Clone, Debug)]
@@ -433,6 +446,15 @@ impl Presentation {
             .as_ref()
             .and_then(locate)
             .or_else(|| {
+                let Selection::Session(key) = self.selection.as_ref()? else {
+                    return None;
+                };
+                browser
+                    .conversation_ancestors(key)
+                    .into_iter()
+                    .find_map(|parent| locate(&Selection::Session(parent)))
+            })
+            .or_else(|| {
                 old_anchor
                     .as_ref()
                     .and_then(|oid| locate(&Selection::Commit(oid.clone())))
@@ -655,6 +677,7 @@ pub(crate) mod tests {
                 archived: false,
                 can_accept_direct_input: None,
                 source_kind: None,
+                subagent: None,
                 git: None,
             }],
         });

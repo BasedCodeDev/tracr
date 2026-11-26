@@ -43,9 +43,90 @@ const DEADLINE: Duration = Duration::from_secs(20);
 pub(crate) const SESSION_ID_TITLE: &str = r#"tui.terminal_title=["session-id"]"#;
 
 pub(super) fn context_title(thread: &Value) -> Option<&str> {
-    ["name", "preview"]
-        .into_iter()
-        .find_map(|field| thread[field].as_str().filter(|s| !s.trim().is_empty()))
+    let id = thread["id"].as_str().unwrap_or_default();
+    ["name", "preview"].into_iter().find_map(|field| {
+        thread[field]
+            .as_str()
+            .filter(|s| !s.trim().is_empty() && *s != id && !s.chars().eq(id.chars().take(12)))
+    })
+}
+
+fn subagent(thread: &Value) -> Option<Subagent> {
+    if !thread["forkedFromId"].is_null() || !thread["attachedToThreadId"].is_null() {
+        return None;
+    }
+    let source = &thread["source"];
+    let kind = source.as_str().unwrap_or_default();
+    let detail = source.get("subAgent").or_else(|| source.get("subagent"));
+    let spawn = detail.and_then(|value| {
+        value
+            .get("threadSpawn")
+            .or_else(|| value.get("thread_spawn"))
+    });
+    let parent = thread["parentThreadId"].as_str();
+    if detail.is_none() && !kind.starts_with("subAgent") && parent.is_none() {
+        return None;
+    }
+    let spawn_field = |camel: &str, snake: &str| {
+        spawn
+            .and_then(|value| value.get(camel).or_else(|| value.get(snake)))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+    };
+    let task = spawn_field("agentPath", "agent_path")
+        .and_then(|path| path.rsplit('/').next())
+        .filter(|path| !path.trim().is_empty() && *path != "root")
+        .map(str::to_owned);
+    let nickname = thread["agentNickname"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| spawn_field("agentNickname", "agent_nickname"))
+        .map(str::to_owned);
+    Some(Subagent {
+        parent_id: parent
+            .or_else(|| spawn_field("parentThreadId", "parent_thread_id"))
+            .filter(|id| !id.is_empty() && Some(*id) != thread["id"].as_str())
+            .map(str::to_owned),
+        task,
+        nickname,
+    })
+}
+
+fn subagent_title(agent: &Subagent) -> String {
+    if let Some(task) = &agent.task {
+        let task = task.replace(['_', '-'], " ");
+        let task = task.trim();
+        if let Some(first) = task.chars().next() {
+            return format!(
+                "Subagent · {}{}",
+                first.to_uppercase(),
+                &task[first.len_utf8()..]
+            );
+        }
+    }
+    agent
+        .nickname
+        .as_ref()
+        .map_or_else(|| "Subagent".into(), |name| format!("Subagent · {name}"))
+}
+
+#[cfg(test)]
+#[test]
+fn spawned_metadata_names_children_and_excludes_forks() {
+    for source in [
+        json!({"subAgent":{"threadSpawn":{"parentThreadId":"parent","agentPath":"/root/square_spec","agentNickname":"Lovelace"}}}),
+        json!({"subagent":{"thread_spawn":{"parent_thread_id":"parent","agent_path":"/root/square_spec","agent_nickname":"Lovelace"}}}),
+    ] {
+        let mut thread = json!({"id":"01a212ec-778c-7390-bb58-25009eba9b21","source":source});
+        let agent = subagent(&thread).unwrap();
+        assert_eq!(agent.parent_id.as_deref(), Some("parent"));
+        assert_eq!(subagent_title(&agent), "Subagent · Square spec");
+        assert_eq!(context_title(&thread), None);
+        thread["name"] = json!("Explicit name");
+        assert_eq!(context_title(&thread), Some("Explicit name"));
+        thread["forkedFromId"] = json!("original");
+        assert!(subagent(&thread).is_none());
+    }
 }
 
 pub(crate) fn is_thread_id(id: &str) -> bool {
@@ -493,8 +574,6 @@ impl CodexProvider {
         #[serde(rename_all = "camelCase")]
         struct Thread {
             id: String,
-            name: Option<String>,
-            preview: Option<String>,
             cwd: Option<std::path::PathBuf>,
             created_at: i64,
             updated_at: i64,
@@ -502,16 +581,16 @@ impl CodexProvider {
             git_info: Option<Value>,
             can_accept_direct_input: Option<bool>,
         }
+        let subagent = subagent(&value);
+        let title = context_title(&value)
+            .map(str::to_owned)
+            .or_else(|| subagent.as_ref().map(subagent_title))
+            .unwrap_or_else(|| "Untitled session".into());
         let thread: Thread =
             serde_json::from_value(value).map_err(|e| ProviderError::InvalidData(e.to_string()))?;
         if thread.id.is_empty() {
             return Err(ProviderError::InvalidData("empty thread ID".into()));
         }
-        let title = thread
-            .name
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| thread.preview.filter(|s| !s.trim().is_empty()))
-            .unwrap_or_else(|| thread.id.chars().take(12).collect());
         let git = thread.git_info.map(|v| GitMetadata {
             branch: v["branch"].as_str().map(str::to_owned),
             origin_url: v["originUrl"].as_str().map(str::to_owned),
@@ -534,6 +613,7 @@ impl CodexProvider {
                     .map(str::to_owned)
                     .unwrap_or_else(|| v.to_string())
             }),
+            subagent,
             git,
         })
     }

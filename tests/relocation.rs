@@ -155,6 +155,7 @@ fn relink_modal_has_separate_confirmation_and_ignores_escape_while_busy() {
         archived: false,
         can_accept_direct_input: None,
         source_kind: None,
+        subagent: None,
         git: None,
     };
     let mut view = View {

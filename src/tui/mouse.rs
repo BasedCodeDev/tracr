@@ -16,6 +16,7 @@ pub(super) enum Target {
     Folder(FolderFilter),
     Child(FolderFilter, SessionKey),
     Disclosure(FolderFilter),
+    Subagents(Box<Target>),
     Git(PathBuf, crate::git_sessions::Selection),
     Divider(Split, Rect),
     GitPane,
@@ -555,6 +556,12 @@ impl Router {
                     Target::Disclosure(_) | Target::GitPane | Target::FolderPane
                 ) {
                     self.down = Some(target);
+                }
+                Some(Action::Continue)
+            }
+            Some(Target::Subagents(target)) if event.kind == Kind::Down(MouseButton::Left) => {
+                if select_target(&target, browser, view) {
+                    return Some(execute_command(Command::ToggleSubagents, browser, view));
                 }
                 Some(Action::Continue)
             }

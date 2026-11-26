@@ -408,6 +408,7 @@ pub enum FolderPaneRow {
         title: String,
         status: crate::domain::RuntimeStatus,
         depth: usize,
+        family: crate::subagents::Group,
     },
 }
 
@@ -438,6 +439,32 @@ struct SessionTerminalRow {
     id: u64,
     title: String,
     status: Span<'static>,
+}
+
+fn session_tree(
+    browser: &Browser,
+    sessions: Vec<crate::domain::SessionSummary>,
+) -> (
+    Vec<crate::domain::SessionSummary>,
+    Vec<crate::subagents::Row>,
+) {
+    let rows = crate::subagents::layout(
+        &sessions,
+        |session| {
+            (
+                session,
+                browser.runtime_status(&session.key),
+                browser.conversation_root(session),
+            )
+        },
+        &browser.subagent_groups,
+    );
+    let mut sessions: Vec<_> = sessions.into_iter().map(Some).collect();
+    let visible = rows
+        .iter()
+        .map(|row| sessions[row.index].take().expect("unique session row"))
+        .collect();
+    (visible, rows)
 }
 
 fn session_terminal_rows(
@@ -491,8 +518,9 @@ fn select_session_choice(
     view: &mut View,
     position: impl FnOnce(usize, usize) -> usize,
 ) {
-    let sessions = browser.visible();
-    let terminals = session_terminal_rows(browser, view, &sessions);
+    let all_sessions = browser.visible();
+    let terminals = session_terminal_rows(browser, view, &all_sessions);
+    let (sessions, _) = session_tree(browser, all_sessions);
     let index = position(
         session_choice_index(browser, view, &sessions, &terminals).unwrap_or(0),
         (sessions.len() + terminals.len()).saturating_sub(1),
@@ -700,7 +728,7 @@ impl View {
                 .map(|row| (row.session.key, row.root))
                 .collect();
             let sessions: Vec<_> = browser
-                .open_sessions()
+                .open_conversation_families()
                 .into_iter()
                 .map(|(session, status)| {
                     let group = match worktrees.get(&session.key).or(session.cwd.as_ref()) {
@@ -721,18 +749,26 @@ impl View {
                 let depth = row.depth + 1;
                 let group = row.filter.clone();
                 rows.push(FolderPaneRow::Folder(row));
-                rows.extend(
-                    sessions
-                        .iter()
-                        .filter(|(folder, _, _)| *folder == group)
-                        .map(|(_, session, status)| FolderPaneRow::Conversation {
-                            key: session.key.clone(),
-                            group: group.clone(),
-                            title: safe_text(&session.title),
-                            status: *status,
-                            depth,
-                        }),
+                let members: Vec<_> = sessions
+                    .iter()
+                    .filter(|(folder, _, _)| *folder == group)
+                    .collect();
+                let families = crate::subagents::layout(
+                    &members,
+                    |(_, session, status)| (session, *status, browser.conversation_root(session)),
+                    &browser.subagent_groups,
                 );
+                rows.extend(families.into_iter().map(|family| {
+                    let (_, session, status) = members[family.index];
+                    FolderPaneRow::Conversation {
+                        key: session.key.clone(),
+                        group: group.clone(),
+                        title: safe_text(&session.title),
+                        status: *status,
+                        depth: depth + family.depth,
+                        family: family.group,
+                    }
+                }));
             }
             std::rc::Rc::new(rows)
         })
@@ -790,8 +826,9 @@ impl View {
         if self.selected_session_terminal.is_none() && browser.selected.is_some() {
             return None;
         }
-        let sessions = browser.visible();
-        let terminals = session_terminal_rows(browser, self, &sessions);
+        let all_sessions = browser.visible();
+        let terminals = session_terminal_rows(browser, self, &all_sessions);
+        let (sessions, _) = session_tree(browser, all_sessions);
         let index = session_choice_index(browser, self, &sessions, &terminals)?;
         terminals
             .get(index.checked_sub(sessions.len())?)
@@ -1538,7 +1575,7 @@ fn next_age_update(browser: &Browser, view: &View, height: u16) -> Option<std::t
         .unwrap_or_default()
         .as_secs()
         .min(i64::MAX as u64) as i64;
-    let sessions = browser.visible();
+    let (sessions, _) = session_tree(browser, browser.visible());
     let selected = sessions
         .iter()
         .position(|session| Some(&session.key) == browser.selected.as_ref())
@@ -1822,6 +1859,17 @@ fn git_session_spans(
         spans.push(Span::raw(" "));
     } else {
         spans.push(Span::styled(connector, connector_style));
+    }
+    if annotation.family.depth > 0 {
+        spans.push(Span::raw("  ".repeat(annotation.family.depth)));
+    }
+    if annotation.family.group.count > 0 {
+        let group = annotation.family.group;
+        spans.push(Span::styled(
+            group.disclosure(),
+            Style::default().fg(Color::Cyan),
+        ));
+        spans.push(Span::raw(format!(" {} ", group.count)));
     }
     spans.push(Span::styled(
         safe_text(&annotation.session.title),
@@ -2337,7 +2385,50 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
                     .enumerate()
                 {
                     if let Some(key) = presentation.key(row, &view.history) {
-                        hits.row(body, y, 1, mouse::Target::Git(repo.clone(), key));
+                        let target = mouse::Target::Git(repo.clone(), key);
+                        hits.row(body, y, 1, target.clone());
+                        if let Row::Session {
+                            anchor,
+                            annotation,
+                            connector,
+                            heading,
+                            last,
+                        } = row
+                        {
+                            let annotation = &presentation.annotations[*annotation];
+                            if annotation.family.group.count > 0 {
+                                let spans = git_session_spans(
+                                    view,
+                                    *anchor,
+                                    *connector,
+                                    annotation,
+                                    *last,
+                                    heading.is_some(),
+                                    status_width,
+                                );
+                                let column: usize = spans
+                                    .iter()
+                                    .take_while(|span| {
+                                        span.content != annotation.family.group.disclosure()
+                                    })
+                                    .map(Span::width)
+                                    .sum();
+                                if let Some(column) =
+                                    column.checked_sub(offset).filter(|&column| column < width)
+                                {
+                                    let marker = if state.selected().is_some() { 2 } else { 0 };
+                                    hits.add(
+                                        Rect::new(
+                                            body.x + marker + column as u16,
+                                            body.y + y as u16,
+                                            1,
+                                            1,
+                                        ),
+                                        mouse::Target::Subagents(Box::new(target)),
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -3378,6 +3469,7 @@ enum Command {
     GitEnd,
     GitFollow,
     GitSelectWorktree,
+    ToggleSubagents,
     Help,
     PreviousPane,
     EnterFolder,
@@ -3854,6 +3946,23 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
             ),
         );
     }
+    if let Some((_, group)) = selected_subagent_group(browser, view) {
+        let section = match view.context() {
+            0 => "Folders",
+            1 => "Sessions",
+            _ => "Git",
+        };
+        entries.push((
+            ToggleSubagents,
+            section,
+            "",
+            if group.expanded {
+                "Collapse subagents"
+            } else {
+                "Expand subagents"
+            },
+        ));
+    }
     if view.context() == 0 && view.folders_hidden {
         entries.retain(|entry| available_when_folders_hidden(entry.0));
     }
@@ -4029,6 +4138,9 @@ fn unavailable(command: Command, browser: &Browser, view: &View) -> Option<Strin
         }
         Command::Info => selected_session_details(browser, view).err(),
         Command::Relink => relink_session(browser, view).err(),
+        Command::ToggleSubagents if selected_subagent_group(browser, view).is_none() => {
+            Some("Select a parent conversation.".into())
+        }
         Command::ForkSession => fork_session(browser, view).err(),
         Command::ArchiveSession => session_archive_target(browser).err(),
         Command::DeleteSession
@@ -4987,8 +5099,19 @@ fn draw_pane_targets(
                     let name = folder_tree_name(row, prefix.to_owned(), style);
                     clip_folder_line(name, width, style)
                 }
-                FolderPaneRow::Conversation { title, status, .. } => {
-                    folder_conversation_line(prefix.to_owned(), *status, title, width)
+                FolderPaneRow::Conversation {
+                    title,
+                    status,
+                    family,
+                    ..
+                } => {
+                    let label = (family.count > 0).then(|| format!("[{}] {title}", family.count));
+                    folder_conversation_line(
+                        prefix.to_owned(),
+                        *status,
+                        label.as_deref().unwrap_or(title),
+                        width,
+                    )
                 }
             };
             let items: Vec<_> = folders
@@ -5035,7 +5158,7 @@ fn draw_pane_targets(
                 .enumerate()
             {
                 let target = mouse::folder_target(row);
-                hits.row(list_area, y, 1, target);
+                hits.row(list_area, y, 1, target.clone());
                 if let FolderPaneRow::Folder(folder) = row
                     && folder.has_children
                     && list_area.width >= 2
@@ -5044,6 +5167,14 @@ fn draw_pane_targets(
                     let expanded = matches!(&folder.filter,FolderFilter::Path(p) if browser.expanded.contains(p));
                     frame.render_widget(Paragraph::new(if expanded { "▾" } else { "▸" }), cell);
                     hits.add(cell, mouse::Target::Disclosure(folder.filter.clone()));
+                }
+                if let FolderPaneRow::Conversation { family, .. } = row
+                    && family.count > 0
+                    && list_area.width >= 2
+                {
+                    let cell = Rect::new(list_area.x + 1, list_area.y + y as u16, 1, 1);
+                    frame.render_widget(Paragraph::new(family.disclosure()), cell);
+                    hits.add(cell, mouse::Target::Subagents(Box::new(target)));
                 }
             }
             if view.activity_animation.enabled() && width > 0 {
@@ -5134,6 +5265,7 @@ fn draw_pane_targets(
             } else {
                 Vec::new()
             };
+            let (sessions, families) = session_tree(browser, sessions);
             let count = sessions.len() + terminals.len();
             let selected = preview
                 .as_ref()
@@ -5185,9 +5317,20 @@ fn draw_pane_targets(
                 .as_secs()
                 .min(i64::MAX as u64) as i64;
             let manager = view.terminals.borrow();
-            let title_line = |session: &crate::domain::SessionSummary| {
-                let width = inner.width.saturating_sub(2);
-                if let Some(terminal) = manager
+            let title_line = |session: &crate::domain::SessionSummary,
+                              family: crate::subagents::Row| {
+                let mut prefix = "  ".repeat(family.depth);
+                if family.group.count > 0 {
+                    prefix.push_str(&format!(
+                        "{} {} ",
+                        family.group.disclosure(),
+                        family.group.count
+                    ));
+                }
+                let width = inner
+                    .width
+                    .saturating_sub(2 + prefix.chars().count() as u16);
+                let (mut line, status) = if let Some(terminal) = manager
                     .open_terminals()
                     .find(|terminal| terminal.resume_key() == Some(&session.key))
                 {
@@ -5200,13 +5343,19 @@ fn draw_pane_targets(
                 } else {
                     let status = browser.runtime_status(&session.key);
                     (session_title(session, status, width), status)
+                };
+                if !prefix.is_empty() {
+                    line.spans
+                        .insert(0, Span::styled(prefix, Style::default().fg(Color::Cyan)));
                 }
+                (line, status)
             };
             let items: Vec<_> = sessions
                 .iter()
-                .map(|s| {
+                .zip(&families)
+                .map(|(s, family)| {
                     ListItem::new(vec![
-                        title_line(s).0,
+                        title_line(s, *family).0,
                         if manager.owns(&s.key) {
                             Line::from("Open here · Enter → Open · Del → Stop")
                         } else {
@@ -5279,7 +5428,7 @@ fn draw_pane_targets(
                     .take(visible_rows / 3)
                     .enumerate()
                 {
-                    let (title, status) = title_line(session);
+                    let (title, status) = title_line(session, families[state.offset() + i]);
                     if view.activity_animation.supports(status) {
                         view.activity_animation.mark(
                             &title,
@@ -5305,6 +5454,29 @@ fn draw_pane_targets(
                     visible_rows,
                     state.offset() * 3,
                 );
+            }
+            if preview.is_none() {
+                let top = hits
+                    .offsets
+                    .get(mouse::Surface::Sessions)
+                    .map_or(state.offset() * 3, |top| {
+                        top.min(total_rows.saturating_sub(visible_rows))
+                    });
+                let marker = if state.selected().is_some() { 2 } else { 0 };
+                for (i, (session, family)) in sessions.iter().zip(&families).enumerate() {
+                    let x = marker + family.depth * 2;
+                    if family.group.count > 0
+                        && x < usize::from(inner.width)
+                        && let Some(y) = (i * 3).checked_sub(top).filter(|&y| y < visible_rows)
+                    {
+                        hits.add(
+                            Rect::new(inner.x + x as u16, inner.y + y as u16, 1, 1),
+                            mouse::Target::Subagents(Box::new(mouse::Target::Session(
+                                session.key.clone(),
+                            ))),
+                        );
+                    }
+                }
             }
         }
         _ => {}
@@ -5674,6 +5846,64 @@ fn selected_session(browser: &Browser) -> Option<crate::domain::SessionSummary> 
         .visible()
         .into_iter()
         .find(|s| Some(&s.key) == browser.selected.as_ref())
+}
+
+fn selected_subagent_group(
+    browser: &Browser,
+    view: &View,
+) -> Option<(crate::domain::SessionKey, crate::subagents::Group)> {
+    let (key, group) = match view.context() {
+        0 => {
+            let folders = view.folder_rows(browser);
+            let FolderPaneRow::Conversation { key, family, .. } =
+                folders.get(view.folder_child_index(browser, &folders)?)?
+            else {
+                return None;
+            };
+            (key.clone(), *family)
+        }
+        1 if view.selected_session_terminal.is_none() => {
+            let key = browser.selected.as_ref()?;
+            let (sessions, groups) = session_tree(browser, browser.visible());
+            let index = sessions.iter().position(|session| &session.key == key)?;
+            (key.clone(), groups[index].group)
+        }
+        2 if !view.git_details_focused => {
+            let row = selected_git_session(browser, view)?;
+            (row.session.key, row.family.group)
+        }
+        _ => return None,
+    };
+    (group.count > 0).then_some((key, group))
+}
+
+fn reconcile_subagent_selection(browser: &mut Browser, view: &mut View, folders: &[FolderPaneRow]) {
+    if let Some(FolderChild::Conversation(key)) = &view.folder_navigation.selected_child
+        && view.folder_child_index(browser, folders).is_none()
+    {
+        view.folder_navigation.selected_child = browser.conversation_ancestors(key)
+            .into_iter().find(|parent| folders.iter().any(|row|
+                matches!(row, FolderPaneRow::Conversation { key, group, .. } if key == parent && *group == browser.folder)))
+            .map(FolderChild::Conversation);
+    }
+    if !view.preparing
+        && view.terminals.borrow().active.is_none()
+        && let Some(key) = browser.selected.as_ref()
+        && browser
+            .saved_session(key)
+            .is_some_and(|session| session.parent_key().is_some())
+    {
+        let (sessions, _) = session_tree(browser, browser.visible());
+        if !sessions.iter().any(|session| &session.key == key) {
+            if let Some(parent) = browser
+                .conversation_ancestors(key)
+                .into_iter()
+                .find(|parent| sessions.iter().any(|session| &session.key == parent))
+            {
+                browser.selected = Some(parent);
+            }
+        }
+    }
 }
 
 fn codex_session_target(
@@ -7213,6 +7443,15 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
             }
             return Action::Continue;
         }
+        Command::ToggleSubagents => {
+            if let Some((key, group)) = selected_subagent_group(browser, view) {
+                browser.subagent_groups.insert(key, !group.expanded);
+                view.folder_rows_snapshot = None;
+                view.mouse_scroll.remove(mouse::Surface::Folders);
+                view.mouse_scroll.remove(mouse::Surface::Sessions);
+                view.mouse_scroll.remove(mouse::Surface::Git);
+            }
+        }
         Command::Quit => return Action::Quit,
         Command::Relink => return Action::OpenRelink,
         Command::ForkSession => return Action::OpenFork,
@@ -8129,9 +8368,7 @@ pub async fn run_with_preview_config(
             let frame_timing = trace.span("ui_draw_frame");
             let size = terminal.size()?;
             let folder_rows = view.folder_rows(&browser);
-            if view.folder_child_index(&browser, &folder_rows).is_none() {
-                view.folder_navigation.selected_child = None;
-            }
+            reconcile_subagent_selection(&mut browser, &mut view, &folder_rows);
             if view.folder_navigation.return_from_sessions.as_ref().is_some_and(
                 |(session_folder, _)| !matches!(&browser.folder, FolderFilter::Path(path) if path == session_folder),
             ) {
@@ -8573,7 +8810,7 @@ pub async fn run_with_preview_config(
                             match crate::relocation::pending(state){
                                 Ok(journals)=>if let Some(j)=journals.get(index){
                                     let p=j.preview.clone();
-                                    let session=crate::domain::SessionSummary{key:p.key.clone(),title:"Unfinished relocation".into(),cwd:Some(p.old.clone()),created_at:p.created_at,updated_at:0,archived:p.archived,can_accept_direct_input:None,source_kind:None,git:None};
+                                    let session=crate::domain::SessionSummary{key:p.key.clone(),title:"Unfinished relocation".into(),cwd:Some(p.old.clone()),created_at:p.created_at,updated_at:0,archived:p.archived,can_accept_direct_input:None,source_kind:None,subagent:None,git:None};
                                     view.relink=Some(RelinkModal{session,input:p.target.display().to_string(),picker:None,preview:Some(p),recovery:true,busy:false,executing:false,error:Some(format!("Recorded phase: {}. Enter attempts guarded completion. u cycles through {} unfinished operation(s).",j.phase,journals.len())),fork:false});
                                 }else{view.message=Some("No unfinished relocations.".into());},
                                 Err(e)=>view.message=Some(e),
@@ -11352,6 +11589,150 @@ mod cleanup_tests {
                 KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE)
             ),
             Action::OpenRelink
+        );
+    }
+
+    #[tokio::test]
+    async fn subagent_groups_use_checkout_and_parent_identity_across_panes() {
+        use crate::domain::{RuntimeStatus, Subagent};
+        use crate::git_sessions::tests::{add_session, fixture};
+        let (mut browser, history) = fixture().await;
+        select_git_fixture(&mut browser, "/repo/.git");
+        browser.open_folder("/repo".into());
+        let base = "/repo/.git";
+        let parent = add_session(
+            &mut browser,
+            "Parent conversation",
+            "/repo",
+            "/repo",
+            base,
+            RuntimeStatus::Unloaded,
+            1,
+        );
+        let child = add_session(
+            &mut browser,
+            "Subagent · Square spec",
+            "/repo",
+            "/repo",
+            base,
+            RuntimeStatus::Idle,
+            2,
+        );
+        let sibling = add_session(
+            &mut browser,
+            "Subagent · Other checkout",
+            "/worktree",
+            "/worktree",
+            base,
+            RuntimeStatus::Idle,
+            3,
+        );
+        let grandchild = add_session(
+            &mut browser,
+            "Subagent · Nested",
+            "/repo",
+            "/repo",
+            base,
+            RuntimeStatus::Idle,
+            4,
+        );
+        let orphan = add_session(
+            &mut browser,
+            "Subagent · Orphan",
+            "/repo",
+            "/repo",
+            base,
+            RuntimeStatus::Idle,
+            5,
+        );
+        for (child, parent_id) in [
+            (&child, parent.native_id.as_str()),
+            (&sibling, parent.native_id.as_str()),
+            (&grandchild, child.native_id.as_str()),
+            (&orphan, "missing-parent"),
+        ] {
+            let mut session = browser.saved_session(child).unwrap();
+            session.subagent = Some(Subagent {
+                parent_id: Some(parent_id.into()),
+                ..Subagent::default()
+            });
+            session.updated_at += 10;
+            browser.apply(crate::browser::Update::Page {
+                generation: browser.generation,
+                source: 0,
+                sessions: vec![session],
+                warnings: vec![],
+            });
+        }
+        let mut view = View {
+            history,
+            ..folder_view()
+        };
+        let graph = |browser: &Browser, view: &View| {
+            crate::git_sessions::annotations(browser, &view.history)
+                .into_iter()
+                .map(|row| {
+                    (
+                        row.session.key,
+                        row.family.depth,
+                        row.family.group,
+                        row.status,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let collapsed = graph(&browser, &view);
+        assert!(collapsed.iter().any(|(key, depth, group, status)| {
+            key == &parent
+                && *depth == 0
+                && group.count == 1
+                && !group.expanded
+                && *status == RuntimeStatus::Unloaded
+        }));
+        assert!(
+            collapsed
+                .iter()
+                .any(|(key, depth, _, _)| key == &sibling && *depth == 0)
+        );
+        assert!(
+            collapsed
+                .iter()
+                .any(|(key, depth, _, _)| key == &orphan && *depth == 0)
+        );
+        assert!(
+            !collapsed
+                .iter()
+                .any(|(key, _, _, _)| key == &child || key == &grandchild)
+        );
+        assert!(view.folder_rows(&browser).iter().any(|row| {
+            matches!(row, FolderPaneRow::Conversation { key, family, .. } if key == &parent && family.count == 1)
+        }));
+        browser.sources[0]
+            .live
+            .insert(grandchild.clone(), RuntimeStatus::Running);
+        let expanded = graph(&browser, &view);
+        assert!(
+            expanded
+                .iter()
+                .any(|(key, depth, _, _)| key == &grandchild && *depth == 2)
+        );
+        let (sessions, _) = session_tree(&browser, browser.visible());
+        assert!(sessions.iter().any(|session| session.key == grandchild));
+        browser.subagent_groups.insert(parent.clone(), false);
+        browser.selected = Some(grandchild);
+        let folders = view.folder_rows(&browser);
+        reconcile_subagent_selection(&mut browser, &mut view, &folders);
+        assert_eq!(browser.selected, Some(parent));
+        assert!(
+            !graph(&browser, &view)
+                .iter()
+                .any(|(key, _, _, _)| key == &child)
+        );
+        assert!(
+            browser
+                .search_results("Square spec")
+                .iter()
+                .any(|session| session.key == child)
         );
     }
 
