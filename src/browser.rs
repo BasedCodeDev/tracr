@@ -317,6 +317,7 @@ pub struct Browser {
     pub focus_root: Option<PathBuf>,
     pub focus_notice: Option<String>,
     pub expanded: BTreeSet<PathBuf>,
+    pub(crate) subagent_groups: BTreeMap<SessionKey, bool>,
     pub query: String,
     pub include_archived: bool,
     pub selected: Option<SessionKey>,
@@ -350,6 +351,7 @@ impl Browser {
             focus_root: None,
             focus_notice: None,
             expanded: BTreeSet::from([PathBuf::from("/")]),
+            subagent_groups: BTreeMap::new(),
             query: String::new(),
             include_archived: false,
             selected: None,
@@ -556,6 +558,79 @@ impl Browser {
             Some(crate::git_discovery::Outcome::Repository { root, .. }) => root.as_deref(),
             _ => None,
         }
+    }
+    pub(crate) fn conversation_root<'a>(
+        &'a self,
+        session: &'a SessionSummary,
+    ) -> Option<&'a std::path::Path> {
+        let cwd = session.cwd.as_deref()?;
+        cwd.is_absolute()
+            .then(|| self.checkout_root(cwd).unwrap_or(cwd))
+    }
+
+    pub(crate) fn open_conversation_families(&self) -> Vec<(SessionSummary, RuntimeStatus)> {
+        let mut rows = self.open_sessions();
+        let mut seen: BTreeSet<_> = rows
+            .iter()
+            .map(|(session, _)| session.key.clone())
+            .collect();
+        let mut cursor = 0;
+        while let Some((child, _)) = rows.get(cursor) {
+            cursor += 1;
+            let Some(parent) = child
+                .parent_key()
+                .filter(|key| !seen.contains(key))
+                .and_then(|key| self.saved_session(&key))
+            else {
+                continue;
+            };
+            if (!self.include_archived && parent.archived)
+                || self.conversation_root(child).is_none()
+                || self.conversation_root(child) != self.conversation_root(&parent)
+                || self.focus_root.as_ref().is_some_and(|scope| {
+                    parent
+                        .cwd
+                        .as_ref()
+                        .is_none_or(|cwd| !self.path_in_subtree(cwd, scope))
+                })
+            {
+                continue;
+            }
+            seen.insert(parent.key.clone());
+            let status = self.runtime_status(&parent.key);
+            rows.push((parent, status));
+        }
+        rows
+    }
+
+    pub(crate) fn conversation_ancestors(&self, key: &SessionKey) -> Vec<SessionKey> {
+        let mut seen = BTreeSet::from([key.clone()]);
+        let mut result = Vec::new();
+        let mut current = key.clone();
+        while let Some(session) = self.saved_session(&current).or_else(|| {
+            self.unsaved_live_sessions()
+                .find(|session| session.key == current)
+                .cloned()
+        }) {
+            let Some(parent) = session
+                .parent_key()
+                .filter(|parent| seen.insert(parent.clone()))
+            else {
+                break;
+            };
+            let Some(summary) = self.saved_session(&parent) else {
+                break;
+            };
+            if self.conversation_root(&session).is_none()
+                || self.conversation_root(&session) != self.conversation_root(&summary)
+                || (!self.include_archived && summary.archived)
+            {
+                break;
+            }
+            current = parent.clone();
+            result.push(parent);
+        }
+        result
     }
     pub fn scope_label(&self) -> String {
         "Sessions".into()
@@ -846,11 +921,12 @@ impl Browser {
                             archived: false,
                             can_accept_direct_input: None,
                             source_kind: None,
+                            subagent: None,
                             git: None,
                         })
                     })?;
                 if let Some(hosted) = hosted {
-                    if self.live_context_title(key).is_none() {
+                    if self.live_context_title(key).is_none() && session.context_title().is_none() {
                         session.title.clone_from(&hosted.title);
                     }
                     if session.cwd.is_none() {

@@ -81,6 +81,7 @@ fn snapshots_are_source_and_generation_scoped() {
         archived: false,
         can_accept_direct_input: None,
         source_kind: Some("cli".into()),
+        subagent: None,
         git: None,
     };
     let mut browser = Browser::new(vec![SourceSpec::Codex { binary, source }]);
@@ -178,6 +179,7 @@ fn standalone_status_survives_daemon_failure_and_yields_to_loaded_threads() {
         archived: false,
         can_accept_direct_input: None,
         source_kind: Some("cli".into()),
+        subagent: None,
         git: None,
     };
     let waiting = RuntimeStatus::Waiting {
@@ -240,6 +242,7 @@ fn live_titles_override_inventory_and_survive_status_disconnect() {
         archived: false,
         can_accept_direct_input: None,
         source_kind: Some("cli".into()),
+        subagent: None,
         git: None,
     };
     browser.apply(Update::Page {

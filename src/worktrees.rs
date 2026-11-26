@@ -91,15 +91,26 @@ fn parse(data: &[u8]) -> Result<Vec<Worktree>, String> {
     Ok(entries)
 }
 pub async fn validate(origin: &Path, target: &Path) -> Result<(), String> {
+    validated(origin, target).await.map(|_| ())
+}
+
+pub(crate) async fn validate_branch(origin: &Path, target: &Path) -> Result<(), String> {
+    if validated(origin, target).await?.branch.is_none() {
+        return Err("The destination no longer has a branch checked out.".into());
+    }
+    Ok(())
+}
+
+async fn validated(origin: &Path, target: &Path) -> Result<Worktree, String> {
     let entries = discover(origin).await?;
     let row = entries
-        .iter()
+        .into_iter()
         .find(|row| row.path == target)
         .ok_or("This worktree is no longer registered. Choose a destination again.")?;
     if let Some(error) = &row.unavailable {
         return Err(error.clone());
     }
-    Ok(())
+    Ok(row)
 }
 
 #[cfg(test)]

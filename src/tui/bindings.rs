@@ -279,7 +279,20 @@ fn catalog() -> Vec<Binding> {
         "Shift+d",
     );
     add("Sessions", SESS, "session.resume", "Open session", "Enter");
-    add("Sessions", SESS, "session.move", "Move session", "m");
+    add(
+        "Sessions",
+        SESS | GIT_HISTORY,
+        "session.move",
+        "Move session",
+        "m",
+    );
+    add(
+        "Sessions",
+        CHILD | SESS | GIT_HISTORY,
+        "session.fork-worktree",
+        "Fork into worktree",
+        "Shift+f",
+    );
     add(
         "Sessions",
         SESS,

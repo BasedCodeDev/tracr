@@ -7,7 +7,10 @@ use crate::{
     git_history::{History, Movement},
 };
 use ratatui::{style::Color, text::Line};
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Selection {
@@ -22,7 +25,8 @@ pub struct Annotation {
     pub oid: String,
     pub root: PathBuf,
     pub label: Option<String>,
-    branch: Option<String>,
+    pub(crate) branch: Option<String>,
+    pub(crate) family: crate::subagents::Row,
 }
 
 pub(crate) struct WorktreeConversation {
@@ -36,7 +40,7 @@ pub(crate) fn worktree_conversations(
     browser: &Browser,
 ) -> impl Iterator<Item = WorktreeConversation> + '_ {
     browser
-        .open_sessions()
+        .open_conversation_families()
         .into_iter()
         .filter_map(|(session, status)| {
             let owner = browser.ownership.get(session.cwd.as_ref()?)?;
@@ -114,6 +118,7 @@ pub fn annotations(browser: &Browser, history: &History) -> Vec<Annotation> {
                 .as_deref()
                 .and_then(|name| name.strip_prefix("refs/heads/"))
                 .map(crate::browser::safe_text),
+            family: Default::default(),
         });
     }
     result.sort_by(|a, b| {
@@ -123,7 +128,18 @@ pub fn annotations(browser: &Browser, history: &History) -> Vec<Annotation> {
             .then(b.session.created_at.cmp(&a.session.created_at))
             .then(a.session.key.cmp(&b.session.key))
     });
-    result
+    crate::subagents::layout(
+        &result,
+        |row| (&row.session, Some(row.root.as_path())),
+        &browser.subagent_groups,
+    )
+    .into_iter()
+    .map(|family| {
+        let mut row = result[family.index].clone();
+        row.family = family;
+        row
+    })
+    .collect()
 }
 
 #[derive(Clone, Debug)]
@@ -144,7 +160,7 @@ pub enum Row {
 
 pub enum CommitSection {
     References(Vec<Line<'static>>),
-    Branch {
+    Checkout {
         heading: Vec<Line<'static>>,
         sessions: Vec<usize>,
     },
@@ -179,7 +195,7 @@ pub fn compose_rows(
                         );
                         continue;
                     }
-                    CommitSection::Branch { heading, sessions } => {
+                    CommitSection::Checkout { heading, sessions } => {
                         let start = result.len();
                         result.extend(
                             heading
@@ -228,6 +244,7 @@ fn commit_sections(
     indices: &[usize],
     annotations: &[Annotation],
     branch_colors: &BTreeMap<&str, (u8, Color)>,
+    detached_roots: &[PathBuf],
 ) -> Vec<CommitSection> {
     let labels = history.reference_labels(oid);
     let local_branches: std::collections::BTreeSet<_> = labels
@@ -236,12 +253,20 @@ fn commit_sections(
         .map(|label| label.name.as_str())
         .collect();
     let mut attached: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    let mut detached: BTreeMap<&Path, Vec<usize>> = detached_roots
+        .iter()
+        .map(|root| (root.as_path(), Vec::new()))
+        .collect();
     let mut unmatched = Vec::new();
     for &index in indices {
         match annotations[index].branch.as_deref() {
             Some(branch) if local_branches.contains(branch) => {
                 attached.entry(branch).or_default().push(index)
             }
+            None => detached
+                .entry(&annotations[index].root)
+                .or_default()
+                .push(index),
             _ => unmatched.push(index),
         }
     }
@@ -263,7 +288,7 @@ fn commit_sections(
             }
             continue;
         };
-        groups.push(CommitSection::Branch {
+        groups.push(CommitSection::Checkout {
             heading: history.wrap_reference_labels(width, [line]),
             sessions,
         });
@@ -274,16 +299,65 @@ fn commit_sections(
         sections.push(CommitSection::References(references));
     }
     sections.extend(groups);
+    for (root, sessions) in detached {
+        let heading = Line::from(format!(
+            "[Detached HEAD] {}",
+            crate::browser::safe_text(&root.display().to_string())
+        ));
+        sections.push(CommitSection::Checkout {
+            heading: history.wrap_reference_labels(width, [heading]),
+            sessions,
+        });
+    }
     if !unmatched.is_empty() {
         sections.push(CommitSection::Sessions(unmatched));
     }
     sections
 }
 
+fn session_tree_prefixes(rows: &[Row], annotations: &[Annotation]) -> Vec<String> {
+    let section_key = |row: &Row| match row {
+        Row::Session {
+            anchor,
+            heading,
+            annotation,
+            ..
+        } => Some((*anchor, *heading, &annotations[*annotation].root)),
+        _ => None,
+    };
+    let mut prefixes = vec![String::new(); annotations.len()];
+    for section in
+        rows.chunk_by(|a, b| section_key(a).is_some_and(|key| Some(key) == section_key(b)))
+    {
+        if !matches!(section[0], Row::Session { .. }) {
+            continue;
+        }
+        let indices: Vec<_> = section
+            .iter()
+            .filter_map(|row| match row {
+                Row::Session { annotation, .. } => Some(*annotation),
+                _ => None,
+            })
+            .collect();
+        let depths: Vec<_> = indices
+            .iter()
+            .map(|&index| annotations[index].family.depth + 1)
+            .collect();
+        for (index, prefix) in indices
+            .into_iter()
+            .zip(crate::subagents::tree_prefixes(&depths))
+        {
+            prefixes[index] = prefix;
+        }
+    }
+    prefixes
+}
+
 #[derive(Default)]
 pub struct Presentation {
     pub rows: Vec<Row>,
     pub annotations: Vec<Annotation>,
+    tree_prefixes: Vec<String>,
     pub selected: usize,
     selectable: Vec<usize>,
     commit_positions: Vec<usize>,
@@ -298,6 +372,7 @@ pub struct Presentation {
     reference_layout: (Option<usize>, u64),
     reference_offset: usize,
     height: usize,
+    detached_roots: BTreeMap<String, Vec<PathBuf>>,
 }
 impl Presentation {
     pub fn sync(&mut self, browser: &Browser, history: &History) {
@@ -312,6 +387,24 @@ impl Presentation {
             history.rows.len(),
         );
         let annotations = annotations(browser, history);
+        let mut detached_roots: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+        if let Some(repo) = repository
+            .as_ref()
+            .and_then(|id| browser.repositories.get(id))
+        {
+            for worktree in repo
+                .worktrees
+                .iter()
+                .filter(|w| !w.bare && w.branch.is_none())
+            {
+                if let Some(head) = &worktree.head {
+                    detached_roots
+                        .entry(head.clone())
+                        .or_default()
+                        .push(worktree.path.clone());
+                }
+            }
+        }
         let old_offset = self.cursor().saturating_sub(self.top);
         let old_selection = self.selection.clone();
         let old_anchor = self.anchor_oid.clone();
@@ -327,9 +420,11 @@ impl Presentation {
         let rebuild = repository_changed
             || self.geometry != geometry
             || self.annotations != annotations
+            || self.detached_roots != detached_roots
             || self.reference_layout != reference_layout;
         if rebuild {
             self.annotations = annotations;
+            self.detached_roots = detached_roots;
             let oids: Vec<_> = self.annotations.iter().map(|a| a.oid.as_str()).collect();
             let mut branch_colors = BTreeMap::new();
             for annotation in &self.annotations {
@@ -352,8 +447,10 @@ impl Presentation {
                     indices,
                     &self.annotations,
                     &branch_colors,
+                    self.detached_roots.get(oid).map_or(&[], Vec::as_slice),
                 )
             });
+            self.tree_prefixes = session_tree_prefixes(&self.rows, &self.annotations);
             self.positions = self
                 .rows
                 .iter()
@@ -389,6 +486,15 @@ impl Presentation {
             .as_ref()
             .and_then(locate)
             .or_else(|| {
+                let Selection::Session(key) = self.selection.as_ref()? else {
+                    return None;
+                };
+                browser
+                    .conversation_ancestors(key)
+                    .into_iter()
+                    .find_map(|parent| locate(&Selection::Session(parent)))
+            })
+            .or_else(|| {
                 old_anchor
                     .as_ref()
                     .and_then(|oid| locate(&Selection::Commit(oid.clone())))
@@ -417,6 +523,9 @@ impl Presentation {
             .and_then(|i| history.rows.get(i))
             .and_then(|r| r.oid.clone());
         self.history_oid = history_oid;
+    }
+    pub(crate) fn tree_prefix(&self, annotation: usize) -> &str {
+        &self.tree_prefixes[annotation]
     }
     pub(crate) fn key(&self, row: &Row, history: &History) -> Option<Selection> {
         match row {
@@ -611,6 +720,7 @@ pub(crate) mod tests {
                 archived: false,
                 can_accept_direct_input: None,
                 source_kind: None,
+                subagent: None,
                 git: None,
             }],
         });

@@ -37,6 +37,12 @@ pub struct RelinkModal {
     pub busy: bool,
     pub executing: bool,
     pub error: Option<String>,
+    pub fork: bool,
+}
+impl RelinkModal {
+    fn reviewing(&self) -> bool {
+        self.preview.is_some() || (self.fork && self.picker.is_none())
+    }
 }
 pub fn relink_error(
     session: &str,
@@ -402,6 +408,7 @@ pub enum FolderPaneRow {
         title: String,
         status: crate::domain::RuntimeStatus,
         depth: usize,
+        family: crate::subagents::Group,
     },
 }
 
@@ -432,6 +439,26 @@ struct SessionTerminalRow {
     id: u64,
     title: String,
     status: Span<'static>,
+}
+
+fn session_tree(
+    browser: &Browser,
+    sessions: Vec<crate::domain::SessionSummary>,
+) -> (
+    Vec<crate::domain::SessionSummary>,
+    Vec<crate::subagents::Row>,
+) {
+    let rows = crate::subagents::layout(
+        &sessions,
+        |session| (session, browser.conversation_root(session)),
+        &browser.subagent_groups,
+    );
+    let mut sessions: Vec<_> = sessions.into_iter().map(Some).collect();
+    let visible = rows
+        .iter()
+        .map(|row| sessions[row.index].take().expect("unique session row"))
+        .collect();
+    (visible, rows)
 }
 
 fn session_terminal_rows(
@@ -485,8 +512,9 @@ fn select_session_choice(
     view: &mut View,
     position: impl FnOnce(usize, usize) -> usize,
 ) {
-    let sessions = browser.visible();
-    let terminals = session_terminal_rows(browser, view, &sessions);
+    let all_sessions = browser.visible();
+    let terminals = session_terminal_rows(browser, view, &all_sessions);
+    let (sessions, _) = session_tree(browser, all_sessions);
     let index = position(
         session_choice_index(browser, view, &sessions, &terminals).unwrap_or(0),
         (sessions.len() + terminals.len()).saturating_sub(1),
@@ -694,7 +722,7 @@ impl View {
                 .map(|row| (row.session.key, row.root))
                 .collect();
             let sessions: Vec<_> = browser
-                .open_sessions()
+                .open_conversation_families()
                 .into_iter()
                 .map(|(session, status)| {
                     let group = match worktrees.get(&session.key).or(session.cwd.as_ref()) {
@@ -715,18 +743,26 @@ impl View {
                 let depth = row.depth + 1;
                 let group = row.filter.clone();
                 rows.push(FolderPaneRow::Folder(row));
-                rows.extend(
-                    sessions
-                        .iter()
-                        .filter(|(folder, _, _)| *folder == group)
-                        .map(|(_, session, status)| FolderPaneRow::Conversation {
-                            key: session.key.clone(),
-                            group: group.clone(),
-                            title: safe_text(&session.title),
-                            status: *status,
-                            depth,
-                        }),
+                let members: Vec<_> = sessions
+                    .iter()
+                    .filter(|(folder, _, _)| *folder == group)
+                    .collect();
+                let families = crate::subagents::layout(
+                    &members,
+                    |(_, session, _)| (session, browser.conversation_root(session)),
+                    &browser.subagent_groups,
                 );
+                rows.extend(families.into_iter().map(|family| {
+                    let (_, session, status) = members[family.index];
+                    FolderPaneRow::Conversation {
+                        key: session.key.clone(),
+                        group: group.clone(),
+                        title: safe_text(&session.title),
+                        status: *status,
+                        depth: depth + family.depth,
+                        family: family.group,
+                    }
+                }));
             }
             std::rc::Rc::new(rows)
         })
@@ -784,8 +820,9 @@ impl View {
         if self.selected_session_terminal.is_none() && browser.selected.is_some() {
             return None;
         }
-        let sessions = browser.visible();
-        let terminals = session_terminal_rows(browser, self, &sessions);
+        let all_sessions = browser.visible();
+        let terminals = session_terminal_rows(browser, self, &all_sessions);
+        let (sessions, _) = session_tree(browser, all_sessions);
         let index = session_choice_index(browser, self, &sessions, &terminals)?;
         terminals
             .get(index.checked_sub(sessions.len())?)
@@ -1532,7 +1569,7 @@ fn next_age_update(browser: &Browser, view: &View, height: u16) -> Option<std::t
         .unwrap_or_default()
         .as_secs()
         .min(i64::MAX as u64) as i64;
-    let sessions = browser.visible();
+    let (sessions, _) = session_tree(browser, browser.visible());
     let selected = sessions
         .iter()
         .position(|session| Some(&session.key) == browser.selected.as_ref())
@@ -1731,6 +1768,12 @@ fn preview_session(browser: &Browser, view: &View) -> Option<crate::domain::Sess
         .map(|a| a.session)
 }
 
+fn detached_git_session(browser: &Browser, view: &View) -> bool {
+    view.context() == 2
+        && !view.git_details_focused
+        && selected_git_session(browser, view).is_some_and(|row| row.branch.is_none())
+}
+
 fn sync_terminal_view(browser: &Browser, view: &View) {
     let preview = preview_session(browser, view);
     let mut terminals = view.terminals.borrow_mut();
@@ -1768,19 +1811,16 @@ fn git_session_status_span(status: crate::domain::RuntimeStatus) -> Span<'static
     )
 }
 
-fn git_session_status_width(presentation: &crate::git_sessions::Presentation) -> usize {
-    use unicode_width::UnicodeWidthStr;
-    presentation
-        .rows
-        .iter()
-        .filter_map(|row| match row {
-            crate::git_sessions::Row::Session { annotation, .. } => {
-                Some(open_session_label(presentation.annotations[*annotation].status).width())
-            }
-            _ => None,
-        })
-        .max()
-        .unwrap_or_default()
+fn conversation_spans(
+    status: crate::domain::RuntimeStatus,
+    title: &str,
+    count: usize,
+) -> [Span<'static>; 2] {
+    let mut label = format!(" · {title}");
+    if count > 0 {
+        label.push_str(&format!(" [{count}]"));
+    }
+    [git_session_status_span(status), Span::raw(label)]
 }
 
 fn git_session_spans(
@@ -1788,32 +1828,27 @@ fn git_session_spans(
     anchor: usize,
     connector: Option<usize>,
     annotation: &crate::git_sessions::Annotation,
-    last: bool,
+    tree: &str,
     grouped: bool,
-    status_width: usize,
 ) -> Vec<Span<'static>> {
     let mut spans = view.history.session_spans(anchor, connector);
-    let status = open_session_label(annotation.status);
-    let connector = if last { " └─ " } else { " ├─ " };
-    let connector_style = Style::default().fg(Color::White);
-    if grouped {
-        spans.push(Span::styled(connector.trim_start(), connector_style));
-    }
-    spans.push(Span::raw(" ".repeat(
-        status_width.saturating_sub(unicode_width::UnicodeWidthStr::width(status)),
-    )));
+    let group = annotation.family.group;
     spans.push(Span::styled(
-        status.to_owned(),
-        Style::default().fg(session_status_color(annotation.status)),
+        if group.count > 0 {
+            group.disclosure()
+        } else {
+            " "
+        },
+        Style::default().fg(Color::Cyan),
     ));
-    if grouped {
-        spans.push(Span::raw(" "));
-    } else {
-        spans.push(Span::styled(connector, connector_style));
-    }
     spans.push(Span::styled(
-        safe_text(&annotation.session.title),
-        Style::default().add_modifier(Modifier::BOLD),
+        tree.to_owned(),
+        Style::default().fg(Color::White),
+    ));
+    spans.extend(conversation_spans(
+        annotation.status,
+        &safe_text(&annotation.session.title),
+        group.count,
     ));
     if let Some(label) = annotation.label.as_ref().filter(|_| !grouped) {
         spans.push(Span::styled(
@@ -2186,8 +2221,6 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
             }
             let commits_above = presentation.commits_above(range.start);
             let selected = presentation.cursor().saturating_sub(range.start);
-            // Use all loaded rows, so scrolling does not shift the status column.
-            let status_width = git_session_status_width(&presentation);
             // Commit subjects, session annotations, and labels in very narrow panes can pan.
             let requested = view.history.horizontal.get();
             view.history.clamp_horizontal(width);
@@ -2205,16 +2238,15 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
                         annotation,
                         connector,
                         heading,
-                        last,
+                        ..
                     } => Some(
                         git_session_spans(
                             view,
                             *anchor,
                             *connector,
                             &presentation.annotations[*annotation],
-                            *last,
+                            presentation.tree_prefix(*annotation),
                             heading.is_some(),
-                            status_width,
                         )
                         .iter()
                         .map(|s| unicode_width::UnicodeWidthStr::width(s.content.as_ref()))
@@ -2249,15 +2281,14 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
                             annotation,
                             connector,
                             heading,
-                            last,
+                            ..
                         } => git_session_spans(
                             view,
                             *anchor,
                             *connector,
                             &presentation.annotations[*annotation],
-                            *last,
+                            presentation.tree_prefix(*annotation),
                             heading.is_some(),
-                            status_width,
                         ),
                     };
                     // References carry the activity style assigned by branch status.
@@ -2325,7 +2356,37 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
                     .enumerate()
                 {
                     if let Some(key) = presentation.key(row, &view.history) {
-                        hits.row(body, y, 1, mouse::Target::Git(repo.clone(), key));
+                        let target = mouse::Target::Git(repo.clone(), key);
+                        hits.row(body, y, 1, target.clone());
+                        if let Row::Session {
+                            anchor,
+                            annotation,
+                            connector,
+                            ..
+                        } = row
+                            && presentation.annotations[*annotation].family.group.count > 0
+                        {
+                            let column: usize = view
+                                .history
+                                .session_spans(*anchor, *connector)
+                                .iter()
+                                .map(Span::width)
+                                .sum();
+                            if let Some(column) =
+                                column.checked_sub(offset).filter(|&column| column < width)
+                            {
+                                let marker = if state.selected().is_some() { 2 } else { 0 };
+                                hits.add(
+                                    Rect::new(
+                                        body.x + marker + column as u16,
+                                        body.y + y as u16,
+                                        1,
+                                        1,
+                                    ),
+                                    mouse::Target::Subagents(Box::new(target)),
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -2603,6 +2664,7 @@ impl OpenSessionPicker {
                         String::new(),
                         *status,
                         &title,
+                        0,
                         width,
                     ))
                 })
@@ -2886,7 +2948,7 @@ fn draw_relink(
     modal: &RelinkModal,
     hits: &mut mouse::HitMap,
 ) {
-    if modal.preview.is_none() && modal.picker.is_some() {
+    if !modal.reviewing() && modal.picker.is_some() {
         draw_path_picker(frame, modal, hits);
         return;
     }
@@ -2911,12 +2973,17 @@ fn draw_relink(
             preview.profile.label()
         ));
     }
+    if modal.fork {
+        text.push_str(
+            "Create a new conversation with this session's history in the selected checkout.",
+        );
+    }
     let controls = if modal.busy {
         modal
             .error
             .as_deref()
             .unwrap_or("Checking native state… Please wait.")
-    } else if modal.preview.is_some() {
+    } else if modal.reviewing() {
         "Enter confirms • Esc cancels"
     } else {
         "Type an existing folder • Enter previews • Esc cancels"
@@ -2926,7 +2993,9 @@ fn draw_relink(
     }
     let inner = crate::modal::shell(
         frame,
-        if modal.recovery {
+        if modal.fork {
+            "Fork into worktree"
+        } else if modal.recovery {
             "Inspect/recover relocation"
         } else {
             "Move session"
@@ -2949,7 +3018,9 @@ fn draw_relink(
         frame,
         regions.actions,
         "Cancel",
-        if modal.recovery {
+        if modal.fork {
+            "Fork session"
+        } else if modal.recovery {
             "Continue recovery"
         } else {
             "Move session"
@@ -2997,7 +3068,11 @@ fn draw_path_picker(frame: &mut Frame<'_>, modal: &RelinkModal, hits: &mut mouse
         modal.picker.as_ref().expect("path picker"),
         &modal.input,
         PickerText {
-            title: "Move session",
+            title: if modal.fork {
+                "Fork into worktree"
+            } else {
+                "Move session"
+            },
             heading: &modal.session.title,
             old: &modal
                 .session
@@ -3081,7 +3156,7 @@ pub(crate) fn render_picker(
         input,
         picker.caret,
         picker.focus == 0,
-        !text.busy,
+        !text.busy && !picker.branches_only,
     );
     let worktrees = picker.worktrees.as_ref().filter(|w| w.active);
     let tree_area = if let Some((lines, scroll, limit)) = text.sidebar {
@@ -3177,7 +3252,9 @@ pub(crate) fn render_picker(
                 .position(|r| Some(&r.path) == picker.selected.as_ref()),
         )
     };
-    let title = if picker.worktrees.is_some() {
+    let title = if picker.branches_only {
+        "Worktrees"
+    } else if picker.worktrees.is_some() {
         if worktrees.is_some() {
             "Folders   [Worktrees]"
         } else {
@@ -3186,7 +3263,7 @@ pub(crate) fn render_picker(
     } else {
         "Folders"
     };
-    if picker.worktrees.is_some() && !text.busy {
+    if picker.worktrees.is_some() && !picker.branches_only && !text.busy {
         for (label, active) in [("Folders", false), ("Worktrees", true)] {
             let x = tree_area.x + 1 + title.find(label).unwrap() as u16;
             let rect = Rect::new(x, tree_area.y, label.len() as u16, 1).intersection(tree_area);
@@ -3291,7 +3368,9 @@ pub(crate) fn render_picker(
         ready,
         true,
     );
-    let hint = if picker.focus == 1 && worktrees.is_some() {
+    let hint = if picker.branches_only {
+        "↑/↓ select · Enter reviews · Tab controls"
+    } else if picker.focus == 1 && worktrees.is_some() {
         "←/→ views · ↑/↓ select · Enter fills path"
     } else if picker.focus == 1 && picker.worktrees.is_some() {
         "←/→ views · ↑/↓ select · Enter expand"
@@ -3349,6 +3428,7 @@ enum Command {
     GitEnd,
     GitFollow,
     GitSelectWorktree,
+    ToggleSubagents,
     Help,
     PreviousPane,
     EnterFolder,
@@ -3375,6 +3455,7 @@ enum Command {
     CommitInfo,
     CommitDetailsKey(KeyCode),
     Relink,
+    ForkSession,
     MoveFolder,
     Recover,
     Create,
@@ -3555,6 +3636,7 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
         entries.extend([
             (Info, "Sessions", "i", "Session information"),
             (Relink, "Sessions", "m", "Move session"),
+            (ForkSession, "Sessions", "F", "Fork into worktree"),
             (ArchiveSession, "Sessions", "Shift+A", "Archive session"),
             (DeleteSession, "Sessions", "Shift+Del", "Delete session…"),
             stop_session("Sessions"),
@@ -3564,6 +3646,7 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
         if folder_child.is_some() {
             entries.extend([
                 (Info, "Folders", "i", "Session information"),
+                (ForkSession, "Folders", "F", "Fork into worktree"),
                 stop_session("Folders"),
             ]);
         } else {
@@ -3649,6 +3732,10 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
             ));
             if session_selected {
                 entries.push(stop_session("Git"));
+                entries.push((ForkSession, "Git", "F", "Fork into worktree"));
+                if git_conversation.is_some_and(|row| row.branch.is_none()) {
+                    entries.push((Relink, "Git", "m", "Move session"));
+                }
             }
             entries.extend([
                 (GitUp, "Git", "↑ / k", "Previous commit/session"),
@@ -3817,6 +3904,23 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
                 },
             ),
         );
+    }
+    if let Some((_, group)) = selected_subagent_group(browser, view) {
+        let section = match view.context() {
+            0 => "Folders",
+            1 => "Sessions",
+            _ => "Git",
+        };
+        entries.push((
+            ToggleSubagents,
+            section,
+            "",
+            if group.expanded {
+                "Collapse subagents"
+            } else {
+                "Expand subagents"
+            },
+        ));
     }
     if view.context() == 0 && view.folders_hidden {
         entries.retain(|entry| available_when_folders_hidden(entry.0));
@@ -3992,7 +4096,11 @@ fn unavailable(command: Command, browser: &Browser, view: &View) -> Option<Strin
             Some("Select a checkout folder first.".into())
         }
         Command::Info => selected_session_details(browser, view).err(),
-        Command::Relink => relink_unavailable(browser),
+        Command::Relink => relink_session(browser, view).err(),
+        Command::ToggleSubagents if selected_subagent_group(browser, view).is_none() => {
+            Some("Select a parent conversation.".into())
+        }
+        Command::ForkSession => fork_session(browser, view).err(),
         Command::ArchiveSession => session_archive_target(browser).err(),
         Command::DeleteSession
             if view.context() != 1 || view.selected_session_terminal(browser).is_some() =>
@@ -4697,39 +4805,7 @@ fn graph_viewport(spans: Vec<Span<'static>>, offset: usize, width: usize) -> Lin
 /// Draw connectors from the complete displayed hierarchy, including projected
 /// worktrees. Filesystem parents and viewport boundaries are not tree endings.
 fn folder_tree_prefixes(rows: &[FolderPaneRow]) -> Vec<String> {
-    let mut later_sibling = vec![false; rows.len()];
-    let mut depths = Vec::new();
-    for (index, row) in rows.iter().enumerate().rev() {
-        let depth = row.depth();
-        while depths.last().is_some_and(|sibling| *sibling > depth) {
-            depths.pop();
-        }
-        later_sibling[index] = depths.last() == Some(&depth);
-        if !later_sibling[index] {
-            depths.push(depth);
-        }
-    }
-    let mut ancestors = Vec::new();
-    rows.iter()
-        .enumerate()
-        .map(|(index, row)| {
-            let depth = row.depth();
-            ancestors.resize(depth + 1, false);
-            ancestors[depth] = later_sibling[index];
-            let mut prefix = String::new();
-            if depth > 0 {
-                for &continues in ancestors.iter().take(depth.min(20)).skip(1) {
-                    prefix.push_str(if continues { "│  " } else { "   " });
-                }
-                prefix.push_str(if later_sibling[index] {
-                    "├─ "
-                } else {
-                    "└─ "
-                });
-            }
-            prefix
-        })
-        .collect()
+    crate::subagents::tree_prefixes(&rows.iter().map(FolderPaneRow::depth).collect::<Vec<_>>())
 }
 
 #[cfg(test)]
@@ -4800,17 +4876,12 @@ fn folder_conversation_line(
     prefix: String,
     status: crate::domain::RuntimeStatus,
     title: &str,
+    count: usize,
     width: usize,
 ) -> Line<'static> {
-    clip_folder_line(
-        Line::from(vec![
-            Span::raw(prefix),
-            git_session_status_span(status),
-            Span::raw(format!(" · {title}")),
-        ]),
-        width,
-        Style::default(),
-    )
+    let mut spans = vec![Span::raw(prefix)];
+    spans.extend(conversation_spans(status, title, count));
+    clip_folder_line(Line::from(spans), width, Style::default())
 }
 
 fn folder_title(browser: &Browser, width: u16) -> String {
@@ -4950,8 +5021,13 @@ fn draw_pane_targets(
                     let name = folder_tree_name(row, prefix.to_owned(), style);
                     clip_folder_line(name, width, style)
                 }
-                FolderPaneRow::Conversation { title, status, .. } => {
-                    folder_conversation_line(prefix.to_owned(), *status, title, width)
+                FolderPaneRow::Conversation {
+                    title,
+                    status,
+                    family,
+                    ..
+                } => {
+                    folder_conversation_line(prefix.to_owned(), *status, title, family.count, width)
                 }
             };
             let items: Vec<_> = folders
@@ -4998,7 +5074,7 @@ fn draw_pane_targets(
                 .enumerate()
             {
                 let target = mouse::folder_target(row);
-                hits.row(list_area, y, 1, target);
+                hits.row(list_area, y, 1, target.clone());
                 if let FolderPaneRow::Folder(folder) = row
                     && folder.has_children
                     && list_area.width >= 2
@@ -5007,6 +5083,14 @@ fn draw_pane_targets(
                     let expanded = matches!(&folder.filter,FolderFilter::Path(p) if browser.expanded.contains(p));
                     frame.render_widget(Paragraph::new(if expanded { "▾" } else { "▸" }), cell);
                     hits.add(cell, mouse::Target::Disclosure(folder.filter.clone()));
+                }
+                if let FolderPaneRow::Conversation { family, .. } = row
+                    && family.count > 0
+                    && list_area.width >= 2
+                {
+                    let cell = Rect::new(list_area.x + 1, list_area.y + y as u16, 1, 1);
+                    frame.render_widget(Paragraph::new(family.disclosure()), cell);
+                    hits.add(cell, mouse::Target::Subagents(Box::new(target)));
                 }
             }
             if view.activity_animation.enabled() && width > 0 {
@@ -5097,6 +5181,7 @@ fn draw_pane_targets(
             } else {
                 Vec::new()
             };
+            let (sessions, families) = session_tree(browser, sessions);
             let count = sessions.len() + terminals.len();
             let selected = preview
                 .as_ref()
@@ -5148,32 +5233,74 @@ fn draw_pane_targets(
                 .as_secs()
                 .min(i64::MAX as u64) as i64;
             let manager = view.terminals.borrow();
-            let title_line = |session: &crate::domain::SessionSummary| {
-                let width = inner.width.saturating_sub(2);
-                if let Some(terminal) = manager
+            let title_line = |session: &crate::domain::SessionSummary,
+                              family: crate::subagents::Row| {
+                let mut prefix = " ".repeat(family.indent());
+                if family.group.count > 0 {
+                    prefix.push_str(family.group.disclosure());
+                    prefix.push(' ');
+                } else if family.in_family() {
+                    prefix.push_str("  ");
+                }
+                let width = inner
+                    .width
+                    .saturating_sub(2 + prefix.chars().count() as u16);
+                let (title, status) = if let Some(terminal) = manager
                     .open_terminals()
                     .find(|terminal| terminal.resume_key() == Some(&session.key))
                 {
-                    let status = manager.conversation_status(terminal, browser);
-                    let title = manager.display_title(terminal, browser);
                     (
-                        session_label(&title, session.archived, status, width),
-                        status,
+                        manager.display_title(terminal, browser),
+                        manager.conversation_status(terminal, browser),
                     )
                 } else {
-                    let status = browser.runtime_status(&session.key);
-                    (session_title(session, status, width), status)
+                    (
+                        safe_text(&session.title),
+                        browser.runtime_status(&session.key),
+                    )
+                };
+                let mut line = if family.in_family() {
+                    let count = (family.group.count > 0)
+                        .then(|| format!(" [{}]", family.group.count))
+                        .unwrap_or_default();
+                    let archived = if session.archived { "[archived] " } else { "" };
+                    Line::from(graph_viewport(
+                        vec![
+                            git_session_status_span(status),
+                            Span::raw(format!(" · {archived}")),
+                            Span::styled(title, Style::default().add_modifier(Modifier::BOLD)),
+                            Span::raw(count),
+                        ],
+                        0,
+                        usize::from(width),
+                    ))
+                } else {
+                    session_label(&title, session.archived, status, width)
+                };
+                if !prefix.is_empty() {
+                    line.spans
+                        .insert(0, Span::styled(prefix, Style::default().fg(Color::Cyan)));
                 }
+                (line, status)
             };
             let items: Vec<_> = sessions
                 .iter()
-                .map(|s| {
+                .zip(&families)
+                .map(|(s, family)| {
                     ListItem::new(vec![
-                        title_line(s).0,
-                        if manager.owns(&s.key) {
-                            Line::from("Open here · Enter → Open · Del → Stop")
-                        } else {
-                            session_metadata(browser, s, now)
+                        title_line(s, *family).0,
+                        {
+                            let mut metadata = if manager.owns(&s.key) {
+                                Line::from("Open here · Enter → Open · Del → Stop")
+                            } else {
+                                session_metadata(browser, s, now)
+                            };
+                            if family.in_family() {
+                                metadata
+                                    .spans
+                                    .insert(0, Span::raw(" ".repeat(family.indent() + 2)));
+                            }
+                            metadata
                         },
                         Line::default(),
                     ])
@@ -5242,7 +5369,7 @@ fn draw_pane_targets(
                     .take(visible_rows / 3)
                     .enumerate()
                 {
-                    let (title, status) = title_line(session);
+                    let (title, status) = title_line(session, families[state.offset() + i]);
                     if view.activity_animation.supports(status) {
                         view.activity_animation.mark(
                             &title,
@@ -5268,6 +5395,29 @@ fn draw_pane_targets(
                     visible_rows,
                     state.offset() * 3,
                 );
+            }
+            if preview.is_none() {
+                let top = hits
+                    .offsets
+                    .get(mouse::Surface::Sessions)
+                    .map_or(state.offset() * 3, |top| {
+                        top.min(total_rows.saturating_sub(visible_rows))
+                    });
+                let marker = if state.selected().is_some() { 2 } else { 0 };
+                for (i, (session, family)) in sessions.iter().zip(&families).enumerate() {
+                    let x = marker + family.indent();
+                    if family.group.count > 0
+                        && x < usize::from(inner.width)
+                        && let Some(y) = (i * 3).checked_sub(top).filter(|&y| y < visible_rows)
+                    {
+                        hits.add(
+                            Rect::new(inner.x + x as u16, inner.y + y as u16, 1, 1),
+                            mouse::Target::Subagents(Box::new(mouse::Target::Session(
+                                session.key.clone(),
+                            ))),
+                        );
+                    }
+                }
             }
         }
         _ => {}
@@ -5595,6 +5745,7 @@ pub enum Action {
     CloseInformation,
     Continue,
     OpenRelink,
+    OpenFork,
     OpenFolderMove,
     OpenDiscard,
     ArchiveSession,
@@ -5636,6 +5787,64 @@ fn selected_session(browser: &Browser) -> Option<crate::domain::SessionSummary> 
         .visible()
         .into_iter()
         .find(|s| Some(&s.key) == browser.selected.as_ref())
+}
+
+fn selected_subagent_group(
+    browser: &Browser,
+    view: &View,
+) -> Option<(crate::domain::SessionKey, crate::subagents::Group)> {
+    let (key, group) = match view.context() {
+        0 => {
+            let folders = view.folder_rows(browser);
+            let FolderPaneRow::Conversation { key, family, .. } =
+                folders.get(view.folder_child_index(browser, &folders)?)?
+            else {
+                return None;
+            };
+            (key.clone(), *family)
+        }
+        1 if view.selected_session_terminal.is_none() => {
+            let key = browser.selected.as_ref()?;
+            let (sessions, groups) = session_tree(browser, browser.visible());
+            let index = sessions.iter().position(|session| &session.key == key)?;
+            (key.clone(), groups[index].group)
+        }
+        2 if !view.git_details_focused => {
+            let row = selected_git_session(browser, view)?;
+            (row.session.key, row.family.group)
+        }
+        _ => return None,
+    };
+    (group.count > 0).then_some((key, group))
+}
+
+fn reconcile_subagent_selection(browser: &mut Browser, view: &mut View, folders: &[FolderPaneRow]) {
+    if let Some(FolderChild::Conversation(key)) = &view.folder_navigation.selected_child
+        && view.folder_child_index(browser, folders).is_none()
+    {
+        view.folder_navigation.selected_child = browser.conversation_ancestors(key)
+            .into_iter().find(|parent| folders.iter().any(|row|
+                matches!(row, FolderPaneRow::Conversation { key, group, .. } if key == parent && *group == browser.folder)))
+            .map(FolderChild::Conversation);
+    }
+    if !view.preparing
+        && view.terminals.borrow().active.is_none()
+        && let Some(key) = browser.selected.as_ref()
+        && browser
+            .saved_session(key)
+            .is_some_and(|session| session.parent_key().is_some())
+    {
+        let (sessions, _) = session_tree(browser, browser.visible());
+        if !sessions.iter().any(|session| &session.key == key) {
+            if let Some(parent) = browser
+                .conversation_ancestors(key)
+                .into_iter()
+                .find(|parent| sessions.iter().any(|session| &session.key == parent))
+            {
+                browser.selected = Some(parent);
+            }
+        }
+    }
 }
 
 fn codex_session_target(
@@ -5806,10 +6015,35 @@ fn session_archive_target(
 }
 
 fn relink_unavailable(browser: &Browser) -> Option<String> {
-    let session = match selected_session(browser) {
-        Some(s) => s,
-        None => return Some("Select a session first.".into()),
+    selected_session(browser)
+        .ok_or_else(|| "Select a session first.".into())
+        .and_then(|session| relink_blocker(browser, &session).map_or(Ok(()), Err))
+        .err()
+}
+
+fn relink_session(browser: &Browser, view: &View) -> Result<crate::domain::SessionSummary, String> {
+    let session = match view.context() {
+        1 => selected_session(browser).ok_or("Select a session first.")?,
+        _ => selected_session_details(browser, view)?,
     };
+    if let Some(reason) = relink_blocker(browser, &session) {
+        return Err(reason);
+    }
+    Ok(session)
+}
+
+fn fork_session(browser: &Browser, view: &View) -> Result<crate::domain::SessionSummary, String> {
+    let session = selected_session_details(browser, view)?;
+    if codex_target(browser, session.clone()).is_none() {
+        return Err("Select a saved Codex session.".into());
+    }
+    if !session.cwd.as_deref().is_some_and(Path::is_dir) {
+        return Err("The session needs an accessible Git checkout.".into());
+    }
+    Ok(session)
+}
+
+fn relink_blocker(browser: &Browser, session: &crate::domain::SessionSummary) -> Option<String> {
     if browser.loading() {
         return Some("Wait for discovery to finish.".into());
     }
@@ -5846,6 +6080,7 @@ enum FolderMoveResult {
     Applied(crate::folder_move::Outcome),
 }
 enum RelinkResult {
+    Forked(Result<crate::domain::SessionSummary, String>),
     Terminals(Result<Vec<crate::providers::codex_terminals::Terminal>, crate::relocation::Failure>),
     Preview(Result<crate::relocation::Preview, crate::relocation::Failure>),
     Applied(crate::relocation::Outcome),
@@ -6423,13 +6658,13 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
                 Action::Continue
             };
         }
-        if modal.preview.is_none()
+        if !modal.reviewing()
             && modal.picker.as_ref().is_some_and(|p| p.focus == 3)
             && matches!(key.code, KeyCode::Enter | KeyCode::Char(' '))
         {
             return Action::CancelRelink;
         }
-        if modal.preview.is_some() {
+        if modal.reviewing() {
             match key.code {
                 KeyCode::Up | KeyCode::PageUp => {
                     view.relink_scroll = view.relink_scroll.saturating_sub(1);
@@ -6453,17 +6688,17 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
                 _ => {}
             }
         }
-        if modal.preview.is_some() && matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
+        if modal.reviewing() && matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
             view.relink_back = !view.relink_back;
             return Action::Continue;
         }
-        if modal.preview.is_some()
+        if modal.reviewing()
             && view.relink_back
             && matches!(key.code, KeyCode::Enter | KeyCode::Char(' '))
         {
             return Action::CancelRelink;
         }
-        if modal.preview.is_none() && key.code != KeyCode::Esc {
+        if !modal.reviewing() && key.code != KeyCode::Esc {
             if let Some(picker) = modal.picker.as_mut() {
                 modal.error = None;
                 return if picker.key(&mut modal.input, key) {
@@ -6477,9 +6712,10 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
             KeyCode::Esc => view.relink = None,
             KeyCode::Char('u') if modal.recovery => return Action::RecoverRelink,
             KeyCode::Enter | KeyCode::Char(' ')
-                if key.code == KeyCode::Enter || modal.preview.is_some() =>
+                if key.kind != KeyEventKind::Repeat
+                    && (key.code == KeyCode::Enter || modal.reviewing()) =>
             {
-                return if modal.preview.is_some() {
+                return if modal.reviewing() {
                     Action::ApplyRelink
                 } else {
                     Action::PreviewRelink
@@ -6804,6 +7040,8 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
             }
             KeyCode::Enter if key.kind != KeyEventKind::Repeat => Command::GitSelectWorktree,
             KeyCode::Char('w') => Command::CreateWorktree,
+            KeyCode::Char('F') => Command::ForkSession,
+            KeyCode::Char('m') if detached_git_session(browser, view) => Command::Relink,
             KeyCode::Char('i') if selected_git_session(browser, view).is_some() => Command::Info,
             KeyCode::Char('i') => Command::CommitInfo,
             KeyCode::Up | KeyCode::Char('k') => Command::GitUp,
@@ -6832,6 +7070,7 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
             Command::WorktreeInfo
         }
         KeyCode::Char('i') => Command::Info,
+        KeyCode::Char('F') => Command::ForkSession,
         KeyCode::Char('n') if view.focus == 1 => Command::Create,
         KeyCode::Char('n') if view.focus == 0 => Command::Create,
         KeyCode::Char('m') if view.focus == 1 => Command::Relink,
@@ -7145,8 +7384,18 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
             }
             return Action::Continue;
         }
+        Command::ToggleSubagents => {
+            if let Some((key, group)) = selected_subagent_group(browser, view) {
+                browser.subagent_groups.insert(key, !group.expanded);
+                view.folder_rows_snapshot = None;
+                view.mouse_scroll.remove(mouse::Surface::Folders);
+                view.mouse_scroll.remove(mouse::Surface::Sessions);
+                view.mouse_scroll.remove(mouse::Surface::Git);
+            }
+        }
         Command::Quit => return Action::Quit,
         Command::Relink => return Action::OpenRelink,
+        Command::ForkSession => return Action::OpenFork,
         Command::MoveFolder => return Action::OpenFolderMove,
         Command::Recover => {
             if view.recovery_available {
@@ -7909,6 +8158,26 @@ pub async fn run_with_preview_config(
                 let task=relink_task[usize::from(view.dialog_area)].take().expect("finished relocation");
                 while view.dialog_area == view.drawer_open && input_reader.poll(Duration::ZERO)?{let _=input_reader.read()?;}
                 match task.await {
+                    Ok(RelinkResult::Forked(result)) => {
+                        view.relink = None;
+                        match result {
+                            Ok(session) => {
+                                let folder = session.cwd.expect("verified fork directory");
+                                view.git_focus = false;
+                                view.focus = 1;
+                                browser.open_folder(folder.clone());
+                                browser.selected = Some(session.key.clone());
+                                folder_relocated = Some((folder, Some(session.key)));
+                                view.message = Some("Fork created in the selected checkout.".into());
+                            }
+                            Err(error) => {
+                                view.error_dialog = Some(crate::error_dialog::ErrorDialog::information(
+                                    "Could not verify fork", safe_text(&error),
+                                ));
+                            }
+                        }
+                        discovery.refresh(&mut browser);
+                    }
                     Ok(RelinkResult::Terminals(result)) => {
                         let failure = match result {
                             Ok(commands) => crate::providers::codex_terminals::Blocker::Commands(commands).failure(),
@@ -7921,7 +8190,7 @@ pub async fn run_with_preview_config(
                         Err(e)=>show_relink_failure(&mut view,e,false),
                     },
                     Ok(RelinkResult::Applied(crate::relocation::Outcome::Verified(p)))=>{
-                        view.terminal_recovery=None;view.relink=None;view.focus=1;if p.archived {browser.include_archived=true;}browser.open_folder(p.target.clone());
+                        view.terminal_recovery=None;view.relink=None;view.git_focus=false;view.focus=1;if p.archived {browser.include_archived=true;}browser.open_folder(p.target.clone());
                         browser.selected=Some(p.key.clone());relocated=Some(p);
                         let mut message = "Session relinked and verified.".to_owned();
                         if let Some(notice) = browser.focus_notice.take() {
@@ -8040,9 +8309,7 @@ pub async fn run_with_preview_config(
             let frame_timing = trace.span("ui_draw_frame");
             let size = terminal.size()?;
             let folder_rows = view.folder_rows(&browser);
-            if view.folder_child_index(&browser, &folder_rows).is_none() {
-                view.folder_navigation.selected_child = None;
-            }
+            reconcile_subagent_selection(&mut browser, &mut view, &folder_rows);
             if view.folder_navigation.return_from_sessions.as_ref().is_some_and(
                 |(session_folder, _)| !matches!(&browser.folder, FolderFilter::Path(path) if path == session_folder),
             ) {
@@ -8451,9 +8718,22 @@ pub async fn run_with_preview_config(
                             if let Some(task)=relink_task[usize::from(view.dialog_area)].take(){task.abort();}
                             view.relink=None;
                         }
-                        Action::OpenRelink => {
-                            if let Some(reason)=relink_unavailable(&browser){view.message=Some(reason);continue;}
-                            if let Some(session)=selected_session(&browser){let input=session.cwd.as_ref().map(|p|p.display().to_string()).unwrap_or_default();let picker=crate::path_picker::Picker::for_relink(launch_dir.clone(),session.cwd.clone());view.relink=Some(RelinkModal{session,input,picker:Some(picker),preview:None,recovery:false,busy:false,executing:false,error:None});}
+                        Action::OpenRelink | Action::OpenFork => {
+                            let fork = action == Action::OpenFork;
+                            let session = if fork { fork_session(&browser, &view) } else { relink_session(&browser, &view) };
+                            let session = match session {
+                                Ok(session) => session,
+                                Err(reason) => { view.message = Some(reason); continue; }
+                            };
+                            let branches_only = fork || detached_git_session(&browser, &view);
+                            let (picker, input) = if branches_only {
+                                let Some(origin) = session.cwd.clone() else { continue; };
+                                (crate::path_picker::Picker::for_branch_checkout(launch_dir.clone(), origin), String::new())
+                            } else {
+                                let input = session.cwd.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+                                (crate::path_picker::Picker::for_relink(launch_dir.clone(), session.cwd.clone()), input)
+                            };
+                            view.relink = Some(RelinkModal { session, input, picker: Some(picker), preview: None, recovery: false, busy: false, executing: false, error: None, fork });
                         }
                         Action::RecoverRelink => {
                             refresh_recovery(relocation_state.as_deref(), &mut view);
@@ -8471,8 +8751,8 @@ pub async fn run_with_preview_config(
                             match crate::relocation::pending(state){
                                 Ok(journals)=>if let Some(j)=journals.get(index){
                                     let p=j.preview.clone();
-                                    let session=crate::domain::SessionSummary{key:p.key.clone(),title:"Unfinished relocation".into(),cwd:Some(p.old.clone()),created_at:p.created_at,updated_at:0,archived:p.archived,can_accept_direct_input:None,source_kind:None,git:None};
-                                    view.relink=Some(RelinkModal{session,input:p.target.display().to_string(),picker:None,preview:Some(p),recovery:true,busy:false,executing:false,error:Some(format!("Recorded phase: {}. Enter attempts guarded completion. u cycles through {} unfinished operation(s).",j.phase,journals.len()))});
+                                    let session=crate::domain::SessionSummary{key:p.key.clone(),title:"Unfinished relocation".into(),cwd:Some(p.old.clone()),created_at:p.created_at,updated_at:0,archived:p.archived,can_accept_direct_input:None,source_kind:None,subagent:None,git:None};
+                                    view.relink=Some(RelinkModal{session,input:p.target.display().to_string(),picker:None,preview:Some(p),recovery:true,busy:false,executing:false,error:Some(format!("Recorded phase: {}. Enter attempts guarded completion. u cycles through {} unfinished operation(s).",j.phase,journals.len())),fork:false});
                                 }else{view.message=Some("No unfinished relocations.".into());},
                                 Err(e)=>view.message=Some(e),
                             }
@@ -8502,12 +8782,39 @@ pub async fn run_with_preview_config(
                         Action::PreviewRelink | Action::ApplyRelink => {
                             let Some(modal)=view.relink.as_mut() else{continue};
                             let Some((binary,source))=browser.specs.iter().find_map(|s|match s{crate::browser::SourceSpec::Codex{binary,source} if source.id==modal.session.key.source_id=>Some((binary.clone(),source.clone())),_=>None}) else {modal.error=Some("Session source is no longer configured.".into());continue};
+                            if modal.fork {
+                                if action == Action::PreviewRelink {
+                                    let Some((_, target)) = modal.picker.as_ref().and_then(|p| p.worktree_validation(&modal.input)) else { continue; };
+                                    modal.input = target.display().to_string();
+                                    modal.picker = None;
+                                    view.relink_scroll = 0;
+                                    view.relink_back = false;
+                                } else {
+                                    let parent = modal.session.clone();
+                                    let target = PathBuf::from(&modal.input);
+                                    modal.busy = true;
+                                    modal.executing = true;
+                                    relink_task[usize::from(view.dialog_area)] = Some(tokio::spawn(async move {
+                                        RelinkResult::Forked(crate::providers::codex::fork_into_checkout(&binary, &source, &parent, &target).await)
+                                    }));
+                                }
+                                continue;
+                            }
                             if action==Action::PreviewRelink {
                                 let input=modal.input.clone();let launch=launch_dir.clone();
                                 let worktree=modal.picker.as_ref().and_then(|p|p.worktree_validation(&input));
+                                let branches_only = modal.picker.as_ref().is_some_and(|p| p.branches_only);
+                                if branches_only && worktree.is_none() { continue; }
                                 let session=modal.session.clone();modal.busy=true;modal.error=None;
                                 relink_task[usize::from(view.dialog_area)]=Some(tokio::spawn(async move {
-                                    if let Some((origin,target))=worktree { if let Err(error)=crate::worktrees::validate(&origin,&target).await { return RelinkResult::Preview(Err(error.into())); } }
+                                    if let Some((origin, target)) = worktree {
+                                        let result = if branches_only {
+                                            crate::worktrees::validate_branch(&origin, &target).await
+                                        } else {
+                                            crate::worktrees::validate(&origin, &target).await
+                                        };
+                                        if let Err(error) = result { return RelinkResult::Preview(Err(error.into())); }
+                                    }
                                     let destination=tokio::task::spawn_blocking(move||crate::relocation::destination(&input,&launch)).await;
                                     let result=match destination {
                                         Ok(Ok(target))=>crate::relocation::preview(&binary,&source,&session,target).await,
@@ -8520,7 +8827,16 @@ pub async fn run_with_preview_config(
                                 let Some(state)=relocation_state.clone() else{continue};
                                 let recovery=modal.recovery;modal.busy=true;modal.executing=true;modal.error=None;
                                 let tx=relink_tx[usize::from(view.dialog_area)].clone();
-                                relink_task[usize::from(view.dialog_area)]=Some(tokio::spawn(async move {RelinkResult::Applied(crate::relocation::execute_with_progress(&binary,&source,&state,p,recovery,Some(tx)).await)}));
+                                let origin = modal.picker.as_ref().filter(|picker| picker.branches_only)
+                                    .and(modal.session.cwd.clone());
+                                relink_task[usize::from(view.dialog_area)] = Some(tokio::spawn(async move {
+                                    if let Some(origin) = origin
+                                        && let Err(error) = crate::worktrees::validate_branch(&origin, &p.target).await
+                                    {
+                                        return RelinkResult::Applied(crate::relocation::Outcome::Rejected(error.into()));
+                                    }
+                                    RelinkResult::Applied(crate::relocation::execute_with_progress(&binary,&source,&state,p,recovery,Some(tx)).await)
+                                }));
                             }
                         }
                         Action::Quit => {
@@ -8736,6 +9052,7 @@ mod cleanup_tests {
                 busy: false,
                 executing: false,
                 error: None,
+                fork: false,
             }),
             terminal_recovery: Some(crate::terminal_recovery::Dialog::still_loaded(
                 "Session 0",
@@ -10929,8 +11246,6 @@ mod cleanup_tests {
         );
         use unicode_width::UnicodeWidthStr;
         let mut annotation = selected_git_session(&browser, &view).unwrap();
-        let mut name_column = None;
-        let status_width = 8;
         for status in [
             crate::domain::RuntimeStatus::Idle,
             crate::domain::RuntimeStatus::Running,
@@ -10949,7 +11264,7 @@ mod cleanup_tests {
             },
         ] {
             annotation.status = status;
-            let spans = git_session_spans(&view, 0, None, &annotation, true, false, status_width);
+            let spans = git_session_spans(&view, 0, None, &annotation, "└─ ", false);
             assert_eq!(
                 spans
                     .iter()
@@ -10973,16 +11288,15 @@ mod cleanup_tests {
                 crate::domain::RuntimeStatus::Waiting { approval: true, .. } => "Approval",
                 _ => "Input",
             };
-            assert!(line[..title_start].ends_with(&format!("{expected:>8} └─ ")));
+            assert!(line[..title_start].ends_with(&format!("└─ {expected} · ")));
             assert_eq!(&line[title_start..], "Implement login 界  feature");
             let title_end = column + annotation.session.title.width();
             let clipped = graph_viewport(spans, 0, title_end + 2).to_string();
             assert!(clipped.trim_end().ends_with("Implement login 界"));
-            let continuing: String =
-                git_session_spans(&view, 0, None, &annotation, false, false, status_width)
-                    .iter()
-                    .map(|span| span.content.as_ref())
-                    .collect();
+            let continuing: String = git_session_spans(&view, 0, None, &annotation, "├─ ", false)
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect();
             assert_eq!(continuing, line.replace(" └─ ", " ├─ "));
             let prefix: String = view
                 .history
@@ -10990,8 +11304,7 @@ mod cleanup_tests {
                 .iter()
                 .map(|span| span.content.as_ref())
                 .collect();
-            assert_eq!(column, prefix.width() + 12);
-            assert_eq!(*name_column.get_or_insert(column), column);
+            assert_eq!(column, prefix.width() + 7 + expected.width());
         }
         for (width, height) in [(119, 40), (80, 24), (60, 20), (40, 16), (12, 9)] {
             let mut terminal =
@@ -11005,7 +11318,7 @@ mod cleanup_tests {
                     .iter()
                     .map(|c| c.symbol())
                     .collect();
-                let (_, after_title) = text.split_once("Input └─ Implement login 界").unwrap();
+                let (_, after_title) = text.split_once("└─ Input · Implement login 界").unwrap();
                 assert!(after_title.trim_start().starts_with("feature"));
             }
         }
@@ -11094,11 +11407,13 @@ mod cleanup_tests {
             .repositories
             .get_mut(std::path::Path::new("/repo/.git"))
             .unwrap();
-        repo.worktrees.push(crate::git::Worktree {
-            path: "/detached".into(),
-            branch: None,
-            ..repo.worktrees[1].clone()
-        });
+        for path in ["/detached", "/empty-detached"] {
+            repo.worktrees.push(crate::git::Worktree {
+                path: path.into(),
+                branch: None,
+                ..repo.worktrees[1].clone()
+            });
+        }
         for (title, cwd, root, status) in [
             ("Main session", "/repo", "/repo", RuntimeStatus::Running),
             (
@@ -11142,7 +11457,7 @@ mod cleanup_tests {
             })
             .collect(),
         )]));
-        let view = View {
+        let mut view = View {
             history,
             git_focus: true,
             drawer_git: true,
@@ -11181,13 +11496,201 @@ mod cleanup_tests {
         assert_eq!(row("Feature runner"), feature + 2);
         assert!(lines[feature + 2].contains("└─"));
         for index in [main + 1, feature + 1, feature + 2] {
-            assert!(!lines[index].contains('·'));
+            assert!(lines[index].contains('·'));
         }
-        assert_eq!(row("Detached session"), feature + 3);
+        let detached = row("[Detached HEAD] /detached");
+        assert_eq!(detached, feature + 3);
+        assert_eq!(row("Detached session"), detached + 1);
+        assert_eq!(row("[Detached HEAD] /empty-detached"), detached + 2);
+        let presentation = view.git_sessions.get_mut();
+        let session = presentation
+            .annotations
+            .iter()
+            .find(|annotation| annotation.session.title == "Detached session")
+            .unwrap()
+            .session
+            .key
+            .clone();
+        assert!(presentation.select_key(
+            &crate::git_sessions::Selection::Session(session.clone()),
+            &mut view.history
+        ));
+        assert_eq!(
+            selected_session_details(&browser, &view).unwrap().key,
+            session
+        );
+        assert_eq!(
+            handle_key(
+                &mut browser,
+                &mut view,
+                KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE)
+            ),
+            Action::OpenRelink
+        );
     }
 
     #[tokio::test]
-    async fn git_session_status_width_follows_live_status_across_scroll() {
+    async fn subagent_groups_use_checkout_and_parent_identity_across_panes() {
+        use crate::domain::{RuntimeStatus, Subagent};
+        use crate::git_sessions::tests::{add_session, fixture};
+        let (mut browser, history) = fixture().await;
+        select_git_fixture(&mut browser, "/repo/.git");
+        browser.open_folder("/repo".into());
+        let base = "/repo/.git";
+        let parent = add_session(
+            &mut browser,
+            "Parent conversation",
+            "/repo",
+            "/repo",
+            base,
+            RuntimeStatus::Unloaded,
+            1,
+        );
+        let child = add_session(
+            &mut browser,
+            "Square spec",
+            "/repo",
+            "/repo",
+            base,
+            RuntimeStatus::Idle,
+            2,
+        );
+        let sibling = add_session(
+            &mut browser,
+            "Other checkout",
+            "/worktree",
+            "/worktree",
+            base,
+            RuntimeStatus::Idle,
+            3,
+        );
+        let grandchild = add_session(
+            &mut browser,
+            "Nested",
+            "/repo",
+            "/repo",
+            base,
+            RuntimeStatus::Idle,
+            4,
+        );
+        let orphan = add_session(
+            &mut browser,
+            "Orphan",
+            "/repo",
+            "/repo",
+            base,
+            RuntimeStatus::Idle,
+            5,
+        );
+        for (child, parent_id) in [
+            (&child, parent.native_id.as_str()),
+            (&sibling, parent.native_id.as_str()),
+            (&grandchild, child.native_id.as_str()),
+            (&orphan, "missing-parent"),
+        ] {
+            let mut session = browser.saved_session(child).unwrap();
+            session.subagent = Some(Subagent {
+                parent_id: Some(parent_id.into()),
+                ..Subagent::default()
+            });
+            session.updated_at += 10;
+            browser.apply(crate::browser::Update::Page {
+                generation: browser.generation,
+                source: 0,
+                sessions: vec![session],
+                warnings: vec![],
+            });
+        }
+        let mut view = View {
+            history,
+            ..folder_view()
+        };
+        let graph = |browser: &Browser, view: &View| {
+            crate::git_sessions::annotations(browser, &view.history)
+                .into_iter()
+                .map(|row| {
+                    (
+                        row.session.key,
+                        row.family.depth,
+                        row.family.group,
+                        row.status,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let expanded = graph(&browser, &view);
+        assert!(expanded.iter().any(|(key, depth, group, status)| {
+            key == &parent
+                && *depth == 0
+                && group.count == 1
+                && group.expanded
+                && *status == RuntimeStatus::Unloaded
+        }));
+        assert!(
+            expanded
+                .iter()
+                .any(|(key, depth, _, _)| key == &sibling && *depth == 0)
+        );
+        assert!(
+            expanded
+                .iter()
+                .any(|(key, depth, _, _)| key == &orphan && *depth == 0)
+        );
+        assert!(view.folder_rows(&browser).iter().any(|row| {
+            matches!(row, FolderPaneRow::Conversation { key, family, .. } if key == &parent && family.count == 1)
+        }));
+        assert!(
+            expanded
+                .iter()
+                .any(|(key, depth, _, _)| key == &grandchild && *depth == 2)
+        );
+        let (sessions, _) = session_tree(&browser, browser.visible());
+        assert!(sessions.iter().any(|session| session.key == grandchild));
+        {
+            let mut presentation = view.git_sessions.borrow_mut();
+            presentation.sync(&browser, &view.history);
+            for (key, expected) in [
+                (&parent, "▾└─ Unloaded · Parent conversation [1]"),
+                (&child, "▾   └─ Idle · Square spec [1]"),
+                (&grandchild, "       └─ Idle · Nested"),
+            ] {
+                let (index, annotation) = presentation
+                    .annotations
+                    .iter()
+                    .enumerate()
+                    .find(|(_, row)| &row.session.key == key)
+                    .unwrap();
+                let line = Line::from(git_session_spans(
+                    &view,
+                    0,
+                    None,
+                    annotation,
+                    presentation.tree_prefix(index),
+                    true,
+                ));
+                assert!(line.to_string().ends_with(expected), "{line}");
+            }
+        }
+        browser.subagent_groups.insert(parent.clone(), false);
+        browser.selected = Some(grandchild);
+        let folders = view.folder_rows(&browser);
+        reconcile_subagent_selection(&mut browser, &mut view, &folders);
+        assert_eq!(browser.selected, Some(parent));
+        assert!(
+            !graph(&browser, &view)
+                .iter()
+                .any(|(key, _, _, _)| key == &child)
+        );
+        assert!(
+            browser
+                .search_results("Square spec")
+                .iter()
+                .any(|session| session.key == child)
+        );
+    }
+
+    #[tokio::test]
+    async fn git_session_tree_survives_live_status_changes_across_scroll() {
         use crate::domain::RuntimeStatus;
         use crate::git::{RefKind, RefLabel};
         use crate::git_sessions::Row;
@@ -11228,8 +11731,20 @@ mod cleanup_tests {
         };
         let mut presentation = view.git_sessions.borrow_mut();
         presentation.sync(&browser, &view.history);
-        let idle_width = git_session_status_width(&presentation);
-        assert_eq!(idle_width, 4);
+        let session_row = |p: &crate::git_sessions::Presentation| {
+            let (index, annotation) = p
+                .annotations
+                .iter()
+                .enumerate()
+                .find(|(_, a)| a.session.key == changing)
+                .unwrap();
+            (p.tree_prefix(index).to_owned(), annotation.status)
+        };
+        let (tree, _) = session_row(&presentation);
+        assert_eq!(
+            session_row(&presentation),
+            (tree.clone(), RuntimeStatus::Idle)
+        );
         assert!(
             presentation
                 .rows
@@ -11241,8 +11756,10 @@ mod cleanup_tests {
             .live
             .insert(changing.clone(), RuntimeStatus::Running);
         presentation.sync(&browser, &view.history);
-        let mixed_width = git_session_status_width(&presentation);
-        assert_eq!(mixed_width, 7);
+        assert_eq!(
+            session_row(&presentation),
+            (tree.clone(), RuntimeStatus::Running)
+        );
 
         presentation.selected = presentation
             .rows
@@ -11265,13 +11782,16 @@ mod cleanup_tests {
             presentation.annotations[annotation].status,
             RuntimeStatus::Idle
         );
-        assert_eq!(git_session_status_width(&presentation), mixed_width);
+        assert_eq!(
+            session_row(&presentation),
+            (tree.clone(), RuntimeStatus::Running)
+        );
 
         browser.sources[0]
             .live
-            .insert(changing, RuntimeStatus::Idle);
+            .insert(changing.clone(), RuntimeStatus::Idle);
         presentation.sync(&browser, &view.history);
-        assert_eq!(git_session_status_width(&presentation), idle_width);
+        assert_eq!(session_row(&presentation), (tree, RuntimeStatus::Idle));
     }
 
     #[tokio::test]

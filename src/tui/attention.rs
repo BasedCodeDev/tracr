@@ -1110,6 +1110,7 @@ mod tests {
                                 archived: *archived,
                                 can_accept_direct_input: None,
                                 source_kind: None,
+                                subagent: None,
                                 git: None,
                             },
                         )

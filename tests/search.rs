@@ -145,6 +145,7 @@ async fn background_search_reuses_cache_and_refresh_invalidates_it() {
         archived: false,
         can_accept_direct_input: None,
         source_kind: None,
+        subagent: None,
         git: None,
     };
     browser.apply(Update::Page {

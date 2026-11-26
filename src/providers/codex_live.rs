@@ -225,7 +225,9 @@ impl LiveClient {
                 (
                     None,
                     summary.map(|mut summary| {
-                        summary.title = title.as_deref().unwrap_or(UNSAVED_TITLE).into();
+                        if summary.subagent.is_none() {
+                            summary.title = title.as_deref().unwrap_or(UNSAVED_TITLE).into();
+                        }
                         summary
                     }),
                 )

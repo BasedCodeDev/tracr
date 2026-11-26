@@ -16,6 +16,7 @@ pub(super) enum Target {
     Folder(FolderFilter),
     Child(FolderFilter, SessionKey),
     Disclosure(FolderFilter),
+    Subagents(Box<Target>),
     Git(PathBuf, crate::git_sessions::Selection),
     Divider(Split, Rect),
     GitPane,
@@ -558,6 +559,12 @@ impl Router {
                 }
                 Some(Action::Continue)
             }
+            Some(Target::Subagents(target)) if event.kind == Kind::Down(MouseButton::Left) => {
+                if select_target(&target, browser, view) {
+                    return Some(execute_command(Command::ToggleSubagents, browser, view));
+                }
+                Some(Action::Continue)
+            }
             Some(Target::Actions) if event.kind == Kind::Down(MouseButton::Left) => {
                 super::open_help(browser, view);
                 Some(Action::Continue)
@@ -719,7 +726,7 @@ fn dialog_control(target: &Target, browser: &mut Browser, view: &mut View) -> Op
                 }
             } else {
                 let m = view.relink.as_mut()?;
-                if m.preview.is_some() {
+                if m.reviewing() {
                     view.relink_back = i == 0;
                     None
                 } else {
