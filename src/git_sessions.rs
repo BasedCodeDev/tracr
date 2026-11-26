@@ -7,7 +7,10 @@ use crate::{
     git_history::{History, Movement},
 };
 use ratatui::{style::Color, text::Line};
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Selection {
@@ -22,7 +25,7 @@ pub struct Annotation {
     pub oid: String,
     pub root: PathBuf,
     pub label: Option<String>,
-    branch: Option<String>,
+    pub(crate) branch: Option<String>,
 }
 
 pub(crate) struct WorktreeConversation {
@@ -144,7 +147,7 @@ pub enum Row {
 
 pub enum CommitSection {
     References(Vec<Line<'static>>),
-    Branch {
+    Checkout {
         heading: Vec<Line<'static>>,
         sessions: Vec<usize>,
     },
@@ -179,7 +182,7 @@ pub fn compose_rows(
                         );
                         continue;
                     }
-                    CommitSection::Branch { heading, sessions } => {
+                    CommitSection::Checkout { heading, sessions } => {
                         let start = result.len();
                         result.extend(
                             heading
@@ -228,6 +231,7 @@ fn commit_sections(
     indices: &[usize],
     annotations: &[Annotation],
     branch_colors: &BTreeMap<&str, (u8, Color)>,
+    detached_roots: &[PathBuf],
 ) -> Vec<CommitSection> {
     let labels = history.reference_labels(oid);
     let local_branches: std::collections::BTreeSet<_> = labels
@@ -236,12 +240,20 @@ fn commit_sections(
         .map(|label| label.name.as_str())
         .collect();
     let mut attached: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    let mut detached: BTreeMap<&Path, Vec<usize>> = detached_roots
+        .iter()
+        .map(|root| (root.as_path(), Vec::new()))
+        .collect();
     let mut unmatched = Vec::new();
     for &index in indices {
         match annotations[index].branch.as_deref() {
             Some(branch) if local_branches.contains(branch) => {
                 attached.entry(branch).or_default().push(index)
             }
+            None => detached
+                .entry(&annotations[index].root)
+                .or_default()
+                .push(index),
             _ => unmatched.push(index),
         }
     }
@@ -263,7 +275,7 @@ fn commit_sections(
             }
             continue;
         };
-        groups.push(CommitSection::Branch {
+        groups.push(CommitSection::Checkout {
             heading: history.wrap_reference_labels(width, [line]),
             sessions,
         });
@@ -274,6 +286,16 @@ fn commit_sections(
         sections.push(CommitSection::References(references));
     }
     sections.extend(groups);
+    for (root, sessions) in detached {
+        let heading = Line::from(format!(
+            "[Detached HEAD] {}",
+            crate::browser::safe_text(&root.display().to_string())
+        ));
+        sections.push(CommitSection::Checkout {
+            heading: history.wrap_reference_labels(width, [heading]),
+            sessions,
+        });
+    }
     if !unmatched.is_empty() {
         sections.push(CommitSection::Sessions(unmatched));
     }
@@ -298,6 +320,7 @@ pub struct Presentation {
     reference_layout: (Option<usize>, u64),
     reference_offset: usize,
     height: usize,
+    detached_roots: BTreeMap<String, Vec<PathBuf>>,
 }
 impl Presentation {
     pub fn sync(&mut self, browser: &Browser, history: &History) {
@@ -312,6 +335,24 @@ impl Presentation {
             history.rows.len(),
         );
         let annotations = annotations(browser, history);
+        let mut detached_roots: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+        if let Some(repo) = repository
+            .as_ref()
+            .and_then(|id| browser.repositories.get(id))
+        {
+            for worktree in repo
+                .worktrees
+                .iter()
+                .filter(|w| !w.bare && w.branch.is_none())
+            {
+                if let Some(head) = &worktree.head {
+                    detached_roots
+                        .entry(head.clone())
+                        .or_default()
+                        .push(worktree.path.clone());
+                }
+            }
+        }
         let old_offset = self.cursor().saturating_sub(self.top);
         let old_selection = self.selection.clone();
         let old_anchor = self.anchor_oid.clone();
@@ -327,9 +368,11 @@ impl Presentation {
         let rebuild = repository_changed
             || self.geometry != geometry
             || self.annotations != annotations
+            || self.detached_roots != detached_roots
             || self.reference_layout != reference_layout;
         if rebuild {
             self.annotations = annotations;
+            self.detached_roots = detached_roots;
             let oids: Vec<_> = self.annotations.iter().map(|a| a.oid.as_str()).collect();
             let mut branch_colors = BTreeMap::new();
             for annotation in &self.annotations {
@@ -352,6 +395,7 @@ impl Presentation {
                     indices,
                     &self.annotations,
                     &branch_colors,
+                    self.detached_roots.get(oid).map_or(&[], Vec::as_slice),
                 )
             });
             self.positions = self

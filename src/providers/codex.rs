@@ -1,4 +1,4 @@
-//! Read-only Codex adapter for metadata and searchable history. Never starts a turn.
+//! Codex adapter for session metadata, searchable history, and conversation forks.
 use super::{Cursor, ProviderError, SessionPage, SessionProvider};
 use crate::{config::SourceConfig, domain::*};
 use serde::{Deserialize, Serialize};
@@ -837,6 +837,84 @@ impl SessionProvider for CodexProvider {
         }
         Self::summary(&self.source, response["thread"].clone(), false).map(Some)
     }
+}
+
+pub(crate) async fn fork_into_checkout(
+    binary: &Path,
+    source: &SourceConfig,
+    parent: &SessionSummary,
+    target: &Path,
+) -> Result<SessionSummary, String> {
+    let origin = parent.cwd.as_deref().ok_or("Session folder is unknown.")?;
+    let destination = target.to_str().ok_or("Destination is not UTF-8.")?;
+    let mut rpc = Rpc::start(binary, &source.home)
+        .await
+        .map_err(|error| error.to_string())?;
+    let saved_parent = rpc
+        .call(
+            "thread/read",
+            json!({"threadId": parent.key.native_id, "includeTurns": false}),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    if saved_parent["thread"]["id"] != parent.key.native_id
+        || saved_parent["thread"]["cwd"].as_str().map(Path::new) != Some(origin)
+    {
+        return Err(
+            "The source session's checkout changed. Refresh sessions before forking.".into(),
+        );
+    }
+    crate::worktrees::validate_branch(origin, target).await?;
+    let response = rpc
+        .call(
+            "thread/fork",
+            json!({
+                "threadId": parent.key.native_id,
+                "cwd": destination,
+                "runtimeWorkspaceRoots": [destination],
+                "excludeTurns": true,
+                "deferGoalContinuation": true,
+            }),
+        )
+        .await
+        .map_err(|error| {
+            format!("Could not verify fork creation. Refresh sessions before retrying. {error}")
+        })?;
+    let id = response["thread"]["id"]
+        .as_str()
+        .filter(|id| !id.is_empty() && *id != parent.key.native_id)
+        .ok_or("Codex did not return a new session ID. Refresh sessions before retrying.")?;
+    let failure = |error: &str| {
+        format!("Fork {id} was created, but its checkout could not be verified. {error}")
+    };
+    if response["cwd"] != destination || response["runtimeWorkspaceRoots"] != json!([destination]) {
+        return Err(failure(
+            "Codex reported a different working directory or workspace root.",
+        ));
+    }
+    let saved = rpc
+        .call(
+            "thread/read",
+            json!({"threadId": id, "includeTurns": false}),
+        )
+        .await
+        .map_err(|error| failure(&error.to_string()))?;
+    let thread = &saved["thread"];
+    let session = CodexProvider::summary(source, thread.clone(), false)
+        .map_err(|error| failure(&error.to_string()))?;
+    if session.key.native_id != id || session.cwd.as_deref() != Some(target) {
+        return Err(failure(
+            "The saved session directory differs from the selected checkout.",
+        ));
+    }
+    if thread["forkedFromId"]
+        .as_str()
+        .is_some_and(|id| id != parent.key.native_id)
+    {
+        return Err(failure("The saved session has a different parent."));
+    }
+    rpc.close().await;
+    Ok(session)
 }
 
 /// Prepare an interactive session without creating or modifying stored records.

@@ -652,6 +652,12 @@ appears once in each applicable view. Newly started sessions join the lists
 as soon as Tracr verifies their identity. Use the arrow keys or **j/k** to
 select a session, **Enter** to open it, or **Esc** to go back.
 
+Select a Codex session and press **Shift+F**, or choose **Fork into worktree**
+from Actions. Choose an existing branch checkout and confirm its path to create
+a new conversation with the original history. In Git Worktrees, detached
+checkouts have their own headings and paths. Select a detached session and
+press **m** to move its conversation to a branch checkout in the same repository.
+
 Opening the same session from any of these views or from folder history reuses
 its running Codex UI and scrollback when available. Across Tracr windows, the
 latest attachment controls input and display size. Earlier attachments can

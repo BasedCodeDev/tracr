@@ -253,16 +253,16 @@ fn reference_and_session_rows_preserve_topology_across_every_fixture_and_prefix(
                     let heading = || ratatui::text::Line::from("[branch]");
                     match sessions {
                         [] => vec![],
-                        [only] => vec![CommitSection::Branch {
+                        [only] => vec![CommitSection::Checkout {
                             heading: vec![heading(), heading()],
                             sessions: vec![*only],
                         }],
                         [first, rest @ ..] => vec![
-                            CommitSection::Branch {
+                            CommitSection::Checkout {
                                 heading: vec![heading()],
                                 sessions: vec![*first],
                             },
-                            CommitSection::Branch {
+                            CommitSection::Checkout {
                                 heading: vec![heading()],
                                 sessions: rest.to_vec(),
                             },

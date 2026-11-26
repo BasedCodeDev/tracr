@@ -719,7 +719,7 @@ fn dialog_control(target: &Target, browser: &mut Browser, view: &mut View) -> Op
                 }
             } else {
                 let m = view.relink.as_mut()?;
-                if m.preview.is_some() {
+                if m.reviewing() {
                     view.relink_back = i == 0;
                     None
                 } else {

@@ -167,6 +167,7 @@ fn relink_modal_has_separate_confirmation_and_ignores_escape_while_busy() {
             busy: false,
             executing: false,
             error: None,
+            fork: false,
         }),
         ..View::default()
     };

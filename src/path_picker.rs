@@ -104,6 +104,7 @@ pub struct Picker {
     pub loading: bool,
     launch: PathBuf,
     move_source: Option<PathBuf>,
+    pub(crate) branches_only: bool,
     home: Option<PathBuf>,
     expanded: BTreeSet<PathBuf>,
     generation: u64,
@@ -129,6 +130,7 @@ impl Picker {
             loading: true,
             launch,
             move_source: None,
+            branches_only: false,
             home: dirs::home_dir(),
             expanded: BTreeSet::new(),
             generation: 0,
@@ -166,11 +168,22 @@ impl Picker {
     pub fn worktrees_active(&self) -> bool {
         self.worktrees.as_ref().is_some_and(|w| w.active)
     }
+    pub(crate) fn for_branch_checkout(launch: PathBuf, origin: PathBuf) -> Self {
+        let mut picker = Self::for_relink(launch, Some(origin));
+        picker.branches_only = true;
+        let worktrees = picker.worktrees.as_mut().expect("worktree picker");
+        worktrees.active = true;
+        worktrees.refresh();
+        picker
+    }
     pub fn worktree_validation(&self, input: &str) -> Option<(PathBuf, PathBuf)> {
         self.worktrees.as_ref().filter(|w| w.active).and_then(|w| {
             w.derived
                 .as_ref()
-                .filter(|p| p.to_str() == Some(input))
+                .filter(|p| {
+                    p.to_str() == Some(input)
+                        && (!self.branches_only || w.selected.as_ref() == Some(*p))
+                })
                 .map(|p| (w.origin.clone(), p.clone()))
         })
     }
@@ -194,6 +207,9 @@ impl Picker {
         self.edited = Instant::now();
     }
     pub fn paste(&mut self, input: &mut String, text: &str) {
+        if self.branches_only {
+            return;
+        }
         self.focus = 0;
         let text: String = text.chars().filter(|c| !c.is_control()).collect();
         self.caret = self.caret.min(input.len());
@@ -242,11 +258,11 @@ impl Picker {
     }
 
     pub fn key(&mut self, input: &mut String, key: KeyEvent) -> bool {
-        if let Some(w) = self
-            .worktrees
-            .as_mut()
-            .filter(|_| self.focus == 1 && matches!(key.code, KeyCode::Left | KeyCode::Right))
-        {
+        if let Some(w) = self.worktrees.as_mut().filter(|_| {
+            !self.branches_only
+                && self.focus == 1
+                && matches!(key.code, KeyCode::Left | KeyCode::Right)
+        }) {
             let want_worktrees = key.code == KeyCode::Right;
             if w.active == want_worktrees {
                 return false;
@@ -320,10 +336,25 @@ impl Picker {
             let w = self.worktrees.as_mut().unwrap();
             if !w.loading && w.fill(input) {
                 self.caret = input.len();
+                return self.branches_only && key.kind != crossterm::event::KeyEventKind::Repeat;
             }
             return false;
         }
         match key.code {
+            KeyCode::Tab if self.branches_only => {
+                self.focus = match self.focus {
+                    1 => 3,
+                    3 => 2,
+                    _ => 1,
+                };
+            }
+            KeyCode::BackTab if self.branches_only => {
+                self.focus = match self.focus {
+                    1 => 2,
+                    2 => 3,
+                    _ => 1,
+                };
+            }
             KeyCode::Tab => {
                 self.focus = match self.focus {
                     0 => 1,
@@ -364,6 +395,7 @@ impl Picker {
             KeyCode::Enter | KeyCode::Char(' ') if self.focus == 2 => {
                 return self.valid && !self.loading;
             }
+            _ if self.branches_only => {}
             KeyCode::Left if self.focus == 0 => self.caret = previous(input, self.caret),
             KeyCode::Right if self.focus == 0 => self.caret = next(input, self.caret),
             KeyCode::Home if self.focus == 0 => self.caret = 0,
@@ -415,7 +447,14 @@ impl Picker {
                 w.task = None;
                 w.rx = None;
                 match result {
-                    Ok(entries) => {
+                    Ok(mut entries) => {
+                        if self.branches_only {
+                            entries.retain(|row| row.branch.is_some());
+                            if entries.is_empty() {
+                                w.error =
+                                    Some("No branch checkouts found in this repository.".into());
+                            }
+                        }
                         w.entries = entries;
                         if w.selected.as_ref().is_some_and(|p| {
                             !w.entries
@@ -438,8 +477,12 @@ impl Picker {
                 }
             }
             self.loading = w.loading;
-            self.valid =
-                !input.is_empty() && resolve(input, &self.launch, self.home.as_deref()).is_dir();
+            self.valid = if self.branches_only {
+                w.derived == w.selected
+                    && w.derived.as_deref().and_then(Path::to_str) == Some(input.as_str())
+            } else {
+                !input.is_empty() && resolve(input, &self.launch, self.home.as_deref()).is_dir()
+            };
             self.error = w.error.clone();
             return;
         }
