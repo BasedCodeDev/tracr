@@ -1811,19 +1811,16 @@ fn git_session_status_span(status: crate::domain::RuntimeStatus) -> Span<'static
     )
 }
 
-fn git_session_status_width(presentation: &crate::git_sessions::Presentation) -> usize {
-    use unicode_width::UnicodeWidthStr;
-    presentation
-        .rows
-        .iter()
-        .filter_map(|row| match row {
-            crate::git_sessions::Row::Session { annotation, .. } => {
-                Some(open_session_label(presentation.annotations[*annotation].status).width())
-            }
-            _ => None,
-        })
-        .max()
-        .unwrap_or_default()
+fn conversation_spans(
+    status: crate::domain::RuntimeStatus,
+    title: &str,
+    count: usize,
+) -> [Span<'static>; 2] {
+    let mut label = format!(" · {title}");
+    if count > 0 {
+        label.push_str(&format!(" [{count}]"));
+    }
+    [git_session_status_span(status), Span::raw(label)]
 }
 
 fn git_session_spans(
@@ -1831,57 +1828,28 @@ fn git_session_spans(
     anchor: usize,
     connector: Option<usize>,
     annotation: &crate::git_sessions::Annotation,
-    last: bool,
+    tree: &str,
     grouped: bool,
-    status_width: usize,
 ) -> Vec<Span<'static>> {
     let mut spans = view.history.session_spans(anchor, connector);
-    let status = open_session_label(annotation.status);
-    let connector = if last { " └─ " } else { " ├─ " };
-    let connector_style = Style::default().fg(Color::White);
-    let family = annotation.family;
-    if grouped {
-        spans.push(Span::styled(
-            format!("{}{}", " ".repeat(family.indent()), connector.trim_start()),
-            connector_style,
-        ));
-    }
-    let padding =
-        " ".repeat(status_width.saturating_sub(unicode_width::UnicodeWidthStr::width(status)));
-    if !family.in_family() {
-        spans.push(Span::raw(padding.clone()));
-    } else if !grouped {
-        spans.push(Span::raw(" ".repeat(family.indent())));
-    }
+    let group = annotation.family.group;
     spans.push(Span::styled(
-        status.to_owned(),
-        Style::default().fg(session_status_color(annotation.status)),
-    ));
-    if grouped {
-        spans.push(Span::raw(if family.in_family() {
-            format!("{padding} · ")
+        if group.count > 0 {
+            group.disclosure()
         } else {
-            " ".into()
-        }));
-    } else {
-        spans.push(Span::styled(connector, connector_style));
-    }
-    if family.group.count > 0 {
-        spans.push(Span::styled(
-            family.group.disclosure(),
-            Style::default().fg(Color::Cyan),
-        ));
-        spans.push(Span::raw(" "));
-    } else if family.in_family() {
-        spans.push(Span::raw("  "));
-    }
-    spans.push(Span::styled(
-        safe_text(&annotation.session.title),
-        Style::default().add_modifier(Modifier::BOLD),
+            " "
+        },
+        Style::default().fg(Color::Cyan),
     ));
-    if family.group.count > 0 {
-        spans.push(Span::raw(format!(" [{}]", family.group.count)));
-    }
+    spans.push(Span::styled(
+        tree.to_owned(),
+        Style::default().fg(Color::White),
+    ));
+    spans.extend(conversation_spans(
+        annotation.status,
+        &safe_text(&annotation.session.title),
+        group.count,
+    ));
     if let Some(label) = annotation.label.as_ref().filter(|_| !grouped) {
         spans.push(Span::styled(
             format!("  {}", safe_text(label)),
@@ -2253,8 +2221,6 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
             }
             let commits_above = presentation.commits_above(range.start);
             let selected = presentation.cursor().saturating_sub(range.start);
-            // Use all loaded rows, so scrolling does not shift the status column.
-            let status_width = git_session_status_width(&presentation);
             // Commit subjects, session annotations, and labels in very narrow panes can pan.
             let requested = view.history.horizontal.get();
             view.history.clamp_horizontal(width);
@@ -2272,16 +2238,15 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
                         annotation,
                         connector,
                         heading,
-                        last,
+                        ..
                     } => Some(
                         git_session_spans(
                             view,
                             *anchor,
                             *connector,
                             &presentation.annotations[*annotation],
-                            *last,
+                            presentation.tree_prefix(*annotation),
                             heading.is_some(),
-                            status_width,
                         )
                         .iter()
                         .map(|s| unicode_width::UnicodeWidthStr::width(s.content.as_ref()))
@@ -2316,15 +2281,14 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
                             annotation,
                             connector,
                             heading,
-                            last,
+                            ..
                         } => git_session_spans(
                             view,
                             *anchor,
                             *connector,
                             &presentation.annotations[*annotation],
-                            *last,
+                            presentation.tree_prefix(*annotation),
                             heading.is_some(),
-                            status_width,
                         ),
                     };
                     // References carry the activity style assigned by branch status.
@@ -2398,42 +2362,29 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
                             anchor,
                             annotation,
                             connector,
-                            heading,
-                            last,
+                            ..
                         } = row
+                            && presentation.annotations[*annotation].family.group.count > 0
                         {
-                            let annotation = &presentation.annotations[*annotation];
-                            if annotation.family.group.count > 0 {
-                                let spans = git_session_spans(
-                                    view,
-                                    *anchor,
-                                    *connector,
-                                    annotation,
-                                    *last,
-                                    heading.is_some(),
-                                    status_width,
+                            let column: usize = view
+                                .history
+                                .session_spans(*anchor, *connector)
+                                .iter()
+                                .map(Span::width)
+                                .sum();
+                            if let Some(column) =
+                                column.checked_sub(offset).filter(|&column| column < width)
+                            {
+                                let marker = if state.selected().is_some() { 2 } else { 0 };
+                                hits.add(
+                                    Rect::new(
+                                        body.x + marker + column as u16,
+                                        body.y + y as u16,
+                                        1,
+                                        1,
+                                    ),
+                                    mouse::Target::Subagents(Box::new(target)),
                                 );
-                                let column: usize = spans
-                                    .iter()
-                                    .take_while(|span| {
-                                        span.content != annotation.family.group.disclosure()
-                                    })
-                                    .map(Span::width)
-                                    .sum();
-                                if let Some(column) =
-                                    column.checked_sub(offset).filter(|&column| column < width)
-                                {
-                                    let marker = if state.selected().is_some() { 2 } else { 0 };
-                                    hits.add(
-                                        Rect::new(
-                                            body.x + marker + column as u16,
-                                            body.y + y as u16,
-                                            1,
-                                            1,
-                                        ),
-                                        mouse::Target::Subagents(Box::new(target)),
-                                    );
-                                }
                             }
                         }
                     }
@@ -2713,6 +2664,7 @@ impl OpenSessionPicker {
                         String::new(),
                         *status,
                         &title,
+                        0,
                         width,
                     ))
                 })
@@ -4853,39 +4805,7 @@ fn graph_viewport(spans: Vec<Span<'static>>, offset: usize, width: usize) -> Lin
 /// Draw connectors from the complete displayed hierarchy, including projected
 /// worktrees. Filesystem parents and viewport boundaries are not tree endings.
 fn folder_tree_prefixes(rows: &[FolderPaneRow]) -> Vec<String> {
-    let mut later_sibling = vec![false; rows.len()];
-    let mut depths = Vec::new();
-    for (index, row) in rows.iter().enumerate().rev() {
-        let depth = row.depth();
-        while depths.last().is_some_and(|sibling| *sibling > depth) {
-            depths.pop();
-        }
-        later_sibling[index] = depths.last() == Some(&depth);
-        if !later_sibling[index] {
-            depths.push(depth);
-        }
-    }
-    let mut ancestors = Vec::new();
-    rows.iter()
-        .enumerate()
-        .map(|(index, row)| {
-            let depth = row.depth();
-            ancestors.resize(depth + 1, false);
-            ancestors[depth] = later_sibling[index];
-            let mut prefix = String::new();
-            if depth > 0 {
-                for &continues in ancestors.iter().take(depth.min(20)).skip(1) {
-                    prefix.push_str(if continues { "│  " } else { "   " });
-                }
-                prefix.push_str(if later_sibling[index] {
-                    "├─ "
-                } else {
-                    "└─ "
-                });
-            }
-            prefix
-        })
-        .collect()
+    crate::subagents::tree_prefixes(&rows.iter().map(FolderPaneRow::depth).collect::<Vec<_>>())
 }
 
 #[cfg(test)]
@@ -4956,17 +4876,12 @@ fn folder_conversation_line(
     prefix: String,
     status: crate::domain::RuntimeStatus,
     title: &str,
+    count: usize,
     width: usize,
 ) -> Line<'static> {
-    clip_folder_line(
-        Line::from(vec![
-            Span::raw(prefix),
-            git_session_status_span(status),
-            Span::raw(format!(" · {title}")),
-        ]),
-        width,
-        Style::default(),
-    )
+    let mut spans = vec![Span::raw(prefix)];
+    spans.extend(conversation_spans(status, title, count));
+    clip_folder_line(Line::from(spans), width, Style::default())
 }
 
 fn folder_title(browser: &Browser, width: u16) -> String {
@@ -5112,13 +5027,7 @@ fn draw_pane_targets(
                     family,
                     ..
                 } => {
-                    let label = (family.count > 0).then(|| format!("{title} [{}]", family.count));
-                    folder_conversation_line(
-                        prefix.to_owned(),
-                        *status,
-                        label.as_deref().unwrap_or(title),
-                        width,
-                    )
+                    folder_conversation_line(prefix.to_owned(), *status, title, family.count, width)
                 }
             };
             let items: Vec<_> = folders
@@ -11337,8 +11246,6 @@ mod cleanup_tests {
         );
         use unicode_width::UnicodeWidthStr;
         let mut annotation = selected_git_session(&browser, &view).unwrap();
-        let mut name_column = None;
-        let status_width = 8;
         for status in [
             crate::domain::RuntimeStatus::Idle,
             crate::domain::RuntimeStatus::Running,
@@ -11357,7 +11264,7 @@ mod cleanup_tests {
             },
         ] {
             annotation.status = status;
-            let spans = git_session_spans(&view, 0, None, &annotation, true, false, status_width);
+            let spans = git_session_spans(&view, 0, None, &annotation, "└─ ", false);
             assert_eq!(
                 spans
                     .iter()
@@ -11381,16 +11288,15 @@ mod cleanup_tests {
                 crate::domain::RuntimeStatus::Waiting { approval: true, .. } => "Approval",
                 _ => "Input",
             };
-            assert!(line[..title_start].ends_with(&format!("{expected:>8} └─ ")));
+            assert!(line[..title_start].ends_with(&format!("└─ {expected} · ")));
             assert_eq!(&line[title_start..], "Implement login 界  feature");
             let title_end = column + annotation.session.title.width();
             let clipped = graph_viewport(spans, 0, title_end + 2).to_string();
             assert!(clipped.trim_end().ends_with("Implement login 界"));
-            let continuing: String =
-                git_session_spans(&view, 0, None, &annotation, false, false, status_width)
-                    .iter()
-                    .map(|span| span.content.as_ref())
-                    .collect();
+            let continuing: String = git_session_spans(&view, 0, None, &annotation, "├─ ", false)
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect();
             assert_eq!(continuing, line.replace(" └─ ", " ├─ "));
             let prefix: String = view
                 .history
@@ -11398,8 +11304,7 @@ mod cleanup_tests {
                 .iter()
                 .map(|span| span.content.as_ref())
                 .collect();
-            assert_eq!(column, prefix.width() + 12);
-            assert_eq!(*name_column.get_or_insert(column), column);
+            assert_eq!(column, prefix.width() + 7 + expected.width());
         }
         for (width, height) in [(119, 40), (80, 24), (60, 20), (40, 16), (12, 9)] {
             let mut terminal =
@@ -11413,7 +11318,7 @@ mod cleanup_tests {
                     .iter()
                     .map(|c| c.symbol())
                     .collect();
-                let (_, after_title) = text.split_once("Input └─ Implement login 界").unwrap();
+                let (_, after_title) = text.split_once("└─ Input · Implement login 界").unwrap();
                 assert!(after_title.trim_start().starts_with("feature"));
             }
         }
@@ -11591,7 +11496,7 @@ mod cleanup_tests {
         assert_eq!(row("Feature runner"), feature + 2);
         assert!(lines[feature + 2].contains("└─"));
         for index in [main + 1, feature + 1, feature + 2] {
-            assert!(!lines[index].contains('·'));
+            assert!(lines[index].contains('·'));
         }
         let detached = row("[Detached HEAD] /detached");
         assert_eq!(detached, feature + 3);
@@ -11741,6 +11646,31 @@ mod cleanup_tests {
         );
         let (sessions, _) = session_tree(&browser, browser.visible());
         assert!(sessions.iter().any(|session| session.key == grandchild));
+        {
+            let mut presentation = view.git_sessions.borrow_mut();
+            presentation.sync(&browser, &view.history);
+            for (key, expected) in [
+                (&parent, "▾└─ Unloaded · Parent conversation [1]"),
+                (&child, "▾   └─ Idle · Square spec [1]"),
+                (&grandchild, "       └─ Idle · Nested"),
+            ] {
+                let (index, annotation) = presentation
+                    .annotations
+                    .iter()
+                    .enumerate()
+                    .find(|(_, row)| &row.session.key == key)
+                    .unwrap();
+                let line = Line::from(git_session_spans(
+                    &view,
+                    0,
+                    None,
+                    annotation,
+                    presentation.tree_prefix(index),
+                    true,
+                ));
+                assert!(line.to_string().ends_with(expected), "{line}");
+            }
+        }
         browser.subagent_groups.insert(parent.clone(), false);
         browser.selected = Some(grandchild);
         let folders = view.folder_rows(&browser);
@@ -11760,7 +11690,7 @@ mod cleanup_tests {
     }
 
     #[tokio::test]
-    async fn git_session_status_width_follows_live_status_across_scroll() {
+    async fn git_session_tree_survives_live_status_changes_across_scroll() {
         use crate::domain::RuntimeStatus;
         use crate::git::{RefKind, RefLabel};
         use crate::git_sessions::Row;
@@ -11801,8 +11731,20 @@ mod cleanup_tests {
         };
         let mut presentation = view.git_sessions.borrow_mut();
         presentation.sync(&browser, &view.history);
-        let idle_width = git_session_status_width(&presentation);
-        assert_eq!(idle_width, 4);
+        let session_row = |p: &crate::git_sessions::Presentation| {
+            let (index, annotation) = p
+                .annotations
+                .iter()
+                .enumerate()
+                .find(|(_, a)| a.session.key == changing)
+                .unwrap();
+            (p.tree_prefix(index).to_owned(), annotation.status)
+        };
+        let (tree, _) = session_row(&presentation);
+        assert_eq!(
+            session_row(&presentation),
+            (tree.clone(), RuntimeStatus::Idle)
+        );
         assert!(
             presentation
                 .rows
@@ -11814,8 +11756,10 @@ mod cleanup_tests {
             .live
             .insert(changing.clone(), RuntimeStatus::Running);
         presentation.sync(&browser, &view.history);
-        let mixed_width = git_session_status_width(&presentation);
-        assert_eq!(mixed_width, 7);
+        assert_eq!(
+            session_row(&presentation),
+            (tree.clone(), RuntimeStatus::Running)
+        );
 
         presentation.selected = presentation
             .rows
@@ -11838,13 +11782,16 @@ mod cleanup_tests {
             presentation.annotations[annotation].status,
             RuntimeStatus::Idle
         );
-        assert_eq!(git_session_status_width(&presentation), mixed_width);
+        assert_eq!(
+            session_row(&presentation),
+            (tree.clone(), RuntimeStatus::Running)
+        );
 
         browser.sources[0]
             .live
-            .insert(changing, RuntimeStatus::Idle);
+            .insert(changing.clone(), RuntimeStatus::Idle);
         presentation.sync(&browser, &view.history);
-        assert_eq!(git_session_status_width(&presentation), idle_width);
+        assert_eq!(session_row(&presentation), (tree, RuntimeStatus::Idle));
     }
 
     #[tokio::test]

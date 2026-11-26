@@ -103,3 +103,41 @@ pub(crate) fn layout<'a, T>(
     }));
     visible
 }
+
+pub(crate) fn tree_prefixes(depths: &[usize]) -> Vec<String> {
+    let mut later_sibling = vec![false; depths.len()];
+    let mut sibling_depths = Vec::new();
+    for (index, &depth) in depths.iter().enumerate().rev() {
+        while sibling_depths
+            .last()
+            .is_some_and(|sibling| *sibling > depth)
+        {
+            sibling_depths.pop();
+        }
+        later_sibling[index] = sibling_depths.last() == Some(&depth);
+        if !later_sibling[index] {
+            sibling_depths.push(depth);
+        }
+    }
+    let mut ancestors = Vec::new();
+    depths
+        .iter()
+        .enumerate()
+        .map(|(index, &depth)| {
+            ancestors.resize(depth + 1, false);
+            ancestors[depth] = later_sibling[index];
+            let mut prefix = String::new();
+            if depth > 0 {
+                for &continues in ancestors.iter().take(depth.min(20)).skip(1) {
+                    prefix.push_str(if continues { "│  " } else { "   " });
+                }
+                prefix.push_str(if later_sibling[index] {
+                    "├─ "
+                } else {
+                    "└─ "
+                });
+            }
+            prefix
+        })
+        .collect()
+}

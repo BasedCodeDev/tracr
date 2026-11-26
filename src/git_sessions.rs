@@ -315,10 +315,49 @@ fn commit_sections(
     sections
 }
 
+fn session_tree_prefixes(rows: &[Row], annotations: &[Annotation]) -> Vec<String> {
+    let section_key = |row: &Row| match row {
+        Row::Session {
+            anchor,
+            heading,
+            annotation,
+            ..
+        } => Some((*anchor, *heading, &annotations[*annotation].root)),
+        _ => None,
+    };
+    let mut prefixes = vec![String::new(); annotations.len()];
+    for section in
+        rows.chunk_by(|a, b| section_key(a).is_some_and(|key| Some(key) == section_key(b)))
+    {
+        if !matches!(section[0], Row::Session { .. }) {
+            continue;
+        }
+        let indices: Vec<_> = section
+            .iter()
+            .filter_map(|row| match row {
+                Row::Session { annotation, .. } => Some(*annotation),
+                _ => None,
+            })
+            .collect();
+        let depths: Vec<_> = indices
+            .iter()
+            .map(|&index| annotations[index].family.depth + 1)
+            .collect();
+        for (index, prefix) in indices
+            .into_iter()
+            .zip(crate::subagents::tree_prefixes(&depths))
+        {
+            prefixes[index] = prefix;
+        }
+    }
+    prefixes
+}
+
 #[derive(Default)]
 pub struct Presentation {
     pub rows: Vec<Row>,
     pub annotations: Vec<Annotation>,
+    tree_prefixes: Vec<String>,
     pub selected: usize,
     selectable: Vec<usize>,
     commit_positions: Vec<usize>,
@@ -411,6 +450,7 @@ impl Presentation {
                     self.detached_roots.get(oid).map_or(&[], Vec::as_slice),
                 )
             });
+            self.tree_prefixes = session_tree_prefixes(&self.rows, &self.annotations);
             self.positions = self
                 .rows
                 .iter()
@@ -483,6 +523,9 @@ impl Presentation {
             .and_then(|i| history.rows.get(i))
             .and_then(|r| r.oid.clone());
         self.history_oid = history_oid;
+    }
+    pub(crate) fn tree_prefix(&self, annotation: usize) -> &str {
+        &self.tree_prefixes[annotation]
     }
     pub(crate) fn key(&self, row: &Row, history: &History) -> Option<Selection> {
         match row {
