@@ -1,4 +1,4 @@
-use crate::domain::{RuntimeStatus, SessionKey, SessionSummary};
+use crate::domain::{SessionKey, SessionSummary};
 use std::{collections::BTreeMap, path::Path};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -20,16 +20,23 @@ pub(crate) struct Row {
     pub group: Group,
 }
 
+impl Row {
+    pub fn indent(self) -> usize {
+        self.depth * 4
+    }
+
+    pub fn in_family(self) -> bool {
+        self.depth > 0 || self.group.count > 0
+    }
+}
+
 pub(crate) fn layout<'a, T>(
     items: &'a [T],
-    describe: impl Fn(&'a T) -> (&'a SessionSummary, RuntimeStatus, Option<&'a Path>),
+    describe: impl Fn(&'a T) -> (&'a SessionSummary, Option<&'a Path>),
     overrides: &BTreeMap<SessionKey, bool>,
 ) -> Vec<Row> {
     let items: Vec<_> = items.iter().map(describe).collect();
-    if !items
-        .iter()
-        .any(|(session, _, _)| session.subagent.is_some())
-    {
+    if !items.iter().any(|(session, _)| session.subagent.is_some()) {
         return (0..items.len())
             .map(|index| Row {
                 index,
@@ -40,14 +47,14 @@ pub(crate) fn layout<'a, T>(
     let indices: BTreeMap<_, _> = items
         .iter()
         .enumerate()
-        .map(|(i, (session, _, _))| (&session.key, i))
+        .map(|(i, (session, _))| (&session.key, i))
         .collect();
     let parents: Vec<_> = items
         .iter()
         .enumerate()
-        .map(|(i, (session, _, root))| {
+        .map(|(i, (session, root))| {
             let parent = *indices.get(&session.parent_key()?)?;
-            (parent != i && root.is_some() && *root == items[parent].2).then_some(parent)
+            (parent != i && root.is_some() && *root == items[parent].1).then_some(parent)
         })
         .collect();
     let mut children = vec![Vec::new(); items.len()];
@@ -59,45 +66,26 @@ pub(crate) fn layout<'a, T>(
             roots.push(i);
         }
     }
-    let mut ordered = Vec::new();
-    let mut stack = roots.iter().rev().copied().collect::<Vec<_>>();
-    let mut active: Vec<_> = items
-        .iter()
-        .map(|(_, status, _)| {
-            matches!(
-                status,
-                RuntimeStatus::Running | RuntimeStatus::Waiting { .. }
-            )
-        })
-        .collect();
-    while let Some(index) = stack.pop() {
-        ordered.push(index);
-        stack.extend(children[index].iter().rev().copied());
-    }
     let mut reachable = vec![false; items.len()];
-    let mut expand = vec![false; items.len()];
-    for index in ordered.into_iter().rev() {
+    let mut stack = roots.clone();
+    while let Some(index) = stack.pop() {
         reachable[index] = true;
-        expand[index] = overrides
-            .get(&items[index].0.key)
-            .copied()
-            .unwrap_or_else(|| children[index].iter().any(|&child| active[child]));
-        if let Some(parent) = parents[index] {
-            active[parent] |= active[index];
-        }
+        stack.extend(children[index].iter().copied());
     }
     let mut visible = Vec::new();
     let mut stack: Vec<_> = roots.into_iter().rev().map(|index| (index, 0)).collect();
     while let Some((index, depth)) = stack.pop() {
+        let has_children = !children[index].is_empty();
+        let expanded = has_children && overrides.get(&items[index].0.key).copied().unwrap_or(true);
         visible.push(Row {
             index,
             depth,
             group: Group {
                 count: children[index].len(),
-                expanded: expand[index],
+                expanded,
             },
         });
-        if expand[index] {
+        if expanded {
             stack.extend(
                 children[index]
                     .iter()

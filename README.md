@@ -653,9 +653,9 @@ as soon as Tracr verifies their identity. Use the arrow keys or **j/k** to
 select a session, **Enter** to open it, or **Esc** to go back.
 
 Folders, Sessions, and Git Worktrees group Codex subagents under their parent
-conversation in the same checkout. Groups open automatically while a subagent
-is running or waiting. Click the disclosure or use **Expand subagents** and
-**Collapse subagents** in Actions to set the group state for this Tracr run.
+conversation in the same checkout. Groups start expanded. Click the disclosure
+or use **Expand subagents** and **Collapse subagents** in Actions to set the
+group state for this Tracr run.
 
 Select a Codex session and press **Shift+F**, or choose **Fork into worktree**
 from Actions. Choose an existing branch checkout and confirm its path to create

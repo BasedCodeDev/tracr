@@ -450,13 +450,7 @@ fn session_tree(
 ) {
     let rows = crate::subagents::layout(
         &sessions,
-        |session| {
-            (
-                session,
-                browser.runtime_status(&session.key),
-                browser.conversation_root(session),
-            )
-        },
+        |session| (session, browser.conversation_root(session)),
         &browser.subagent_groups,
     );
     let mut sessions: Vec<_> = sessions.into_iter().map(Some).collect();
@@ -755,7 +749,7 @@ impl View {
                     .collect();
                 let families = crate::subagents::layout(
                     &members,
-                    |(_, session, status)| (session, *status, browser.conversation_root(session)),
+                    |(_, session, _)| (session, browser.conversation_root(session)),
                     &browser.subagent_groups,
                 );
                 rows.extend(families.into_iter().map(|family| {
@@ -1845,36 +1839,49 @@ fn git_session_spans(
     let status = open_session_label(annotation.status);
     let connector = if last { " └─ " } else { " ├─ " };
     let connector_style = Style::default().fg(Color::White);
+    let family = annotation.family;
     if grouped {
-        spans.push(Span::styled(connector.trim_start(), connector_style));
+        spans.push(Span::styled(
+            format!("{}{}", " ".repeat(family.indent()), connector.trim_start()),
+            connector_style,
+        ));
     }
-    spans.push(Span::raw(" ".repeat(
-        status_width.saturating_sub(unicode_width::UnicodeWidthStr::width(status)),
-    )));
+    let padding =
+        " ".repeat(status_width.saturating_sub(unicode_width::UnicodeWidthStr::width(status)));
+    if !family.in_family() {
+        spans.push(Span::raw(padding.clone()));
+    } else if !grouped {
+        spans.push(Span::raw(" ".repeat(family.indent())));
+    }
     spans.push(Span::styled(
         status.to_owned(),
         Style::default().fg(session_status_color(annotation.status)),
     ));
     if grouped {
-        spans.push(Span::raw(" "));
+        spans.push(Span::raw(if family.in_family() {
+            format!("{padding} · ")
+        } else {
+            " ".into()
+        }));
     } else {
         spans.push(Span::styled(connector, connector_style));
     }
-    if annotation.family.depth > 0 {
-        spans.push(Span::raw("  ".repeat(annotation.family.depth)));
-    }
-    if annotation.family.group.count > 0 {
-        let group = annotation.family.group;
+    if family.group.count > 0 {
         spans.push(Span::styled(
-            group.disclosure(),
+            family.group.disclosure(),
             Style::default().fg(Color::Cyan),
         ));
-        spans.push(Span::raw(format!(" {} ", group.count)));
+        spans.push(Span::raw(" "));
+    } else if family.in_family() {
+        spans.push(Span::raw("  "));
     }
     spans.push(Span::styled(
         safe_text(&annotation.session.title),
         Style::default().add_modifier(Modifier::BOLD),
     ));
+    if family.group.count > 0 {
+        spans.push(Span::raw(format!(" [{}]", family.group.count)));
+    }
     if let Some(label) = annotation.label.as_ref().filter(|_| !grouped) {
         spans.push(Span::styled(
             format!("  {}", safe_text(label)),
@@ -5105,7 +5112,7 @@ fn draw_pane_targets(
                     family,
                     ..
                 } => {
-                    let label = (family.count > 0).then(|| format!("[{}] {title}", family.count));
+                    let label = (family.count > 0).then(|| format!("{title} [{}]", family.count));
                     folder_conversation_line(
                         prefix.to_owned(),
                         *status,
@@ -5319,30 +5326,47 @@ fn draw_pane_targets(
             let manager = view.terminals.borrow();
             let title_line = |session: &crate::domain::SessionSummary,
                               family: crate::subagents::Row| {
-                let mut prefix = "  ".repeat(family.depth);
+                let mut prefix = " ".repeat(family.indent());
                 if family.group.count > 0 {
-                    prefix.push_str(&format!(
-                        "{} {} ",
-                        family.group.disclosure(),
-                        family.group.count
-                    ));
+                    prefix.push_str(family.group.disclosure());
+                    prefix.push(' ');
+                } else if family.in_family() {
+                    prefix.push_str("  ");
                 }
                 let width = inner
                     .width
                     .saturating_sub(2 + prefix.chars().count() as u16);
-                let (mut line, status) = if let Some(terminal) = manager
+                let (title, status) = if let Some(terminal) = manager
                     .open_terminals()
                     .find(|terminal| terminal.resume_key() == Some(&session.key))
                 {
-                    let status = manager.conversation_status(terminal, browser);
-                    let title = manager.display_title(terminal, browser);
                     (
-                        session_label(&title, session.archived, status, width),
-                        status,
+                        manager.display_title(terminal, browser),
+                        manager.conversation_status(terminal, browser),
                     )
                 } else {
-                    let status = browser.runtime_status(&session.key);
-                    (session_title(session, status, width), status)
+                    (
+                        safe_text(&session.title),
+                        browser.runtime_status(&session.key),
+                    )
+                };
+                let mut line = if family.in_family() {
+                    let count = (family.group.count > 0)
+                        .then(|| format!(" [{}]", family.group.count))
+                        .unwrap_or_default();
+                    let archived = if session.archived { "[archived] " } else { "" };
+                    Line::from(graph_viewport(
+                        vec![
+                            git_session_status_span(status),
+                            Span::raw(format!(" · {archived}")),
+                            Span::styled(title, Style::default().add_modifier(Modifier::BOLD)),
+                            Span::raw(count),
+                        ],
+                        0,
+                        usize::from(width),
+                    ))
+                } else {
+                    session_label(&title, session.archived, status, width)
                 };
                 if !prefix.is_empty() {
                     line.spans
@@ -5356,10 +5380,18 @@ fn draw_pane_targets(
                 .map(|(s, family)| {
                     ListItem::new(vec![
                         title_line(s, *family).0,
-                        if manager.owns(&s.key) {
-                            Line::from("Open here · Enter → Open · Del → Stop")
-                        } else {
-                            session_metadata(browser, s, now)
+                        {
+                            let mut metadata = if manager.owns(&s.key) {
+                                Line::from("Open here · Enter → Open · Del → Stop")
+                            } else {
+                                session_metadata(browser, s, now)
+                            };
+                            if family.in_family() {
+                                metadata
+                                    .spans
+                                    .insert(0, Span::raw(" ".repeat(family.indent() + 2)));
+                            }
+                            metadata
                         },
                         Line::default(),
                     ])
@@ -5464,7 +5496,7 @@ fn draw_pane_targets(
                     });
                 let marker = if state.selected().is_some() { 2 } else { 0 };
                 for (i, (session, family)) in sessions.iter().zip(&families).enumerate() {
-                    let x = marker + family.depth * 2;
+                    let x = marker + family.indent();
                     if family.group.count > 0
                         && x < usize::from(inner.width)
                         && let Some(y) = (i * 3).checked_sub(top).filter(|&y| y < visible_rows)
@@ -11611,7 +11643,7 @@ mod cleanup_tests {
         );
         let child = add_session(
             &mut browser,
-            "Subagent · Square spec",
+            "Square spec",
             "/repo",
             "/repo",
             base,
@@ -11620,7 +11652,7 @@ mod cleanup_tests {
         );
         let sibling = add_session(
             &mut browser,
-            "Subagent · Other checkout",
+            "Other checkout",
             "/worktree",
             "/worktree",
             base,
@@ -11629,7 +11661,7 @@ mod cleanup_tests {
         );
         let grandchild = add_session(
             &mut browser,
-            "Subagent · Nested",
+            "Nested",
             "/repo",
             "/repo",
             base,
@@ -11638,7 +11670,7 @@ mod cleanup_tests {
         );
         let orphan = add_session(
             &mut browser,
-            "Subagent · Orphan",
+            "Orphan",
             "/repo",
             "/repo",
             base,
@@ -11681,36 +11713,27 @@ mod cleanup_tests {
                 })
                 .collect::<Vec<_>>()
         };
-        let collapsed = graph(&browser, &view);
-        assert!(collapsed.iter().any(|(key, depth, group, status)| {
+        let expanded = graph(&browser, &view);
+        assert!(expanded.iter().any(|(key, depth, group, status)| {
             key == &parent
                 && *depth == 0
                 && group.count == 1
-                && !group.expanded
+                && group.expanded
                 && *status == RuntimeStatus::Unloaded
         }));
         assert!(
-            collapsed
+            expanded
                 .iter()
                 .any(|(key, depth, _, _)| key == &sibling && *depth == 0)
         );
         assert!(
-            collapsed
+            expanded
                 .iter()
                 .any(|(key, depth, _, _)| key == &orphan && *depth == 0)
-        );
-        assert!(
-            !collapsed
-                .iter()
-                .any(|(key, _, _, _)| key == &child || key == &grandchild)
         );
         assert!(view.folder_rows(&browser).iter().any(|row| {
             matches!(row, FolderPaneRow::Conversation { key, family, .. } if key == &parent && family.count == 1)
         }));
-        browser.sources[0]
-            .live
-            .insert(grandchild.clone(), RuntimeStatus::Running);
-        let expanded = graph(&browser, &view);
         assert!(
             expanded
                 .iter()

@@ -97,17 +97,14 @@ fn subagent_title(agent: &Subagent) -> String {
         let task = task.replace(['_', '-'], " ");
         let task = task.trim();
         if let Some(first) = task.chars().next() {
-            return format!(
-                "Subagent · {}{}",
-                first.to_uppercase(),
-                &task[first.len_utf8()..]
-            );
+            return format!("{}{}", first.to_uppercase(), &task[first.len_utf8()..]);
         }
     }
     agent
         .nickname
         .as_ref()
-        .map_or_else(|| "Subagent".into(), |name| format!("Subagent · {name}"))
+        .cloned()
+        .unwrap_or_else(|| "Unnamed agent".into())
 }
 
 #[cfg(test)]
@@ -120,7 +117,7 @@ fn spawned_metadata_names_children_and_excludes_forks() {
         let mut thread = json!({"id":"01a212ec-778c-7390-bb58-25009eba9b21","source":source});
         let agent = subagent(&thread).unwrap();
         assert_eq!(agent.parent_id.as_deref(), Some("parent"));
-        assert_eq!(subagent_title(&agent), "Subagent · Square spec");
+        assert_eq!(subagent_title(&agent), "Square spec");
         assert_eq!(context_title(&thread), None);
         thread["name"] = json!("Explicit name");
         assert_eq!(context_title(&thread), Some("Explicit name"));

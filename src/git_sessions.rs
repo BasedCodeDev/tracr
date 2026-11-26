@@ -130,7 +130,7 @@ pub fn annotations(browser: &Browser, history: &History) -> Vec<Annotation> {
     });
     crate::subagents::layout(
         &result,
-        |row| (&row.session, row.status, Some(row.root.as_path())),
+        |row| (&row.session, Some(row.root.as_path())),
         &browser.subagent_groups,
     )
     .into_iter()
