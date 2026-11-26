@@ -2643,33 +2643,12 @@ impl OpenSessionPicker {
         if rows.is_empty() {
             frame.render_widget(Paragraph::new("No open sessions"), list_area);
         } else {
+            let list_area = scrollbar::content_area(list_area, rows.len());
             let width = usize::from(list_area.width.saturating_sub(2));
             let items: Vec<_> = rows
                 .iter()
-                .map(|(session, status)| {
-                    let location = session
-                        .cwd
-                        .as_deref()
-                        .map(|path| path_suffix(path, width / 3));
-                    let title = location.map_or_else(
-                        || safe_text(&session.title),
-                        |location| {
-                            format!(
-                                "{} · {location}",
-                                ellipsize(safe_text(&session.title), width.saturating_mul(2) / 3)
-                            )
-                        },
-                    );
-                    ListItem::new(folder_conversation_line(
-                        String::new(),
-                        *status,
-                        &title,
-                        0,
-                        width,
-                    ))
-                })
+                .map(|(session, status)| ListItem::new(open_session_line(session, *status, width)))
                 .collect();
-            let list_area = scrollbar::content_area(list_area, rows.len());
             let track = scrollbar::border_track(body, list_area);
             if !hits.manual_list(
                 frame,
@@ -2738,6 +2717,33 @@ impl OpenSessionPicker {
             );
         }
     }
+}
+
+fn open_session_line(
+    session: &crate::domain::SessionSummary,
+    status: crate::domain::RuntimeStatus,
+    width: usize,
+) -> Line<'static> {
+    let title = safe_text(&session.title);
+    let path = session
+        .cwd
+        .as_deref()
+        .map(|path| path_suffix(path, width / 3));
+    let suffix = path
+        .filter(|path| !path.is_empty())
+        .map(|path| Span::raw(format!(" · {path}")));
+    let Some(suffix) = suffix.filter(|suffix| {
+        let [status, separator] = conversation_spans(status, "", 0);
+        width > status.width() + separator.width() + suffix.width()
+    }) else {
+        return folder_conversation_line(String::new(), status, &title, 0, width);
+    };
+    let mut line =
+        folder_conversation_line(String::new(), status, &title, 0, width - suffix.width());
+    let padding = width - line.width() - suffix.width();
+    line.spans.push(Span::raw(" ".repeat(padding)));
+    line.spans.push(suffix);
+    line
 }
 
 fn draw_worktree_picker(frame: &mut Frame<'_>, picker: &WorktreePicker, hits: &mut mouse::HitMap) {
@@ -9071,6 +9077,33 @@ mod cleanup_tests {
         assert!(!text.contains("Move session"));
         assert_eq!(buffer[(0, 39)].symbol(), "B");
         assert_eq!(buffer[(0, 39)].fg, Color::Rgb(219, 219, 219));
+    }
+
+    #[test]
+    fn open_session_paths_share_a_right_edge() {
+        use crate::domain::RuntimeStatus;
+
+        let browser = entry_fixture(1, 1);
+        let mut session = browser.all().remove(0);
+        session.title = "Short title".into();
+        session.cwd = Some("/短".into());
+        let width = 36;
+        let short = open_session_line(&session, RuntimeStatus::Idle, width);
+        assert_eq!(short.width(), width);
+        assert!(short.to_string().ends_with(" · /短"));
+
+        session.title = "A very long title that needs to be shortened".into();
+        session.cwd = Some("/a/very/long/path/worktree".into());
+        let long = open_session_line(&session, RuntimeStatus::Idle, width);
+        assert_eq!(long.width(), width);
+        assert!(long.to_string().ends_with("… · …th/worktree"));
+
+        session.cwd = None;
+        assert!(
+            open_session_line(&session, RuntimeStatus::Idle, width)
+                .to_string()
+                .ends_with('…')
+        );
     }
 
     #[test]
