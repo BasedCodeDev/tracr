@@ -62,8 +62,8 @@ for action in ('normal', 'nonzero', 'ctrl-c', 'sigterm', 'kill-timeout', 'reload
             session_id = 'first'
             if action == 'normal':
                 os.write(master, b'/second\r')
-                wait(lambda: '> Task second' in screen.text() and 'Search sessions' not in screen.text())
-                os.write(master,b'i')
+                wait(lambda: 'Session folder changed' in screen.text())
+                assert not (home / 'launch.json').exists()
                 wait(lambda: "Folder differs from Codex's current resume destination." in screen.text())
                 os.write(master,b'\x1b[F')
                 wait(lambda: 'Session ID second' in screen.text())
@@ -101,14 +101,6 @@ for action in ('normal', 'nonzero', 'ctrl-c', 'sigterm', 'kill-timeout', 'reload
                     # The terminal belongs to its actual resume directory, whose
                     # listing is empty in this intentionally stale-inventory fixture.
                     wait(lambda: 'No sessions currently shown' in screen.text())
-                    os.write(master, b'/second\r')
-                    wait(lambda: '> Task second' in screen.text() and 'Search sessions' not in screen.text())
-                    os.write(master,b'i')
-                    wait(lambda: 'Session information' in screen.text())
-                    os.write(master,b'\x1b[F')
-                    wait(lambda: 'Session ID second' in screen.text())
-                    os.write(master,b'i')
-                    wait(lambda: 'Session information' not in screen.text())
                 os.write(master, b'q')
             wait(lambda: child.poll() is not None)
             assert child.returncode == (75 if action == 'reload' else 0), bytes(output)

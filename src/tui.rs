@@ -4774,7 +4774,7 @@ fn draw_search(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mut
         true,
     );
     frame.render_widget(
-        Paragraph::new("↑/↓ results · Enter opens · Esc cancels"),
+        Paragraph::new("↑/↓ results · Enter or click opens · Esc cancels"),
         sections[6],
     );
     const AGE_WIDTH: u16 = 4;
@@ -6399,7 +6399,7 @@ fn open_conversation(
         .borrow_mut()
         .promote(&mut view.terminals.borrow_mut(), &key);
     browser.query.clear();
-    if let Some(cwd) = session.cwd {
+    if let Some(cwd) = session.cwd.filter(|path| path.is_absolute()) {
         browser.open_folder(cwd);
     } else {
         browser.select_folder(FolderFilter::Unknown);
@@ -7224,22 +7224,12 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
                 view.search_selected = results.get(next).map(|s| s.key.clone());
             }
             KeyCode::Enter | KeyCode::Char(' ')
-                if key.code == KeyCode::Enter || view.search_control == 2 =>
+                if key.kind == KeyEventKind::Press
+                    && (key.code == KeyCode::Enter || view.search_control == 2) =>
             {
                 if let Some(session) = results.get(index) {
-                    browser.query.clear();
-                    if let Some(path) = session.cwd.as_ref().filter(|path| path.is_absolute()) {
-                        browser.open_folder(path.clone());
-                    } else {
-                        browser.select_folder(FolderFilter::Unknown);
-                    }
-                    browser.selected = Some(session.key.clone());
-                    browser.reconcile(0);
-                    view.focus = 1;
-                    view.session_create_folder = None;
-
-                    view.message = None;
                     view.editing = false;
+                    return open_conversation(browser, view, session.key.clone());
                 }
             }
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {

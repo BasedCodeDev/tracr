@@ -95,9 +95,6 @@ with tempfile.TemporaryDirectory(prefix='tracr-inline-') as directory:
         terminal.expect('Open here')
         # Start another session, leaving the first terminal running.
         terminal.send(b'/second\r')
-        terminal.expect('> Task second')
-        terminal.inspect('ID: second')
-        terminal.send(b'\r')
         terminal.wait(lambda: json.loads((home/'launch.json').read_text())['pid'] != first['pid'])
         second = json.loads((home/'launch.json').read_text())
         terminal.wait(lambda: size(second['pid'])['pid'] == second['pid'] and size(second['pid'])['columns'] == initial_columns)

@@ -232,7 +232,7 @@ folder immediately, showing only sessions recorded directly there. The Tracr
 drawer starts expanded with Folders focused: press Enter to open the folder’s
 sessions. Without a path, tracr restores the last visited folder; the first launch
 starts in your current directory. You can navigate to other folders or search
-globally; selecting a result opens its folder.
+globally.
 
 In Folders or Sessions, press **n** or choose **Create new session** from `?` to
 start a new session in the selected folder, including folders with existing
@@ -431,8 +431,8 @@ With fewer than 12 content rows, only the focused drawer panel is shown.
 - `u`: inspect/recover an unfinished relocation or folder move. Only shown and enabled
   when unfinished work exists. Recovery never recreates the old folder.
 - `/`: open the search modal. Type to filter results; each result shows its title
-  and path. Up/Down selects a result; Enter opens its folder and highlights the
-  session without resuming it. Escape cancels without changing your location.
+  and path. Use Up/Down to highlight a result, then press Enter to open the session.
+  You can also click a result to open it. Escape cancels the search.
   Ctrl-U clears the modal input. Empty input lists all sessions allowed by the
   archive toggle.
 - Escape outside the modal selects Folders, closes help, or cancels
@@ -446,9 +446,8 @@ With fewer than 12 content rows, only the focused drawer panel is shown.
 - `q` or Ctrl-C: quit. While editing search, `q` is text.
 
 By default, search requires every whitespace-separated term to match a metadata field:
-title, native ID, path, provider, or Git branch. Search respects folder focus;
-without folder focus it searches globally. Choosing a result returns to exact-folder browsing; sessions
-without a recorded folder are selected under Unknown folders.
+title, native ID, path, provider, or Git branch. Search respects folder focus.
+With folder focus cleared, it searches globally.
 
 **Deep search**
 
@@ -608,8 +607,8 @@ the full tree. Clearing focus is remembered too.
 Click a session, folder, or Git history row to focus its pane and select the item.
 Double-click the same row to run its Enter action. Click ▸ or ▾ beside a folder
 to expand or collapse it. Right-click a row to open its Actions menu, then click
-a command. Search results and picker rows also accept a double-click. Click a
-commit tab to switch between Overview, Files, and Details.
+a command. Click a search result to open the session. Double-click a picker row
+to activate it. Click a commit tab to switch between Overview, Files, and Details.
 
 Click **[Drawer]** to switch between the drawer and Sessions. A fullscreen coding
 terminal reserves one bottom row for the drawer and checkout preview controls.
