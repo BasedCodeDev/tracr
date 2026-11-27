@@ -3,9 +3,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     fs,
-    io::{BufRead, BufReader, Read},
+    io::{self, BufRead, BufReader, Read},
     os::unix::fs::OpenOptionsExt,
     path::Path,
+    time::Duration,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,26 +156,75 @@ fn parse(reader: impl BufRead, id: &str) -> Result<Profile, String> {
     )
 }
 
-pub fn read(home: &Path, path: &Path, id: &str) -> Result<Profile, String> {
-    let home = fs::canonicalize(home).map_err(|e| e.to_string())?;
-    let path = fs::canonicalize(path)
-        .map_err(|e| format!("Cannot read session permission metadata: {e}"))?;
+fn open_history(home: &Path, path: &Path) -> io::Result<fs::File> {
+    let path = fs::canonicalize(path)?;
     if !path.starts_with(home.join("sessions")) && !path.starts_with(home.join("archived_sessions"))
     {
-        return Err(
-            "Session permission metadata is outside the configured Codex history directories."
-                .into(),
-        );
+        return Err(io::Error::other(
+            "Session permission metadata is outside the configured Codex history directories.",
+        ));
     }
     let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .map_err(|e| e.to_string())?;
-    if !file.metadata().map_err(|e| e.to_string())?.is_file() {
-        return Err("Session metadata is not a regular file.".into());
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("Session metadata is not a regular file."));
     }
-    parse(BufReader::new(file), id)
+    Ok(file)
+}
+
+fn open_rollout(home: &Path, plain: &Path, compressed: &Path) -> io::Result<(fs::File, bool)> {
+    match open_history(home, plain) {
+        Ok(file) => Ok((file, false)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            open_history(home, compressed).map(|file| (file, true))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+pub fn read(home: &Path, path: &Path, id: &str) -> Result<Profile, String> {
+    let home = fs::canonicalize(home).map_err(|e| e.to_string())?;
+    let plain = match path.extension().and_then(|ext| ext.to_str()) {
+        Some("jsonl") => path.to_path_buf(),
+        Some("zst")
+            if path.file_stem().is_some_and(|stem| {
+                Path::new(stem)
+                    .extension()
+                    .is_some_and(|ext| ext == "jsonl")
+            }) =>
+        {
+            path.with_extension("")
+        }
+        _ => {
+            let file = open_history(&home, path)
+                .map_err(|e| format!("Cannot read session permission metadata: {e}"))?;
+            return parse(BufReader::new(file), id);
+        }
+    };
+    let compressed = plain.with_extension("jsonl.zst");
+    let mut rollout = open_rollout(&home, &plain, &compressed);
+    // Codex can replace one representation with the other between file lookups.
+    for _ in 0..3 {
+        if !rollout
+            .as_ref()
+            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        rollout = open_rollout(&home, &plain, &compressed);
+    }
+    let (file, is_compressed) =
+        rollout.map_err(|e| format!("Cannot read session permission metadata: {e}"))?;
+    if is_compressed {
+        let mut decoder = zstd::stream::read::Decoder::new(file).map_err(|e| e.to_string())?;
+        decoder.window_log_max(27).map_err(|e| e.to_string())?;
+        parse(BufReader::new(decoder), id)
+    } else {
+        parse(BufReader::new(file), id)
+    }
 }
 
 #[cfg(test)]
@@ -198,6 +248,64 @@ mod tests {
             serde_json::json!({"type":"thread_settings_applied","thread_id":owner,"thread_settings":{"active_permission_profile":{"id":profile}}}),
         )
     }
+    #[test]
+    fn reads_plain_and_compressed_rollouts_with_plain_precedence() {
+        let home = tempfile::tempdir().unwrap();
+        let sessions = home.path().join("sessions");
+        fs::create_dir(&sessions).unwrap();
+        let plain = sessions.join("rollout.jsonl");
+        let compressed = plain.with_extension("jsonl.zst");
+        let workspace = header() + &context(":workspace");
+        let read_only = header() + &context(":read-only");
+        fs::write(&plain, read_only).unwrap();
+        fs::write(
+            &compressed,
+            zstd::stream::encode_all(workspace.as_bytes(), 0).unwrap(),
+        )
+        .unwrap();
+
+        for path in [&plain, &compressed] {
+            assert_eq!(read(home.path(), path, "mine"), Ok(Profile::ReadOnly));
+        }
+        fs::remove_file(&plain).unwrap();
+        for path in [&plain, &compressed] {
+            assert_eq!(read(home.path(), path, "mine"), Ok(Profile::Workspace));
+        }
+    }
+
+    #[test]
+    fn compressed_rollout_requires_valid_history_in_the_codex_home() {
+        let home = tempfile::tempdir().unwrap();
+        let archive = home.path().join("archived_sessions");
+        fs::create_dir(&archive).unwrap();
+        let plain = archive.join("rollout.jsonl");
+        let compressed = plain.with_extension("jsonl.zst");
+        let contents = header() + &context(":workspace");
+        let encoded = zstd::stream::encode_all(contents.as_bytes(), 0).unwrap();
+        fs::write(&compressed, &encoded).unwrap();
+
+        assert!(
+            read(home.path(), &plain, "other")
+                .unwrap_err()
+                .contains("identity")
+        );
+        fs::write(&plain, "invalid JSONL").unwrap();
+        assert!(read(home.path(), &plain, "mine").is_err());
+        fs::remove_file(&plain).unwrap();
+        fs::write(&compressed, &encoded[..encoded.len() - 1]).unwrap();
+        assert!(read(home.path(), &plain, "mine").is_err());
+
+        let outside = home.path().join("outside.jsonl.zst");
+        fs::write(&outside, encoded).unwrap();
+        fs::remove_file(&compressed).unwrap();
+        std::os::unix::fs::symlink(&outside, &compressed).unwrap();
+        assert!(
+            read(home.path(), &plain, "mine")
+                .unwrap_err()
+                .contains("outside")
+        );
+    }
+
     #[test]
     fn owned_settings_precedence_matches_native_and_does_not_accept_fallback() {
         let input = header()
