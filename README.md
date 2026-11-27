@@ -380,8 +380,9 @@ With fewer than 12 content rows, only the focused drawer panel is shown.
   starts at the top of that tab. While a new commit loads, the previous details
   remain visible until the replacement is ready.
   Tab or Shift+Tab switches focus between history and details. Press `i` to focus
-  details and use its tabs, scrolling and copy shortcuts; Escape, Backspace or `i`
-  returns focus to history without leaving zoom. `z` restores the normal
+  details and use its tabs, scrolling and copy shortcuts. Enter in the details
+  pane or a click on `⧉` beside the hash copies the full hash. Escape, Backspace
+  or `i` returns focus to history without leaving zoom. `z` restores the normal
   layout from either panel, as shown at the bottom-right of Commit Info.
   Alt+arrows navigate within the split. Dialogs close before panel focus changes.
   Outside zoom, `i` opens the commit-information modal.
@@ -389,8 +390,10 @@ With fewer than 12 content rows, only the focused drawer panel is shown.
   full hash, parents, refs, author and committer dates, full message, and file
   change statistics. Overview, Files, and Details tabs separate the message,
   changed paths, and full metadata. Switch tabs with Left/Right or `1`/`2`/`3`;
-  use Up/Down, `j`/`k`, or Page Up/Down to scroll. Press `c` to copy all details,
-  `y` to copy the full hash, and Escape or `i` to close.
+  use Up/Down, `j`/`k`, or Page Up/Down to scroll. Use the `⧉` button beside
+  the hash to copy the full hash and the `⧉` button in the footer to copy all
+  details. Click either button or focus it with Tab and press Enter. The `y`
+  and `c` shortcuts copy the hash and details respectively. Escape or `i` closes.
 - Open sessions appear beneath their worktree's HEAD commit, including
   sessions in the main project folder and subfolders. Rows show the title and
   status, with worktree labels when several worktrees share a commit. Waiting
