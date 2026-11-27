@@ -4529,8 +4529,15 @@ fn session_title(
     session: &crate::domain::SessionSummary,
     status: crate::domain::RuntimeStatus,
     width: u16,
+    compact_status: bool,
 ) -> Line<'static> {
-    session_label(&safe_text(&session.title), session.archived, status, width)
+    session_label(
+        &safe_text(&session.title),
+        session.archived,
+        status,
+        width,
+        compact_status,
+    )
 }
 
 fn session_label(
@@ -4538,6 +4545,7 @@ fn session_label(
     archived: bool,
     status: crate::domain::RuntimeStatus,
     width: u16,
+    compact_status: bool,
 ) -> Line<'static> {
     use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
     let title = format!("{}{}", if archived { "[archived] " } else { "" }, title);
@@ -4548,6 +4556,7 @@ fn session_label(
         match status {
             crate::domain::RuntimeStatus::Running => "Running",
             crate::domain::RuntimeStatus::Waiting { .. } => "Waiting",
+            crate::domain::RuntimeStatus::Unknown if compact_status => "Unknown",
             _ => label,
         }
     } else {
@@ -4781,7 +4790,7 @@ fn draw_search(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mut
     let items: Vec<_> = results
         .iter()
         .map(|s| {
-            let mut title = session_title(s, browser.runtime_status(&s.key), title_width);
+            let mut title = session_title(s, browser.runtime_status(&s.key), title_width, show_age);
             if show_age {
                 let width = usize::from(title_width);
                 if title.width() > width {
@@ -4858,7 +4867,7 @@ fn draw_search(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mut
             );
             let status = browser.runtime_status(&session.key);
             if view.activity_animation.supports(status) {
-                let title = session_title(session, status, title_width);
+                let title = session_title(session, status, title_width, show_age);
                 view.activity_animation.mark(
                     &title,
                     Rect::new(body.x + 2, body.y + y as u16, title_width, 1),
@@ -5412,7 +5421,7 @@ fn draw_pane_targets(
                         usize::from(width),
                     ))
                 } else {
-                    session_label(&title, session.archived, status, width)
+                    session_label(&title, session.archived, status, width, false)
                 };
                 if !prefix.is_empty() {
                     line.spans
@@ -9502,7 +9511,7 @@ mod cleanup_tests {
             error: None,
         });
         let view = View::default();
-        let width = 48;
+        let width = 40;
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(width, 24)).unwrap();
         terminal
             .draw(|frame| draw_search(frame, &browser, &view, &mut mouse::HitMap::default()))
@@ -14030,7 +14039,7 @@ mod cleanup_tests {
             });
             assert_eq!(browser.runtime_status(&session.key), status);
             for width in [18, 80] {
-                let line = session_title(&session, status, width);
+                let line = session_title(&session, status, width, false);
                 let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
                 assert!(text.contains(label), "{text}");
                 assert_eq!(line.spans.last().unwrap().style.fg, Some(color));
