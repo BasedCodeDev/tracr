@@ -29,6 +29,7 @@ pub(super) enum Target {
     OpenSession(SessionKey),
     Source(usize),
     Tab(usize),
+    CommitHash(String),
     Path(PathBuf, bool),
     PreviewCommand(bool),
     GitCommand(Command),
@@ -211,6 +212,10 @@ impl HitMap {
 
     pub(crate) fn commit_tab(&mut self, area: Rect, tab: usize) {
         self.add(area, Target::Tab(tab));
+    }
+
+    pub(crate) fn commit_hash(&mut self, area: Rect, oid: &str) {
+        self.add(area, Target::CommitHash(oid.into()));
     }
 
     pub(super) fn row(&mut self, area: Rect, y: usize, height: usize, target: Target) {
@@ -457,7 +462,20 @@ impl Router {
         if let Some(armed) = self.armed.take() {
             if hit == Some(&armed) {
                 match event.kind {
-                    Kind::Up(MouseButton::Left) => return dialog_control(&armed, browser, view),
+                    Kind::Up(MouseButton::Left) => {
+                        if let Target::CommitHash(oid) = &armed {
+                            if view.git_zoomed
+                                && !view.modal_open()
+                                && let Some(info) = view.git_details.as_mut()
+                                && info.displayed_oid() == oid
+                            {
+                                view.git_details_focused = true;
+                                info.copy_hash();
+                            }
+                            return Some(Action::Continue);
+                        }
+                        return dialog_control(&armed, browser, view);
+                    }
                     Kind::Moved | Kind::Drag(MouseButton::Left) => {
                         self.armed = Some(armed);
                         return None;
@@ -467,11 +485,14 @@ impl Router {
             }
         }
         if event.kind == Kind::Down(MouseButton::Left)
-            && let Some(t @ Target::Dialog(_, control, _)) = hit
+            && let Some(t @ (Target::Dialog(..) | Target::CommitHash(_))) = hit
         {
             self.down = None;
             self.click = None;
-            if matches!(control, crate::modal::Control::Button(..)) {
+            if matches!(
+                t,
+                Target::Dialog(_, crate::modal::Control::Button(..), _) | Target::CommitHash(_)
+            ) {
                 self.armed = Some(t.clone());
                 return Some(Action::Continue);
             }

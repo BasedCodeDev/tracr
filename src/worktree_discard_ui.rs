@@ -947,7 +947,11 @@ impl Modal {
         if self.has_writer_report() {
             buttons.push(Button {
                 action: Action::CopyDiscardReport,
-                label: if compact { "Copy" } else { "Copy message" },
+                label: if compact {
+                    crate::modal::COPY_ICON
+                } else {
+                    crate::modal::COPY_MESSAGE_LABEL
+                },
                 enabled: self.report_copy.is_none(),
                 primary: false,
             });
@@ -996,7 +1000,11 @@ impl Modal {
                 enabled: self.report_copy.is_none(),
                 ..button(
                     Action::CopyDiscardReport,
-                    if compact { "Copy" } else { "Copy message" },
+                    if compact {
+                        crate::modal::COPY_ICON
+                    } else {
+                        crate::modal::COPY_MESSAGE_LABEL
+                    },
                     false,
                 )
             });
@@ -1281,7 +1289,7 @@ impl Modal {
                 .wrap(Wrap { trim: true }),
                 regions.status,
             );
-            let long_width = 22 + 18 * u16::from(copy) + 30 * u16::from(release);
+            let long_width = 22 + 20 * u16::from(copy) + 32 * u16::from(release);
             let buttons = self.blocker_buttons(inner.width < long_width);
             modal::buttons(frame, regions.actions, &buttons, self.focus.checked_sub(1));
             frame.render_widget(

@@ -2220,7 +2220,13 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
         frame.render_widget(block, area);
         if let Some(info) = &view.git_details {
             let controls = crate::modal::collect_controls(|| {
-                info.draw_panel_with_hints(frame, inner, &|s| view.bindings.details_footer(s), hits)
+                info.draw_panel_with_hints(
+                    frame,
+                    inner,
+                    view.git_details_focused,
+                    &|s| view.bindings.details_footer(s),
+                    hits,
+                )
             });
             for (rect, c) in controls {
                 if let crate::modal::Control::Scroll(m) = c {
@@ -7200,6 +7206,14 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
         ) {
             if key.kind == KeyEventKind::Press {
                 view.git_details_focused = false;
+            }
+            return Action::Continue;
+        }
+        if matches!(key.code, KeyCode::Enter | KeyCode::Char(' ')) {
+            if key.kind == KeyEventKind::Press
+                && let Some(info) = view.git_details.as_mut()
+            {
+                info.copy_hash();
             }
             return Action::Continue;
         }

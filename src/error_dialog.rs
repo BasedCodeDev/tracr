@@ -62,9 +62,9 @@ impl ErrorDialog {
             Button {
                 action: Event::Copy,
                 label: match (self.follow_up, self.information) {
-                    (Some(_), _) => "Copy",
-                    (None, true) => "Copy information",
-                    (None, false) => "Copy message",
+                    (Some(_), _) => crate::modal::COPY_LABEL,
+                    (None, true) => crate::modal::COPY_INFORMATION_LABEL,
+                    (None, false) => crate::modal::COPY_MESSAGE_LABEL,
                 },
                 enabled: self.copy_task.is_none(),
                 primary: false,
@@ -206,10 +206,16 @@ impl ErrorDialog {
             Paragraph::new(self.copy_status.as_deref().unwrap_or("")).wrap(Wrap { trim: false }),
             regions.status,
         );
+        let mut buttons = self.buttons();
+        let actions_width =
+            1 + 2 * (buttons.len() - 1) + buttons.iter().map(|b| b.width(false)).sum::<usize>();
+        if actions_width > usize::from(regions.actions.width) {
+            buttons[0].label = crate::modal::COPY_ICON;
+        }
         crate::modal::buttons(
             frame,
             regions.actions,
-            &self.buttons(),
+            &buttons,
             Some(self.button_focus),
         );
         frame.render_widget(

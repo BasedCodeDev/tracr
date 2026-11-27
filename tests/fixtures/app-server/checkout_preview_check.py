@@ -230,7 +230,7 @@ while True:
         paste(terminal, draft)
         terminal.expect('Close the quote')
         terminal.send(b'\t')
-        terminal.expect('>[ Copy ]')
+        terminal.expect('>[ ⧉ Copy ]')
         terminal.send(b'\r')
         terminal.expect('Command copied.')
         assert clipboard.read_bytes() == draft.encode()

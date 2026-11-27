@@ -84,7 +84,7 @@ impl Dialog {
             (Self::Edit(e), Button(i, label)) => {
                 e.focus = if e.clear {
                     *i
-                } else if *label == "Copy" {
+                } else if *label == modal::COPY_LABEL {
                     Editor::COPY_FOCUS
                 } else if *label == "Save to" {
                     Editor::SCOPE_FOCUS
@@ -249,7 +249,7 @@ impl Editor {
     }
 
     fn copy_button(&self, busy: bool) -> Button<()> {
-        button((), "Copy", !busy && self.copy_task.is_none(), false)
+        button((), modal::COPY_LABEL, !busy && self.copy_task.is_none(), false)
     }
 
     fn paste(&mut self, text: &str) {
@@ -419,7 +419,7 @@ impl Editor {
         let command_row = Layout::horizontal([
             Constraint::Min(1),
             Constraint::Length(1),
-            Constraint::Length(9),
+            Constraint::Length(11),
         ])
         .split(rows[1]);
         modal::text_field(

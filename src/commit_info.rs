@@ -2,6 +2,7 @@
 use crate::{
     error_dialog::{ErrorDialog, Event},
     info_content::{local_date, wrap},
+    modal::{self, Button},
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 use ratatui::{
@@ -13,6 +14,9 @@ use ratatui::{
 };
 use std::path::{Path, PathBuf};
 use tokio::task::JoinHandle;
+use unicode_width::UnicodeWidthStr;
+
+const HASH_BUTTON: usize = 2;
 
 struct FileChange {
     path: String,
@@ -354,25 +358,37 @@ impl Dialog {
         }
     }
     pub fn copy_report(&mut self) {
-        if self.details.is_some() && self.task.is_none() && self.dialog.copy_task.is_none() {
+        if self.can_copy_report() {
             self.copied_hash = false;
             self.dialog.start_copy();
             self.dialog.copy_status = Some("Copying commit details…".into());
         }
     }
+
+    fn can_copy_report(&self) -> bool {
+        self.details.is_some() && self.task.is_none() && self.dialog.copy_task.is_none()
+    }
+
+    pub(crate) fn displayed_oid(&self) -> &str {
+        self.details.as_ref().map_or(&self.oid, |details| &details.oid)
+    }
+
+    fn can_copy_hash(&self) -> bool {
+        // While retargeting, the visible details still belong to the previous commit.
+        self.dialog.copy_task.is_none() && !(self.task.is_some() && self.details.is_some())
+    }
+
+    pub(crate) fn copy_hash(&mut self) {
+        if self.can_copy_hash() {
+            let oid = self.displayed_oid().to_owned();
+            self.copied_hash = true;
+            self.dialog.copy_status = Some("Copying commit hash…".into());
+            self.dialog.copy_task = Some(tokio::spawn(crate::clipboard::copy(oid)));
+        }
+    }
+
     pub fn key(&mut self, key: KeyEvent) -> Event {
         if key.kind == KeyEventKind::Release {
-            return Event::None;
-        }
-        // While showing the previous commit, do not copy the new target's hash
-        // or present its predecessor's report as the new selection's details.
-        if self.task.is_some()
-            && self.details.is_some()
-            && matches!(
-                key.code,
-                KeyCode::Char('c' | 'y') | KeyCode::Enter | KeyCode::Char(' ')
-            )
-        {
             return Event::None;
         }
         let tab = match key.code {
@@ -389,29 +405,30 @@ impl Dialog {
         }
         match key.code {
             KeyCode::Tab | KeyCode::BackTab => {
-                crate::modal::cycle(
+                let enabled = [self.can_copy_report(), true, self.can_copy_hash()];
+                modal::cycle(
                     &mut self.dialog.button_focus,
-                    &[
-                        self.details.is_some() && self.dialog.copy_task.is_none(),
-                        true,
-                    ],
+                    &enabled,
                     key.code == KeyCode::BackTab,
                 );
                 Event::None
             }
+            KeyCode::Enter | KeyCode::Char(' ') if self.dialog.button_focus == HASH_BUTTON => {
+                if key.kind == KeyEventKind::Press {
+                    self.copy_hash();
+                }
+                Event::None
+            }
+            KeyCode::Char('y') => {
+                self.copy_hash();
+                Event::None
+            }
             KeyCode::Enter | KeyCode::Char(' ')
-                if self.dialog.button_focus == 0 && self.details.is_none() =>
+                if self.dialog.button_focus == 0 && !self.can_copy_report() =>
             {
                 Event::None
             }
-            KeyCode::Char('y') if self.dialog.copy_task.is_none() => {
-                self.copied_hash = true;
-                self.dialog.copy_status = Some("Copying commit hash…".into());
-                self.dialog.copy_task =
-                    Some(tokio::spawn(crate::clipboard::copy(self.oid.clone())));
-                Event::None
-            }
-            KeyCode::Char('c') if self.details.is_none() => Event::None,
+            KeyCode::Char('c') if !self.can_copy_report() => Event::None,
             KeyCode::Char('j') => self.dialog.key(KeyEvent::new(KeyCode::Down, key.modifiers)),
             KeyCode::Char('k') => self.dialog.key(KeyEvent::new(KeyCode::Up, key.modifiers)),
             _ => self.dialog.key(key),
@@ -438,16 +455,24 @@ impl Dialog {
             return;
         }
         let inner = crate::modal::shell(frame, "Commit information", 96, 34);
-        self.draw_content(frame, inner, false, hint, hits);
+        self.draw_content(
+            frame,
+            inner,
+            false,
+            self.dialog.button_focus == HASH_BUTTON,
+            hint,
+            hits,
+        );
     }
 
     pub fn draw_panel(&self, frame: &mut Frame<'_>, inner: Rect) {
-        self.draw_panel_with_hints(frame, inner, &str::to_owned, &mut Default::default());
+        self.draw_panel_with_hints(frame, inner, false, &str::to_owned, &mut Default::default());
     }
     pub(crate) fn draw_panel_with_hints(
         &self,
         frame: &mut Frame<'_>,
         inner: Rect,
+        focused: bool,
         hint: &dyn Fn(&str) -> String,
         hits: &mut crate::tui::mouse::HitMap,
     ) {
@@ -459,7 +484,7 @@ impl Dialog {
             );
             return;
         }
-        self.draw_content(frame, inner, true, hint, hits);
+        self.draw_content(frame, inner, true, focused, hint, hits);
     }
 
     fn draw_content(
@@ -467,6 +492,7 @@ impl Dialog {
         frame: &mut Frame<'_>,
         inner: Rect,
         embedded: bool,
+        hash_focused: bool,
         hint: &dyn Fn(&str) -> String,
         hits: &mut crate::tui::mouse::HitMap,
     ) {
@@ -501,15 +527,32 @@ impl Dialog {
             ),
             areas[0],
         );
-        let mut identity = vec![Span::styled(
-            self.details
-                .as_ref()
-                .map_or(self.oid.as_str(), |details| details.oid.as_str())
-                .chars()
-                .take(12)
-                .collect::<String>(),
-            Style::default().fg(Color::Cyan),
-        )];
+        let short_oid: String = self.displayed_oid().chars().take(12).collect();
+        let hash_button = Button {
+            action: (),
+            label: modal::COPY_ICON,
+            enabled: self.can_copy_hash(),
+            primary: false,
+        };
+        let hash_span = hash_button.span(hash_focused);
+        if hash_button.enabled {
+            let area = Rect::new(
+                areas[1].x + short_oid.width() as u16 + 2,
+                areas[1].y,
+                hash_span.width() as u16,
+                1,
+            );
+            if embedded {
+                hits.commit_hash(area, self.displayed_oid());
+            } else {
+                modal::control(area, modal::Control::Button(HASH_BUTTON, modal::COPY_ICON));
+            }
+        }
+        let mut identity = vec![
+            Span::styled(short_oid, Style::default().fg(Color::Cyan)),
+            Span::raw("  "),
+            hash_span,
+        ];
         if let Some(details) = &self.details {
             let (a, r) = details.totals();
             identity.extend([
@@ -652,8 +695,8 @@ impl Dialog {
                 &[
                     crate::modal::Button {
                         action: Event::Copy,
-                        label: "Copy details",
-                        enabled: self.details.is_some() && self.dialog.copy_task.is_none(),
+                        label: modal::COPY_ICON,
+                        enabled: self.can_copy_report(),
                         primary: false,
                     },
                     crate::modal::Button {
@@ -667,17 +710,21 @@ impl Dialog {
             );
         }
         let hints = if embedded {
-            if width < 42 {
-                "1–3 tabs · c copy · y hash · Esc"
+            if hash_focused && width < 42 {
+                "Enter hash · c details · Esc"
+            } else if width < 42 {
+                "1–3 tabs · c details · y hash"
+            } else if hash_focused {
+                "Enter copy hash · c details · Esc history"
             } else {
-                "1/2/3 tabs · c copy · y hash · Esc history"
+                "1–3 tabs · c details · y hash · Esc history"
             }
         } else if width < 45 {
-            "1/2/3 tabs · c copy · y hash · Esc"
+            "Tab actions · c details · y hash"
         } else if width >= 78 {
-            "←/→ tabs · ↑/↓ scroll · Tab actions · Enter select · c copy · y hash · Esc close"
+            "←/→ tabs · ↑/↓ scroll · Tab actions · Enter select · c details · y hash · Esc"
         } else {
-            "←/→ tabs · ↑/↓ scroll · c copy · y hash · Esc close"
+            "Tab actions · c details · y hash · Esc close"
         };
         frame.render_widget(
             Paragraph::new(hint(hints)).style(Style::default().add_modifier(Modifier::DIM)),
@@ -984,6 +1031,9 @@ mod tests {
         info.details = None;
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         assert!(matches!(info.key(key(KeyCode::Char('c'))), Event::None));
+        assert!(matches!(info.key(key(KeyCode::Enter)), Event::Close));
+        info.key(key(KeyCode::Tab));
+        assert_eq!(info.dialog.button_focus, HASH_BUTTON);
         info.key(key(KeyCode::Tab));
         assert_eq!(info.dialog.button_focus, 1);
         assert!(matches!(info.key(key(KeyCode::Enter)), Event::Close));

@@ -171,6 +171,40 @@ pub struct Button<A> {
     pub enabled: bool,
     pub primary: bool,
 }
+
+pub(crate) const COPY_ICON: &str = "⧉";
+pub(crate) const COPY_LABEL: &str = "⧉ Copy";
+pub(crate) const COPY_INFORMATION_LABEL: &str = "⧉ Copy information";
+pub(crate) const COPY_MESSAGE_LABEL: &str = "⧉ Copy message";
+
+impl<A> Button<A> {
+    pub(crate) fn width(&self, selected: bool) -> usize {
+        self.label.width() + 4 + usize::from(selected && self.enabled)
+    }
+
+    pub(crate) fn span(&self, selected: bool) -> Span<'static> {
+        let focused = selected && self.enabled;
+        let style = if !self.enabled {
+            Style::default().fg(Color::DarkGray)
+        } else if focused {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        } else if self.primary {
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+        };
+        Span::styled(
+            format!("{}[ {} ]", if focused { ">" } else { "" }, self.label),
+            style,
+        )
+    }
+}
+
 pub fn buttons<A: Copy>(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -182,25 +216,7 @@ pub fn buttons<A: Copy>(
         if i > 0 {
             spans.push(Span::raw("  "));
         }
-        let focused = selected == Some(i) && b.enabled;
-        let style = if !b.enabled {
-            Style::default().fg(Color::DarkGray)
-        } else if focused {
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
-                .add_modifier(Modifier::BOLD)
-        } else if b.primary {
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default()
-        };
-        spans.push(Span::styled(
-            format!("{}[ {} ]", if focused { ">" } else { "" }, b.label),
-            style,
-        ));
+        spans.push(b.span(selected == Some(i)));
     }
     let line = Line::from(spans);
     if line.width() > usize::from(area.width) {
@@ -208,7 +224,7 @@ pub fn buttons<A: Copy>(
     } else {
         let mut x = area.right() - line.width() as u16;
         for (i, b) in buttons.iter().enumerate() {
-            let width = b.label.width() as u16 + 4 + u16::from(selected == Some(i) && b.enabled);
+            let width = b.width(selected == Some(i)) as u16;
             if b.enabled {
                 control(
                     Rect::new(x, area.y, width, area.height.min(1)),

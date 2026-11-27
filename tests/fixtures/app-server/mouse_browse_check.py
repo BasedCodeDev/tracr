@@ -41,6 +41,13 @@ with tempfile.TemporaryDirectory(prefix='tracr-pointer-') as directory:
     for args in [('init', '-q'), ('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
                                  'commit', '--allow-empty', '-qm', 'Mouse fixture commit')]:
         subprocess.run(['git', '-C', project, *args], check=True, env=env)
+    oid = subprocess.check_output(['git', '-C', project, 'rev-parse', 'HEAD'], env=env, text=True).strip()
+    copy = home / 'wl-copy'
+    copy.write_text('#!/bin/sh\ncat > "$TRACR_FIXTURE_CLIPBOARD"\n')
+    copy.chmod(0o755)
+    clipboard = home / 'clipboard.txt'
+    env.update(PATH=str(home) + os.pathsep + env['PATH'], WAYLAND_DISPLAY='test-clipboard',
+               TRACR_FIXTURE_CLIPBOARD=str(clipboard))
     fake = home / 'fake'
     shutil.copyfile(Path(__file__).with_name('fake.py'), fake)
     fake.chmod(0o755)
@@ -55,12 +62,39 @@ with tempfile.TemporaryDirectory(prefix='tracr-pointer-') as directory:
         click(t, 'Mouse fixture commit', button=2)
         click(t, 'Commit information')
         t.expect('No extended commit message.')
+        t.send(b'\t')
+        t.expect(f'{oid[:12]} >[ ⧉ ]')
+        t.send(b'\r')
+        t.expect('Commit hash copied')
+        assert clipboard.read_text() == oid
+        t.send(b'\t\r')
+        t.expect('Commit details copied')
+        assert 'Mouse fixture commit' in clipboard.read_text()
+        x, y = position(t, oid[:12])
+        report(t, 0, x + 16, y)
+        report(t, 0, x + 16, y, 'm')
+        t.expect('Commit hash copied')
+        assert clipboard.read_text() == oid
         click(t, '2 Files')
         t.expect('No file changes in this commit.')
         click(t, '3 Details')
         t.expect('Committer')
         click(t, '[ Close ]')
         t.wait(lambda: 'Committer' not in t.text())
+        t.send(b'z')
+        t.expect('z Exit zoom')
+        clipboard.unlink()
+        x, y = position(t, oid[:12])
+        report(t, 0, x + 16, y)
+        report(t, 0, x + 16, y, 'm')
+        t.expect('Commit hash copied')
+        assert clipboard.read_text() == oid
+        t.expect_focus('Commit information')
+        clipboard.unlink()
+        t.send(b'\r')
+        t.wait(lambda: clipboard.exists() and clipboard.read_text() == oid)
+        t.send(b'z')
+        t.wait(lambda: 'z Exit zoom' not in t.text())
         click(t, '[Drawer]')
         t.expect_focus('Sessions')
         click(t, '? Actions')
@@ -71,7 +105,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-pointer-') as directory:
         t.expect('Search within folder')
         t.send(b'second')
         t.expect('┃second')
-        t.expect('Results — ↑/↓ select · Enter opens folder')
+        t.expect('↑/↓ results · Enter opens · Esc cancels')
         t.wait(lambda: '> Task second' in t.text())
         click(t, '> Task second', count=2)
         t.wait(lambda: 'Search within folder' not in t.text())
