@@ -652,11 +652,15 @@ Parent folders and worktrees have independent views. **Ctrl+B** returns to
 the folder’s history and keeps the session open. **Ctrl+C** still interrupts
 Codex. **Alt+backtick** toggles the drawer, and keyboard input follows focus.
 
-Press **O**, **o**, or **g** for **Open sessions**. Folders groups those sessions
-by location, and Git shows them below each displayed worktree’s HEAD. A session
-appears once in each applicable view. Newly started sessions join the lists
-as soon as Tracr verifies their identity. Use the arrow keys or **j/k** to
-select a session, **Enter** to open it, or **Esc** to go back.
+Press **Alt+G** to open **Open sessions** while browsing, using an agent, or
+at the Attention revision prompt. **O**, **o**, and **g** also open the picker
+while browsing. Folders groups open sessions by location, and Git shows them
+below each displayed worktree’s HEAD. A session appears once in each applicable
+view. Newly started sessions join the lists as soon as Tracr verifies their
+identity. Use the arrow keys or **j/k** to select a session, **Enter** to open it,
+or **Alt+G** or **Esc** to go back. Choosing a different session from the
+Attention revision prompt exits Attention mode. To rebind **Alt+G**, look for
+**Toggle Open sessions picker** in Keyboard shortcuts.
 
 Folders, Sessions, and Git Worktrees group Codex subagents under their parent
 conversation in the same checkout. Groups start expanded. Click the disclosure

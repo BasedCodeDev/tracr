@@ -465,6 +465,10 @@ fn preview_has_control(view: &View) -> bool {
             .owns_review(view.terminals.borrow().active)
 }
 
+pub(super) fn revision_prompt(view: &View) -> bool {
+    view.attention.reviewing() && view.terminal_focused() && !preview_has_control(view)
+}
+
 pub(super) fn holds_terminal(view: &View) -> bool {
     view.attention.in_queue() || view.checkout_preview.preparing_review()
 }
@@ -556,10 +560,11 @@ pub(super) fn draw_focus(
         if let Some(feedback) = feedback {
             frame.render_widget(Paragraph::new(feedback), status);
         }
+        let interactive = !preview_active && !view.modal_open();
         view.terminals
             .borrow_mut()
-            .draw(frame, terminal, !preview_active, false);
-        if !preview_active {
+            .draw(frame, terminal, interactive, false);
+        if interactive {
             hits.terminal(view);
         }
     }
@@ -704,7 +709,7 @@ fn available_worktree(browser: &Browser, folder: &Path) -> bool {
     linked_root(browser, folder).is_some_and(|root| folder.is_dir() && root.join(".git").is_file())
 }
 
-fn exit(view: &mut View) {
+pub(super) fn exit(view: &mut View) {
     advance(view);
     view.attention.enabled = false;
     view.attention.notice = None;

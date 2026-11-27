@@ -10,11 +10,12 @@ import sys
 import tempfile
 import time
 
-from pty_support import Terminal, terminal_runtime
+from pty_support import Terminal, fixture_daemon, terminal_runtime
 
 F5 = b'\x1b[15~'
 NEXT = b'\x1b~'
 DRAWER = b'\x1b`'
+OPEN_SESSIONS = b'\x1bg'
 
 
 def git(cwd, *args):
@@ -269,6 +270,33 @@ with tempfile.TemporaryDirectory(prefix='tracr-attention-legacy-') as directory:
         t.select_open_session('Legacy second')
         t.send(F5)
         expect_review('second', 'A new result after review.')
+
+        t.send(OPEN_SESSIONS + b'\r')
+        t.expect('Preview running')
+        assert 'Open sessions (2)' not in t.text()
+        stop_preview(True)
+        t.expect('Request a revision Legacy second')
+
+        t.send(OPEN_SESSIONS)
+        t.expect('Open sessions (2)')
+        t.send(OPEN_SESSIONS)
+        t.wait(lambda: 'Open sessions (2)' not in t.text())
+        t.expect('Request a revision Legacy second')
+
+        t.send(OPEN_SESSIONS)
+        t.expect('Open sessions (2)')
+        t.send(b'\r')
+        t.wait(lambda: 'Open sessions (2)' not in t.text())
+        t.expect('Request a revision Legacy second')
+
+        t.send(OPEN_SESSIONS)
+        t.expect('Open sessions (2)')
+        t.select_open_session('Legacy first')
+        fixture_daemon(home)
+        t.send(b'\r')
+        t.wait(lambda: 'Exit Attention mode' not in t.text() and 'Open sessions (2)' not in t.text())
+        t.expect('first [Drawer]')
+        t.expect('FAKE CODING SESSION')
         print('legacy routing and the focused review, approval, and revision loop: passed')
     finally:
         t.close()

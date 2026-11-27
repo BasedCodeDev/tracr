@@ -19,7 +19,7 @@ const CODING: Scope = 1024 | SELECTED_TEXT;
 const OTHER: Scope = 2048;
 const REPORT: Scope = 4096;
 const HELP: Scope = 8192;
-const ATTENTION: Scope = 16384;
+const ATTENTION_SCREEN: Scope = 16384;
 const SETUP: Scope = 1 << 15;
 const REVIEW: Scope = 1 << 16;
 const DISCARD: Scope = 1 << 17;
@@ -30,11 +30,14 @@ const WORKTREE_PICK: Scope = 1 << 21;
 const GIT_ZOOM: Scope = 1 << 22;
 const PATH_LIST: Scope = 1 << 24;
 const PATH_INPUT: Scope = 1 << 25;
+const ATTENTION_REVISION: Scope = 1 << 26;
+const ATTENTION: Scope = ATTENTION_SCREEN | ATTENTION_REVISION;
 const PATH_PICKER: Scope = PATH_LIST | PATH_INPUT;
 const GIT_HISTORY: Scope = GIT | GIT_ZOOM;
 const FOLDERS: Scope = FOLDER | CHILD;
 const BROWSE: Scope = FOLDERS | SESS | GIT_HISTORY | DETAILS;
 const ALL: Scope = !0;
+const SESSIONS_TOGGLE: &str = "sessions.toggle";
 
 fn scope(browser: &Browser, view: &View) -> Scope {
     match view.workflow_modal() {
@@ -66,7 +69,8 @@ fn scope(browser: &Browser, view: &View) -> Scope {
         Some(Modal::FolderMove(m)) if m.recovery => MOVE_RECOVERY,
         Some(Modal::Relink(m)) if m.recovery && m.preview.is_some() => MOVE_RECOVERY,
         Some(_) => OTHER,
-        None if view.attention.enabled => ATTENTION,
+        None if attention::revision_prompt(view) => ATTENTION_REVISION,
+        None if view.attention.enabled => ATTENTION_SCREEN,
         None if view.checkout_preview.has_dialog() => SETUP,
         None if view.review_captures_input() => REVIEW,
         None if view.terminal_focused() && view.terminals.borrow().active.is_some() => {
@@ -118,6 +122,13 @@ fn catalog() -> Vec<Binding> {
         "Alt+`",
     );
     add("Global", ALL, "attention.next", "Next attention", "Alt+~");
+    add(
+        "Global",
+        BROWSE | CODING | ATTENTION_REVISION | OPEN,
+        SESSIONS_TOGGLE,
+        "Toggle Open sessions picker",
+        "Alt+g",
+    );
     add(
         "Global",
         BROWSE | CODING,
@@ -787,6 +798,8 @@ impl Bindings {
         for (i, row) in ROWS.iter().enumerate() {
             for other in &ROWS[..i] {
                 if row.scope & other.scope != 0
+                    && !sessions_toggle_default_yields(&out, row, other)
+                    && !sessions_toggle_default_yields(&out, other, row)
                     && let Some(key) = effective(&out, row)
                         .iter()
                         .find(|k| effective(&out, other).contains(k))
@@ -892,6 +905,25 @@ impl Bindings {
             .map(|k| k.join(" / "))
             .unwrap_or_else(|| fallback.into())
     }
+    fn sessions_toggle_hint(&self, context: Scope) -> String {
+        let row = ROWS.iter().find(|row| row.id == SESSIONS_TOGGLE).unwrap();
+        if ROWS.iter().any(|other| {
+            other.scope & context != 0
+                && sessions_toggle_default_yields(&self.overrides, row, other)
+        }) {
+            return String::new();
+        }
+        effective(&self.overrides, row).join(" / ")
+    }
+    pub(super) fn open_sessions_menu_hint(&self, browser: &Browser, view: &View) -> String {
+        let browse = self.hint("sessions.open", "O / o / g");
+        let toggle = self.sessions_toggle_hint(scope_for_menu(browser, view));
+        join_shortcuts(browse, toggle)
+    }
+    pub(super) fn open_sessions_close_hint(&self) -> String {
+        let close = self.hint("open.close", "Esc");
+        join_shortcuts(close, self.sessions_toggle_hint(OPEN))
+    }
     // Static footer copy contains a mixture of prose and individual key names.
     // Expand only complete key tokens which have an override in this context.
     pub(super) fn footer(&self, browser: &Browser, view: &View, text: &str) -> String {
@@ -969,6 +1001,23 @@ fn scope_for_menu(browser: &Browser, v: &View) -> Scope {
 }
 fn effective<'a>(map: &'a Overrides, row: &'a Binding) -> &'a Vec<String> {
     map.get(row.id).unwrap_or(&row.defaults)
+}
+
+// Existing explicit bindings take precedence over the newly shipped default.
+fn sessions_toggle_default_yields(map: &Overrides, toggle: &Binding, other: &Binding) -> bool {
+    toggle.id == SESSIONS_TOGGLE
+        && !map.contains_key(SESSIONS_TOGGLE)
+        && map
+            .get(other.id)
+            .is_some_and(|keys| toggle.defaults.iter().any(|key| keys.contains(key)))
+}
+
+fn join_shortcuts(first: String, second: String) -> String {
+    [first, second]
+        .into_iter()
+        .filter(|keys| !keys.is_empty())
+        .collect::<Vec<_>>()
+        .join(" / ")
 }
 
 #[derive(Default)]
@@ -1557,5 +1606,44 @@ mod tests {
             }
         }
         assert_eq!(name(parse("Ctrl+B").unwrap()).unwrap(), "Ctrl+b");
+    }
+
+    #[tokio::test]
+    async fn open_sessions_shortcut_respects_event_kind_and_existing_bindings() {
+        let (mut browser, _) = crate::git_sessions::tests::fixture().await;
+        let mut view = View::default();
+        let shortcut = parse("Alt+g").unwrap();
+        handle_key(&mut browser, &mut view, shortcut);
+        assert!(view.open_sessions.is_some());
+        for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+            handle_key(&mut browser, &mut view, KeyEvent { kind, ..shortcut });
+            assert!(view.open_sessions.is_some());
+        }
+        handle_key(&mut browser, &mut view, shortcut);
+        assert!(view.open_sessions.is_none());
+        for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+            handle_key(&mut browser, &mut view, KeyEvent { kind, ..shortcut });
+            assert!(view.open_sessions.is_none());
+        }
+
+        view.bindings = Bindings::from_config(
+            "config.toml".into(),
+            "[keybindings]\n\"sessions.refresh\" = [\"Alt+g\"]",
+        )
+        .unwrap();
+        assert_eq!(
+            view.bindings.translate(&browser, &view, shortcut),
+            parse("r")
+        );
+        assert!(
+            !view
+                .bindings
+                .open_sessions_menu_hint(&browser, &view)
+                .contains("Alt+g")
+        );
+        handle_key(&mut browser, &mut view, parse("g").unwrap());
+        assert!(view.open_sessions.is_some());
+        handle_key(&mut browser, &mut view, shortcut);
+        assert!(view.open_sessions.is_none());
     }
 }

@@ -54,14 +54,53 @@ with tempfile.TemporaryDirectory(prefix="tracr-bindings-") as directory:
 
     terminal = Terminal(command, env=environment)
     try:
+        terminal.send(b"g")
+        terminal.expect("Open sessions (")
+        terminal.send(b"g")
+        terminal.wait(lambda: "Open sessions (" not in terminal.text())
+        terminal.send(b"\x1bg")
+        terminal.expect("Open sessions (")
+        terminal.send(b"\x1bg")
+        terminal.wait(lambda: "Open sessions (" not in terminal.text())
+
         terminal.send(b"n")
         terminal.expect("COMPOSER")
+        inputs = root / "terminal-input.bin"
+        terminal.send(b"g")
+        terminal.wait(lambda: inputs.exists() and inputs.read_bytes().endswith(b"g"))
+        before = inputs.read_bytes()
+        terminal.send(b"\x1bg")
+        terminal.expect("Open sessions (")
+        terminal.send(b"\x1b")
+        terminal.wait(lambda: "Open sessions (" not in terminal.text())
+        terminal.send(b"\x1bg")
+        terminal.expect("Open sessions (")
+        terminal.send(b"\x1bg")
+        terminal.wait(lambda: "Open sessions (" not in terminal.text())
+        terminal.send(b"a")
+        terminal.wait(lambda: inputs.read_bytes().endswith(b"a"))
+        assert inputs.read_bytes() == before + b"a"
+
         terminal.send(b"\x00")
         terminal.wait(terminal.drawer_focused)
         terminal.send(b"\x1b[21~")
         terminal.expect("COMPOSER")
         terminal.send(b"\x1b`a")
-        inputs = root / "terminal-input.bin"
-        terminal.wait(lambda: inputs.exists() and inputs.read_bytes().endswith(b"\x1b`a"))
+        terminal.wait(lambda: inputs.read_bytes().endswith(b"\x1b`a"))
+    finally:
+        terminal.close()
+
+    remapped_config = root / "remapped.toml"
+    remapped_config.write_text('[keybindings]\n"sessions.toggle" = ["Ctrl+g"]\n')
+    terminal = Terminal([*command[:2], str(remapped_config), *command[3:]], env=environment)
+    try:
+        terminal.send(b"n")
+        terminal.expect("COMPOSER")
+        terminal.send(b"\x1bg")
+        terminal.wait(lambda: inputs.read_bytes().endswith(b"\x1bg"))
+        terminal.send(b"\x07")
+        terminal.expect("Open sessions (")
+        terminal.send(b"\x07")
+        terminal.wait(lambda: "Open sessions (" not in terminal.text())
     finally:
         terminal.close()

@@ -2018,7 +2018,9 @@ fn draw_frame(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mut 
         None
     };
 
-    if fullscreen_terminal {
+    if view.open_sessions.is_some() && view.attention.reviewing() && fullscreen_terminal {
+        attention::draw_focus(frame, browser, view, hits);
+    } else if fullscreen_terminal {
         draw_fullscreen_terminal(frame, browser, view, modal.is_none(), hits);
     } else {
         draw_browser(frame, browser, view, hits);
@@ -2703,7 +2705,7 @@ impl OpenSessionPicker {
             bindings.hint("open.select", "Enter"),
             bindings.hint("session.stop", STOP_SESSION_SHORTCUT),
             bindings.hint("session.info", "i"),
-            bindings.hint("open.close", "Esc")
+            bindings.open_sessions_close_hint()
         ))
         .wrap(Wrap { trim: true });
         let footer = hints
@@ -3993,7 +3995,7 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
         .iter()
         .any(|spec| matches!(spec, crate::browser::SourceSpec::Codex { .. }));
     if has_codex || !browser.open_sessions().is_empty() {
-        entries.push((OpenSessions, "Sessions", "O", "Open sessions"));
+        entries.push((OpenSessions, "Sessions", "", "Open sessions"));
     }
     if view.context() == 0 {
         let index = entries
@@ -4054,7 +4056,11 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
             } else {
                 "Global"
             },
-            shortcut: view.bindings.menu_hint(browser, view, shortcut),
+            shortcut: if command == OpenSessions {
+                view.bindings.open_sessions_menu_hint(browser, view)
+            } else {
+                view.bindings.menu_hint(browser, view, shortcut)
+            },
             label,
         })
         .collect();
@@ -6644,6 +6650,23 @@ fn drawer_shortcut(key: KeyEvent) -> bool {
     key.code == KeyCode::Char('`') && key.modifiers == KeyModifiers::ALT
 }
 
+fn open_sessions_shortcut(view: &View, key: KeyEvent) -> bool {
+    key.code == KeyCode::Char('g')
+        && key.modifiers == KeyModifiers::ALT
+        && (matches!(view.workflow_modal(), Some(Modal::OpenSessions(_)))
+            || !view.modal_open()
+                && !view.checkout_preview.has_dialog()
+                && !view.review_captures_input()
+                && (!view.attention.enabled || attention::revision_prompt(view)))
+}
+
+fn toggle_open_sessions(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Action {
+    if key.kind == KeyEventKind::Press && view.open_sessions.take().is_none() {
+        return execute_command(Command::OpenSessions, browser, view);
+    }
+    Action::Continue
+}
+
 fn attention_shortcut(key: KeyEvent) -> bool {
     let alt = KeyModifiers::ALT;
     let alt_shift = alt | KeyModifiers::SHIFT;
@@ -6676,6 +6699,9 @@ pub fn handle_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Acti
     }
 }
 fn handle_mapped_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Action {
+    if open_sessions_shortcut(view, key) {
+        return toggle_open_sessions(browser, view, key);
+    }
     if key.code == KeyCode::F(5) && key.modifiers == KeyModifiers::NONE {
         return if key.kind == KeyEventKind::Press {
             preview_shortcut(browser, view)
@@ -6828,6 +6854,17 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
             KeyCode::Esc | KeyCode::Char('g' | 'o' | 'O') => return Action::Continue,
             KeyCode::Enter if key.kind == KeyEventKind::Press => {
                 if let Some(session) = selected {
+                    if view.attention.reviewing() {
+                        if view
+                            .checkout_preview_owner(browser)
+                            .and_then(|owner| owner.key)
+                            .as_ref()
+                            == Some(&session.key)
+                        {
+                            return Action::Continue;
+                        }
+                        attention::exit(view);
+                    }
                     return open_conversation(browser, view, session.key);
                 }
             }
@@ -7596,7 +7633,15 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
                     .folder_child(browser)
                     .map(|FolderChild::Conversation(key)| key.clone()),
                 2 => selected_git_session(browser, view).map(|row| row.session.key),
-                _ => browser.selected.clone(),
+                _ => view
+                    .terminal_focused()
+                    .then(|| {
+                        view.checkout_preview_owner(browser)
+                            .and_then(|owner| owner.key)
+                    })
+                    .flatten()
+                    .filter(|key| rows.iter().any(|(session, _)| &session.key == key))
+                    .or_else(|| browser.selected.clone()),
             };
             view.open_sessions = Some(OpenSessionPicker {
                 selected: current
@@ -8701,6 +8746,10 @@ pub async fn run_with_browser_settings(
                         continue;
                     }
                     if !forward_released_key && let Event::Key(key) = &incoming {
+                        if open_sessions_shortcut(&view, *key) {
+                            toggle_open_sessions(&mut browser, &mut view, *key);
+                            continue;
+                        }
                         if attention_shortcut(*key) {
                             handle_mapped_key(&mut browser, &mut view, *key);
                             continue;
