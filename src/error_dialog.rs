@@ -207,9 +207,14 @@ impl ErrorDialog {
             regions.status,
         );
         let mut buttons = self.buttons();
-        let actions_width =
-            1 + 2 * (buttons.len() - 1) + buttons.iter().map(|b| b.width(false)).sum::<usize>();
-        if actions_width > usize::from(regions.actions.width) {
+        let actions_width = 2 * (buttons.len() - 1)
+            + buttons
+                .iter()
+                .enumerate()
+                .map(|(i, b)| b.width(i == self.button_focus))
+                .sum::<usize>();
+        // Use the compact label when the icon and its space are what made the row overflow.
+        if (actions_width - 2..actions_width).contains(&usize::from(regions.actions.width)) {
             buttons[0].label = crate::modal::COPY_ICON;
         }
         crate::modal::buttons(
