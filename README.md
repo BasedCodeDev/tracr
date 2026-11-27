@@ -239,8 +239,10 @@ start a new session in the selected folder, including folders with existing
 sessions. Starting creation focuses Sessions immediately;
 any harness picker or launch error appears there. The new coding session fills
 the screen and receives keyboard input.
-When no sessions are shown, Enter also creates a session; otherwise Enter resumes
-the selected session.
+In a populated Sessions list, press **End** to highlight **Create new session**,
+then press **Enter** to activate it.
+When no sessions are shown, **Enter** also creates a session. With an existing
+session highlighted, **Enter** resumes it.
 This opens Codex interactively in that folder and returns to tracr when you exit.
 A single configured creation source launches directly. With multiple sources,
 **Choose harness** lets you select the configuration to use before launch.
@@ -926,7 +928,9 @@ and prints the resolved worktree and saved argument array as JSON. Use
 saving, tell the user to press **F5** to review and approve the command.
 
 **Save & launch** approves the command for the current Tracr run. When F5
-finds a command that still needs approval, it shows the checkout and command.
+finds a command that still needs approval, **What to review** shows the latest
+completed Codex reply when available. Scroll to **Launch details** for the
+checkout, exact command, and approval scope. You can launch while the notes load.
 Shared approval applies across the repository’s checkouts. Override approval
 applies to its checkout. Changes to the argument list or executable require a
 new approval.

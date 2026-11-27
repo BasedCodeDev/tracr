@@ -8,8 +8,8 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Margin},
-    style::{Color, Style},
-    text::Text,
+    style::{Color, Modifier, Style},
+    text::Line,
     widgets::{Paragraph, Wrap},
 };
 use std::{cell::Cell, sync::Arc};
@@ -49,27 +49,23 @@ impl Dialog {
         keys: &dyn Fn(&str) -> String,
     ) {
         if let Self::Confirm(dialog) = self {
-            let text = if approved {
-                "What to review".to_owned()
-            } else {
-                let command = shell_words::join(&dialog.recipe.command);
-                let scope = match dialog.recipe.approval {
-                    Approval::Shared(..) => "this repository",
-                    Approval::Override(..) => "this checkout",
-                };
-                format!(
-                    "Preview command\n{command}\nLaunch approves this command for {scope} during this Tracr run.\n\nWhat to review"
-                )
-            };
+            let details = (!approved).then(|| dialog.launch_details());
             dialog.scroll.draw(
                 frame,
                 PreviewDialog::Launch {
                     header: Some((name, branch)),
                 },
                 |width| {
-                    let mut text = Text::raw(modal::body_text(&text));
-                    review.append_notes(&mut text.lines, width);
-                    modal::wrap_text(text)
+                    let mut lines = vec![Line::styled(
+                        "What to review",
+                        Style::default().add_modifier(Modifier::BOLD),
+                    )];
+                    review.append_notes(&mut lines, width);
+                    if let Some(details) = &details {
+                        lines.push(Line::default());
+                        lines.extend(details.iter().cloned());
+                    }
+                    modal::wrap_text(lines)
                 },
                 keys,
             );
@@ -719,6 +715,37 @@ impl Confirmation {
 
     fn key(&mut self, key: KeyEvent) -> Option<Action> {
         self.scroll.key(key, &Self::BUTTONS)
+    }
+
+    fn launch_details(&self) -> [Line<'static>; 4] {
+        use crate::browser::safe_text;
+
+        let scope = match self.recipe.approval {
+            Approval::Shared(..) => "this repository",
+            Approval::Override(..) => "this checkout",
+        };
+        let muted = Style::default().add_modifier(Modifier::DIM);
+        [
+            Line::styled("Launch details", muted),
+            Line::styled(
+                format!(
+                    "Checkout  {}",
+                    safe_text(&self.recipe.root().display().to_string())
+                ),
+                muted,
+            ),
+            Line::styled(
+                format!(
+                    "Command   {}",
+                    safe_text(&shell_words::join(&self.recipe.command))
+                ),
+                muted,
+            ),
+            Line::styled(
+                format!("Launch approves this command for {scope} during this Tracr run."),
+                muted,
+            ),
+        ]
     }
 
     fn draw(&self, frame: &mut Frame<'_>, keys: &dyn Fn(&str) -> String) {

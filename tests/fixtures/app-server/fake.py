@@ -222,7 +222,10 @@ with (home / 'requests.jsonl').open('a', buffering=1) as log:
         elif method == 'thread/turns/list' and 'review_turns' in settings:
             assert request['params'] == dict(threadId='first', itemsView='full', limit=5, sortDirection='desc')
             if gate := settings.get('review_gate'):
-                (home / f'review-{gate}.waiting').write_text(str(os.getpid()))
+                waiting = home / f'review-{gate}.waiting'
+                pending = waiting.with_suffix('.pending')
+                pending.write_text(str(os.getpid()))
+                pending.replace(waiting)
                 while not (home / f'review-{gate}.release').exists():
                     time.sleep(.01)
             result = {'data': settings['review_turns'], 'nextCursor': None}

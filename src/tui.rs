@@ -515,10 +515,23 @@ fn select_session_choice(
     let all_sessions = browser.visible();
     let terminals = session_terminal_rows(browser, view, &all_sessions);
     let (sessions, _) = session_tree(browser, all_sessions);
-    let index = position(
-        session_choice_index(browser, view, &sessions, &terminals).unwrap_or(0),
-        (sessions.len() + terminals.len()).saturating_sub(1),
-    );
+    let count = sessions.len() + terminals.len();
+    if count == 0 {
+        view.session_create_folder = None;
+        return;
+    }
+    let create_rows = usize::from(can_create(browser));
+    let current = if view.session_create_selected(browser) {
+        count
+    } else {
+        session_choice_index(browser, view, &sessions, &terminals).unwrap_or(0)
+    };
+    let index = position(current, count + create_rows - 1);
+    if index == count {
+        view.session_create_folder = Some(browser.folder.clone());
+        return;
+    }
+    view.session_create_folder = None;
     if let Some(session) = sessions.get(index) {
         browser.selected = Some(session.key.clone());
         view.selected_session_terminal = None;
@@ -544,6 +557,8 @@ pub struct View {
     pub folder_rows_snapshot: Option<std::rc::Rc<Vec<FolderPaneRow>>>,
     #[doc(hidden)]
     pub selected_session_terminal: Option<u64>,
+    #[doc(hidden)]
+    pub session_create_folder: Option<FolderFilter>,
     pub drawer_reminder: std::cell::Cell<DrawerReminder>,
     #[doc(hidden)]
     pub attention: attention::Attention,
@@ -640,6 +655,7 @@ impl Default for View {
             checkout_preview: Default::default(),
             folder_rows_snapshot: Default::default(),
             selected_session_terminal: None,
+            session_create_folder: None,
             drawer_reminder: Default::default(),
             attention: Default::default(),
             drawer_open: Default::default(),
@@ -828,6 +844,11 @@ impl View {
             .get(index.checked_sub(sessions.len())?)
             .map(|terminal| terminal.id)
     }
+
+    fn session_create_selected(&self, browser: &Browser) -> bool {
+        self.session_create_folder.as_ref() == Some(&browser.folder) && can_create(browser)
+    }
+
     fn coalesce_navigation(&self) -> bool {
         !self.modal_open() && !(self.terminal_focused() && self.terminals.borrow().active.is_some())
     }
@@ -933,6 +954,9 @@ impl View {
             self.git_details_tab = 0;
         }
         self.focus = if self.drawer_open { 0 } else { 1 };
+        if self.drawer_open {
+            self.session_create_folder = None;
+        }
         self.folders_hidden = false;
         self.git_hidden = false;
     }
@@ -1085,12 +1109,19 @@ fn refresh_recovery(state: Option<&std::path::Path>, view: &mut View) -> Option<
     }
 }
 
-fn selection_style(focused: bool) -> Style {
-    Style::default().add_modifier(if focused {
-        Modifier::BOLD
-    } else {
-        Modifier::DIM
-    })
+fn selection_style(focused: bool, background: Option<[u8; 3]>) -> Style {
+    if !focused {
+        return Style::default().add_modifier(Modifier::DIM);
+    }
+    let style = Style::default().add_modifier(Modifier::BOLD);
+    let Some([r, g, b]) = background else {
+        return style;
+    };
+    let light = u32::from(r) * 212 + u32::from(g) * 715 + u32::from(b) * 73 >= 128_000;
+    let target = if light { 0 } else { 255 };
+    let [r, g, b] =
+        [r, g, b].map(|channel| ((u16::from(channel) * 91 + target * 9 + 50) / 100) as u8);
+    style.bg(Color::Rgb(r, g, b))
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1569,11 +1600,17 @@ fn next_age_update(browser: &Browser, view: &View, height: u16) -> Option<std::t
         .unwrap_or_default()
         .as_secs()
         .min(i64::MAX as u64) as i64;
-    let (sessions, _) = session_tree(browser, browser.visible());
-    let selected = sessions
-        .iter()
-        .position(|session| Some(&session.key) == browser.selected.as_ref())
-        .unwrap_or(0);
+    let all_sessions = browser.visible();
+    let terminals = session_terminal_rows(browser, view, &all_sessions);
+    let (sessions, _) = session_tree(browser, all_sessions);
+    let selected = if view.session_create_selected(browser) {
+        sessions.len() + terminals.len()
+    } else {
+        sessions
+            .iter()
+            .position(|session| Some(&session.key) == browser.selected.as_ref())
+            .unwrap_or(0)
+    };
     let count = usize::from(height / 3).max(1);
     let start = selected.saturating_sub(count.saturating_sub(1));
     sessions
@@ -2220,7 +2257,18 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
                 range = start..(start + visible).min(presentation.rows.len());
             }
             let commits_above = presentation.commits_above(range.start);
-            let selected = presentation.cursor().saturating_sub(range.start);
+            let cursor = presentation.cursor();
+            let selected = cursor.saturating_sub(range.start);
+            let selection_background = view.terminal_background.map(|background| {
+                if let Some(Row::Graph(index)) = presentation.rows.get(cursor)
+                    && let Some(Color::Rgb(r, g, b)) =
+                        view.history.row_background(&view.history.rows[*index])
+                {
+                    [r, g, b]
+                } else {
+                    background
+                }
+            });
             // Commit subjects, session annotations, and labels in very narrow panes can pan.
             let requested = view.history.horizontal.get();
             view.history.clamp_horizontal(width);
@@ -2336,6 +2384,7 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
                     .highlight_symbol("> ")
                     .highlight_style(selection_style(
                         view.context() == 2 && !view.git_details_focused,
+                        selection_background,
                     )),
                 git_area,
                 &mut state,
@@ -2570,10 +2619,18 @@ fn draw_modal(
             dialog.draw_with_animation(frame, None, &|s| view.bindings.footer(browser, view, s))
         }
         Modal::SessionRelease(modal) => modal.draw_with_hints(frame, &hint),
-        Modal::OpenSessions(picker) => picker.draw(frame, browser, &view.bindings, hits),
+        Modal::OpenSessions(picker) => picker.draw(
+            frame,
+            browser,
+            &view.bindings,
+            view.terminal_background,
+            hits,
+        ),
         Modal::Discard(modal) => modal.draw_with_hints(frame, &hint),
         Modal::WorktreeCreate(modal) => modal.draw_with_hints(frame, &hint),
-        Modal::FolderMove(modal) => modal.draw_with_hints(frame, browser, &hint, hits),
+        Modal::FolderMove(modal) => {
+            modal.draw_with_hints(frame, browser, &hint, view.terminal_background, hits)
+        }
         Modal::CommitInfo(info) => {
             info.draw_with_hints(frame, &|s| view.bindings.footer(browser, view, s), hits)
         }
@@ -2587,7 +2644,9 @@ fn draw_modal(
         Modal::Search => draw_search(frame, browser, view, hits),
         Modal::Harness(selected) => draw_source_picker(frame, browser, view, selected, hits),
         Modal::Help => draw_help(frame, browser, view, hits),
-        Modal::WorktreePicker(picker) => draw_worktree_picker(frame, picker, hits),
+        Modal::WorktreePicker(picker) => {
+            draw_worktree_picker(frame, picker, view.terminal_background, hits)
+        }
     }
 }
 
@@ -2615,6 +2674,7 @@ impl OpenSessionPicker {
         frame: &mut Frame<'_>,
         browser: &Browser,
         bindings: &bindings::Bindings,
+        terminal_background: Option<[u8; 3]>,
         hits: &mut mouse::HitMap,
     ) {
         let rows = browser.open_sessions();
@@ -2655,7 +2715,7 @@ impl OpenSessionPicker {
                 mouse::ListViewport::new(list_area, track, mouse::Surface::OpenSessions),
                 &items,
                 Some(self.selection(&rows)),
-                selection_style(true),
+                selection_style(true, terminal_background),
                 |i| Some(mouse::Target::OpenSession(rows[i].0.key.clone())),
             ) {
                 let mut state = ListState::default()
@@ -2664,7 +2724,7 @@ impl OpenSessionPicker {
                 frame.render_stateful_widget(
                     List::new(items)
                         .highlight_symbol("> ")
-                        .highlight_style(selection_style(true)),
+                        .highlight_style(selection_style(true, terminal_background)),
                     list_area,
                     &mut state,
                 );
@@ -2746,7 +2806,12 @@ fn open_session_line(
     line
 }
 
-fn draw_worktree_picker(frame: &mut Frame<'_>, picker: &WorktreePicker, hits: &mut mouse::HitMap) {
+fn draw_worktree_picker(
+    frame: &mut Frame<'_>,
+    picker: &WorktreePicker,
+    terminal_background: Option<[u8; 3]>,
+    hits: &mut mouse::HitMap,
+) {
     let area = frame.area();
     if area.width < 12 || area.height < 4 {
         picker.page_size.set(0);
@@ -2804,7 +2869,7 @@ fn draw_worktree_picker(frame: &mut Frame<'_>, picker: &WorktreePicker, hits: &m
         ),
         &items,
         Some(picker.selected),
-        selection_style(true),
+        selection_style(true, terminal_background),
         |i| Some(mouse::Target::Worktree(picker.matches[i].path.clone())),
     ) {
         frame.render_stateful_widget(
@@ -2814,7 +2879,7 @@ fn draw_worktree_picker(frame: &mut Frame<'_>, picker: &WorktreePicker, hits: &m
                         .padding(ratatui::widgets::Padding::right(1)),
                 )
                 .highlight_symbol("> ")
-                .highlight_style(Style::default().add_modifier(Modifier::BOLD)),
+                .highlight_style(selection_style(true, terminal_background)),
             popup,
             &mut state,
         );
@@ -2912,13 +2977,16 @@ fn draw_source_picker(
         ),
         &items,
         Some(selected),
-        selection_style(view.source_control == 0),
+        selection_style(view.source_control == 0, view.terminal_background),
         |i| Some(mouse::Target::Source(source_ids[i])),
     ) {
         frame.render_stateful_widget(
             List::new(items)
                 .highlight_symbol("> ")
-                .highlight_style(selection_style(view.source_control == 0)),
+                .highlight_style(selection_style(
+                    view.source_control == 0,
+                    view.terminal_background,
+                )),
             body,
             &mut state,
         );
@@ -2955,7 +3023,7 @@ fn draw_relink(
     hits: &mut mouse::HitMap,
 ) {
     if !modal.reviewing() && modal.picker.is_some() {
-        draw_path_picker(frame, modal, hits);
+        draw_path_picker(frame, modal, view.terminal_background, hits);
         return;
     }
     let mut text = format!(
@@ -3068,7 +3136,12 @@ fn modal_actions(
     );
 }
 
-fn draw_path_picker(frame: &mut Frame<'_>, modal: &RelinkModal, hits: &mut mouse::HitMap) {
+fn draw_path_picker(
+    frame: &mut Frame<'_>,
+    modal: &RelinkModal,
+    terminal_background: Option<[u8; 3]>,
+    hits: &mut mouse::HitMap,
+) {
     render_picker(
         frame,
         modal.picker.as_ref().expect("path picker"),
@@ -3091,6 +3164,7 @@ fn draw_path_picker(frame: &mut Frame<'_>, modal: &RelinkModal, hits: &mut mouse
             error: modal.error.as_deref(),
             sidebar: None,
         },
+        terminal_background,
         hits,
     );
 }
@@ -3108,6 +3182,7 @@ pub(crate) fn render_picker(
     picker: &crate::path_picker::Picker,
     input: &str,
     text: PickerText<'_>,
+    terminal_background: Option<[u8; 3]>,
     hits: &mut mouse::HitMap,
 ) {
     let inner = crate::modal::shell(
@@ -3301,7 +3376,7 @@ pub(crate) fn render_picker(
         ),
         &items,
         selected,
-        selection_style(picker.focus == 1),
+        selection_style(picker.focus == 1, terminal_background),
         |i| {
             (!text.busy).then(|| {
                 mouse::Target::Path(
@@ -3318,7 +3393,7 @@ pub(crate) fn render_picker(
             List::new(items)
                 .block(block(title, picker.focus == 1).padding(ratatui::widgets::Padding::right(1)))
                 .highlight_symbol("> ")
-                .highlight_style(selection_style(picker.focus == 1)),
+                .highlight_style(selection_style(picker.focus == 1, terminal_background)),
             tree_area,
             &mut state,
         );
@@ -3470,6 +3545,21 @@ enum Command {
     Refresh,
     Quit,
 }
+
+impl Command {
+    fn targets_session_row(self) -> bool {
+        matches!(
+            self,
+            Self::Resume
+                | Self::Info
+                | Self::Relink
+                | Self::ArchiveSession
+                | Self::DeleteSession
+                | Self::ReleaseSession
+        )
+    }
+}
+
 fn available_when_folders_hidden(command: Command) -> bool {
     matches!(
         command,
@@ -3628,17 +3718,15 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
             ]);
         }
     } else {
-        let enter_creates = can_create(browser)
-            && browser.visible().is_empty()
-            && view.selected_session_terminal(browser).is_none();
-        entries.push(if enter_creates {
-            (Create, "Sessions", "Enter / n", "Create new session")
-        } else {
-            (Resume, "Sessions", "Enter", "Open session")
-        });
-        if !enter_creates {
-            entries.push((Create, "Sessions", "n", "Create new session"));
+        let create_on_enter = view.session_create_selected(browser)
+            || (browser.visible().is_empty()
+                && empty_enter_creates(browser)
+                && view.selected_session_terminal(browser).is_none());
+        if !create_on_enter {
+            entries.push((Resume, "Sessions", "Enter", "Open session"));
         }
+        let create_shortcut = if create_on_enter { "Enter / n" } else { "n" };
+        entries.push((Create, "Sessions", create_shortcut, "Create new session"));
         entries.extend([
             (Info, "Sessions", "i", "Session information"),
             (Relink, "Sessions", "m", "Move session"),
@@ -4083,6 +4171,10 @@ fn worktree_unavailable(browser: &Browser, view: &View) -> Option<String> {
 }
 
 fn unavailable(command: Command, browser: &Browser, view: &View) -> Option<String> {
+    if command.targets_session_row() && view.context() == 1 && view.session_create_selected(browser)
+    {
+        return Some("Select a session first.".into());
+    }
     match command {
         Command::FolderFocus
             if browser.focus_root.is_none() && !matches!(browser.folder, FolderFilter::Path(_)) =>
@@ -4327,7 +4419,7 @@ fn draw_help(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mut m
         ),
         &items,
         state.selected(),
-        selection_style(view.help_control == 0),
+        selection_style(view.help_control == 0, view.terminal_background),
         |i| {
             entry_rows
                 .binary_search(&i)
@@ -4338,7 +4430,10 @@ fn draw_help(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mut m
         frame.render_stateful_widget(
             List::new(items)
                 .highlight_symbol("> ")
-                .highlight_style(selection_style(view.help_control == 0)),
+                .highlight_style(selection_style(
+                    view.help_control == 0,
+                    view.terminal_background,
+                )),
             body,
             &mut state,
         );
@@ -4690,13 +4785,16 @@ fn draw_search(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mut
         mouse::ListViewport::new(body, track, mouse::Surface::Search),
         &items,
         Some(index),
-        selection_style(view.search_control == 0),
+        selection_style(view.search_control == 0, view.terminal_background),
         |i| Some(mouse::Target::Search(results[i].key.clone())),
     ) {
         frame.render_stateful_widget(
             List::new(items)
                 .block(result_block)
-                .highlight_style(selection_style(view.help_control == 0))
+                .highlight_style(selection_style(
+                    view.search_control == 0,
+                    view.terminal_background,
+                ))
                 .highlight_symbol("> "),
             sections[3],
             &mut state,
@@ -5066,7 +5164,10 @@ fn draw_pane_targets(
                 }));
             frame.render_stateful_widget(
                 List::new(items)
-                    .highlight_style(selection_style(view.context() == pane))
+                    .highlight_style(selection_style(
+                        view.context() == pane,
+                        view.terminal_background,
+                    ))
                     .highlight_spacing(HighlightSpacing::Always)
                     .highlight_symbol("> "),
                 list_area,
@@ -5218,10 +5319,12 @@ fn draw_pane_targets(
                 .unwrap_or_else(|| browser.scope_label());
             let body = draw_session_frame(frame, area, &scope, focused, view, hits);
             if count == 0 {
-                draw_empty_sessions(frame, body, browser, focused);
+                draw_empty_sessions(frame, body, browser, focused, hits);
                 return;
             }
-            let total_rows = count * 3;
+            let create_rows = usize::from(preview.is_none() && can_create(browser));
+            let create_selected = create_rows > 0 && view.session_create_selected(browser);
+            let total_rows = (count + create_rows) * 3;
             let visible_rows = usize::from(body.height);
             // Preserve eight columns for essential status labels in tiny panes.
             let right_padding = area
@@ -5289,6 +5392,20 @@ fn draw_pane_targets(
                 }
                 (line, status)
             };
+            let create_item = (create_rows > 0).then(|| {
+                use unicode_width::UnicodeWidthStr;
+
+                let width = usize::from(inner.width.saturating_sub(2));
+                let label = [CREATE_SESSION_LIST_LABEL, "[ New session · n ]"]
+                    .into_iter()
+                    .find(|label| label.width() <= width)
+                    .unwrap_or("[ n New ]");
+                ListItem::new(vec![
+                    Line::default(),
+                    Line::from(label).centered(),
+                    Line::default(),
+                ])
+            });
             let items: Vec<_> = sessions
                 .iter()
                 .zip(&families)
@@ -5321,51 +5438,61 @@ fn draw_pane_targets(
                         Line::default(),
                     ])
                 }))
+                .chain(create_item)
                 .collect();
             let mut state = ListState::default()
                 .with_offset(view.session_offset.get())
                 .with_selected(if preview.is_some() {
                     sessions.iter().position(|s| Some(&s.key) == selected)
+                } else if create_selected {
+                    Some(count)
                 } else {
                     session_choice_index(browser, view, &sessions, &terminals)
                 });
             view.session_rows_drawn
                 .set(inner.height > 0 && inner.width > 0);
             view.session_page_size.set(visible_rows / 3);
-
-            if !hits.manual_list(
-                frame,
-                mouse::ListViewport::new(
-                    inner,
-                    scrollbar::border_track(body, body),
-                    mouse::Surface::Sessions,
-                ),
-                &items,
-                state.selected(),
-                selection_style(focused),
-                |i| {
-                    Some(match sessions.get(i) {
-                        Some(s) => mouse::Target::Session(s.key.clone()),
-                        None => mouse::Target::TerminalRow(terminals[i - sessions.len()].id),
-                    })
-                },
-            ) {
+            let mut highlight = selection_style(focused, view.terminal_background);
+            if create_selected {
+                highlight = highlight.remove_modifier(Modifier::BOLD);
+                if focused && view.terminal_background.is_none() {
+                    highlight = highlight.add_modifier(Modifier::REVERSED);
+                }
+            }
+            let symbol = if create_selected { "  " } else { "> " };
+            let viewport = mouse::ListViewport::new(
+                inner,
+                scrollbar::border_track(body, body),
+                mouse::Surface::Sessions,
+            )
+            .with_symbol(symbol);
+            let target = |i: usize| {
+                if let Some(s) = sessions.get(i) {
+                    mouse::Target::Session(s.key.clone())
+                } else if let Some(t) = terminals.get(i - sessions.len()) {
+                    mouse::Target::TerminalRow(t.id)
+                } else {
+                    mouse::Target::CreateSession(browser.folder.clone())
+                }
+            };
+            if !hits.manual_list(frame, viewport, &items, state.selected(), highlight, |i| {
+                Some(target(i))
+            }) {
                 frame.render_stateful_widget(
                     List::new(items)
-                        .highlight_style(selection_style(focused))
-                        .highlight_symbol("> "),
+                        .highlight_style(highlight)
+                        .highlight_symbol(symbol),
                     inner,
                     &mut state,
                 );
                 view.session_offset.set(state.offset());
-                for (line, index) in (state.offset()..count).take(visible_rows / 3).enumerate() {
-                    let target = match sessions.get(index) {
-                        Some(session) => mouse::Target::Session(session.key.clone()),
-                        None => mouse::Target::TerminalRow(terminals[index - sessions.len()].id),
-                    };
+                for (line, i) in (state.offset()..count + create_rows)
+                    .take(visible_rows / 3)
+                    .enumerate()
+                {
                     hits.add(
                         Rect::new(inner.x, inner.y + (line * 3) as u16, inner.width, 3),
-                        target,
+                        target(i),
                     );
                 }
                 let marker = if state.selected().is_some() { 2 } else { 0 };
@@ -5392,11 +5519,7 @@ fn draw_pane_targets(
                 }
                 hits.bar(
                     frame,
-                    mouse::ListViewport::new(
-                        inner,
-                        scrollbar::border_track(body, body),
-                        mouse::Surface::Sessions,
-                    ),
+                    viewport,
                     total_rows,
                     visible_rows,
                     state.offset() * 3,
@@ -5430,7 +5553,16 @@ fn draw_pane_targets(
     }
 }
 
-fn draw_empty_sessions(frame: &mut Frame, body: Rect, browser: &Browser, focused: bool) {
+const CREATE_SESSION_BUTTON: &str = "[ Create new session ]";
+const CREATE_SESSION_LIST_LABEL: &str = "[ Create new session · n ]";
+
+fn draw_empty_sessions(
+    frame: &mut Frame,
+    body: Rect,
+    browser: &Browser,
+    focused: bool,
+    hits: &mut mouse::HitMap,
+) {
     let margin = body.width.saturating_sub(9).min(4) / 2;
     let inner = Rect {
         x: body.x + margin,
@@ -5453,6 +5585,7 @@ fn draw_empty_sessions(frame: &mut Frame, body: Rect, browser: &Browser, focused
     let muted = Style::default().fg(Color::DarkGray);
     let width = inner.width.min(40);
     let create = can_create(browser);
+    let enter_creates = empty_enter_creates(browser);
     let mut gaps = true;
     let mut hints = true;
     let mut compact = false;
@@ -5463,10 +5596,20 @@ fn draw_empty_sessions(frame: &mut Frame, body: Rect, browser: &Browser, focused
                 lines.push(Line::default());
             }
             if compact {
-                lines.push(Line::styled("Enter: new session", primary_style));
+                let label = if enter_creates {
+                    "[ n / Enter New ]"
+                } else {
+                    "[ n New session ]"
+                };
+                lines.push(Line::styled(label, primary_style));
             } else {
-                lines.push(Line::styled("Create new session", primary_style));
-                lines.push(Line::styled("Press Enter", primary_style));
+                let shortcut = if enter_creates {
+                    "Press Enter or n"
+                } else {
+                    "Press n"
+                };
+                lines.push(Line::styled(CREATE_SESSION_BUTTON, primary_style));
+                lines.push(Line::styled(shortcut, primary_style));
             }
         }
         if hints {
@@ -5511,6 +5654,32 @@ fn draw_empty_sessions(frame: &mut Frame, body: Rect, browser: &Browser, focused
         width,
         height,
     );
+    if create {
+        let wrapped = |text: &str| {
+            Paragraph::new(text)
+                .wrap(Wrap { trim: true })
+                .line_count(width) as u16
+        };
+        let offset = wrapped(status) + u16::from(gaps);
+        let label = match (compact, enter_creates) {
+            (false, _) => CREATE_SESSION_BUTTON,
+            (true, true) => "[ n / Enter New ]",
+            (true, false) => "[ n New session ]",
+        };
+        let rows = wrapped(label).min(height.saturating_sub(offset));
+        if rows > 0 {
+            let label_width = width.min(label.len() as u16);
+            hits.add(
+                Rect::new(
+                    content.x + (width - label_width) / 2,
+                    content.y + offset,
+                    label_width,
+                    rows,
+                ),
+                mouse::Target::CreateSession(browser.folder.clone()),
+            );
+        }
+    }
     frame.render_widget(paragraph, content);
 }
 
@@ -6141,6 +6310,7 @@ fn open_conversation(
     }
     browser.selected = Some(key);
     view.selected_session_terminal = None;
+    view.session_create_folder = None;
     view.git_focus = false;
     view.focus = 1;
     view.message = None;
@@ -6230,6 +6400,7 @@ fn focus_sessions_at_folder(browser: &mut Browser, view: &mut View, folder: &Pat
     browser.query.clear();
     browser.reconcile(0);
     view.selected_session_terminal = None;
+    view.session_create_folder = None;
     let mut terminals = view.terminals.borrow_mut();
     terminals.sync_folder(Some(folder));
     terminals.background();
@@ -6336,6 +6507,7 @@ fn open_terminal(view: &mut View, id: u64) {
     }
     view.focus = 1;
     view.git_focus = false;
+    view.session_create_folder = None;
     view.message = None;
 }
 
@@ -6400,6 +6572,12 @@ fn can_create(browser: &Browser) -> bool {
     !browser.loading()
         && matches!(browser.folder, FolderFilter::Path(_))
         && !creation_sources(browser).is_empty()
+}
+
+fn empty_enter_creates(browser: &Browser) -> bool {
+    can_create(browser)
+        && browser.query.trim().is_empty()
+        && !browser.diagnostics().iter().any(|source| !source.complete)
 }
 
 fn resume_hint(browser: &Browser, session: &crate::domain::SessionSummary) -> String {
@@ -6914,6 +7092,7 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
                     browser.selected = Some(session.key.clone());
                     browser.reconcile(0);
                     view.focus = 1;
+                    view.session_create_folder = None;
 
                     view.message = None;
                     view.editing = false;
@@ -7117,6 +7296,7 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
             Some(FolderChild::Conversation(_)) => Command::OpenFolderSession,
             None => Command::EnterFolder,
         },
+        KeyCode::Enter if view.session_create_selected(browser) => Command::Create,
         KeyCode::Enter
             if view.focus == 1
                 && view.selected_session_terminal(browser).is_none()
@@ -7131,6 +7311,10 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
 }
 
 fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> Action {
+    if command.targets_session_row() && view.context() == 1 && view.session_create_selected(browser)
+    {
+        return Action::Continue;
+    }
     if view.context() == 1
         && matches!(
             command,
@@ -8908,7 +9092,7 @@ pub async fn run_with_browser_settings(
                             view.focus = 1;
                             view.git_focus = false;
                             match result {
-                                Ok(()) => (),
+                                Ok(()) => view.session_create_folder = None,
                                 Err(error) => view.message = Some(format!("Could not start session: {error}")),
                             }
                         }
@@ -9241,6 +9425,7 @@ mod cleanup_tests {
                 .draw(|frame| draw_pane(frame, frame.area(), 1, &browser, &view))
                 .unwrap();
             press(&mut browser, &mut view, KeyCode::Home);
+            assert_eq!(browser.selected.as_ref(), sessions.first());
             press(&mut browser, &mut view, KeyCode::PageDown);
             assert_eq!(browser.selected.as_ref(), Some(&sessions[step]));
             press(&mut browser, &mut view, KeyCode::PageDown);
@@ -9251,10 +9436,11 @@ mod cleanup_tests {
         for _ in 0..sessions.len() {
             press(&mut browser, &mut view, KeyCode::PageDown);
         }
-        assert_eq!(browser.selected.as_ref(), sessions.last());
+        assert!(view.session_create_selected(&browser));
         for _ in 0..sessions.len() {
             press(&mut browser, &mut view, KeyCode::PageUp);
         }
+        assert!(!view.session_create_selected(&browser));
         assert_eq!(browser.selected.as_ref(), sessions.first());
 
         browser.open_folder("/empty".into());
@@ -9920,6 +10106,7 @@ mod cleanup_tests {
                     frame,
                     &browser,
                     &Default::default(),
+                    None,
                     &mut mouse::HitMap::default(),
                 )
             })
@@ -10770,6 +10957,131 @@ mod cleanup_tests {
             .map(|c| c.symbol())
             .collect::<String>();
         assert!(steady.contains("[unattached]"), "{steady}");
+    }
+
+    #[test]
+    fn sessions_create_row_uses_existing_launch_and_preserves_session_navigation() {
+        for sources in 1..=2 {
+            let mut browser = entry_fixture(20, sources);
+            let mut view = View::default();
+            let first = browser.visible()[0].clone();
+            let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 12)).unwrap();
+            let rendered_rows = |terminal: &mut Terminal<ratatui::backend::TestBackend>,
+                                 browser: &Browser,
+                                 view: &View| {
+                terminal
+                    .draw(|frame| draw_pane(frame, frame.area(), 1, browser, view))
+                    .unwrap();
+                let buffer = terminal.backend().buffer();
+                buffer
+                    .content
+                    .chunks(usize::from(buffer.area.width))
+                    .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+                    .collect::<Vec<_>>()
+            };
+            let rows = rendered_rows(&mut terminal, &browser, &view);
+            assert!(!rows.join("\n").contains(CREATE_SESSION_LIST_LABEL));
+            assert_eq!(rows[2].chars().skip(1).take(2).collect::<String>(), "> ");
+            assert!(rows[2].contains(&format!("> {}", first.title)));
+
+            press(&mut browser, &mut view, KeyCode::End);
+            assert!(view.session_create_selected(&browser));
+            assert_eq!(
+                execute_command(Command::DeleteSession, &mut browser, &mut view),
+                Action::Continue
+            );
+            press(&mut browser, &mut view, KeyCode::Up);
+            let last = browser.visible().pop().unwrap();
+            assert_eq!(browser.selected.as_ref(), Some(&last.key));
+            assert_eq!(enter(&mut browser, &mut view), Action::ResumeSelected);
+
+            press(&mut browser, &mut view, KeyCode::Down);
+            assert!(view.session_create_selected(&browser));
+            for (width, label, start) in [
+                (80, CREATE_SESSION_LIST_LABEL, 27),
+                (24, "[ New session · n ]", 3),
+                (16, "[ n New ]", 4),
+            ] {
+                terminal.backend_mut().resize(width, 12);
+                terminal.resize(Rect::new(0, 0, width, 12)).unwrap();
+                let rows = rendered_rows(&mut terminal, &browser, &view);
+                assert!(rows[9].contains(label), "{}", rows[9]);
+                assert_eq!(rows[9].chars().position(|c| c == '['), Some(start));
+                assert_eq!(rows[9].chars().nth(1), Some(' '));
+                assert_eq!(rows[8].chars().nth(1), Some(' '));
+                assert_eq!(rows[10].chars().nth(1), Some(' '));
+            }
+            let expected = if sources == 1 {
+                Action::CreateNew(0)
+            } else {
+                Action::Continue
+            };
+            assert_eq!(enter(&mut browser, &mut view), expected);
+            assert_eq!(view.source_picker, (sources > 1).then_some(0));
+            assert_eq!(view.creation_folder.as_deref(), Some(Path::new("/tmp")));
+            assert!(!view.automatic_creation);
+
+            terminal.backend_mut().resize(80, 12);
+            terminal.resize(Rect::new(0, 0, 80, 12)).unwrap();
+            browser.begin_refresh();
+            assert!(
+                !rendered_rows(&mut terminal, &browser, &View::default())
+                    .join("\n")
+                    .contains(CREATE_SESSION_LIST_LABEL)
+            );
+        }
+    }
+
+    #[test]
+    fn sessions_selection_tints_the_full_row_and_follows_focus() {
+        let mut browser = entry_fixture(2, 1);
+        let mut view = View::default();
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 12)).unwrap();
+        let session = browser.visible().pop().unwrap();
+        browser.sources[0]
+            .live
+            .insert(session.key, RuntimeStatus::Idle);
+        let render = |terminal: &mut Terminal<_>, browser: &Browser, view: &View| {
+            terminal
+                .draw(|frame| draw_pane(frame, frame.area(), 1, browser, view))
+                .unwrap();
+        };
+        for (terminal_background, tint) in [
+            (Some([0; 3]), Color::Rgb(23, 23, 23)),
+            (Some([255; 3]), Color::Rgb(232, 232, 232)),
+            (None, Color::Reset),
+        ] {
+            view.terminal_background = terminal_background;
+            press(&mut browser, &mut view, KeyCode::End);
+            render(&mut terminal, &browser, &view);
+            let buffer = terminal.backend().buffer();
+            let label = &buffer[(27, 9)];
+            assert_eq!(label.symbol(), "[");
+            assert_eq!(label.fg, Color::Reset);
+            assert!(!label.modifier.contains(Modifier::BOLD));
+            assert_eq!(buffer[(1, 9)].symbol(), " ");
+            assert!((8..=10).all(|y| (1..78).all(|x| buffer[(x, y)].bg == tint)));
+            assert_eq!(
+                label.modifier.contains(Modifier::REVERSED),
+                terminal_background.is_none()
+            );
+            assert_eq!(buffer[(27, 5)].bg, Color::Reset);
+
+            press(&mut browser, &mut view, KeyCode::Up);
+            render(&mut terminal, &browser, &view);
+            let buffer = terminal.backend().buffer();
+            assert_eq!(buffer[(27, 9)].bg, Color::Reset);
+            assert!((1..78).all(|x| buffer[(x, 5)].bg == tint));
+            assert!((3..78).any(|x| buffer[(x, 5)].fg == IDLE_COLOR));
+
+            view.toggle_drawer();
+            render(&mut terminal, &browser, &view);
+            let marker = &terminal.backend().buffer()[(1, 5)];
+            assert_eq!(marker.symbol(), ">");
+            assert_eq!(marker.bg, Color::Reset);
+            assert!(marker.modifier.contains(Modifier::DIM));
+            view.toggle_drawer();
+        }
     }
 
     #[test]
@@ -13383,7 +13695,7 @@ mod cleanup_tests {
     #[test]
     fn session_scrollbar_tracks_three_line_entries_and_hides_after_resize() {
         let mut browser = entry_fixture(30, 1);
-        let view = View::default();
+        let mut view = View::default();
         let keys: Vec<_> = browser.visible().iter().map(|s| s.key.clone()).collect();
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 12)).unwrap();
         for index in [0, 15, 29, 0] {
@@ -13405,9 +13717,6 @@ mod cleanup_tests {
             if index == 0 {
                 assert_eq!(thumb.first(), Some(&2));
             }
-            if index == 29 {
-                assert_eq!(thumb.last(), Some(&11));
-            }
             let text: String = buffer.content.iter().map(|c| c.symbol()).collect();
             let selected = browser
                 .visible()
@@ -13416,6 +13725,14 @@ mod cleanup_tests {
                 .unwrap();
             assert!(text.contains(&selected.title));
         }
+        press(&mut browser, &mut view, KeyCode::End);
+        terminal
+            .draw(|frame| draw_pane(frame, frame.area(), 1, &browser, &view))
+            .unwrap();
+        assert_eq!(
+            terminal.backend().buffer()[(79, 11)].fg,
+            Color::Rgb(112, 112, 112)
+        );
         terminal.backend_mut().resize(80, 100);
         terminal.resize(Rect::new(0, 0, 80, 100)).unwrap();
         terminal
@@ -13847,10 +14164,11 @@ mod graph_viewport_tests {
             Span::styled("[tag: v1] ", Style::default().fg(Color::Yellow)),
             Span::raw("long subject 界界"),
         ];
-        for (focused, offset) in [true, false]
-            .into_iter()
-            .flat_map(|focused| [0, 2, 4, 20].map(|offset| (focused, offset)))
-        {
+        for (focused, offset, background) in [true, false].into_iter().flat_map(|focused| {
+            [0, 2, 4, 20].into_iter().flat_map(move |offset| {
+                [None, Some([40; 3])].map(|background| (focused, offset, background))
+            })
+        }) {
             terminal
                 .draw(|frame| {
                     frame.render_stateful_widget(
@@ -13861,23 +14179,26 @@ mod graph_viewport_tests {
                         ))])
                         .block(block("Git history", true))
                         .highlight_symbol("> ")
-                        .highlight_style(selection_style(focused)),
+                        .highlight_style(selection_style(focused, background)),
                         frame.area(),
                         &mut ListState::default().with_selected(Some(0)),
                     )
                 })
                 .unwrap();
             let buffer = terminal.backend().buffer();
+            let tint = (focused && background.is_some()).then_some(Color::Rgb(59, 59, 59));
             assert_eq!(buffer[(1, 1)].symbol(), ">");
-            assert_eq!(buffer[(1, 1)].bg, Color::Reset);
+            assert_eq!(buffer[(1, 1)].bg, tint.unwrap_or(Color::Reset));
             for x in 3..39 {
                 assert_eq!(
                     buffer[(x, 1)].bg,
-                    if usize::from(x - 3) + offset < 4 {
-                        Color::Rgb(40, 40, 40)
-                    } else {
-                        Color::Reset
-                    }
+                    tint.unwrap_or_else(|| {
+                        if usize::from(x - 3) + offset < 4 {
+                            Color::Rgb(40, 40, 40)
+                        } else {
+                            Color::Reset
+                        }
+                    })
                 );
             }
             assert!(buffer[(3, 1)].modifier.contains(if focused {
@@ -13993,8 +14314,8 @@ mod empty_sessions_tests {
         assert!(lines[0].starts_with("┏Sessions━ "));
         assert_eq!(render(&browser, 12, 4)[0], "┏Sessions━ ?");
         assert!(lines[5].contains("No sessions currently shown"));
-        assert!(lines[7].contains("Create new session"));
-        assert!(lines[8].contains("Press Enter"));
+        assert!(lines[7].contains(CREATE_SESSION_BUTTON));
+        assert!(lines[8].contains("Press Enter or n"));
         for height in [14, 30, 50] {
             let resized = render(&browser, 60, height);
             assert!(resized[5].contains("No sessions currently shown"));
@@ -14024,8 +14345,28 @@ mod empty_sessions_tests {
         );
         let short = render(&browser, 60, 5).join("\n");
         assert!(short.contains("No sessions currently shown"));
-        assert!(short.contains("Press Enter"));
+        assert!(short.contains("Press Enter or n"));
         assert!(!short.contains("Search all sessions"));
+        assert!(
+            render(&browser, 60, 4)
+                .join("\n")
+                .contains("[ n / Enter New ]")
+        );
+        let mut browse_only = Browser::new(vec![SourceSpec::Fixture("/unused".into())]);
+        browse_only.folder = browser.folder.clone();
+        assert!(
+            !render(&browse_only, 60, 20)
+                .join("\n")
+                .contains(CREATE_SESSION_BUTTON)
+        );
+        let concrete_folder = std::mem::replace(&mut browser.folder, FolderFilter::Unknown);
+        assert!(
+            !render(&browser, 60, 20)
+                .join("\n")
+                .contains(CREATE_SESSION_BUTTON)
+        );
+        browser.folder = concrete_folder;
+
         browser.begin_refresh();
         let loading = render(&browser, 60, 20).join("\n");
         assert!(loading.contains("Loading sessions"));
