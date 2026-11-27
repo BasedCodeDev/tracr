@@ -1,6 +1,6 @@
 use clap::{Parser, Subcommand, builder::TypedValueParser};
 use serde::Serialize;
-use std::{path::PathBuf, process::ExitCode};
+use std::{io::IsTerminal, path::PathBuf, process::ExitCode};
 use tracr::{
     browser::{Browser, Discovery, SourceDiagnostic, SourceSpec},
     config::{self, Environment},
@@ -153,7 +153,19 @@ async fn run(cli: Cli, launched: std::time::Instant) -> Result<u8, Box<dyn std::
         );
         return Ok(0);
     }
-    let config = config::resolve(&env, cli.config.as_deref(), &cli.codex_home)?;
+    let (config, browser_settings) = if matches!(command, Command::Browse { .. })
+        && cli.config.is_none()
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal()
+    {
+        let (config, settings) = config::resolve_browser(&env, &cli.codex_home)?;
+        (config, Some(settings))
+    } else {
+        (
+            config::resolve(&env, cli.config.as_deref(), &cli.codex_home)?,
+            None,
+        )
+    };
     if let Command::MoveSession {
         session_id,
         destination,
@@ -274,7 +286,13 @@ async fn run(cli: Cli, launched: std::time::Instant) -> Result<u8, Box<dyn std::
         }
         Command::Browse { .. } => {
             trace.mark("browser_configured", Some(browser.specs.len()));
-            tracr::tui::run_with_preview_config(browser, trace, Some(config.config_path)).await?;
+            tracr::tui::run_with_browser_settings(
+                browser,
+                trace,
+                Some(config.config_path),
+                browser_settings,
+            )
+            .await?;
             Ok(tracr::dev_reload::exit_code())
         }
         Command::List { json, .. } => {

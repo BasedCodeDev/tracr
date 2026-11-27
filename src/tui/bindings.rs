@@ -750,7 +750,7 @@ fn name(key: KeyEvent) -> Option<String> {
 
 #[derive(Default)]
 pub struct Bindings {
-    path: PathBuf,
+    path: Option<PathBuf>,
     overrides: Overrides,
 }
 impl Bindings {
@@ -801,11 +801,31 @@ impl Bindings {
         let snapshot = Snapshot::read(path.clone()).map_err(|e| e.to_string())?;
         Ok(Self {
             overrides: Self::read(&snapshot.document()?)?,
-            path,
+            path: Some(path),
+        })
+    }
+    pub(crate) fn defaults_at(path: PathBuf) -> Self {
+        Self {
+            path: Some(path),
+            ..Self::default()
+        }
+    }
+    pub(crate) fn from_config(path: PathBuf, text: &str) -> Result<Self, String> {
+        let doc = text
+            .parse()
+            .map_err(|e: toml_edit::TomlError| e.to_string())?;
+        Ok(Self {
+            overrides: Self::read(&doc)?,
+            path: Some(path),
         })
     }
     fn save(&mut self, new: Overrides) -> Result<(), String> {
-        let snap = Snapshot::read(self.path.clone()).map_err(|e| e.to_string())?;
+        let snap = Snapshot::read(
+            self.path
+                .clone()
+                .ok_or("Repair your Tracr config before saving shortcuts.")?,
+        )
+        .map_err(|e| e.to_string())?;
         let mut doc = snap.document()?;
         let disk = Self::read(&doc)?;
         for row in ROWS.iter() {
@@ -1024,7 +1044,10 @@ impl Editor {
             }
             Err(err) => {
                 self.choose(row);
-                self.message = format!("{}: {err}", b.path.display());
+                self.message = match &b.path {
+                    Some(path) => format!("{}: {err}", path.display()),
+                    None => err,
+                };
             }
         }
     }
@@ -1521,7 +1544,7 @@ mod tests {
         editor.propose(&mut b, drawer, vec!["x".into()]);
         editor.input(&mut b, Event::Key(parse("Down").unwrap()));
         editor.input(&mut b, Event::Key(parse("Enter").unwrap()));
-        let reloaded = Bindings::load(b.path.clone()).unwrap();
+        let reloaded = Bindings::load(b.path.clone().unwrap()).unwrap();
         assert_eq!(reloaded.overrides["session.stop"], ["Delete", "Shift+u"]);
         assert_eq!(reloaded.overrides["drawer.toggle"], ["x"]);
     }

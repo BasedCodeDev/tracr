@@ -152,7 +152,11 @@ homes take precedence over `CODEX_HOME`, which takes precedence over `~/.codex`.
 Relative CLI and environment paths use the invocation directory; relative paths
 in the TOML file use its parent directory. Paths are normalized lexically and do
 not need to exist. Symlink aliases remain distinct sources. A missing default
-configuration is allowed; invalid TOML and missing explicitly named files fail.
+configuration uses defaults. When the interactive browser finds an invalid default
+config, it saves the original beside it as `config.toml.invalid-*`, resets the
+config to defaults, and displays the reason and backup path. If recovery cannot
+save the files, the browser uses defaults for that session. Explicit `--config`
+paths and scripted commands retain their usual error handling.
 XDG directory variables must be absolute; relative values use standard fallbacks.
 
 Use `--codex-bin /absolute/path/to/codex` to override the executable found on PATH.

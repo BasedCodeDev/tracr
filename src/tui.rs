@@ -25,7 +25,7 @@ use std::{
 };
 
 mod attention;
-mod bindings;
+pub(crate) mod bindings;
 pub(crate) mod mouse;
 
 pub struct RelinkModal {
@@ -7634,9 +7634,19 @@ pub async fn run_with_startup_trace(
 
 #[doc(hidden)]
 pub async fn run_with_preview_config(
+    browser: Browser,
+    trace: crate::startup_trace::Trace,
+    config: Option<std::path::PathBuf>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    run_with_browser_settings(browser, trace, config, None).await
+}
+
+#[doc(hidden)]
+pub async fn run_with_browser_settings(
     mut browser: Browser,
     mut trace: crate::startup_trace::Trace,
-    config: Option<std::path::PathBuf>,
+    config: Option<PathBuf>,
+    settings: Option<crate::config::BrowserSettings>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err("interactive browsing requires a terminal; use 'tracr list'".into());
@@ -7668,10 +7678,18 @@ pub async fn run_with_preview_config(
         message: browser.state_warning.take(),
         ..View::default()
     };
-    let path = crate::config::Environment::capture()?.config_path(config.as_deref())?;
-    view.bindings =
-        bindings::Bindings::load(path.clone()).map_err(|e| format!("{}: {e}", path.display()))?;
-    view.checkout_preview.set_config(config);
+    if let Some(settings) = settings {
+        view.bindings = settings.bindings;
+        view.error_dialog = settings.notice.map(|message| {
+            crate::error_dialog::ErrorDialog::information("Configuration recovery", message)
+        });
+        view.checkout_preview.set_config(settings.writable_config);
+    } else {
+        let path = crate::config::Environment::capture()?.config_path(config.as_deref())?;
+        view.bindings = bindings::Bindings::load(path.clone())
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        view.checkout_preview.set_config(config);
+    }
     let host = match crate::terminal_host::Client::connect() {
         Ok(host) => host,
         Err(error) => {
