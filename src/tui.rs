@@ -598,6 +598,7 @@ pub struct View {
     pub editing: bool,
     pub search_query: String,
     pub search_selected: Option<crate::domain::SessionKey>,
+    pub search_age_deadline: std::cell::Cell<Option<std::time::Instant>>,
     pub help: bool,
     pub help_selected: usize,
     pub help_entries: Option<Vec<MenuEntry>>,
@@ -687,6 +688,7 @@ impl Default for View {
             editing: Default::default(),
             search_query: Default::default(),
             search_selected: Default::default(),
+            search_age_deadline: Default::default(),
             help: Default::default(),
             help_selected: Default::default(),
             help_entries: Default::default(),
@@ -1568,6 +1570,15 @@ impl IdleGate {
         ready
     }
 }
+const AGE_UNITS: [(i64, &str, &str); 6] = [
+    (31_536_000, "year", "y"),
+    (2_592_000, "month", "mo"),
+    (604_800, "week", "w"),
+    (86_400, "day", "d"),
+    (3_600, "hour", "h"),
+    (60, "minute", "m"),
+];
+
 fn age_delay(updated: i64, now: i64) -> u64 {
     let elapsed = now.saturating_sub(updated).max(0);
     if elapsed < 60 {
@@ -1576,7 +1587,7 @@ fn age_delay(updated: i64, now: i64) -> u64 {
             .saturating_sub(now)
             .clamp(1, 86_400) as u64;
     }
-    let units = [31_536_000, 2_592_000, 604_800, 86_400, 3_600, 60];
+    let units = AGE_UNITS.map(|(seconds, _, _)| seconds);
     let unit = units.into_iter().find(|unit| elapsed >= *unit).unwrap();
     let next_bucket = units
         .into_iter()
@@ -1587,8 +1598,10 @@ fn age_delay(updated: i64, now: i64) -> u64 {
     (unit - elapsed % unit).min(next_bucket) as u64
 }
 fn next_age_update(browser: &Browser, view: &View, height: u16) -> Option<std::time::Instant> {
-    if view.editing
-        || view.help
+    if view.editing {
+        return view.search_age_deadline.get();
+    }
+    if view.help
         || view.error_dialog.is_some()
         || view.relink.is_some()
         || view.folder_move.is_some()
@@ -1624,23 +1637,25 @@ fn next_age_update(browser: &Browser, view: &View, height: u16) -> Option<std::t
 
 fn relative_time(updated_at: i64, now: i64) -> String {
     let elapsed = now.saturating_sub(updated_at).max(0);
-    if elapsed < 60 {
-        return "just now".into();
+    if let Some((seconds, unit, _)) = AGE_UNITS.iter().find(|(seconds, _, _)| elapsed >= *seconds) {
+        let count = elapsed / seconds;
+        return format!("{count} {unit}{} ago", if count == 1 { "" } else { "s" });
     }
-    for (seconds, unit) in [
-        (31_536_000, "year"),
-        (2_592_000, "month"),
-        (604_800, "week"),
-        (86_400, "day"),
-        (3_600, "hour"),
-        (60, "minute"),
-    ] {
-        if elapsed >= seconds {
-            let count = elapsed / seconds;
-            return format!("{count} {unit}{} ago", if count == 1 { "" } else { "s" });
-        }
+    "just now".into()
+}
+
+fn compact_age(updated_at: i64, now: i64) -> String {
+    if updated_at <= 0 {
+        return "—".into();
     }
-    unreachable!("elapsed is at least one minute")
+    let elapsed = now.saturating_sub(updated_at);
+    AGE_UNITS
+        .iter()
+        .find(|(seconds, _, _)| elapsed >= *seconds)
+        .map_or_else(
+            || "<1m".into(),
+            |(seconds, _, unit)| format!("{}{unit}", elapsed / seconds),
+        )
 }
 
 // Hints occupy existing chrome, never a content row. Git leaves its scroll marker free.
@@ -4693,26 +4708,28 @@ fn draw_search(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mut
             sections[4],
         );
     }
+    let results = browser.search_results(&view.search_query);
     modal_actions(
         frame,
         sections[5],
         "Cancel",
         "Open",
         view.search_control,
-        !browser.search_results(&view.search_query).is_empty(),
+        !results.is_empty(),
         true,
     );
     frame.render_widget(
         Paragraph::new("↑/↓ results · Enter opens · Esc cancels"),
         sections[6],
     );
-    let result_block = if sections[3].height >= 4 {
-        block("Results — ↑/↓ select · Enter opens folder", false)
+    const AGE_WIDTH: u16 = 4;
+    let bordered = sections[3].height >= 4;
+    let result_block = if bordered {
+        block("Results", false)
     } else {
         Block::default()
     }
     .padding(ratatui::widgets::Padding::horizontal(1));
-    let results = browser.search_results(&view.search_query);
     if results.is_empty() {
         view.search_page.borrow_mut().clear();
         frame.render_widget(
@@ -4736,16 +4753,48 @@ fn draw_search(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mut
         .iter()
         .position(|s| Some(&s.key) == view.search_selected.as_ref())
         .unwrap_or(0);
-    let result_height = usize::from(result_block.inner(sections[3]).height);
+    let body = result_block.inner(sections[3]);
+    let show_age = body.width >= AGE_WIDTH + 5;
+    let result_block = if show_age && (bordered || body.height > 1) {
+        result_block.title_top(Line::from(" Age ").right_aligned())
+    } else {
+        result_block
+    };
+    let body = result_block.inner(sections[3]);
+    let result_height = usize::from(body.height);
+    let title_width = body
+        .width
+        .saturating_sub(2 + if show_age { AGE_WIDTH + 1 } else { 0 });
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs() as i64);
+    if show_age && result_height > 0 {
+        view.search_age_deadline.set(
+            results
+                .iter()
+                .filter(|session| session.updated_at > 0)
+                .map(|session| age_delay(session.updated_at, now))
+                .min()
+                .map(|seconds| std::time::Instant::now() + Duration::from_secs(seconds)),
+        );
+    }
     let items: Vec<_> = results
         .iter()
         .map(|s| {
+            let mut title = session_title(s, browser.runtime_status(&s.key), title_width);
+            if show_age {
+                let width = usize::from(title_width);
+                if title.width() > width {
+                    title = graph_viewport(title.spans, 0, width).style(title.style);
+                }
+                let age = ellipsize(compact_age(s.updated_at, now), usize::from(AGE_WIDTH));
+                title.spans.push(Span::raw(format!(
+                    "{age:>width$}",
+                    width = width - title.width() + 1 + usize::from(AGE_WIDTH),
+                )));
+            }
             let mut lines = vec![
-                session_title(
-                    s,
-                    browser.runtime_status(&s.key),
-                    sections[3].width.saturating_sub(6),
-                ),
+                title,
                 Line::from(safe_text(
                     &s.cwd
                         .as_ref()
@@ -4763,7 +4812,6 @@ fn draw_search(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mut
             ListItem::new(lines)
         })
         .collect();
-    let body = result_block.inner(sections[3]);
     let lines = scrollbar::ListLines::new(&items);
     let mut state = ListState::default()
         .with_offset(view.search_offset.get())
@@ -4771,15 +4819,12 @@ fn draw_search(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mut
     view.search_page
         .borrow_mut()
         .set_items(result_height, &items);
-    let track = if sections[3].height >= 4 {
+    let track = if bordered {
         scrollbar::inside_border_track(sections[3], body)
     } else {
         scrollbar::border_track(sections[3], body)
     };
-    let manual = hits.offsets.get(mouse::Surface::Search).is_some();
-    if manual {
-        frame.render_widget(result_block.clone(), sections[3]);
-    }
+    frame.render_widget(result_block, sections[3]);
     if !hits.manual_list(
         frame,
         mouse::ListViewport::new(body, track, mouse::Surface::Search),
@@ -4790,13 +4835,12 @@ fn draw_search(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mut
     ) {
         frame.render_stateful_widget(
             List::new(items)
-                .block(result_block)
                 .highlight_style(selection_style(
                     view.search_control == 0,
                     view.terminal_background,
                 ))
                 .highlight_symbol("> "),
-            sections[3],
+            body,
             &mut state,
         );
         view.search_offset.set(state.offset());
@@ -4807,25 +4851,17 @@ fn draw_search(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mut
                 break;
             }
             hits.row(
-                Rect {
-                    width: body.width.saturating_sub(1),
-                    ..body
-                },
+                body,
                 y,
                 lines.top(i + 1) - lines.top(i),
                 mouse::Target::Search(session.key.clone()),
             );
             let status = browser.runtime_status(&session.key);
             if view.activity_animation.supports(status) {
-                let title = session_title(session, status, sections[3].width.saturating_sub(6));
+                let title = session_title(session, status, title_width);
                 view.activity_animation.mark(
                     &title,
-                    Rect::new(
-                        body.x + 2,
-                        body.y + y as u16,
-                        body.width.saturating_sub(2),
-                        1,
-                    ),
+                    Rect::new(body.x + 2, body.y + y as u16, title_width, 1),
                     0,
                     lines.top(i),
                 );
@@ -4833,15 +4869,7 @@ fn draw_search(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mut
         }
         hits.bar(
             frame,
-            mouse::ListViewport::new(
-                body,
-                if sections[3].height >= 4 {
-                    scrollbar::inside_border_track(sections[3], body)
-                } else {
-                    scrollbar::border_track(sections[3], body)
-                },
-                mouse::Surface::Search,
-            ),
+            mouse::ListViewport::new(body, track, mouse::Surface::Search),
             lines.total(),
             usize::from(body.height),
             lines.top(state.offset()),
@@ -8525,6 +8553,7 @@ pub async fn run_with_browser_settings(
             }
             view.folder_rows_snapshot = Some(folder_rows);
             view.session_rows_drawn.set(false);
+            view.search_age_deadline.set(None);
             let mut animation_deadline = None;
             let mut hits = mouse::HitMap::default();
             terminal.draw(|frame| {
@@ -9446,6 +9475,61 @@ mod cleanup_tests {
         browser.open_folder("/empty".into());
         press(&mut browser, &mut view, KeyCode::PageUp);
         assert!(browser.selected.is_none());
+    }
+
+    #[test]
+    fn search_displays_last_activity_in_an_aligned_age_column() {
+        let mut browser = entry_fixture(3, 1);
+        let mut sessions = browser.search_results("");
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        sessions[0].updated_at = now - 3 * 3_600 - 30;
+        sessions[1].updated_at = 0;
+        sessions[2].updated_at = now - 8 * 60 - 30;
+        sessions[2].title.push_str(&" Long title".repeat(20));
+        browser.begin_refresh();
+        browser.apply(crate::browser::Update::Page {
+            generation: 2,
+            source: 0,
+            sessions,
+            warnings: vec![],
+        });
+        browser.apply(crate::browser::Update::Finished {
+            generation: 2,
+            source: 0,
+            error: None,
+        });
+        let view = View::default();
+        let width = 48;
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(width, 24)).unwrap();
+        terminal
+            .draw(|frame| draw_search(frame, &browser, &view, &mut mouse::HitMap::default()))
+            .unwrap();
+        let rows: Vec<String> = terminal
+            .backend()
+            .buffer()
+            .content
+            .chunks(usize::from(width))
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+            .collect();
+        let header = rows.iter().position(|row| row.contains("Age")).unwrap();
+        let column = rows[header].chars().position(|c| c == 'A').unwrap() + 2;
+        let mut matches = rows[header + 1..]
+            .iter()
+            .filter(|row| row.contains("Session"));
+        for (title, age) in [("Session 2", "8m"), ("Session 0", "3h"), ("Session 1", "—")] {
+            let row = matches.next().unwrap_or_else(|| panic!("{rows:#?}"));
+            assert!(row.contains(title), "{row}");
+            let actual: String = row
+                .chars()
+                .skip(column + 1 - age.chars().count())
+                .take(age.chars().count())
+                .collect();
+            assert_eq!(actual, age, "{row}");
+        }
+        assert!(view.search_age_deadline.get().is_some());
     }
 
     #[test]
