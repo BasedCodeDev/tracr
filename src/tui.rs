@@ -2738,13 +2738,41 @@ pub struct OpenSessionPicker {
     page: std::cell::Cell<usize>,
 }
 
+struct OpenSessionRow {
+    session: crate::domain::SessionSummary,
+    status: crate::domain::RuntimeStatus,
+    depth: usize,
+    is_open: bool,
+}
+
 impl OpenSessionPicker {
-    fn selection(
-        &self,
-        rows: &[(crate::domain::SessionSummary, crate::domain::RuntimeStatus)],
-    ) -> usize {
+    fn rows(browser: &Browser) -> Vec<OpenSessionRow> {
+        let mut sessions = browser.open_sessions();
+        let open_count = sessions.len();
+        browser.append_open_session_ancestors(&mut sessions, None);
+        let layout = crate::subagents::layout(
+            &sessions,
+            |(session, _)| (session, browser.conversation_root(session)),
+            &BTreeMap::new(),
+        );
+        let mut sessions: Vec<_> = sessions.into_iter().map(Some).collect();
+        layout
+            .into_iter()
+            .map(|row| {
+                let (session, status) = sessions[row.index].take().expect("unique session row");
+                OpenSessionRow {
+                    session,
+                    status,
+                    depth: row.depth,
+                    is_open: row.index < open_count,
+                }
+            })
+            .collect()
+    }
+
+    fn selection(&self, rows: &[OpenSessionRow]) -> usize {
         rows.iter()
-            .position(|(session, _)| Some(&session.key) == self.selected.as_ref())
+            .position(|row| Some(&row.session.key) == self.selected.as_ref())
             .unwrap_or(0)
     }
 
@@ -2756,11 +2784,13 @@ impl OpenSessionPicker {
         terminal_background: Option<[u8; 3]>,
         hits: &mut mouse::HitMap,
     ) {
-        let rows = browser.open_sessions();
+        let rows = Self::rows(browser);
+        let selected = self.selection(&rows);
+        let open_count = rows.iter().filter(|row| row.is_open).count();
         let size = u16::try_from(rows.len())
             .unwrap_or(u16::MAX)
             .saturating_add(5);
-        let title = format!("Open sessions ({})", rows.len());
+        let title = format!("Open sessions ({open_count})");
         let body = crate::modal::shell(frame, &title, 78, size.clamp(5, 100));
         let hints = Paragraph::new(format!(
             "{} → Open  │  {} → Stop  │  {} → Info  │  {} → Close",
@@ -2784,22 +2814,24 @@ impl OpenSessionPicker {
         } else {
             let list_area = scrollbar::content_area(list_area, rows.len());
             let width = usize::from(list_area.width.saturating_sub(2));
+            let depths: Vec<_> = rows.iter().map(|row| row.depth).collect();
             let items: Vec<_> = rows
                 .iter()
-                .map(|(session, status)| ListItem::new(open_session_line(session, *status, width)))
+                .zip(crate::subagents::tree_prefixes(&depths))
+                .map(|(row, prefix)| ListItem::new(open_session_line(row, prefix, width)))
                 .collect();
             let track = scrollbar::border_track(body, list_area);
             if !hits.manual_list(
                 frame,
                 mouse::ListViewport::new(list_area, track, mouse::Surface::OpenSessions),
                 &items,
-                Some(self.selection(&rows)),
+                Some(selected),
                 selection_style(true, terminal_background),
-                |i| Some(mouse::Target::OpenSession(rows[i].0.key.clone())),
+                |i| Some(mouse::Target::OpenSession(rows[i].session.key.clone())),
             ) {
                 let mut state = ListState::default()
                     .with_offset(self.offset.get())
-                    .with_selected(Some(self.selection(&rows)));
+                    .with_selected(Some(selected));
                 frame.render_stateful_widget(
                     List::new(items)
                         .highlight_symbol("> ")
@@ -2815,7 +2847,7 @@ impl OpenSessionPicker {
                     state.offset(),
                 );
                 self.offset.set(state.offset());
-                for (y, (session, _)) in rows
+                for (y, row) in rows
                     .iter()
                     .skip(state.offset())
                     .take(list_area.height.into())
@@ -2825,7 +2857,7 @@ impl OpenSessionPicker {
                         list_area,
                         y,
                         1,
-                        mouse::Target::OpenSession(session.key.clone()),
+                        mouse::Target::OpenSession(row.session.key.clone()),
                     );
                 }
             }
@@ -2835,7 +2867,11 @@ impl OpenSessionPicker {
             let actions = ["Close", "Info", "Stop", "Open"].map(|label| crate::modal::Button {
                 action: (),
                 label,
-                enabled: label == "Close" || !rows.is_empty(),
+                enabled: match label {
+                    "Close" => true,
+                    "Stop" => rows.get(selected).is_some_and(|row| row.is_open),
+                    _ => !rows.is_empty(),
+                },
                 primary: label == "Open",
             });
             let buttons = if row.width >= 38 {
@@ -2858,27 +2894,28 @@ impl OpenSessionPicker {
     }
 }
 
-fn open_session_line(
-    session: &crate::domain::SessionSummary,
-    status: crate::domain::RuntimeStatus,
-    width: usize,
-) -> Line<'static> {
-    let title = safe_text(&session.title);
-    let path = session
+fn open_session_line(row: &OpenSessionRow, prefix: String, width: usize) -> Line<'static> {
+    use unicode_width::UnicodeWidthStr;
+
+    let [mut status, title] = conversation_spans(row.status, &safe_text(&row.session.title), 0);
+    if !row.is_open && row.status == crate::domain::RuntimeStatus::Unknown {
+        status.content = row.status.compact_label().into();
+    }
+    let prefix = Span::raw(prefix);
+    let label_width = prefix.width() + status.width() + " · ".width();
+    let line = Line::from(vec![prefix, status, title]);
+    let path = row
+        .session
         .cwd
         .as_deref()
         .map(|path| path_suffix(path, width / 3));
     let suffix = path
         .filter(|path| !path.is_empty())
         .map(|path| Span::raw(format!(" · {path}")));
-    let Some(suffix) = suffix.filter(|suffix| {
-        let [status, separator] = conversation_spans(status, "", 0);
-        width > status.width() + separator.width() + suffix.width()
-    }) else {
-        return folder_conversation_line(String::new(), status, &title, 0, width);
+    let Some(suffix) = suffix.filter(|suffix| width > label_width + suffix.width()) else {
+        return clip_folder_line(line, width, Style::default());
     };
-    let mut line =
-        folder_conversation_line(String::new(), status, &title, 0, width - suffix.width());
+    let mut line = clip_folder_line(line, width - suffix.width(), Style::default());
     let padding = width - line.width() - suffix.width();
     line.spans.push(Span::raw(" ".repeat(padding)));
     line.spans.push(suffix);
@@ -6433,11 +6470,11 @@ fn open_conversation(
 
 fn preview_shortcut(browser: &mut Browser, view: &mut View) -> Action {
     let selected = if let Some(Modal::OpenSessions(picker)) = view.workflow_modal() {
-        let rows = browser.open_sessions();
-        let Some((session, _)) = rows.get(picker.selection(&rows)) else {
+        let rows = OpenSessionPicker::rows(browser);
+        let Some(row) = rows.get(picker.selection(&rows)) else {
             return Action::Continue;
         };
-        let key = session.key.clone();
+        let key = row.session.key.clone();
         view.open_sessions = None;
         Some(key)
     } else if view.modal_open() || view.checkout_preview.has_dialog() {
@@ -6935,31 +6972,31 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
         }
     }
     if let Some(mut picker) = view.open_sessions.take() {
-        let rows = browser.open_sessions();
+        let rows = OpenSessionPicker::rows(browser);
         let index = picker.selection(&rows);
-        let selected = rows.get(index).map(|(session, _)| session.clone());
+        let selected = rows.get(index);
         match key.code {
             KeyCode::Esc | KeyCode::Char('g' | 'o' | 'O') => return Action::Continue,
             KeyCode::Enter if key.kind == KeyEventKind::Press => {
-                if let Some(session) = selected {
+                if let Some(row) = selected {
                     if view.attention.reviewing() {
                         if view
                             .checkout_preview_owner(browser)
                             .and_then(|owner| owner.key)
                             .as_ref()
-                            == Some(&session.key)
+                            == Some(&row.session.key)
                         {
                             return Action::Continue;
                         }
                         attention::exit(view);
                     }
-                    return open_conversation(browser, view, session.key);
+                    return open_conversation(browser, view, row.session.key.clone());
                 }
             }
             _ if stop_session_key(key) => {
-                if let Some(session) = selected {
-                    picker.selected = Some(session.key.clone());
-                    match stop_target(browser, session) {
+                if let Some(row) = selected.filter(|row| row.is_open) {
+                    picker.selected = Some(row.session.key.clone());
+                    match stop_target(browser, row.session.clone()) {
                         Ok((state, target)) => {
                             view.session_release = Some(crate::session_release_ui::Modal::new(
                                 state.to_path_buf(),
@@ -6969,14 +7006,12 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
                         }
                         Err(reason) => view.message = Some(reason),
                     }
-                    view.open_sessions = Some(picker);
-                    return Action::Continue;
                 }
             }
             KeyCode::Char('i') if key.kind == KeyEventKind::Press && key.modifiers.is_empty() => {
-                if let Some(session) = selected {
-                    picker.selected = Some(session.key.clone());
-                    view.info = Some(InfoModal::new(browser, session));
+                if let Some(row) = selected {
+                    picker.selected = Some(row.session.key.clone());
+                    view.info = Some(InfoModal::new(browser, row.session.clone()));
                 }
             }
             code => {
@@ -6987,7 +7022,7 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
                 };
                 picker.selected = rows
                     .get(list_index(code, index, rows.len(), picker.page.get()))
-                    .map(|(session, _)| session.key.clone());
+                    .map(|row| row.session.key.clone());
             }
         }
         view.open_sessions = Some(picker);
@@ -7713,7 +7748,7 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
             }
         }
         Command::OpenSessions => {
-            let rows = browser.open_sessions();
+            let rows = OpenSessionPicker::rows(browser);
             let current = match view.context() {
                 0 => view
                     .folder_child(browser)
@@ -7727,13 +7762,13 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
                             .and_then(|owner| owner.key)
                     })
                     .flatten()
-                    .filter(|key| rows.iter().any(|(session, _)| &session.key == key))
+                    .filter(|key| rows.iter().any(|row| &row.session.key == key))
                     .or_else(|| browser.selected.clone()),
             };
             view.open_sessions = Some(OpenSessionPicker {
                 selected: current
-                    .filter(|key| rows.iter().any(|(session, _)| &session.key == key))
-                    .or_else(|| rows.first().map(|(session, _)| session.key.clone())),
+                    .filter(|key| rows.iter().any(|row| &row.session.key == key))
+                    .or_else(|| rows.first().map(|row| row.session.key.clone())),
                 ..OpenSessionPicker::default()
             });
         }
@@ -9464,25 +9499,43 @@ mod cleanup_tests {
         use crate::domain::RuntimeStatus;
 
         let browser = entry_fixture(1, 1);
-        let mut session = browser.all().remove(0);
-        session.title = "Short title".into();
-        session.cwd = Some("/短".into());
+        let mut row = OpenSessionRow {
+            session: browser.all().remove(0),
+            status: RuntimeStatus::Idle,
+            depth: 0,
+            is_open: true,
+        };
+        row.session.title = "Short title".into();
+        row.session.cwd = Some("/短".into());
         let width = 36;
-        let short = open_session_line(&session, RuntimeStatus::Idle, width);
+        let short = open_session_line(&row, String::new(), width);
         assert_eq!(short.width(), width);
         assert!(short.to_string().ends_with(" · /短"));
 
-        session.title = "A very long title that needs to be shortened".into();
-        session.cwd = Some("/a/very/long/path/worktree".into());
-        let long = open_session_line(&session, RuntimeStatus::Idle, width);
+        row.session.title = "A very long title that needs to be shortened".into();
+        row.session.cwd = Some("/a/very/long/path/worktree".into());
+        let long = open_session_line(&row, "└─ ".into(), width);
         assert_eq!(long.width(), width);
+        assert!(long.to_string().starts_with("└─ Idle · "));
         assert!(long.to_string().ends_with("… · …th/worktree"));
 
-        session.cwd = None;
+        row.session.cwd = None;
         assert!(
-            open_session_line(&session, RuntimeStatus::Idle, width)
+            open_session_line(&row, String::new(), width)
                 .to_string()
                 .ends_with('…')
+        );
+        row.status = RuntimeStatus::Unknown;
+        assert!(
+            open_session_line(&row, String::new(), width)
+                .to_string()
+                .starts_with("Open · ")
+        );
+        row.is_open = false;
+        assert!(
+            open_session_line(&row, String::new(), width)
+                .to_string()
+                .starts_with("Status unknown · ")
         );
     }
 
@@ -12268,10 +12321,10 @@ mod cleanup_tests {
             }
         }
         browser.subagent_groups.insert(parent.clone(), false);
-        browser.selected = Some(grandchild);
+        browser.selected = Some(grandchild.clone());
         let folders = view.folder_rows(&browser);
         reconcile_subagent_selection(&mut browser, &mut view, &folders);
-        assert_eq!(browser.selected, Some(parent));
+        assert_eq!(browser.selected.as_ref(), Some(&parent));
         assert!(
             !graph(&browser, &view)
                 .iter()
@@ -12283,6 +12336,79 @@ mod cleanup_tests {
                 .iter()
                 .any(|session| session.key == child)
         );
+
+        let rows = OpenSessionPicker::rows(&browser);
+        let parent_index = rows
+            .iter()
+            .position(|row| row.session.key == parent)
+            .unwrap();
+        assert_eq!(
+            rows[parent_index..parent_index + 3]
+                .iter()
+                .map(|row| (&row.session.key, row.depth, row.status, row.is_open))
+                .collect::<Vec<_>>(),
+            [
+                (&parent, 0, RuntimeStatus::Unloaded, false),
+                (&child, 1, RuntimeStatus::Idle, true),
+                (&grandchild, 2, RuntimeStatus::Idle, true),
+            ]
+        );
+
+        let mut picker_view = View {
+            focus: 1,
+            ..View::default()
+        };
+        press(&mut browser, &mut picker_view, KeyCode::Char('O'));
+        let selection = |view: &View| view.open_sessions.as_ref().unwrap().selected.clone();
+        assert_eq!(selection(&picker_view), Some(parent.clone()));
+        press(&mut browser, &mut picker_view, KeyCode::Down);
+        assert_eq!(selection(&picker_view), Some(child.clone()));
+        press(&mut browser, &mut picker_view, KeyCode::Down);
+        assert_eq!(selection(&picker_view), Some(grandchild));
+        press(&mut browser, &mut picker_view, KeyCode::Up);
+        assert_eq!(selection(&picker_view), Some(child.clone()));
+        press(&mut browser, &mut picker_view, KeyCode::Char('i'));
+        assert_eq!(picker_view.info.as_ref().unwrap().session.key, child);
+        press(&mut browser, &mut picker_view, KeyCode::Esc);
+
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 14)).unwrap();
+        let mut hits = mouse::HitMap::default();
+        terminal
+            .draw(|frame| draw_frame(frame, &browser, &picker_view, &mut hits))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let rendered: Vec<String> = buffer
+            .content
+            .chunks(buffer.area.width.into())
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+            .collect();
+        assert!(
+            rendered
+                .iter()
+                .any(|line| line.contains("Open sessions (4)"))
+        );
+        let parent_y = rendered
+            .iter()
+            .position(|line| line.contains("Unloaded · Parent conversation"))
+            .unwrap();
+        assert!(rendered[parent_y + 1].contains("└─ Idle · Square spec"));
+        assert!(rendered[parent_y + 2].contains("   └─ Idle · Nested"));
+
+        let mut pointer = mouse::Router::default();
+        pointer.publish(hits, &mut picker_view);
+        for (row, key) in [(parent_y, parent), (parent_y + 1, child)] {
+            pointer.dispatch(
+                event::MouseEvent {
+                    kind: event::MouseEventKind::Down(event::MouseButton::Left),
+                    column: 12,
+                    row: row as u16,
+                    modifiers: KeyModifiers::NONE,
+                },
+                &mut browser,
+                &mut picker_view,
+            );
+            assert_eq!(selection(&picker_view), Some(key));
+        }
     }
 
     #[tokio::test]
