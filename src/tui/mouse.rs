@@ -936,7 +936,11 @@ fn select_target(target: &Target, browser: &mut Browser, view: &mut View) -> boo
             return presentation.select_key(key, &mut view.history);
         }
         Target::GitPane | Target::FolderPane => {}
-        Target::OpenSession(key) if browser.open_sessions().iter().any(|(s, _)| s.key == *key) => {
+        Target::OpenSession(key)
+            if super::OpenSessionPicker::rows(browser)
+                .iter()
+                .any(|row| row.session.key == *key) =>
+        {
             let Some(p) = view.open_sessions.as_mut() else {
                 return false;
             };

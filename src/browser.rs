@@ -570,6 +570,15 @@ impl Browser {
 
     pub(crate) fn open_conversation_families(&self) -> Vec<(SessionSummary, RuntimeStatus)> {
         let mut rows = self.open_sessions();
+        self.append_open_session_ancestors(&mut rows, self.focus_root.as_deref());
+        rows
+    }
+
+    pub(crate) fn append_open_session_ancestors(
+        &self,
+        rows: &mut Vec<(SessionSummary, RuntimeStatus)>,
+        scope: Option<&std::path::Path>,
+    ) {
         let mut seen: BTreeSet<_> = rows
             .iter()
             .map(|(session, _)| session.key.clone())
@@ -587,7 +596,7 @@ impl Browser {
             if (!self.include_archived && parent.archived)
                 || self.conversation_root(child).is_none()
                 || self.conversation_root(child) != self.conversation_root(&parent)
-                || self.focus_root.as_ref().is_some_and(|scope| {
+                || scope.is_some_and(|scope| {
                     parent
                         .cwd
                         .as_ref()
@@ -600,7 +609,6 @@ impl Browser {
             let status = self.runtime_status(&parent.key);
             rows.push((parent, status));
         }
-        rows
     }
 
     pub(crate) fn conversation_ancestors(&self, key: &SessionKey) -> Vec<SessionKey> {
