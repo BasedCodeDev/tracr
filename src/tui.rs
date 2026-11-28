@@ -402,6 +402,10 @@ pub(crate) fn list_index(code: KeyCode, index: usize, len: usize, page: usize) -
 #[doc(hidden)]
 pub enum FolderPaneRow {
     Folder(FolderRow),
+    OpenTerminals {
+        folder: PathBuf,
+        depth: usize,
+    },
     Conversation {
         key: crate::domain::SessionKey,
         group: FolderFilter,
@@ -416,12 +420,13 @@ impl FolderPaneRow {
     fn depth(&self) -> usize {
         match self {
             Self::Folder(row) => row.depth,
-            Self::Conversation { depth, .. } => *depth,
+            Self::OpenTerminals { depth, .. } | Self::Conversation { depth, .. } => *depth,
         }
     }
     #[cfg(test)]
     fn text(&self) -> String {
         match self {
+            Self::OpenTerminals { .. } => "Open terminals…".into(),
             Self::Folder(row) => safe_text(&row.label),
             Self::Conversation { title, status, .. } => {
                 format!("{} · {title}", open_session_label(*status))
@@ -433,6 +438,16 @@ impl FolderPaneRow {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum FolderChild {
     Conversation(crate::domain::SessionKey),
+    OpenTerminals(PathBuf),
+}
+
+impl FolderChild {
+    fn key(&self) -> Option<&crate::domain::SessionKey> {
+        match self {
+            Self::Conversation(key) => Some(key),
+            Self::OpenTerminals(_) => None,
+        }
+    }
 }
 
 struct SessionTerminalRow {
@@ -756,11 +771,17 @@ impl View {
                     (group, session, status)
                 })
                 .collect();
+            let terminals = self.terminals.borrow();
+            let unresolved: BTreeSet<_> = terminals
+                .unidentified_codex_terminals(browser)
+                .map(|t| &t.folder)
+                .collect();
             let mut rows = Vec::new();
             for row in browser.folder_rows() {
                 let depth = row.depth + 1;
                 let group = row.filter.clone();
                 rows.push(FolderPaneRow::Folder(row));
+                let first_child = rows.len();
                 let members: Vec<_> = sessions
                     .iter()
                     .filter(|(folder, _, _)| *folder == group)
@@ -781,6 +802,12 @@ impl View {
                         family: family.group,
                     }
                 }));
+                if rows.len() > first_child
+                    && let FolderFilter::Path(folder) = group
+                    && unresolved.contains(&folder)
+                {
+                    rows.push(FolderPaneRow::OpenTerminals { folder, depth });
+                }
             }
             std::rc::Rc::new(rows)
         })
@@ -798,10 +825,14 @@ impl View {
 
     fn folder_child_index(&self, _browser: &Browser, rows: &[FolderPaneRow]) -> Option<usize> {
         let selected = self.folder_navigation.selected_child.as_ref()?;
-        let FolderChild::Conversation(selected) = selected;
-        rows.iter().position(|row| {
-            matches!(row, FolderPaneRow::Conversation { key, .. }
-            if key == selected)
+        rows.iter().position(|row| match (row, selected) {
+            (FolderPaneRow::Conversation { key, .. }, FolderChild::Conversation(selected)) => {
+                key == selected
+            }
+            (FolderPaneRow::OpenTerminals { folder, .. }, FolderChild::OpenTerminals(selected)) => {
+                folder == selected
+            }
+            _ => false,
         })
     }
 
@@ -825,6 +856,13 @@ impl View {
             self.folder_navigation.selected_child = Some(FolderChild::Conversation(key.clone()));
             if &browser.folder != group {
                 browser.select_folder(group.clone());
+            }
+        } else if let FolderPaneRow::OpenTerminals { folder, .. } = row {
+            self.folder_navigation.selected_child =
+                Some(FolderChild::OpenTerminals(folder.clone()));
+            let group = FolderFilter::Path(folder.clone());
+            if browser.folder != group {
+                browser.select_folder(group);
             }
         } else if let FolderPaneRow::Folder(row) = row {
             self.folder_navigation.selected_child = None;
@@ -3651,6 +3689,7 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
     };
     let (folder_enter, folder_enter_label) = match folder_child {
         Some(FolderChild::Conversation(_)) => (OpenFolderSession, "Open session"),
+        Some(FolderChild::OpenTerminals(_)) => (OpenFolderSession, "Open terminals…"),
         None => (EnterFolder, "Open location / session"),
     };
     let mut entries = vec![
@@ -4233,12 +4272,7 @@ fn unavailable(command: Command, browser: &Browser, view: &View) -> Option<Strin
             Some("Select a saved session in Sessions.".into())
         }
         Command::DeleteSession => session_delete_target(browser).err(),
-        Command::OpenFolderSession
-            if !matches!(
-                view.folder_child(browser),
-                Some(FolderChild::Conversation(_))
-            ) =>
-        {
+        Command::OpenFolderSession if view.folder_child(browser).is_none() => {
             Some("Select an open session first.".into())
         }
         Command::ReleaseSession | Command::ReleaseFolderSessions
@@ -5174,6 +5208,11 @@ fn draw_pane_targets(
                     let name = folder_tree_name(row, prefix.to_owned(), style);
                     clip_folder_line(name, width, style)
                 }
+                FolderPaneRow::OpenTerminals { .. } => clip_folder_line(
+                    Line::from(format!("{prefix}Open terminals…")),
+                    width,
+                    Style::default(),
+                ),
                 FolderPaneRow::Conversation {
                     title,
                     status,
@@ -6117,9 +6156,17 @@ fn panel_session_key(
     view: &View,
 ) -> Result<Option<crate::domain::SessionKey>, String> {
     Ok(match view.context() {
+        0 if matches!(
+            view.folder_child(browser),
+            Some(FolderChild::OpenTerminals(_))
+        ) =>
+        {
+            return Err("Select a session first.".into());
+        }
         0 => view
             .folder_child(browser)
-            .map(|FolderChild::Conversation(key)| key.clone()),
+            .and_then(FolderChild::key)
+            .cloned(),
         1 => {
             let id = view
                 .terminals
@@ -6386,7 +6433,8 @@ fn preview_shortcut(browser: &mut Browser, view: &mut View) -> Action {
         match view.context() {
             0 => view
                 .folder_child(browser)
-                .map(|FolderChild::Conversation(key)| key.clone()),
+                .and_then(FolderChild::key)
+                .cloned(),
             1 => {
                 if let Some(id) = view.selected_session_terminal(browser) {
                     open_session_terminal(browser, view, id);
@@ -6459,7 +6507,23 @@ fn focus_child_in_sessions(browser: &mut Browser, view: &mut View, child: Folder
     let FolderFilter::Path(parent) = browser.folder.clone() else {
         return;
     };
-    let FolderChild::Conversation(key) = child;
+    let key = match child {
+        FolderChild::OpenTerminals(folder) => {
+            let id = view
+                .terminals
+                .borrow()
+                .unidentified_codex_terminals(browser)
+                .find(|t| t.folder == folder)
+                .map(|t| t.id);
+            if let Some(id) = id {
+                focus_sessions_at_folder(browser, view, &folder);
+                view.folder_navigation.return_from_sessions = Some((folder, parent));
+                view.selected_session_terminal = Some(id);
+            }
+            return;
+        }
+        FolderChild::Conversation(key) => key,
+    };
     let session = browser
         .open_sessions()
         .into_iter()
@@ -7381,7 +7445,7 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
         KeyCode::End => Command::LastItem,
         KeyCode::Enter if key.kind == KeyEventKind::Repeat => return Action::Continue,
         KeyCode::Enter if view.focus == 0 => match view.folder_child(browser) {
-            Some(FolderChild::Conversation(_)) => Command::OpenFolderSession,
+            Some(_) => Command::OpenFolderSession,
             None => Command::EnterFolder,
         },
         KeyCode::Enter if view.session_create_selected(browser) => Command::Create,
@@ -7645,7 +7709,8 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
             let current = match view.context() {
                 0 => view
                     .folder_child(browser)
-                    .map(|FolderChild::Conversation(key)| key.clone()),
+                    .and_then(FolderChild::key)
+                    .cloned(),
                 2 => selected_git_session(browser, view).map(|row| row.session.key),
                 _ => view
                     .terminal_focused()
@@ -7665,8 +7730,12 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
             });
         }
         Command::OpenFolderSession => {
-            if let Some(FolderChild::Conversation(key)) = view.folder_child(browser).cloned() {
-                return open_conversation(browser, view, key);
+            match view.folder_child(browser).cloned() {
+                Some(FolderChild::Conversation(key)) => {
+                    return open_conversation(browser, view, key);
+                }
+                Some(child) => focus_child_in_sessions(browser, view, child),
+                None => {}
             }
             return Action::Continue;
         }

@@ -536,6 +536,17 @@ impl Manager {
         (!ambiguous).then_some(key)
     }
 
+    pub(crate) fn unidentified_codex_terminals<'a>(
+        &'a self,
+        browser: &'a Browser,
+    ) -> impl Iterator<Item = &'a Session> {
+        self.open_terminals().filter(|terminal| {
+            !terminal.is_closing()
+                && terminal.has_legacy_codex_label()
+                && self.context_key(terminal, browser).is_none()
+        })
+    }
+
     pub(crate) fn display_status(
         &self,
         session: &Session,
