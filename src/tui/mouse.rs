@@ -476,6 +476,18 @@ impl Router {
                             }
                             return Some(Action::Continue);
                         }
+                        if let Target::Search(key) = armed {
+                            if view.dialog_owner() == Some(super::DialogOwner::Search)
+                                && browser
+                                    .search_results(&view.search_query)
+                                    .iter()
+                                    .any(|session| session.key == key)
+                            {
+                                view.editing = false;
+                                return Some(super::open_conversation(browser, view, key));
+                            }
+                            return Some(Action::Continue);
+                        }
                         return dialog_control(&armed, browser, view);
                     }
                     Kind::Moved | Kind::Drag(MouseButton::Left) => {
@@ -487,13 +499,15 @@ impl Router {
             }
         }
         if event.kind == Kind::Down(MouseButton::Left)
-            && let Some(t @ (Target::Dialog(..) | Target::CommitHash(_))) = hit
+            && let Some(t @ (Target::Dialog(..) | Target::CommitHash(_) | Target::Search(_))) = hit
         {
             self.down = None;
             self.click = None;
             if matches!(
                 t,
-                Target::Dialog(_, crate::modal::Control::Button(..), _) | Target::CommitHash(_)
+                Target::Dialog(_, crate::modal::Control::Button(..), _)
+                    | Target::CommitHash(_)
+                    | Target::Search(_)
             ) {
                 self.armed = Some(t.clone());
                 return Some(Action::Continue);
@@ -817,7 +831,6 @@ impl Target {
                     | Self::GitPane
                     | Self::FolderPane
                     | Self::Menu(_)
-                    | Self::Search(_)
                     | Self::Worktree(_)
                     | Self::OpenSession(_)
                     | Self::Source(_)
@@ -923,16 +936,6 @@ fn select_target(target: &Target, browser: &mut Browser, view: &mut View) -> boo
             return presentation.select_key(key, &mut view.history);
         }
         Target::GitPane | Target::FolderPane => {}
-        Target::Search(key)
-            if view.editing
-                && browser
-                    .search_results(&view.search_query)
-                    .iter()
-                    .any(|s| s.key == *key) =>
-        {
-            view.search_selected = Some(key.clone());
-            view.search_control = 0;
-        }
         Target::OpenSession(key) if browser.open_sessions().iter().any(|(s, _)| s.key == *key) => {
             let Some(p) = view.open_sessions.as_mut() else {
                 return false;

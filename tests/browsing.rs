@@ -383,7 +383,11 @@ async fn enter_respects_focus_search_and_pending_preparation() {
         Action::ResumeSelected
     );
     view.editing = true;
-    assert_eq!(handle_key(&mut browser, &mut view, enter), Action::Continue);
+    assert_eq!(
+        handle_key(&mut browser, &mut view, enter),
+        Action::ResumeSelected
+    );
+    assert!(!view.editing);
     view.preparing = true;
     assert_eq!(handle_key(&mut browser, &mut view, enter), Action::Continue);
     let provider = FixtureProvider::open(&catalog()).unwrap();
@@ -610,8 +614,8 @@ fn escape_closes_drawer_and_closes_help_and_cancels_resume() {
 }
 
 #[tokio::test]
-async fn search_modal_selects_a_session_then_navigates_without_resuming() {
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+async fn search_modal_resumes_the_selected_session_directly() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
     use tracr::tui::{Action, View, handle_key};
     let mut browser = loaded().await;
     let mut view = View {
@@ -628,7 +632,6 @@ async fn search_modal_selects_a_session_then_navigates_without_resuming() {
     }
     let results = browser.search_results(&view.search_query);
     assert_eq!(results.len(), 1);
-    let target = results[0].clone();
     assert_eq!(browser.folder, original_folder);
     handle_key(&mut browser, &mut view, key(KeyCode::Esc));
     assert_eq!(browser.folder, original_folder);
@@ -646,12 +649,22 @@ async fn search_modal_selects_a_session_then_navigates_without_resuming() {
         view.search_selected.as_ref(),
         Some(&browser.search_results("")[0].key)
     );
-    for c in "café".chars() {
+    for c in "Build tracr".chars() {
         handle_key(&mut browser, &mut view, key(KeyCode::Char(c)));
     }
+    let target = browser.search_results(&view.search_query)[0].clone();
+    assert_eq!(
+        handle_key(
+            &mut browser,
+            &mut view,
+            KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Repeat),
+        ),
+        Action::Continue
+    );
+    assert!(view.editing);
     assert_eq!(
         handle_key(&mut browser, &mut view, key(KeyCode::Enter)),
-        Action::Continue
+        Action::ResumeSelected
     );
     assert!(!view.editing);
     assert_eq!(browser.folder, FolderFilter::Path(target.cwd.unwrap()));
@@ -684,13 +697,17 @@ async fn modal_search_handles_missing_unknown_and_archived_folders() {
     let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
     assert!(browser.search_results("Archived task").is_empty());
     browser.include_archived = true;
-    for query in ["Missing folder", "No folder recorded", "Archived task"] {
+    for (query, action) in [
+        ("Missing folder", Action::OpenRelink),
+        ("No folder recorded", Action::ResumeSelected),
+        ("Archived task", Action::OpenRelink),
+    ] {
         handle_key(&mut browser, &mut view, key(KeyCode::Char('/')));
         view.search_query = query.into();
         let target = browser.search_results(query)[0].clone();
         assert_eq!(
             handle_key(&mut browser, &mut view, key(KeyCode::Enter)),
-            Action::Continue
+            action
         );
         assert_eq!(browser.selected, Some(target.key));
         assert_eq!(view.focus, 1);

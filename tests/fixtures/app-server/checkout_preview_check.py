@@ -451,13 +451,9 @@ while True:
         # Open another terminal and use the drawer's picker to switch to it
         # directly from the reviewing terminal.
         terminal.send(b'\x1b`/second\r')
-        terminal.expect('> Task second')
-        terminal.send(b'\r')
         terminal.wait(lambda: 'second' in json.loads((home / 'launch.json').read_text())['args'])
         terminal.expect('F5 Preview')
         terminal.send(b'\x02/first\r')
-        terminal.expect('> Task first')
-        terminal.send(b'\r')
         terminal.expect('F5 Preview')
         record.unlink()
         launch_from_editor(terminal)

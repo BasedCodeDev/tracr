@@ -103,12 +103,23 @@ with tempfile.TemporaryDirectory(prefix='tracr-pointer-') as directory:
         t.expect('Search: focused')
         click(t, 'Search within focused folder')
         t.expect('Search within folder')
-        t.send(b'second')
-        t.expect('┃second')
-        t.expect('↑/↓ results · Enter opens · Esc cancels')
-        t.wait(lambda: '> Task second' in t.text())
-        click(t, '> Task second', count=2)
-        t.wait(lambda: 'Search within folder' not in t.text())
+        t.send(b'Task')
+        t.expect('┃Task')
+        t.expect('↑/↓ results · Enter or click opens · Esc cancels')
+        t.expect('> Task first')
+        click(t, 'Task second')
+        t.expect('COMPOSER')
+        assert json.loads((home / 'launch.json').read_text())['args'][-1] == 'second'
+        t.send(b'\x02')
+        t.expect('Open here')
+        t.send(b'/second\r')
+        t.expect('COMPOSER')
+        assert len(list(home.glob('launch-*.json'))) == 1
+        t.send(b'x')
+        t.expect_focus('Sessions')
+        inputs = home / 'terminal-input.bin'
+        assert inputs.read_bytes() == b'x'
+        inputs.unlink()
         click(t, 'Task second', button=2)
         t.expect('Actions & shortcuts')
         click(t, 'Session information')
@@ -123,7 +134,6 @@ with tempfile.TemporaryDirectory(prefix='tracr-pointer-') as directory:
         click(t, '[Drawer]')
         t.wait(t.drawer_focused)
         size = home / 'terminal-size.json'
-        inputs = home / 'terminal-input.bin'
         t.wait(lambda: json.loads(size.read_text())['columns'] == 179)
         # Drag the drawer's right border, then check the child sees its new size.
         report(t, 0, 60, 2)

@@ -52,7 +52,7 @@ os.execv(os.environ['WATCH_GIT'], [os.environ['WATCH_GIT'], *sys.argv[1:]])
         t.resize(80, 119)  # Full-width graph in the stacked layout.
         t.send(b'\x1b`')
         t.expect('Watch second'); t.expect('[HEAD]'); settle()
-        # Cross-repository search below intentionally uses the global scope.
+        # Clear folder focus so both repositories are available in the drawer.
         t.send(b'z')
         t.wait(lambda: 'Folders ·' not in t.text())
         commit('Watch external'); t.expect('Watch external'); t.expect('[HEAD]')
@@ -85,8 +85,9 @@ os.execv(os.environ['WATCH_GIT'], [os.environ['WATCH_GIT'], *sys.argv[1:]])
         git('-C', str(other), 'branch', 'inactive-change'); settle(2)
         assert len(read_calls()) == mark, read_calls()[mark:]
         assert len(t.output) == before, 'Unexpected unchanged-screen output'
-        t.send(b'\t/Other project session'); t.expect('Other project session')
-        t.send(b'\r'); t.expect('Other initial'); settle()
+        t.send(b'\t\x1b[A')
+        t.expect('Other initial')
+        settle()
         mark = len(read_calls()); before = len(t.output)
         commit('Inactive old repository'); settle(1)
         assert len(read_calls()) == mark, read_calls()[mark:]
