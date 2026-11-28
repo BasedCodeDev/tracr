@@ -3,7 +3,7 @@ mod fixtures;
 #[path = "support/git_graph_oracle.rs"]
 mod oracle;
 use tracr::{
-    git_layout::layout,
+    git_layout::{Builder, layout},
     git_render::{BRIDGE, render},
 };
 use unicode_width::UnicodeWidthChar;
@@ -188,8 +188,8 @@ fn compact_linear_rows_and_shared_merge_forks() {
     let (_, octopus) = cases.iter().find(|(name, _)| *name == "octopus").unwrap();
     let graph = render(&layout(octopus).unwrap());
     assert!(!graph.rows.iter().any(|r| r.text().contains(BRIDGE)));
-    assert_eq!(graph.rows[2].text(), "│   ├→──╮");
-    assert_eq!(graph.rows[3].text(), "│   │   ├→──╮");
+    assert_eq!(graph.rows[2].text(), "│   ├←──╮");
+    assert_eq!(graph.rows[3].text(), "│   │   ├←──╮");
     let (_, disconnected) = cases
         .iter()
         .find(|(name, _)| *name == "disconnected")
@@ -197,6 +197,26 @@ fn compact_linear_rows_and_shared_merge_forks() {
     let graph = render(&layout(disconnected).unwrap());
     assert_eq!(graph.rows[2].text(), "");
     assert!(graph.rows[2].oid.is_none());
+}
+
+#[test]
+fn mainline_join_arrow_points_toward_newer_side_branch() {
+    let (_, commits) = fixtures::fixtures()
+        .into_iter()
+        .find(|(name, _)| *name == "merge")
+        .unwrap();
+    let [merge, side, main, root] = commits.as_slice() else {
+        panic!("expected four commits in the merge fixture");
+    };
+    let mut builder =
+        Builder::with_mainline([merge, main, root].map(|commit| commit.oid.clone()).into());
+    for commit in [merge, side, main, root] {
+        builder.append(commit).unwrap();
+    }
+    let graph = render(builder.snapshot());
+    let root_position = graph.positions[root.oid.as_str()];
+    assert_eq!(graph.rows[root_position - 1].text(), "├──→╯");
+    oracle::check(&commits, builder.snapshot(), &graph).unwrap();
 }
 
 #[test]

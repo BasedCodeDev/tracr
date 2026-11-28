@@ -3,8 +3,9 @@
 //! Each logical transition occupies its own immutable block. Separate routing
 //! rows avoid horizontal overlaps. Active vertical lanes cannot be moved without
 //! revising earlier blocks; an intervening lane is therefore crossed with `⌢`,
-//! which carries two independent paths, never a junction. Arrows establish the
-//! direction of horizontal ancestry at joins. No terminal escapes are emitted.
+//! which carries two independent paths, never a junction. Horizontal arrows
+//! point from older parent commits toward newer child commits at joins.
+//! No terminal escapes are emitted.
 use std::{collections::BTreeMap, sync::Arc};
 
 use crate::{
@@ -132,7 +133,7 @@ fn block(
             let crossing = x % LANE_PITCH == 0 && active.contains_key(&(x / LANE_PITCH));
             line.set(x, if crossing { BRIDGE } else { '─' }, lane.color);
         }
-        line.set(source - 1, '←', lane.color);
+        line.set(source - 1, '→', lane.color);
         line.set(source, '╯', lane.color);
         line.set(
             target,
@@ -208,10 +209,10 @@ fn block(
             let crossing = x % LANE_PITCH == 0 && active.contains_key(&(x / LANE_PITCH));
             line.set(x, if crossing { BRIDGE } else { '─' }, edge.color);
         }
-        // A directed join cannot be mistaken for a new fork of an existing lane.
+        // The layout routes toward parents, so point the arrow back toward the child.
         line.set(
             if right { source + 1 } else { source - 1 },
-            if right { '→' } else { '←' },
+            if right { '←' } else { '→' },
             edge.color,
         );
         line.set(

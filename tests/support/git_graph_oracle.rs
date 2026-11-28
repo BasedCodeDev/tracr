@@ -121,9 +121,9 @@ pub fn check(commits: &[Commit], layout: &Layout, graph: &RenderedGraph) -> Resu
                 reached.insert(lane.target.to_string());
                 continue;
             }
-            // Crossings keep independent axes. Arrows reject walking back into a
-            // different child's ancestry when entering a destination junction.
-            if (glyph == '→' && entry != W) || (glyph == '←' && entry != E) {
+            // To find parents, walk against the arrows so a junction cannot
+            // lead into a different child's ancestry.
+            if (glyph == '→' && entry != E) || (glyph == '←' && entry != W) {
                 continue;
             }
             for dir in [E, S, W] {
