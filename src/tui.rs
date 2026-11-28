@@ -13,8 +13,8 @@ use ratatui::{
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{
-        Block, BorderType, Borders, Clear, HighlightSpacing, List, ListItem, ListState, Paragraph,
-        Wrap,
+        Block, BorderType, Borders, Clear, HighlightSpacing, List, ListItem, ListState, Padding,
+        Paragraph, Wrap,
     },
 };
 use std::{
@@ -1189,8 +1189,18 @@ struct PanelLayout {
     sessions: Option<Rect>,
     git: Option<Rect>,
     details: Option<Rect>,
-    graph_visible: bool,
 }
+
+impl PanelLayout {
+    fn git_history_area(&self) -> Option<Rect> {
+        // Keep history live at the same size while full-screen details cover it.
+        self.git
+            .or(self.details)
+            .filter(|area| area.width >= 12 && area.height >= 4)
+    }
+}
+
+const GIT_DETAILS_PADDING: Padding = Padding::new(2, 2, 1, 1);
 
 // Only confirmed ownership may reserve Git panel space. Discovery stays off the
 // render path, and effective ownership preserves the panel during refreshes.
@@ -1304,11 +1314,25 @@ fn panel_layout(
         sessions: None,
         git: None,
         details: None,
-        graph_visible: false,
     };
     if view.git_zoomed && view.drawer_open && view.drawer_git && present {
-        // Details need 32 content columns plus six for borders and padding.
-        let details_width = (area.width / 3).clamp(38, 50).min(area.width / 2);
+        let min_width = crate::commit_info::PANEL_MIN_WIDTH
+            + GIT_DETAILS_PADDING.left
+            + GIT_DETAILS_PADDING.right
+            + 2;
+        let min_height = crate::commit_info::PANEL_MIN_HEIGHT
+            + GIT_DETAILS_PADDING.top
+            + GIT_DETAILS_PADDING.bottom
+            + 2;
+        if area.width / 2 < min_width || area.height < min_height {
+            if view.git_details_focused {
+                result.details = Some(area);
+            } else {
+                result.git = Some(area);
+            }
+            return result;
+        }
+        let details_width = (area.width / 3).clamp(min_width, 50);
         let git = Rect {
             width: mouse::Split::Details.size(&view.splits, area.width, area.width - details_width),
             ..area
@@ -1319,7 +1343,6 @@ fn panel_layout(
             width: area.width - git.width,
             ..area
         });
-        result.graph_visible = git.height >= 4 && git.width >= 12;
         return result;
     }
     if !view.drawer_visible() {
@@ -1370,7 +1393,6 @@ fn panel_layout(
             ..drawer
         });
     }
-    result.graph_visible = result.git.is_some_and(|r| r.height >= 4 && r.width >= 12);
     result
 }
 
@@ -2252,8 +2274,12 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
         selected_git_repository(browser).is_some(),
     );
     if let Some(area) = panels.details {
-        let block = pane_block("Commit information", view.git_details_focused)
-            .padding(ratatui::widgets::Padding::new(2, 2, 1, 1));
+        let padding = if panels.git.is_some() {
+            GIT_DETAILS_PADDING
+        } else {
+            Padding::horizontal(1)
+        };
+        let block = pane_block("Commit information", view.git_details_focused).padding(padding);
         let inner = block.inner(area);
         frame.render_widget(block, area);
         if let Some(info) = &view.git_details {
@@ -2276,7 +2302,7 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
         }
     }
     let git_area = panels.git;
-    let expanded = panels.graph_visible;
+    let expanded = panels.git_history_area().is_some();
     if let Some(git_area) = git_area {
         if expanded && git_preview_pending(browser, view) {
             draw_git_preview(frame, git_area, view);
@@ -2603,33 +2629,25 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
             );
         }
     }
-    if let Some(area) = panels
-        .details
-        .filter(|area| area.width >= 9 && area.height > 0)
-    {
+    let zoom_hint_area = panels.details.or_else(|| {
+        let git = panels.git.filter(|_| view.git_zoomed)?;
+        // Keep the exit hint between the Drawer and Actions controls.
+        let x = git.x + 20;
+        let width = view.actions_hit.get().x.saturating_sub(x);
+        Some(Rect { x, width, ..git })
+    });
+    if let Some(area) = zoom_hint_area.filter(|area| area.width >= 9 && area.height > 0) {
         let hint = if area.width >= 21 {
             " z Exit zoom "
         } else {
             " z "
         };
         let width = hint.len() as u16;
-        hits.add(
-            Rect::new(
-                area.right().saturating_sub(width + 1),
-                area.bottom() - 1,
-                width,
-                1,
-            ),
-            mouse::Target::GitCommand(Command::GitZoom),
-        );
+        let hint_area = Rect::new(area.right() - width - 1, area.bottom() - 1, width, 1);
+        hits.add(hint_area, mouse::Target::GitCommand(Command::GitZoom));
         frame.render_widget(
             Paragraph::new(hint).style(Style::default().fg(Color::Cyan)),
-            Rect::new(
-                area.right().saturating_sub(width + 1),
-                area.bottom() - 1,
-                width,
-                1,
-            ),
+            hint_area,
         );
     }
     if let Some(panel) = panels.folders.or(panels.git)
@@ -8340,15 +8358,15 @@ pub async fn run_with_browser_settings(
                 &browser,
                 target.is_some(),
             );
-            view.git_size_limited = panels.git.is_none_or(|area| area.height < 4 || area.width < 12);
-            let graph_visible = panels.graph_visible;
-            let page = usize::from(panels.git.map_or(0, |area| area.height.saturating_sub(3))).max(1);
-            git_watch.context(target.clone(), browser.git_generation, graph_visible);
+            let history_area = panels.git_history_area();
+            view.git_size_limited = history_area.is_none();
+            let page = usize::from(history_area.map_or(0, |area| area.height.saturating_sub(3))).max(1);
+            git_watch.context(target.clone(), browser.git_generation, history_area.is_some());
             if target.is_none() {
                 view.git_navigation_loading = false;
                 view.git_navigation_error = false;
             }
-            view.history.tick(target, browser.git_generation, graph_visible, page).await;
+            view.history.tick(target, browser.git_generation, history_area.is_some(), page).await;
             finish_git_navigation(&mut view);
             if let Some(repository) = view.history.repository().filter(|_| !view.history.rows.is_empty()) {
                 browser.order_worktrees(repository, view.history.revision(), view.history.rows.iter().filter_map(|row| row.oid.as_deref()));
@@ -13612,14 +13630,15 @@ mod cleanup_tests {
         let (mut browser, mut view) = navigation_fixture(&["selected-oid"]).await;
         select_git_fixture(&mut browser, "/project/.git");
         for (width, height, details_width) in [
-            (240, 80, 50),
-            (119, 30, 39),
-            (90, 30, 38),
-            (76, 24, 38),
-            (75, 24, 37),
-            (40, 10, 20),
-            (12, 4, 6),
-            (8, 3, 4),
+            (240, 80, Some(50)),
+            (119, 30, Some(39)),
+            (90, 30, Some(38)),
+            (76, 20, Some(38)),
+            (76, 19, None),
+            (75, 24, None),
+            (40, 10, None),
+            (12, 4, None),
+            (8, 3, None),
         ] {
             let area = Rect::new(0, 0, width, height - 2);
             view.git_zoomed = false;
@@ -13627,14 +13646,28 @@ mod cleanup_tests {
             view.git_zoomed = true;
             let zoomed = panel_layout(area, height, &view, &browser, true);
             let left = zoomed.git.unwrap();
-            let right = zoomed.details.unwrap();
-            assert_eq!(left.x, area.x);
-            assert_eq!(left.right(), right.x);
-            assert_eq!(right.right(), area.right());
-            assert_eq!(right.width, details_width, "terminal width {width}");
+            if let Some(details_width) = details_width {
+                let right = zoomed.details.unwrap();
+                assert_eq!(left.x, area.x);
+                assert_eq!(left.right(), right.x);
+                assert_eq!(right.right(), area.right());
+                assert_eq!(right.width, details_width, "terminal width {width}");
+            } else {
+                assert_eq!(left, area);
+                assert!(zoomed.details.is_none());
+                view.git_details_focused = true;
+                let details = panel_layout(area, height, &view, &browser, true);
+                assert_eq!(details.details, Some(area));
+                assert!(details.git.is_none());
+                assert_eq!(details.git_history_area(), zoomed.git_history_area());
+                view.git_details_focused = false;
+            }
             assert!(zoomed.folders.is_none());
             assert!(zoomed.sessions.is_none());
-            assert_eq!(zoomed.graph_visible, left.width >= 12 && area.height >= 4);
+            assert_eq!(
+                zoomed.git_history_area().is_some(),
+                left.width >= 12 && area.height >= 4
+            );
             let mut terminal =
                 Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
             terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
@@ -14911,7 +14944,7 @@ mod action_discovery_tests {
                     _ => panels.git,
                 }
                 .unwrap();
-                if focus != 2 || panels.graph_visible {
+                if focus != 2 || panels.git_history_area().is_some() {
                     let corner = &terminal.backend().buffer()[(area.x, area.y)];
                     assert_eq!(corner.symbol(), "┏");
                     assert_eq!(corner.fg, Color::Rgb(91, 124, 128));

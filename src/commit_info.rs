@@ -17,6 +17,8 @@ use tokio::task::JoinHandle;
 use unicode_width::UnicodeWidthStr;
 
 const HASH_BUTTON: usize = 2;
+pub(crate) const PANEL_MIN_WIDTH: u16 = 32;
+pub(crate) const PANEL_MIN_HEIGHT: u16 = 14;
 
 struct FileChange {
     path: String,
@@ -476,7 +478,7 @@ impl Dialog {
         hint: &dyn Fn(&str) -> String,
         hits: &mut crate::tui::mouse::HitMap,
     ) {
-        if inner.width < 32 || inner.height < 14 {
+        if inner.width < PANEL_MIN_WIDTH || inner.height < PANEL_MIN_HEIGHT {
             draw_placeholder(
                 frame,
                 inner,
