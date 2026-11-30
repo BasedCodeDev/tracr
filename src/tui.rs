@@ -8540,7 +8540,7 @@ pub async fn run_with_browser_settings(
                 }
             }
             view.attention.update(&browser, view.terminals.get_mut()).await;
-            if registered_view.get() {
+            if host.borrow().online() {
                 let displayed = session_navigation::manager_display(&view);
                 view.attention.publish(&browser, view.terminals.get_mut(), displayed);
             }
