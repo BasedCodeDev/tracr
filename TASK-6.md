@@ -2,12 +2,12 @@
 
 - Feature `switch-window-focus`
 - Criteria AC-15, AC-16, AC-17, AC-18, AC-19, AC-20
-- Dependencies `[3, 5, 8, 10]`
+- Dependencies `[3, 5, 8, 10, 11]`
 - Status blocked
 
 ## Outcome
 
-Replace local auto-advance with explicit shared navigation for Next attention and Done & next. Use task 8's cycle and acknowledgement policy and task 10's waiting-request evidence in the shared host. Publish eligible attention items with stable session and event identity, include ordinary folders, skip stale and detached items, keep F5 local, and never launch a preview solely by focusing attention. Preserve existing terminal handling and review operations.
+Replace local auto-advance with explicit shared navigation for Next attention and Done & next. Use task 10's waiting-request evidence and task 11's shared host routing protocol. Publish eligible attention items with stable session and event identity, include ordinary folders, skip stale and detached items, keep F5 local, and never launch a preview solely by focusing attention. Preserve existing terminal handling and review operations.
 
 Q11 remains deferred.
 
