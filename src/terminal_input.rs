@@ -217,6 +217,7 @@ pub struct Decoder {
     pub enhanced: bool,
     pub detected: bool,
     since: Option<Instant>,
+    ambiguity_expired: bool,
     button: Option<MouseButton>,
     palette_query: bool,
     palette_green: Option<Rgb>,
@@ -226,7 +227,21 @@ impl Decoder {
     pub fn feed(&mut self, bytes: &[u8]) {
         self.bytes.extend_from_slice(bytes);
         self.since = Some(Instant::now());
+        self.ambiguity_expired = false;
         self.decode(false);
+    }
+    fn ambiguity_deadline(&mut self, now: Instant) -> Option<Instant> {
+        let deadline = self.since? + Duration::from_millis(25);
+        if now < deadline {
+            return Some(deadline);
+        }
+        if !self.ambiguity_expired {
+            self.ambiguity_expired = true;
+            self.decode(true);
+        }
+        // Incomplete CSI, UTF-8 or paste may still need more bytes. The next
+        // feed re-arms the deadline, so they cannot spin on an expired timer.
+        None
     }
     fn key(&mut self, key: Key) {
         self.ready.push_back(Input {
@@ -692,26 +707,17 @@ impl Reader {
         let deadline = Instant::now() + timeout;
         let palette = self.activity_palette();
         loop {
-            if read_input
-                && self
-                    .decoder
-                    .since
-                    .is_some_and(|t| t.elapsed() >= Duration::from_millis(25))
-            {
-                self.decoder.decode(true);
-            }
+            let now = Instant::now();
+            let ambiguity = if read_input {
+                self.decoder.ambiguity_deadline(now)
+            } else {
+                None
+            };
             if read_input && !self.decoder.ready.is_empty() {
                 return Ok(true);
             }
-            let mut wait = deadline.saturating_duration_since(Instant::now());
-            if read_input
-                && let Some(t) = self
-                    .decoder
-                    .since
-                    .filter(|t| t.elapsed() < Duration::from_millis(25))
-            {
-                wait = wait.min(Duration::from_millis(25).saturating_sub(t.elapsed()));
-            }
+            let wake_at = ambiguity.map_or(deadline, |ambiguity| deadline.min(ambiguity));
+            let wait = wake_at.saturating_duration_since(now);
             let mut fds = [
                 libc::pollfd {
                     fd: if read_input { 0 } else { -1 },
@@ -729,7 +735,7 @@ impl Reader {
                 libc::poll(
                     fds.as_mut_ptr(),
                     fds.len() as _,
-                    wait.as_millis().min(i32::MAX as u128) as i32,
+                    wait.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32,
                 )
             };
             if result < 0 {
@@ -749,10 +755,11 @@ impl Reader {
                 }
                 self.decoder.feed(&bytes[..n]);
             }
-            if fds[1].revents != 0
-                || Instant::now() >= deadline
-                || self.activity_palette() != palette
-            {
+            let now = Instant::now();
+            if read_input {
+                self.decoder.ambiguity_deadline(now);
+            }
+            if fds[1].revents != 0 || now >= deadline || self.activity_palette() != palette {
                 return Ok(read_input && !self.decoder.ready.is_empty());
             }
         }
@@ -1064,6 +1071,72 @@ fn legacy(key: &Key, application: bool, keypad: bool) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn escape_is_decoded_at_its_wait_deadline() {
+        let mut decoder = Decoder::default();
+        decoder.feed(b"\x1b");
+        let since = decoder.since.unwrap();
+        let deadline = since + Duration::from_millis(25);
+        assert_eq!(
+            decoder.ambiguity_deadline(deadline - Duration::from_nanos(1)),
+            Some(deadline)
+        );
+        assert!(decoder.ready.is_empty());
+        assert_eq!(decoder.ambiguity_deadline(deadline), None);
+        assert!(matches!(
+            decoder.ready.pop_front().unwrap().event,
+            Event::Key(KeyEvent {
+                code: KeyCode::Esc,
+                ..
+            })
+        ));
+        assert_eq!(
+            decoder.ambiguity_deadline(deadline + Duration::from_secs(1)),
+            None
+        );
+        assert!(decoder.ready.is_empty());
+    }
+
+    #[test]
+    fn incomplete_escape_waits_for_bytes_after_its_deadline() {
+        let mut decoder = Decoder::default();
+        decoder.feed(b"\x1b[1;");
+        let deadline = decoder.since.unwrap() + Duration::from_millis(25);
+        assert_eq!(decoder.ambiguity_deadline(deadline), None);
+        assert!(decoder.ready.is_empty() && decoder.since.is_some());
+        decoder.feed(b"1A");
+        assert!(matches!(
+            decoder.ready.pop_front().unwrap().event,
+            Event::Key(KeyEvent {
+                code: KeyCode::Up,
+                ..
+            })
+        ));
+        assert!(decoder.since.is_none());
+    }
+
+    #[test]
+    fn completed_escape_sequences_do_not_wait_for_expiry() {
+        for (suffix, code, modifiers) in [
+            (&b"[A"[..], KeyCode::Up, KeyModifiers::NONE),
+            (&b"x"[..], KeyCode::Char('x'), KeyModifiers::ALT),
+            (&b"[27u"[..], KeyCode::Esc, KeyModifiers::NONE),
+        ] {
+            let mut decoder = Decoder::default();
+            decoder.feed(b"\x1b");
+            assert_eq!(
+                decoder.ambiguity_deadline(decoder.since.unwrap()),
+                decoder.since.map(|since| since + Duration::from_millis(25))
+            );
+            decoder.feed(suffix);
+            assert_eq!(
+                decoder.ready.pop_front().unwrap().event,
+                Event::Key(KeyEvent::new(code, modifiers))
+            );
+            assert!(decoder.since.is_none());
+        }
+    }
 
     #[test]
     fn palette_replies_are_sideband_and_paste_is_preserved() {
