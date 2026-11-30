@@ -7,6 +7,7 @@ use crate::{
 };
 use serde::Serialize;
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet, HashSet},
     path::PathBuf,
     sync::Arc,
@@ -232,7 +233,7 @@ impl SourceState {
         self.summary(key).is_some()
     }
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum FolderFilter {
     All,
     Unlinked,
@@ -272,6 +273,15 @@ impl FolderStatusCounts {
         *count += 1;
     }
 
+    fn add(&mut self, other: &Self) {
+        self.running += other.running;
+        self.idle += other.idle;
+        self.waiting += other.waiting;
+        self.unloaded += other.unloaded;
+        self.unknown += other.unknown;
+        self.error += other.error;
+    }
+
     fn total(&self) -> usize {
         self.running + self.idle + self.waiting + self.unloaded + self.unknown + self.error
     }
@@ -291,7 +301,32 @@ pub(crate) struct HostedSession {
     pub status: Option<RuntimeStatus>,
 }
 
+#[derive(Default)]
+struct BrowserCache {
+    catalog: Option<Arc<Vec<SessionSummary>>>,
+    visible: Option<(SessionScope, Arc<Vec<SessionSummary>>)>,
+    folders: Option<(FolderScope, Arc<Vec<FolderRow>>)>,
+}
+
+#[derive(PartialEq, Eq)]
+struct SessionScope {
+    folder: FolderFilter,
+    focus: Option<PathBuf>,
+    query: String,
+    archived: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct FolderScope {
+    initial: Option<PathBuf>,
+    focus: Option<PathBuf>,
+    expanded: BTreeSet<PathBuf>,
+    archived: bool,
+}
+
 pub struct Browser {
+    cache: Option<RefCell<BrowserCache>>,
+    pub(crate) view_revision: u64,
     pub deep_search: bool,
     pub search_cache: BTreeMap<SessionKey, crate::search::CachedContent>,
     pub ownership: BTreeMap<PathBuf, crate::git_discovery::Ownership>,
@@ -326,6 +361,8 @@ pub struct Browser {
 impl Browser {
     pub fn new(specs: Vec<SourceSpec>) -> Self {
         Self {
+            cache: None,
+            view_revision: 0,
             deep_search: false,
             search_cache: BTreeMap::new(),
             ownership: BTreeMap::new(),
@@ -358,6 +395,39 @@ impl Browser {
             details: BTreeMap::new(),
         }
     }
+    pub(crate) fn enable_view_cache(&mut self) {
+        self.cache = Some(RefCell::new(BrowserCache::default()));
+    }
+
+    pub(crate) fn view_cache_enabled(&self) -> bool {
+        self.cache.is_some()
+    }
+
+    pub(crate) fn invalidate_views(&mut self) {
+        self.view_revision = self.view_revision.wrapping_add(1);
+        if let Some(cache) = &mut self.cache {
+            let cache = cache.get_mut();
+            cache.visible = None;
+            cache.folders = None;
+        }
+    }
+
+    fn invalidate_catalog(&mut self) {
+        if let Some(cache) = &mut self.cache {
+            cache.get_mut().catalog = None;
+        }
+        self.invalidate_views();
+    }
+
+    pub(crate) fn folder_scope(&self) -> FolderScope {
+        FolderScope {
+            initial: self.initial_folder.clone(),
+            focus: self.focus_root.clone(),
+            expanded: self.expanded.clone(),
+            archived: self.include_archived,
+        }
+    }
+
     pub fn select_folder(&mut self, next: FolderFilter) {
         if self.focus_root.as_ref().is_some_and(
             |root| !matches!(&next, FolderFilter::Path(path) if self.path_in_subtree(path, root)),
@@ -384,6 +454,7 @@ impl Browser {
             }
         }
         self.repositories.insert(repo.common_dir.clone(), repo);
+        self.invalidate_views();
     }
     pub fn apply_inventory(
         &mut self,
@@ -398,6 +469,7 @@ impl Browser {
             Ok(repo) => repo,
             Err(error) => {
                 self.repository_errors.insert(id, error);
+                self.invalidate_views();
                 return vec![];
             }
         };
@@ -437,10 +509,12 @@ impl Browser {
                 record.outcome = None;
             }
         }
+        self.invalidate_views();
         paths
     }
     pub fn invalidate_git(&mut self) {
         self.git_generation += 1;
+        self.invalidate_views();
         self.retired_repositories.clear();
         for id in self.repositories.keys() {
             self.repository_errors
@@ -458,12 +532,23 @@ impl Browser {
         path: PathBuf,
         outcome: crate::git_discovery::Outcome,
     ) {
+        if self.record_ownership(generation, path, outcome) {
+            self.reconcile(0);
+        }
+    }
+
+    pub(crate) fn record_ownership(
+        &mut self,
+        generation: u64,
+        path: PathBuf,
+        outcome: crate::git_discovery::Outcome,
+    ) -> bool {
         if generation != self.git_generation {
-            return;
+            return false;
         }
         if let crate::git_discovery::Outcome::Repository { repository, .. } = &outcome {
             if self.retired_repositories.contains(&repository.common_dir) {
-                return;
+                return false;
             }
             self.repository_candidates
                 .entry(repository.common_dir.clone())
@@ -483,7 +568,8 @@ impl Browser {
                 previous,
             },
         );
-        self.reconcile(0);
+        self.invalidate_views();
+        true
     }
     pub fn retire_repositories(&mut self) -> Vec<PathBuf> {
         self.retire_repositories_except(&BTreeSet::new())
@@ -506,18 +592,24 @@ impl Browser {
             self.repository_candidates.remove(id);
             self.retired_repositories.insert(id.clone());
         }
+        if !retired.is_empty() {
+            self.invalidate_views();
+        }
         retired
     }
     pub fn navigation_ancestors(&self) -> Vec<FolderFilter> {
+        self.navigation_ancestors_in(&self.folder_tree())
+    }
+    pub(crate) fn navigation_ancestors_in(&self, rows: &[FolderRow]) -> Vec<FolderFilter> {
         let mut stack: Vec<(usize, FolderFilter)> = Vec::new();
-        for row in self.folder_rows() {
+        for row in rows {
             while stack.last().is_some_and(|(depth, _)| *depth >= row.depth) {
                 stack.pop();
             }
             if row.filter == self.folder {
                 return stack.into_iter().rev().map(|(_, filter)| filter).collect();
             }
-            stack.push((row.depth, row.filter));
+            stack.push((row.depth, row.filter.clone()));
         }
         vec![]
     }
@@ -724,6 +816,7 @@ impl Browser {
     }
 
     pub fn begin_refresh(&mut self) {
+        self.invalidate_catalog();
         self.search_cache.clear();
         self.generation += 1;
         self.folders.clear();
@@ -763,6 +856,7 @@ impl Browser {
         self.details.remove(key);
         self.search_cache.remove(key);
         self.remembered_sessions.retain(|_, saved| saved != key);
+        self.invalidate_catalog();
         self.reconcile(old_index);
     }
 
@@ -779,6 +873,7 @@ impl Browser {
                 }
             }
         }
+        self.invalidate_catalog();
         self.reconcile(old_index);
     }
 
@@ -877,6 +972,7 @@ impl Browser {
             return false;
         }
         self.hosted_sessions = sessions;
+        self.invalidate_views();
         true
     }
 
@@ -978,6 +1074,23 @@ impl Browser {
         status
     }
     pub fn all(&self) -> Vec<SessionSummary> {
+        if self.cache.is_none() {
+            return self.merge_catalog();
+        }
+        self.catalog().as_ref().clone()
+    }
+    pub(crate) fn catalog(&self) -> Arc<Vec<SessionSummary>> {
+        let Some(cache) = &self.cache else {
+            return Arc::new(self.merge_catalog());
+        };
+        if let Some(catalog) = &cache.borrow().catalog {
+            return catalog.clone();
+        }
+        let catalog = Arc::new(self.merge_catalog());
+        cache.borrow_mut().catalog = Some(catalog.clone());
+        catalog
+    }
+    fn merge_catalog(&self) -> Vec<SessionSummary> {
         let mut records = BTreeMap::new();
         for source in &self.sources {
             for session in source
@@ -1112,7 +1225,30 @@ impl Browser {
     }
 
     pub fn visible(&self) -> Vec<SessionSummary> {
-        self.matching_sessions(&self.query, !self.query.trim().is_empty(), false)
+        if self.cache.is_none() {
+            return self.matching_sessions(&self.query, !self.query.trim().is_empty(), false);
+        }
+        self.visible_rows().as_ref().clone()
+    }
+    pub(crate) fn visible_rows(&self) -> Arc<Vec<SessionSummary>> {
+        let Some(cache) = &self.cache else {
+            return Arc::new(self.visible());
+        };
+        let scope = SessionScope {
+            folder: self.folder.clone(),
+            focus: self.focus_root.clone(),
+            query: self.query.clone(),
+            archived: self.include_archived,
+        };
+        if let Some((key, rows)) = &cache.borrow().visible
+            && *key == scope
+        {
+            return rows.clone();
+        }
+        let rows =
+            Arc::new(self.matching_sessions(&self.query, !self.query.trim().is_empty(), false));
+        cache.borrow_mut().visible = Some((scope, rows.clone()));
+        rows
     }
     pub(crate) fn folder_has_unarchived_sessions(&self, folder: &FolderFilter) -> bool {
         self.all()
@@ -1125,8 +1261,8 @@ impl Browser {
     fn matching_sessions(&self, query: &str, searching: bool, deep: bool) -> Vec<SessionSummary> {
         let terms: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
         let mut sessions: Vec<_> = self
-            .all()
-            .into_iter()
+            .catalog()
+            .iter()
             .filter(|s| {
                 (self.include_archived || !s.archived)
                     && self.focus_root.as_ref().is_none_or(|root| {
@@ -1153,7 +1289,7 @@ impl Browser {
                         let content = if deep {
                             self.search_cache
                                 .get(&s.key)
-                                .filter(|c| c.session == *s)
+                                .filter(|c| &c.session == *s)
                                 .map(|c| c.searchable.as_str())
                                 .unwrap_or("")
                         } else {
@@ -1166,6 +1302,7 @@ impl Browser {
                         self.matches_folder(s, &self.folder)
                     }
             })
+            .cloned()
             .collect();
         crate::app::visible_sessions(&mut sessions, self.include_archived);
         sessions
@@ -1213,6 +1350,7 @@ impl Browser {
             .map(|(rank, oid)| (oid.to_owned(), rank))
             .collect();
         self.worktree_order.insert(repository, (revision, ranks));
+        self.invalidate_views();
     }
 
     pub(crate) fn set_terminal_folders(&mut self, folders: BTreeSet<PathBuf>) -> bool {
@@ -1223,6 +1361,7 @@ impl Browser {
             if self.terminal_folders.difference(&folders).any(|cwd| cwd.starts_with(path)));
         let ancestors = may_lose_selection.then(|| self.navigation_ancestors());
         self.terminal_folders = folders;
+        self.invalidate_views();
         if let Some(ancestors) = ancestors {
             if !self
                 .folder_rows()
@@ -1240,24 +1379,91 @@ impl Browser {
     }
 
     pub fn folder_rows(&self) -> Vec<FolderRow> {
-        let sessions: Vec<_> = self
-            .all()
-            .into_iter()
-            .chain(self.unsaved_live_sessions().cloned())
-            .filter(|s| self.include_archived || !s.archived)
-            .map(|session| {
-                let status = self.runtime_status(&session.key);
-                (session, status)
+        if self.cache.is_none() {
+            return self.build_folder_rows();
+        }
+        self.folder_tree().as_ref().clone()
+    }
+
+    pub(crate) fn folder_tree(&self) -> Arc<Vec<FolderRow>> {
+        let Some(cache) = &self.cache else {
+            return Arc::new(self.build_folder_rows());
+        };
+        let scope = self.folder_scope();
+        if let Some((key, rows)) = &cache.borrow().folders
+            && *key == scope
+        {
+            return rows.clone();
+        }
+        let rows = Arc::new(self.build_folder_rows());
+        cache.borrow_mut().folders = Some((scope, rows.clone()));
+        rows
+    }
+
+    fn build_folder_rows(&self) -> Vec<FolderRow> {
+        let catalog = self.catalog();
+        let sessions = || {
+            catalog
+                .iter()
+                .chain(self.unsaved_live_sessions())
+                .filter(|s| self.include_archived || !s.archived)
+        };
+        let linked: Vec<_> = self
+            .repositories
+            .values()
+            .flat_map(|repo| {
+                repo.worktrees
+                    .iter()
+                    .skip(1)
+                    .map(move |worktree| (repo, worktree))
             })
             .collect();
-        let row = |filter, label, depth| {
-            let mut status_counts = FolderStatusCounts::default();
-            // Tree totals include descendants; the session pane uses exact matches.
-            for (session, status) in &sessions {
-                if self.subtree_matches(session, &filter) {
-                    status_counts.record(*status);
+        let mut directories = BTreeMap::<&PathBuf, FolderStatusCounts>::new();
+        let mut unlinked = FolderStatusCounts::default();
+        let mut unknown = FolderStatusCounts::default();
+        for session in sessions() {
+            let status = self.runtime_status(&session.key);
+            if self.matches_folder(session, &FolderFilter::Unlinked) {
+                unlinked.record(status);
+            }
+            if self.matches_folder(session, &FolderFilter::Unknown) {
+                unknown.record(status);
+            }
+            if let Some(cwd) = &session.cwd {
+                directories.entry(cwd).or_default().record(status);
+            }
+        }
+        let mut counts = BTreeMap::<&std::path::Path, FolderStatusCounts>::new();
+        for (&cwd, totals) in &directories {
+            let checkout = linked
+                .iter()
+                .filter(|(_, w)| cwd.starts_with(&w.path))
+                .max_by_key(|(_, w)| w.path.components().count());
+            for ancestor in cwd
+                .ancestors()
+                .take_while(|path| checkout.is_none_or(|(_, w)| path.starts_with(&w.path)))
+            {
+                counts.entry(ancestor).or_default().add(totals);
+            }
+            if let Some((repo, worktree)) = checkout
+                && let Some(main) = repo.worktrees.first()
+            {
+                for path in main
+                    .path
+                    .ancestors()
+                    .filter(|path| !path.starts_with(&worktree.path))
+                {
+                    counts.entry(path).or_default().add(totals);
                 }
             }
+        }
+        let row = |filter, label, depth| {
+            let status_counts = match &filter {
+                FolderFilter::Unlinked => unlinked.clone(),
+                FolderFilter::Unknown => unknown.clone(),
+                FolderFilter::Path(path) => counts.get(path.as_path()).cloned().unwrap_or_default(),
+                FolderFilter::All => FolderStatusCounts::default(),
+            };
             FolderRow {
                 has_children: false,
                 filter,
@@ -1278,9 +1484,9 @@ impl Browser {
         if let Some(root) = &self.focus_root {
             paths.extend(root.ancestors().map(PathBuf::from));
         }
-        for path in sessions
-            .iter()
-            .filter_map(|(session, _)| session.cwd.as_ref())
+        for path in directories
+            .keys()
+            .copied()
             .chain(self.terminal_folders())
             .filter(|path| path.is_absolute())
         {
@@ -1295,13 +1501,8 @@ impl Browser {
             }
         }
         let all_paths = paths.clone();
-        let linked: Vec<_> = self
-            .repositories
-            .values()
-            .flat_map(|r| r.worktrees.iter().skip(1))
-            .collect();
         for path in paths {
-            if linked.iter().any(|w| path.starts_with(&w.path)) {
+            if linked.iter().any(|(_, w)| path.starts_with(&w.path)) {
                 continue;
             }
             if path
@@ -1418,7 +1619,7 @@ impl Browser {
         }
         let parents: BTreeSet<_> = all_paths
             .iter()
-            .filter(|path| !linked.iter().any(|w| w.path == **path))
+            .filter(|path| !linked.iter().any(|(_, w)| w.path == **path))
             .filter_map(|path| path.parent())
             .chain(
                 self.repositories
@@ -1475,7 +1676,7 @@ impl Browser {
         self.selected = Some(visible[next].key.clone());
     }
     pub fn reconcile(&mut self, old_index: usize) {
-        let rows = self.visible();
+        let rows = self.visible_rows();
         if !rows.iter().any(|s| Some(&s.key) == self.selected.as_ref()) {
             self.selected = rows
                 .get(old_index.min(rows.len().saturating_sub(1)))
@@ -1549,8 +1750,16 @@ impl Browser {
         if !self.update_changes(&update) {
             return;
         }
+        let rebuild_catalog = matches!(
+            &update,
+            Update::Page { .. }
+                | Update::Finished { .. }
+                | Update::Live { .. }
+                | Update::StandaloneLive { .. }
+        );
+        let rebuild_views = rebuild_catalog || matches!(&update, Update::Folder { .. });
         let old_index = self
-            .visible()
+            .visible_rows()
             .iter()
             .position(|s| Some(&s.key) == self.selected.as_ref())
             .unwrap_or(0);
@@ -1633,6 +1842,11 @@ impl Browser {
             Update::Detail { key, value, .. } => {
                 self.details.insert(key, *value);
             }
+        }
+        if rebuild_catalog {
+            self.invalidate_catalog();
+        } else if rebuild_views {
+            self.invalidate_views();
         }
         self.reconcile(old_index);
     }

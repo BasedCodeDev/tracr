@@ -130,30 +130,40 @@ impl Controller {
         };
         generation == self.generation && self.tokens.get(&key) == Some(&token)
     }
-    pub fn apply_batch(&mut self, browser: &mut crate::browser::Browser, updates: Vec<Update>) {
+    /// Apply one completed worker batch and report whether repository paths changed.
+    pub fn apply_batch(
+        &mut self,
+        browser: &mut crate::browser::Browser,
+        updates: Vec<Update>,
+    ) -> bool {
+        let updates: Vec<_> = updates
+            .into_iter()
+            .filter(|update| self.current(update))
+            .collect();
         if updates.is_empty() {
-            return;
+            return false;
         }
-        let previous_rows = browser.folder_rows();
-        let ancestors = browser.navigation_ancestors();
-        let selected = browser.selected.clone();
+        let previous_rows = browser.folder_tree();
+        let previous_selection = browser.selected.clone();
+        let mut ownership_changed = false;
+        let mut topology_changed = false;
         for update in updates {
-            if !self.current(&update) {
-                continue;
-            }
             match update {
                 Update::Directory {
                     generation,
                     path,
                     outcome,
                     ..
-                } => browser.apply_ownership(generation, path, outcome),
+                } => {
+                    ownership_changed |= browser.record_ownership(generation, path, outcome);
+                }
                 Update::Inventory {
                     generation,
                     id,
                     result,
                     ..
                 } => {
+                    topology_changed |= result.is_ok();
                     let invalid = browser.apply_inventory(generation, id, result);
                     self.forget(&invalid);
                 }
@@ -161,16 +171,22 @@ impl Controller {
         }
         let pending = self.inventory_tasks.keys().cloned().collect();
         for id in browser.retire_repositories_except(&pending) {
+            topology_changed = true;
             self.forget_repository(&id);
         }
         // Unrelated discovery must not move a deliberately selected missing folder.
-        if previous_rows
-            .iter()
-            .map(|row| &row.filter)
-            .ne(browser.folder_rows().iter().map(|row| &row.filter))
+        if topology_changed
+            && previous_rows
+                .iter()
+                .map(|row| &row.filter)
+                .ne(browser.folder_tree().iter().map(|row| &row.filter))
         {
-            browser.recover_navigation(&ancestors, selected);
+            let ancestors = browser.navigation_ancestors_in(&previous_rows);
+            browser.recover_navigation(&ancestors, previous_selection);
+        } else if ownership_changed || topology_changed {
+            browser.reconcile(0);
         }
+        topology_changed
     }
 
     pub fn generation(&mut self, generation: u64) {

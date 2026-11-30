@@ -225,6 +225,7 @@ impl Monitor {
             .retain(|path, _| self.roots.contains(path));
     }
     pub async fn tick(&mut self, browser: &mut crate::browser::Browser) -> bool {
+        let previous_count = browser.worktree_status.len();
         self.sync(browser);
         let now = Instant::now();
         let events = std::mem::take(&mut *self.events.lock().unwrap());
@@ -263,7 +264,7 @@ impl Monitor {
             .filter(|(_, t)| t.is_finished())
             .map(|(p, _)| p.clone())
             .collect();
-        let mut changed = false;
+        let mut changed = browser.worktree_status.len() != previous_count;
         for path in finished {
             let result = self
                 .tasks
