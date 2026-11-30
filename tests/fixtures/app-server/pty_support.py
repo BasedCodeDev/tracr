@@ -20,7 +20,8 @@ _runtime = None
 def terminal_runtime():
     global _runtime
     if _runtime is None:
-        _runtime = tempfile.TemporaryDirectory(prefix='tracr-pty-runtime-')
+        # Codex readiness probes use the canonical AF_UNIX path.
+        _runtime = tempfile.TemporaryDirectory(prefix='pty-')
         atexit.register(stop_terminal_host)
     return _runtime.name
 

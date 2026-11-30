@@ -5655,11 +5655,13 @@ fn draw_pane_targets(
                     )
                 };
                 let mut line = if family.in_family() {
-                    let count = (family.group.count > 0)
-                        .then(|| format!(" [{}]", family.group.count))
-                        .unwrap_or_default();
+                    let count = if family.group.count > 0 {
+                        format!(" [{}]", family.group.count)
+                    } else {
+                        String::new()
+                    };
                     let archived = if session.archived { "[archived] " } else { "" };
-                    Line::from(graph_viewport(
+                    graph_viewport(
                         vec![
                             git_session_status_span(status),
                             Span::raw(format!(" · {archived}")),
@@ -5668,7 +5670,7 @@ fn draw_pane_targets(
                         ],
                         0,
                         usize::from(width),
-                    ))
+                    )
                 } else {
                     session_label(&title, session.archived, status, width, false)
                 };
@@ -7497,8 +7499,12 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
                 browser.deep_search = !browser.deep_search;
                 view.search_selected = None;
             }
-            KeyCode::Enter | KeyCode::Char(' ') if view.search_control == 1 => view.editing = false,
-            KeyCode::Esc => view.editing = false,
+            KeyCode::Esc | KeyCode::Enter | KeyCode::Char(' ')
+                if key.code == KeyCode::Esc || view.search_control == 1 =>
+            {
+                view.editing = false;
+                view.message = None;
+            }
             KeyCode::Up
             | KeyCode::Down
             | KeyCode::PageUp
@@ -9199,21 +9205,22 @@ pub async fn run_with_browser_settings(
                         }
                         continue;
                     }
-                    if !forward_released_key && let Event::Key(key) = &incoming {
-                        if drawer_shortcut(*key) {
-                            let learned = view.drawer_reminder.get().learned;
-                            handle_mapped_key(&mut browser, &mut view, *key);
-                            if !learned && view.drawer_reminder.get().learned {
-                                if let Some(path) = browser.state_path.as_deref() {
-                                    if let Err(error) = crate::state::mark_drawer_shortcut_learned(path) {
-                                        let warning = format!("Could not save drawer shortcut preference: {error}");
-                                        view.message = Some(warning.clone());
-                                        browser.state_warning = Some(warning);
-                                    }
+                    if !forward_released_key
+                        && let Event::Key(key) = &incoming
+                        && drawer_shortcut(*key)
+                    {
+                        let learned = view.drawer_reminder.get().learned;
+                        handle_mapped_key(&mut browser, &mut view, *key);
+                        if !learned && view.drawer_reminder.get().learned {
+                            if let Some(path) = browser.state_path.as_deref() {
+                                if let Err(error) = crate::state::mark_drawer_shortcut_learned(path) {
+                                    let warning = format!("Could not save drawer shortcut preference: {error}");
+                                    view.message = Some(warning.clone());
+                                    browser.state_warning = Some(warning);
                                 }
                             }
-                            continue;
                         }
+                        continue;
                     }
                     let previous_terminal = view.terminals.borrow().active;
                     let wants_preview = matches!(&incoming, Event::Key(key)

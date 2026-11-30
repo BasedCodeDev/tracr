@@ -21,4 +21,66 @@ Run relevant synthetic multiprocess PTY acceptance and direct live focus checks.
 
 ## Progress and attempts
 
-- Attempt 1 assigned to `based-task/switch-window-focus/task-7` at `/home/seb/Work/Based.Tracr/.worktrees/switch-window-focus-task-7`. Verify the starting tip from the coordinator record. Checks and landing pending.
+- Attempt 1 assigned to `based-task/switch-window-focus/task-7` at `/home/seb/Work/Based.Tracr/.worktrees/switch-window-focus-task-7`. Verified starting tip `fdd1f1190aeb3805d29d3e1a04a9b6361c37b9e1`. Landing pending.
+
+## Integrated acceptance
+
+- AC-01–05, AC-07 and AC-10. The TUI tests exercise keyboard and mouse
+  search activation, sole-session folder activation, a picker over a live
+  terminal, local reuse, exact destination validation, stale requests, source
+  selection/scroll preservation, and spectator and failed-jump input
+  ownership. The PTY browser, drawer, focus, and mouse checks passed.
+- AC-08–09 and AC-12–14. Shared-host and TUI tests exercise empty and
+  two-session swaps, stale swaps, live terminal output and control, an open
+  review and pending Stop confirmation, and one continuing preview process.
+  The checkout-preview PTY check passed.
+- AC-15–20. Host and TUI tests exercise three controlling views, ordering,
+  cycle sharing, exclusion of detached and stale views, fresh waiting items,
+  and acknowledgement across a swap. The legacy Attention PTY check passed
+  with explicit F5 review and no automatic jump on reply or new readiness.
+  Live cross-workspace and cross-pane coverage is recorded at landing.
+- AC-06 and AC-11. The coordinator owns actual desktop acceptance with the
+  Hyprland and Herdr adapters and will attach exact-tip evidence at landing.
+
+The README now describes the session opening rules, explicit routing,
+spectator controls, Swap Here with review and Stop transfer, and the scope of
+each platform adapter. The PTY runtime prefix was shortened because Codex
+probes the canonical Unix socket path. Search dismissal clears the transient
+resume error while retaining the Search dialog on successful hosted jumps.
+The archived-search PTY comparison passed on the baseline binary, failed on
+the feature before dismissal was repaired, and then passed on the rebuilt
+Task 7 binary.
+
+### Commands and outcomes
+
+The task used canonical scratch under the worktree with isolated XDG paths.
+`TRACR_DEV_CONTROL`, `HYPRLAND_INSTANCE_SIGNATURE`, and `HERDR_ENV` were removed
+from the verification environment. The full command was:
+
+```sh
+env -u TRACR_DEV_CONTROL -u HYPRLAND_INSTANCE_SIGNATURE -u HERDR_ENV \
+  TMPDIR="$PWD/.tmp/t" GIT_CEILING_DIRECTORIES="$PWD/.tmp" \
+  XDG_STATE_HOME="$PWD/.tmp/state" XDG_CACHE_HOME="$PWD/.tmp/cache" \
+  XDG_CONFIG_HOME="$PWD/.tmp/config" XDG_RUNTIME_DIR="$PWD/.tmp/runtime" \
+  PYTHONDONTWRITEBYTECODE=1 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=4 \
+  CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 scripts/check.sh --offline
+```
+
+The offline run passed formatting, build, strict Clippy, 509 Rust tests with
+10 ignored, and 61 Python tests. The PTY gate had independent failures,
+described below. The full Rust stage ran before the Search dismissal repair.
+The rebuilt tree passed `python tests/fixtures/app-server/browse_check.py
+target/debug/tracr`, 10 focused tests via `cargo test --locked --offline --lib
+session_navigation -- --test-threads=4`, `cargo clippy --all-targets --locked
+--offline -- -D warnings`, `cargo fmt --check`, and `git diff --check`.
+
+The shared-terminal PTY fixture exposed an earlier regression when opening a
+hosted terminal identified by a truncated Codex title. It stopped at line 291
+with “This terminal now displays a different session.” The older baseline
+failed later in the same fixture at line 310 during picker title cleanup.
+The truncated-title repair is tracked in Task 3. The baseline also failed
+Git lifecycle, Git sessions, inline resize, session release, worktree
+creation, worktree overlay, and worktree discard. The idle-release fixture
+asserts full paths that the fixed-width dialog clips under this long canonical
+scratch path. That assertion fails identically on the baseline binary with
+the same scratch configuration.
