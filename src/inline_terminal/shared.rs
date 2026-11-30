@@ -206,6 +206,98 @@ impl Manager {
         }
     }
 
+    pub(crate) fn attention_control(&self, id: u64, key: &SessionKey) -> Option<u64> {
+        let session = self.host_session(id)?;
+        if self.conversation_key(session) != Some(key) {
+            return None;
+        }
+        session.remote.as_ref()?.control
+    }
+
+    pub(crate) fn publish_attention(
+        &self,
+        terminal: u64,
+        key: &SessionKey,
+        observation: Option<host::AttentionObservation>,
+    ) -> io::Result<bool> {
+        let Some(control) = self.attention_control(terminal, key) else {
+            return Ok(false);
+        };
+        self.attention_confirmation(host::attention::Command::Publish {
+            terminal,
+            control,
+            key: key.clone(),
+            observation,
+        })
+    }
+
+    pub(crate) fn select_attention(
+        &self,
+        excluded: &[crate::attention_queue::AttentionTarget],
+    ) -> io::Result<Option<host::AttentionDestination>> {
+        if excluded.len() > host::MAX_ATTENTION_EXCLUSIONS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Too many excluded attention targets",
+            ));
+        }
+        match self
+            .command_connection()?
+            .borrow_mut()
+            .call(Request::Attention(Box::new(
+                host::attention::Command::Select(excluded.to_vec()),
+            )))? {
+            Reply::AttentionSelection(selection) => Ok(selection.map(|selection| *selection)),
+            _ => Err(io::Error::other("Unexpected terminal attention reply")),
+        }
+    }
+
+    pub(crate) fn revalidate_attention(
+        &self,
+        selection: &host::AttentionDestination,
+    ) -> io::Result<bool> {
+        self.attention_confirmation(host::attention::Command::Revalidate(selection.ticket))
+    }
+
+    pub(crate) fn finish_attention(
+        &self,
+        selection: &host::AttentionDestination,
+        focused: bool,
+    ) -> io::Result<bool> {
+        self.attention_confirmation(host::attention::Command::Finish {
+            ticket: selection.ticket,
+            focused,
+        })
+    }
+
+    pub(crate) fn acknowledge_attention(
+        &self,
+        terminal: u64,
+        key: &SessionKey,
+        turn_id: &str,
+    ) -> io::Result<bool> {
+        let Some(control) = self.attention_control(terminal, key) else {
+            return Ok(false);
+        };
+        self.attention_confirmation(host::attention::Command::Acknowledge {
+            terminal,
+            control,
+            key: key.clone(),
+            turn_id: turn_id.into(),
+        })
+    }
+
+    fn attention_confirmation(&self, command: host::attention::Command) -> io::Result<bool> {
+        match self
+            .command_connection()?
+            .borrow_mut()
+            .call(Request::Attention(Box::new(command)))?
+        {
+            Reply::Validated(valid) => Ok(valid),
+            _ => Err(io::Error::other("Unexpected terminal attention reply")),
+        }
+    }
+
     pub(crate) fn is_hosted(&self) -> bool {
         self.remote.is_some()
     }
@@ -598,6 +690,20 @@ impl Manager {
         let session = self.host_session(id)?;
         let (client, control) = session.controller?;
         Some((client, control, self.conversation_key(session)))
+    }
+
+    pub(crate) fn host_attention_keys(&self) -> impl Iterator<Item = &SessionKey> {
+        self.sessions
+            .iter()
+            .filter(|session| session.preview_owner.is_none())
+            .filter_map(|session| self.conversation_key(session))
+    }
+
+    pub(crate) fn host_waiting(&self, id: u64) -> Option<host::HostedWaiting> {
+        let session = self.host_session(id)?;
+        session
+            .codex_waiting
+            .filter(|_| matches!(session.codex_activity, Some(RuntimeStatus::Waiting { .. })))
     }
 
     pub(crate) fn host_session_entry(&self, client: u64, id: u64) -> io::Result<host::Terminal> {

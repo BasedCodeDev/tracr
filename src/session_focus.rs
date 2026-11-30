@@ -25,6 +25,19 @@ pub fn discover_current() -> Result<String, FocusError> {
     Err(FocusError::Unsupported)
 }
 
+/// Check the adapter's schema without contacting the compositor or multiplexer.
+pub(crate) fn supports_registration(version: u16, destination: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        version == REGISTRATION_VERSION && linux::decode(destination).is_ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (version, destination);
+        false
+    }
+}
+
 /// Revalidate the hosted view immediately before each focus dispatch.
 pub fn focus_if(destination: &str, revalidate: impl FnMut() -> bool) -> Result<(), FocusError> {
     #[cfg(target_os = "linux")]
@@ -61,7 +74,7 @@ mod linux {
 
     #[derive(Debug, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
-    struct Destination {
+    pub(super) struct Destination {
         version: u16,
         window: Option<Window>,
         pane: Option<Pane>,
@@ -461,7 +474,7 @@ mod linux {
         Ok(encoded)
     }
 
-    fn decode(encoded: &str) -> Result<Destination, FocusError> {
+    pub(super) fn decode(encoded: &str) -> Result<Destination, FocusError> {
         if encoded.len() > MAX_DESTINATION_BYTES {
             return Err(FocusError::Unsupported);
         }

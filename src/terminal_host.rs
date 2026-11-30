@@ -31,6 +31,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) mod attention;
+pub(crate) use attention::{AttentionDestination, AttentionObservation, MAX_ATTENTION_EXCLUSIONS};
+
 pub(crate) const VERSION: u16 = 5;
 const UPGRADE_MESSAGE: &str =
     "Tracr host version mismatch. Finish sessions, close old windows, then retry.";
@@ -242,6 +245,7 @@ pub(crate) enum Request {
     CloseReviewed(Target, Vec<u64>),
     Reserve(Target),
     Release,
+    Attention(Box<attention::Command>),
 }
 
 #[derive(Deserialize, Serialize)]
@@ -265,6 +269,7 @@ pub(crate) enum Reply {
         changed: bool,
         terminals: Vec<DiscardTerminal>,
     },
+    AttentionSelection(Option<Box<AttentionDestination>>),
 }
 
 impl Reply {
@@ -797,6 +802,7 @@ struct NotificationChannel {
 struct ClientState {
     reservation: Option<Target>,
     view: Option<RegisteredView>,
+    pending_attention: Option<attention::PendingAttention>,
 }
 
 #[derive(Default)]
@@ -813,11 +819,16 @@ struct Host {
     notifications: BTreeMap<u64, NotificationChannel>,
     exit_cursor: u64,
     exits: std::collections::VecDeque<(u64, ExitNotice)>,
+    attention: attention::HostAttention,
 }
 
 impl Host {
     fn tick(&mut self) {
-        for exit in self.manager.poll().1 {
+        let (changed, exits) = self.manager.poll();
+        if changed || !exits.is_empty() {
+            self.attention.prune(&self.manager);
+        }
+        for exit in exits {
             self.exit_cursor += 1;
             self.exits.push_back((self.exit_cursor, exit));
             if self.exits.len() > 256 {
@@ -1151,6 +1162,7 @@ impl Host {
                     .reservation = None;
                 Ok(Reply::Ok)
             }
+            Request::Attention(command) => self.attention_request(client, *command),
         }
     }
 }
@@ -1355,14 +1367,29 @@ pub(crate) mod tests {
     pub(crate) fn with_test_views(
         test: impl FnOnce(Manager, Manager, std::thread::JoinHandle<()>),
     ) {
+        with_test_connections(|[(first, first_worker), (second, second_worker)]| {
+            test(first, second, first_worker);
+            second_worker.join().unwrap();
+        });
+    }
+
+    pub(super) fn with_test_connections<const N: usize>(
+        test: impl FnOnce([(Manager, std::thread::JoinHandle<()>); N]),
+    ) {
         let (events, received) = mpsc::sync_channel(MAX_CLIENTS);
         let host = std::thread::spawn(move || {
-            let mut host = host_with_clients();
+            let mut host = Host {
+                clients: (1..=N as u64)
+                    .map(|id| (id, ClientState::default()))
+                    .collect(),
+                ..Host::default()
+            };
             while let Ok(event) = received.recv() {
                 host.event(event);
             }
         });
-        let connect = |id| {
+        let participants = std::array::from_fn(|index| {
+            let id = index as u64 + 1;
             let (mut stream, peer) = UnixStream::pair().unwrap();
             stream.set_read_timeout(Some(DEADLINE)).unwrap();
             let events = events.clone();
@@ -1381,12 +1408,9 @@ pub(crate) mod tests {
                 Manager::connected(Rc::new(RefCell::new(client)), false),
                 worker,
             )
-        };
-        let (first, first_worker) = connect(1);
-        let (second, second_worker) = connect(2);
+        });
         drop(events);
-        test(first, second, first_worker);
-        second_worker.join().unwrap();
+        test(participants);
         host.join().unwrap();
     }
 
