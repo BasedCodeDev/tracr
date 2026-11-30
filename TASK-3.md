@@ -3,7 +3,7 @@
 - Feature `switch-window-focus`
 - Criteria AC-01, AC-02, AC-03, AC-04, AC-05, AC-07, AC-10
 - Dependencies `[1, 2]`
-- Status in progress
+- Status done
 
 ## Outcome
 
@@ -26,6 +26,7 @@ Exercise keyboard and mouse routes from folders, sessions, worktrees, search and
 - `env -u TRACR_DEV_CONTROL cargo test --locked --offline --target-dir .tmp/task-3-target --lib --test browsing --test search -- --test-threads=4 --quiet` passed 339 library tests with 4 ignored, 44 browsing tests, and 3 search tests with 1 ignored.
 - The two-view tests exercised real terminal-host command sockets and a synthetic PTY. They covered a focus-only success fixture, concurrent launch reuse, keyboard and mouse Search, Move to in the picker, actual terminal display under a picker, Spectate here and View here preserving control on Enter, and View here taking input after the other display cleared. Live compositor and Herdr evidence is recorded in Task 2.
 - `env -u TRACR_DEV_CONTROL cargo clippy --locked --offline --target-dir .tmp/task-3-target --lib --no-deps` passed with two existing Git list rendering warnings. Rustfmt on the changed Rust files and `git diff --check` passed.
+- Landed 523711648a455624de642f58d69dab816f39012f after 350 library, 44 browsing and 3 search tests passed again, with 5 ignored. The rebased binary moved keyboard focus from a disposable Tracr Open sessions picker to an existing fullscreen Tracr window on another Hyprland workspace. The following keystroke produced output in the selected session. Both fixture windows and their isolated host were cleaned up.
 
 ## Handoff
 
