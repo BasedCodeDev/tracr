@@ -129,3 +129,53 @@ python3 -B scripts/benchmark_input.py target/release/tracr stream
 
 The harness emits the raw sample times and summary statistics as JSON.
 Use `--navigation-only` to skip the Escape probes when comparing catalogs.
+
+## After the latency changes
+
+The implementation uses an optional terminal readiness channel, reuses the
+browser's catalog and derived rows, gives input a turn between Git discovery
+batches, and checks the Escape deadline before returning a poll timeout.
+The [implementation plan](input-latency-plan.md) defines the workloads and
+targets. The baseline below was rebuilt from `0e5ae11` on the same machine.
+
+| Input to visible PTY output | Stock p50 / p95 (ms) | Updated p50 / p95 (ms) |
+| --- | ---: | ---: |
+| Quiet typing, release, discovery settled | 43.01 / 43.27 | 2.71 / 3.29 |
+| Quiet typing, release, discovery active | 66.62 / 76.83 | 2.98 / 3.58 |
+| Quiet typing, debug, discovery settled | 49.41 / 50.97 | 8.74 / 10.64 |
+| Quiet typing, debug, discovery active | 86.33 / 135.25 | 9.22 / 11.00 |
+| ANSI streaming echo, release | 42.94 / 43.35 | 2.63 / 4.18 |
+| 5,000 sessions across 100 folders, release, discovery active | 598.22 / 611.86 | 2.60 / 10.70 |
+| Same catalog, release, discovery settled | 232.76 / 240.30 | 2.66 / 13.23 |
+| Bare Escape, release | 27.64 / 216.86 | 27.66 / 27.94 |
+
+The longest bare Escape sample fell from 247.90 to 28.30 ms.
+A separate settled-idle run, taken after the startup drawer hint expired,
+saw zero frames and 12 process write syscalls in 500 ms on each build. The
+syscall count includes all writes and serves as an idle activity proxy.
+The updated client also delivered input and echo with the stock host through
+the polling fallback. A Ghostty smoke test delivered three typed characters
+in order and visibly rendered the final echo.
+
+| 5,000-session navigation run | Single move p95 (ms) | Held-key first / gap p95 (ms) | Wheel first / gap p95 (ms) |
+| --- | ---: | ---: | ---: |
+| Release, discovery active | 10.70 | 5.86 / 43.32 | 8.55 / 43.91 |
+| Release, discovery settled | 13.23 | 2.52 / 45.10 | 2.70 / 35.23 |
+| Debug, discovery active | 15.62 | 16.71 / 47.47 | 5.89 / 46.09 |
+| Debug, discovery settled | 20.36 | 5.60 / 49.48 | 5.90 / 36.58 |
+
+Burst inputs arrived about 35 ms apart. The active release run overlapped
+discovery for all 40 isolated samples and all 20 scroll bursts. The selection
+and viewport reversed correctly and showed zero late changes in the
+post-burst observation window. One run performed alongside a full test build
+exceeded the navigation targets, so run performance comparisons independently
+of compilation and test workloads.
+
+```sh
+python3 -B scripts/benchmark_input.py target/release/tracr embedded --discovery settled
+python3 -B scripts/benchmark_input.py target/release/tracr embedded --discovery active
+python3 -B scripts/benchmark_input.py target/release/tracr browser --discovery active \
+  --navigation-only --scroll --count 5000 --folders 100 --samples 40
+python3 -B scripts/benchmark_input.py target/release/tracr browser --discovery settled \
+  --navigation-only --scroll --count 5000 --folders 100 --samples 40
+```

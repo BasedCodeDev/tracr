@@ -353,6 +353,9 @@ def embedded(args, directory, env):
         window.expect('BENCH READY')
         if args.discovery == 'active':
             discovery.begin(window)
+        elif args.discovery == 'settled' and not streaming:
+            # Let the startup drawer reminder expire before counting idle frames.
+            time.sleep(2.25)
         idle = idle_activity(window) if not streaming else None
         samples = []
         rng = random.Random(42)
