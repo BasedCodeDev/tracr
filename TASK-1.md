@@ -3,7 +3,7 @@
 - Feature — Native-feeling typing in Tracr
 - Spec criteria — LAT-02, LAT-03, LAT-04
 - Blocking task IDs — []
-- Status — ready
+- Status — done
 
 ## Outcome
 
@@ -44,5 +44,11 @@ the final measurements.
 
 ## Progress and verification
 
-- Created from the agreed spec. Baseline capture pending.
-- Verification results — pending.
+- Added real composer and Ghostty capture benchmarks using isolated
+  runtimes and Codex homes. Composer readback now handles OSC controls.
+- Codex 0.172.0 at 120×29, 120 edits per path. Debug p95 22.17 ms direct
+  and 40.58 ms embedded. Release p95 22.05 ms direct and 24.93 ms
+  embedded. Verified two IPC connections to the matched host.
+- The 30-edit Ghostty debug comparison at 59.95 Hz measured 65.75 ms
+  direct and 99.41 ms embedded at p95. Debug misses both parity
+  targets; Task 4 owns attribution and the final comparison.

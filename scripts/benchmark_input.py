@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Measure Tracr input latency on Linux using disposable PTYs and synthetic sessions."""
+"""Measure Tracr input latency on Linux in disposable terminal sessions."""
 
 import argparse
+import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -9,16 +11,19 @@ import random
 import re
 import select
 import shutil
+import socket
+import struct
 import statistics
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / 'tests/fixtures/app-server'
 sys.path.insert(0, str(FIXTURES))
-from pty_support import Terminal
+from pty_support import Terminal, terminal_runtime
 
 FRAME = re.compile(rb'\x1b\[\?25[lh]')
 
@@ -46,7 +51,7 @@ def key_latency(window, key, marker=FRAME, confirms=None):
         data = os.read(window.master, 65536)
         arrived = time.monotonic_ns()
         window.output.extend(data)
-        if marker.search(window.output, offset) and (confirms is None or confirms(window.text())):
+        if (marker is None or marker.search(window.output, offset)) and (confirms is None or confirms(window.text())):
             return start, arrived
     raise RuntimeError(f'No response to {key!r}. Screen tail: {window.text()[-1200:]}')
 
@@ -389,12 +394,144 @@ def embedded(args, directory, env):
         window.close()
 
 
+def isolated_codex(directory):
+    from real_check import probe
+
+    directory.mkdir()
+    project = directory / 'project'
+    project.mkdir()
+    env = probe.environment(directory)
+    env.update(PATH='/usr/bin:/bin', GIT_CEILING_DIRECTORIES=str(directory))
+    with (directory / 'codex/config.toml').open('a') as config:
+        config.write(f'\n[projects.{json.dumps(str(project))}]\ntrust_level = "trusted"\n')
+    return project, env
+
+
+def embedded_runtime(window, binary, codex):
+    # Resolve the host through the private runtime's socket. The probe opens
+    # its own connection and leaves the already-connected window alone.
+    directory = Path(terminal_runtime()) / 'tracr'
+    fd = os.open(directory, os.O_DIRECTORY)
+    try:
+        with socket.socket(socket.AF_UNIX) as peer:
+            peer.connect(f'/proc/self/fd/{fd}/terminals.sock')
+            host, uid, _ = struct.unpack('3i', peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+    finally:
+        os.close(fd)
+    if uid != os.getuid() or any(not os.path.samefile(binary, f'/proc/{pid}/exe')
+                                 for pid in (host, window.child.pid)):
+        raise RuntimeError('The benchmark window and its isolated host are not running the same build')
+    sockets = subprocess.check_output(['ss', '-xnpH'], text=True)
+    window_sockets = [line.split()[5] for line in sockets.splitlines()
+                      if f'pid={window.child.pid},' in line]
+    links = sum(1 for line in sockets.splitlines()
+                if f'pid={host},' in line and line.split()[7] in window_sockets)
+    if links != 2:
+        raise RuntimeError(f'Expected command and notification connections, found {links}')
+    children = set()
+    for task in Path(f'/proc/{host}/task').iterdir():
+        try:
+            children.update((task / 'children').read_text().split())
+        except FileNotFoundError:
+            continue
+    for child in children:
+        try:
+            if not os.path.samefile(codex, f'/proc/{child}/exe'):
+                continue
+            with open(f'/proc/{child}/fd/0', 'rb', buffering=0) as tty:
+                rows, cols = struct.unpack('HHHH', fcntl.ioctl(tty, termios.TIOCGWINSZ, bytes(8)))[:2]
+            return {'host_pid': host, 'window_pid': window.child.pid,
+                    'notifications': True, 'composer_size': [rows, cols]}
+        except (FileNotFoundError, OSError):
+            continue
+    raise RuntimeError('Could not verify the Codex child terminal dimensions')
+
+
+def measure_composer(window, count):
+    # A fixed prefix distinguishes the actual composer from menu, title, and
+    # transcript text. Each timed edit must change the expected screen state.
+    prefix = 'latencyfixture'
+    for i, key in enumerate(prefix.encode()):
+        expected = re.compile(r'›\s*' + prefix[:i+1] + r'(?=\s|$)')
+        time.sleep(.075)
+        key_latency(window, bytes([key]), marker=None, confirms=expected.search)
+
+    edits = [
+        (b'x', 'x'), (b'y', 'xy'), (b'\x1b[Dz', 'xzy'),
+        (b'\x7f', 'xy'), (b'\x1b[C\x7f', 'x'), (b'\x7f', ''),
+    ]
+    samples = []
+    for i in range(count):
+        key, tail = edits[i % len(edits)]
+        expected = re.compile(r'›\s*' + prefix + tail + r'(?=\s|$)')
+        time.sleep(.075)
+        samples.append(elapsed_ms(*key_latency(window, key, marker=None, confirms=expected.search)))
+    return samples
+
+
+def real_composer(args, directory):
+    from real_check import startup_blocker, stop_daemons
+
+    versions = {}
+    def run(mode, size):
+        home = directory / mode
+        project, env = isolated_codex(home)
+        if mode == 'embedded':
+            command = [args.binary, '--codex-home', env['CODEX_HOME'], '--codex-bin', args.codex, str(project)]
+        else:
+            command = [args.codex, '--cd', str(project)]
+        window = BenchmarkWindow(command, env, size)
+        try:
+            if mode == 'embedded':
+                window.expect('Create new session')
+                window.send(b'\x1b[C')
+                window.expect_focus('Sessions')
+                window.send(b'\r')
+            def composer_ready():
+                text = window.text()
+                if blocker := startup_blocker(text):
+                    raise RuntimeError(blocker)
+                return 'OpenAI Codex' in text and '›' in text
+            window.wait(composer_ready, timeout=30)
+            if mode == 'embedded':
+                versions.update(embedded_runtime(window, args.binary, args.codex))
+            samples = measure_composer(window, args.samples)
+            # Clear the benchmark text, then invoke Codex's local exit command.
+            window.send(b'\x03')
+            window.wait(lambda: 'latencyfixture' not in window.text())
+            window.send(b'/exit')
+            window.expect('› /exit')
+            window.send(b'\r')
+            if mode == 'embedded':
+                window.expect('Create new session')
+                window.finish()
+            else:
+                window.wait(lambda: window.child.poll() is not None)
+                if window.child.returncode != 0:
+                    raise RuntimeError(f'Codex exited with status {window.child.returncode}')
+            return samples
+        finally:
+            window.close()
+            stop_daemons(args.codex, env, home)
+
+    versions['codex'] = subprocess.check_output([args.codex, '--version'], text=True).strip()
+    with open(args.binary, 'rb') as executable:
+        versions['matched_build_sha256'] = hashlib.file_digest(executable, 'sha256').hexdigest()
+    versions['tracr'] = subprocess.check_output([args.binary, '--version'], text=True).strip()
+    embedded = run('embedded', args.size)
+    direct = run('direct', tuple(versions['composer_size']))
+    args.runtime = versions
+    return {'direct': direct, 'embedded': embedded}
+
+
 def summarize(samples):
     ordered = sorted(samples)
     rank95 = (len(ordered) * 95 + 99) // 100
+    rank99 = (len(ordered) * 99 + 99) // 100
     return {
         'p50': round(statistics.median(ordered), 3),
         'p95': round(ordered[rank95 - 1], 3),
+        'p99': round(ordered[rank99 - 1], 3),
         'max': round(ordered[-1], 3),
     }
 
@@ -412,7 +549,8 @@ def terminal_size(value):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary', type=lambda path: str(Path(path).resolve()))
-    parser.add_argument('case', choices=['browser', 'embedded', 'stream'])
+    parser.add_argument('case', choices=['browser', 'embedded', 'stream', 'codex'])
+    parser.add_argument('--codex', type=lambda path: str(Path(path).resolve()), help='absolute path to the real Codex executable')
     parser.add_argument('--count', type=int, default=20, help='session count for browser case')
     parser.add_argument('--folders', type=int, default=1, help='folder count for browser case')
     parser.add_argument('--discovery', choices=['default', 'active', 'settled'], default='default')
@@ -423,6 +561,8 @@ def main():
     args = parser.parse_args()
     if args.case == 'browser' and args.discovery == 'active' and args.folders < 2:
         parser.error('active discovery requires multiple browser folders')
+    if args.case == 'codex' and (not args.codex or not os.access(args.codex, os.X_OK)):
+        parser.error('codex case requires --codex pointing to the installed executable')
     if args.samples < 1:
         parser.error('--samples must be positive')
     if args.case == 'browser' and (args.folders < 1 or args.count <= args.folders):
@@ -453,8 +593,11 @@ def main():
             '-c', 'user.name=Benchmark', '-c', 'user.email=benchmark@example.invalid',
             '-c', 'commit.gpgSign=false', 'commit', '-qm', 'Benchmark fixture', '--allow-empty',
         ], check=True, env=env)
-        measure = browser if args.case == 'browser' else embedded
-        samples = measure(args, directory, env)
+        if args.case == 'codex':
+            samples = real_composer(args, directory)
+        else:
+            measure = browser if args.case == 'browser' else embedded
+            samples = measure(args, directory, env)
         print(json.dumps({
             'parameters': vars(args),
             'summary_ms': {name: summarize(values) for name, values in samples.items()},
