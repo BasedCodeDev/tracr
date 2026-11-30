@@ -41,6 +41,10 @@ Exercise keyboard and mouse routes from folders, sessions, worktrees, search and
 - Offline build, changed-file rustfmt, and `git diff --check` passed. All-target Clippy completed with the three existing TUI warnings that Task 7 addresses.
 - The unmodified multiprocess `terminal_share_check.py` fixture passed the original failure at line 291 and verified live title updates, the switch to a third session, and rejection of the stale title response. It then reached the same pre-existing line 310 failure observed on main: after the first terminal exited, the picker showed `Open · Task first` in place of the remaining session's title.
 
+- Attempt 3 landed `9eee0e2eef9ac2fae2d00b80f5e2c3cd54953ed8` after 414 focused tests passed again with five ignored, and offline build, format, strict all-target Clippy and the committed diff check passed.
+
+- Attempt 4 assigned to `based-task/switch-window-focus/task-3-retry-4` at `/home/seb/Work/Based.Tracr/.worktrees/switch-window-focus-task-3-retry-4`. Final live acceptance reproduced an intermittent Hyprland registration failure. A disposable Foot view had published its correctly controlled and displayed terminal, but its exact platform destination remained absent throughout the fixture's readiness wait. Inspect the adapter capture failure to distinguish real registration loss from fixture races. Use bounded, supported-environment retries as needed and preserve precise identity checks. Rerun both low-load and integrated-load live cases.
+
 ## Handoff
 
 - Task 4 can add its Actions entry between Move to and Spectate here in `session_navigation::menu_entries`. A menu entry retains the exact host destination snapshot. `session_navigation::manager_display` reads the session rendered by the current view, including a terminal underneath the picker.
