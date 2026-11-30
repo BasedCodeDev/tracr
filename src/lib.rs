@@ -79,5 +79,6 @@ pub mod worktree_report;
 pub mod checkout_preview;
 pub mod move_session;
 mod session_archive;
+pub mod session_focus;
 pub mod session_preview;
 mod subagents;
