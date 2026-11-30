@@ -3,7 +3,7 @@
 - Feature `switch-window-focus`
 - Criteria AC-02, AC-03, AC-05, AC-07
 - Dependencies `[]`
-- Status in progress
+- Status done
 
 ## Outcome
 
@@ -30,8 +30,9 @@ Exercise two connections, current controller elsewhere, view switched, same requ
 
 ## Progress and attempts
 
-- Attempt 1 assigned to `based-task/switch-window-focus/task-1` at `/home/seb/Work/Based.Tracr/.worktrees/switch-window-focus-task-1`. Starting tip a08fd687638be158c289221d6915971d07544d95 verified. Landing pending.
+- Attempt 1 assigned to `based-task/switch-window-focus/task-1` at `/home/seb/Work/Based.Tracr/.worktrees/switch-window-focus-task-1`. Starting tip a08fd687638be158c289221d6915971d07544d95 verified. Landed e4323996bb82a6b2b8a7a9f3b1cd38ea7202c9c7.
 - cargo test --locked --offline --target-dir .tmp/task-1-target --lib terminal_host::tests passed all 10 host tests, including two Unix command connections, stale snapshots, and concurrent reuse with unchanged control and terminal size.
 - cargo test --locked --offline --target-dir .tmp/task-1-target --lib passed 328 tests with 4 ignored.
 - cargo clippy --locked --offline --target-dir .tmp/task-1-target --lib --no-deps completed with the existing two TUI warnings and an unused-method warning for the new manager APIs awaiting Task 3 callers. The previous large reply lint cleared.
 - rustfmt --check --edition 2024 --config skip_children=true src/terminal_host.rs src/inline_terminal/shared.rs src/inline_terminal.rs and git diff --check passed.
+- The coordinator rebased the task against its starting tip, inspected the diff, and independently reran all 10 host tests successfully before landing.
