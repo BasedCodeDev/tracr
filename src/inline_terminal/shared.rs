@@ -35,6 +35,7 @@ impl Session {
                 backlogged: terminal.backlogged,
                 viewport_top: None,
                 suppress_enter_tail: false,
+                spectating: false,
             }),
             preview_owner: None,
             controller: None,
@@ -78,8 +79,11 @@ impl Session {
         }
     }
 
-    fn update_catalog(&mut self, terminal: host::Terminal) -> bool {
+    fn update_catalog(&mut self, mut terminal: host::Terminal) -> bool {
         let remote = self.remote.as_mut().expect("remote terminal");
+        if remote.spectating {
+            terminal.control = None;
+        }
         let changed = remote.control != terminal.control
             || self.stopping.is_some() != terminal.closing
             || self.codex_activity != terminal.codex_activity
@@ -202,20 +206,28 @@ impl Manager {
         }
     }
 
+    pub(crate) fn is_hosted(&self) -> bool {
+        self.remote.is_some()
+    }
+
     /// Open under the current host policy, or return the current destination without attaching.
     /// The fallback views the terminal read-only while another view displays and controls it.
     pub(crate) fn open_existing(
         &mut self,
         id: u64,
         fallback: bool,
+        key: Option<&SessionKey>,
     ) -> io::Result<Option<host::Destination>> {
         let client = self.command_connection()?.clone();
-        let reply = client
-            .borrow_mut()
-            .call(Request::OpenExisting { id, fallback })?;
+        let reply = client.borrow_mut().call(Request::OpenExisting {
+            id,
+            fallback,
+            key: key.cloned(),
+        })?;
         match reply {
             Reply::Launched(terminal) => {
-                self.adopt_remote(client, *terminal);
+                let spectating = fallback && terminal.control.is_none();
+                self.adopt_remote(client, *terminal, spectating);
                 Ok(None)
             }
             Reply::Destination(host::DestinationLookup::Elsewhere(destination)) => {
@@ -223,6 +235,19 @@ impl Manager {
             }
             _ => Err(io::Error::other("Unexpected terminal open reply")),
         }
+    }
+
+    pub(crate) fn spectate(&mut self, id: u64, key: Option<&SessionKey>) -> io::Result<()> {
+        let client = self.command_connection()?.clone();
+        let reply = client.borrow_mut().call(Request::Spectate {
+            id,
+            key: key.cloned(),
+        })?;
+        let Reply::Launched(terminal) = reply else {
+            return Err(io::Error::other("Unexpected terminal spectate reply"));
+        };
+        self.adopt_remote(client, *terminal, true);
+        Ok(())
     }
 
     /// Keep reuse and attachment distinct when the host finds a concurrent launch.
@@ -338,7 +363,7 @@ impl Manager {
         })?;
         match reply {
             Reply::Launched(terminal) => {
-                self.adopt_remote(client, *terminal);
+                self.adopt_remote(client, *terminal, false);
                 Ok(None)
             }
             Reply::Existing(id) if observe_existing => Ok(Some(id)),
@@ -346,14 +371,21 @@ impl Manager {
         }
     }
 
-    fn adopt_remote(&mut self, client: host::Shared, terminal: host::Terminal) {
+    fn adopt_remote(&mut self, client: host::Shared, terminal: host::Terminal, spectating: bool) {
         self.last_poll = None;
         let id = terminal.id;
         let folder = terminal.folder.path();
         if let Some(existing) = self.sessions.iter_mut().find(|session| session.id == id) {
+            existing
+                .remote
+                .as_mut()
+                .expect("remote terminal")
+                .spectating = spectating;
             existing.update_catalog(terminal);
         } else {
-            self.sessions.push(Session::from_host(client, terminal));
+            let mut session = Session::from_host(client, terminal);
+            session.remote.as_mut().expect("remote terminal").spectating = spectating;
+            self.sessions.push(session);
         }
         self.known.insert(id);
         self.active = Some(id);
@@ -543,6 +575,16 @@ impl Manager {
         self.sessions
             .iter()
             .find(|s| s.id == id && s.preview_owner.is_none() && !s.is_closing())
+    }
+
+    pub(crate) fn host_check_conversation(&self, id: u64, key: &SessionKey) -> io::Result<()> {
+        let terminal = self.host_session(id).ok_or_else(missing)?;
+        if self.conversation_key(terminal) != Some(key) {
+            return Err(io::Error::other(
+                "This terminal now displays a different session",
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) fn host_has_session(&self, id: u64) -> bool {

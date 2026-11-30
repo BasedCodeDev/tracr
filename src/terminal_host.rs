@@ -211,6 +211,11 @@ pub(crate) enum Request {
     OpenExisting {
         id: u64,
         fallback: bool,
+        key: Option<SessionKey>,
+    },
+    Spectate {
+        id: u64,
+        key: Option<SessionKey>,
     },
     Poll {
         preview: bool,
@@ -975,7 +980,10 @@ impl Host {
             Request::RevalidateDestination(destination) => Ok(Reply::Validated(
                 self.destination(destination.terminal).as_ref() == Some(&destination),
             )),
-            Request::OpenExisting { id, fallback } => {
+            Request::OpenExisting { id, fallback, key } => {
+                if let Some(key) = key.as_ref() {
+                    manager.host_check_conversation(id, key)?;
+                }
                 match self.destination(id) {
                     Some(destination) if destination.view == client => (),
                     Some(_) if fallback => (),
@@ -991,6 +999,16 @@ impl Host {
                 self.manager
                     .host_session_entry(client, id)
                     .map(Reply::launched)
+            }
+            Request::Spectate { id, key } => {
+                if let Some(key) = key.as_ref() {
+                    manager.host_check_conversation(id, key)?;
+                }
+                let terminal = manager.host_session_entry(client, id)?;
+                if terminal.control.is_some() {
+                    return Err(io::Error::other("This view already controls the session"));
+                }
+                Ok(Reply::launched(terminal))
             }
             Request::Poll {
                 preview,
@@ -1152,7 +1170,7 @@ pub(crate) mod path_codec {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn host_with_clients() -> Host {
@@ -1334,8 +1352,9 @@ mod tests {
         assert_eq!(reader.read(&mut bytes).unwrap(), 1);
     }
 
-    #[test]
-    fn registry_lifetime_follows_the_command_connections() {
+    pub(crate) fn with_test_views(
+        test: impl FnOnce(Manager, Manager, std::thread::JoinHandle<()>),
+    ) {
         let (events, received) = mpsc::sync_channel(MAX_CLIENTS);
         let host = std::thread::spawn(move || {
             let mut host = host_with_clients();
@@ -1363,53 +1382,58 @@ mod tests {
                 worker,
             )
         };
-        let (mut first, first_worker) = connect(1);
-        let (mut second, second_worker) = connect(2);
+        let (first, first_worker) = connect(1);
+        let (second, second_worker) = connect(2);
         drop(events);
-        let first_view = first
-            .register_view(Some(PlatformRegistration {
-                version: 1,
-                payload: "{}".into(),
-            }))
-            .unwrap();
-        assert_ne!(first_view, second.register_view(None).unwrap());
-
-        assert_eq!(
-            first
-                .launch_for_navigation(
-                    &LaunchCommand {
-                        executable: "/bin/sleep".into(),
-                        cwd: std::env::current_dir().unwrap(),
-                        args: vec!["60".into()],
-                        env: Vec::new(),
-                    },
-                    Some(session_key("wire")),
-                    "fixture".into(),
-                    false
-                )
-                .unwrap(),
-            None,
-        );
-        let terminal = first.active.unwrap();
-        first.publish_display(Some(terminal)).unwrap();
-        let Some(destination) = second.open_existing(terminal, false).unwrap() else {
-            panic!("expected a wire destination");
-        };
-        assert_eq!(destination.view, first_view);
-        assert!(second.revalidate_destination(destination.clone()).unwrap());
-        drop(first);
-        first_worker.join().unwrap();
-        assert_eq!(
-            second.destination(terminal).unwrap(),
-            DestinationLookup::Absent
-        );
-        assert!(!second.revalidate_destination(destination).unwrap());
-        assert_eq!(second.open_existing(terminal, false).unwrap(), None);
-        assert_eq!(second.active, Some(terminal));
-
-        drop(second);
+        test(first, second, first_worker);
         second_worker.join().unwrap();
         host.join().unwrap();
+    }
+
+    #[test]
+    fn registry_lifetime_follows_the_command_connections() {
+        with_test_views(|mut first, mut second, first_worker| {
+            let first_view = first
+                .register_view(Some(PlatformRegistration {
+                    version: 1,
+                    payload: "{}".into(),
+                }))
+                .unwrap();
+            assert_ne!(first_view, second.register_view(None).unwrap());
+
+            assert_eq!(
+                first
+                    .launch_for_navigation(
+                        &LaunchCommand {
+                            executable: "/bin/sleep".into(),
+                            cwd: std::env::current_dir().unwrap(),
+                            args: vec!["60".into()],
+                            env: Vec::new(),
+                        },
+                        Some(session_key("wire")),
+                        "fixture".into(),
+                        false
+                    )
+                    .unwrap(),
+                None,
+            );
+            let terminal = first.active.unwrap();
+            first.publish_display(Some(terminal)).unwrap();
+            let Some(destination) = second.open_existing(terminal, false, None).unwrap() else {
+                panic!("expected a wire destination");
+            };
+            assert_eq!(destination.view, first_view);
+            assert!(second.revalidate_destination(destination.clone()).unwrap());
+            drop(first);
+            first_worker.join().unwrap();
+            assert_eq!(
+                second.destination(terminal).unwrap(),
+                DestinationLookup::Absent
+            );
+            assert!(!second.revalidate_destination(destination).unwrap());
+            assert_eq!(second.open_existing(terminal, false, None).unwrap(), None);
+            assert_eq!(second.active, Some(terminal));
+        });
     }
 
     #[test]
@@ -1501,6 +1525,7 @@ mod tests {
         let open = |fallback| Request::OpenExisting {
             id: first.id,
             fallback,
+            key: None,
         };
         assert!(matches!(host.request(2, open(false)).unwrap(),
             Reply::Destination(DestinationLookup::Elsewhere(destination)) if destination.view == 1));

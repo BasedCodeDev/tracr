@@ -25,11 +25,6 @@ pub fn discover_current() -> Result<String, FocusError> {
     Err(FocusError::Unsupported)
 }
 
-/// Activate and verify a previously captured destination on this desktop.
-pub fn focus(destination: &str) -> Result<(), FocusError> {
-    focus_if(destination, || true)
-}
-
 /// Revalidate the hosted view immediately before each focus dispatch.
 pub fn focus_if(destination: &str, revalidate: impl FnMut() -> bool) -> Result<(), FocusError> {
     #[cfg(target_os = "linux")]

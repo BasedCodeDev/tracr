@@ -193,8 +193,8 @@ async fn background_search_reuses_cache_and_refresh_invalidates_it() {
             crossterm::event::KeyModifiers::NONE,
         ),
     );
-    assert!(!view.editing);
-    assert_eq!(browser.selected.as_ref(), Some(&key()));
+    assert!(view.editing);
+    assert_eq!(view.resume_selection.as_ref(), Some(&key()));
 
     let requests = std::fs::read(root.path().join("requests")).unwrap();
     search.tick(&mut browser, false);

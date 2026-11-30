@@ -21,4 +21,13 @@ Exercise keyboard and mouse routes from folders, sessions, worktrees, search and
 
 ## Progress and attempts
 
-- Attempt 1 assigned to `based-task/switch-window-focus/task-3` at `/home/seb/Work/Based.Tracr/.worktrees/switch-window-focus-task-3`. Verify the starting tip from the coordinator record. Checks and landing pending.
+- Attempt 1 assigned to `based-task/switch-window-focus/task-3` at `/home/seb/Work/Based.Tracr/.worktrees/switch-window-focus-task-3`. Verified starting tip `8993ad75b238450b6a58693c6b1569ec57c7694c`. Integration target `switch-window-focus`.
+
+- `env -u TRACR_DEV_CONTROL cargo test --locked --offline --target-dir .tmp/task-3-target --lib --test browsing --test search -- --test-threads=4 --quiet` passed 339 library tests with 4 ignored, 44 browsing tests, and 3 search tests with 1 ignored.
+- The two-view tests exercised real terminal-host command sockets and a synthetic PTY. They covered a focus-only success fixture, concurrent launch reuse, keyboard and mouse Search, Move to in the picker, actual terminal display under a picker, Spectate here and View here preserving control on Enter, and View here taking input after the other display cleared. Live compositor and Herdr evidence is recorded in Task 2.
+- `env -u TRACR_DEV_CONTROL cargo clippy --locked --offline --target-dir .tmp/task-3-target --lib --no-deps` passed with two existing Git list rendering warnings. Rustfmt on the changed Rust files and `git diff --check` passed.
+
+## Handoff
+
+- Task 4 can add its Actions entry between Move to and Spectate here in `session_navigation::menu_entries`. A menu entry retains the exact host destination snapshot. `session_navigation::manager_display` reads the session rendered by the current view, including a terminal underneath the picker.
+- Task 6 can call `session_navigation::focus_session_destination` with its item eligibility check. The function checks the versioned platform payload and revalidates the exact host destination before each focus dispatch. It returns the focus result for the caller to handle.

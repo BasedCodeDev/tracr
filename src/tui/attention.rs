@@ -482,6 +482,11 @@ pub(super) fn shows_modal(view: &View) -> bool {
             .shows_review(view.terminals.borrow().active)
 }
 
+pub(super) fn displayed_review(view: &View) -> Option<u64> {
+    let item = view.attention.focus.as_ref()?;
+    (view.attention.enabled && item.review).then_some(item.owner.id)
+}
+
 pub(super) fn draw_focus(
     frame: &mut Frame<'_>,
     browser: &Browser,

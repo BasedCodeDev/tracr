@@ -147,6 +147,7 @@ struct Remote {
     // A reader's absolute top row. None follows the live edge.
     viewport_top: Option<u64>,
     suppress_enter_tail: bool,
+    spectating: bool,
 }
 
 pub(crate) struct Session {
@@ -808,6 +809,7 @@ impl Manager {
                     return Err(io::Error::other("Unexpected terminal attach reply"));
                 };
                 remote.control = Some(control);
+                remote.spectating = false;
                 remote.viewport_top = None;
                 s.focused = None;
                 s.size = (0, 0);
@@ -1016,18 +1018,6 @@ impl Manager {
         Ok(())
     }
 
-    pub(crate) fn launch_in_empty_folder(
-        &mut self,
-        command: &LaunchCommand,
-        title: String,
-    ) -> Result<()> {
-        if self.remote.is_some() {
-            return self
-                .launch_remote(command, None, title, true)
-                .map_err(Into::into);
-        }
-        self.launch(command, None, title)
-    }
     pub(crate) fn wake_display_poll(&mut self) {
         self.last_poll = None;
     }
@@ -1497,7 +1487,8 @@ impl Manager {
                 }
             }
             if !s.writable() {
-                if matches!(event, Event::Key(key) if key.code == KeyCode::Enter && key.kind == KeyEventKind::Press && key.modifiers == KeyModifiers::NONE)
+                if s.remote.as_ref().is_some_and(|remote| !remote.spectating)
+                    && matches!(event, Event::Key(key) if key.code == KeyCode::Enter && key.kind == KeyEventKind::Press && key.modifiers == KeyModifiers::NONE)
                     && self.activate_checked(id)?
                 {
                     self.sessions[index]
@@ -1689,10 +1680,15 @@ impl Manager {
             |(top, live_top)| live_top - top,
         );
         if lines_back > 0 || !s.writable() {
-            let label = match (lines_back, s.writable()) {
-                (0, false) => " Read-only · Enter to take control ".into(),
-                (lines, false) => format!(" Read-only · ↑ {lines} lines · Enter to take control "),
-                (lines, true) => format!(" ↑ {lines} lines · type to return "),
+            let spectating = s.remote.as_ref().is_some_and(|remote| remote.spectating);
+            let label = match (lines_back, s.writable(), spectating) {
+                (0, false, true) => " Read-only ".into(),
+                (lines, false, true) => format!(" Read-only · ↑ {lines} lines "),
+                (0, false, false) => " Read-only · Enter to take control ".into(),
+                (lines, false, false) => {
+                    format!(" Read-only · ↑ {lines} lines · Enter to take control ")
+                }
+                (lines, true, _) => format!(" ↑ {lines} lines · type to return "),
             };
             let right = top
                 .right()

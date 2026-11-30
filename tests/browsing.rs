@@ -387,7 +387,7 @@ async fn enter_respects_focus_search_and_pending_preparation() {
         handle_key(&mut browser, &mut view, enter),
         Action::ResumeSelected
     );
-    assert!(!view.editing);
+    assert!(view.editing);
     view.preparing = true;
     assert_eq!(handle_key(&mut browser, &mut view, enter), Action::Continue);
     let provider = FixtureProvider::open(&catalog()).unwrap();
@@ -666,10 +666,12 @@ async fn search_modal_resumes_the_selected_session_directly() {
         handle_key(&mut browser, &mut view, key(KeyCode::Enter)),
         Action::ResumeSelected
     );
-    assert!(!view.editing);
-    assert_eq!(browser.folder, FolderFilter::Path(target.cwd.unwrap()));
-    assert_eq!(browser.selected, Some(target.key));
+    assert!(view.editing);
+    assert_eq!(view.resume_selection, Some(target.key));
+    assert_eq!(browser.folder, original_folder);
+    assert_eq!(browser.selected, original_selection);
     assert_eq!(view.focus, 1);
+    handle_key(&mut browser, &mut view, key(KeyCode::Esc));
     handle_key(&mut browser, &mut view, key(KeyCode::Char('/')));
     for c in "no-such-session-jkqar".chars() {
         handle_key(&mut browser, &mut view, key(KeyCode::Char(c)));
@@ -709,16 +711,16 @@ async fn modal_search_handles_missing_unknown_and_archived_folders() {
             handle_key(&mut browser, &mut view, key(KeyCode::Enter)),
             action
         );
-        assert_eq!(browser.selected, Some(target.key));
         assert_eq!(view.focus, 1);
-        assert!(!view.editing);
-        assert_eq!(
-            browser.folder,
-            target
-                .cwd
-                .map(FolderFilter::Path)
-                .unwrap_or(FolderFilter::Unknown)
-        );
+        if action == Action::ResumeSelected {
+            assert_eq!(view.resume_selection, Some(target.key));
+            assert!(view.editing);
+            handle_key(&mut browser, &mut view, key(KeyCode::Esc));
+        } else {
+            assert_eq!(browser.selected, Some(target.key));
+            assert!(!view.editing);
+            assert_eq!(browser.folder, FolderFilter::Path(target.cwd.unwrap()));
+        }
     }
 }
 

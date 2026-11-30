@@ -31,6 +31,7 @@ const TERMINAL_UPDATE_WARNING: &str =
 mod attention;
 pub(crate) mod bindings;
 pub(crate) mod mouse;
+mod session_navigation;
 
 pub struct RelinkModal {
     pub session: crate::domain::SessionSummary,
@@ -208,23 +209,7 @@ fn select_git_worktree(browser: &mut Browser, view: &mut View, picker: &Worktree
     };
     match matching_worktrees(browser, &picker.repository, &picker.oid) {
         Ok(matches) if matches.iter().any(|w| w.path == target.path) => {
-            // Linked worktrees are displayed beneath the main checkout, even when
-            // their filesystem paths live elsewhere.
-            if let Some(main) = browser
-                .repositories
-                .get(&picker.repository)
-                .and_then(|repo| repo.worktrees.first())
-            {
-                browser
-                    .expanded
-                    .extend(main.path.ancestors().map(std::path::PathBuf::from));
-            }
-            browser.open_folder(target.path.clone());
-            view.git_focus = false;
-            view.focus = 0;
-            view.folders_hidden = false;
-            view.message = None;
-            return enter_folder(browser, view);
+            return enter_folder_at(browser, view, &target.path);
         }
         Ok(_) => {
             view.message = Some("Worktree changed or was removed. Select the commit again.".into())
@@ -632,6 +617,10 @@ pub struct View {
     pub layout_mode: std::cell::Cell<LayoutMode>,
     pub terminals: std::cell::RefCell<crate::inline_terminal::Manager>,
     #[doc(hidden)]
+    pub session_jump_failure: Option<session_navigation::JumpFailure>,
+    #[doc(hidden)]
+    pub resume_selection: Option<crate::domain::SessionKey>,
+    #[doc(hidden)]
     pub terminal_updates_degraded: bool,
     #[doc(hidden)]
     pub activity_animation: ActivityAnimation,
@@ -728,6 +717,8 @@ impl Default for View {
             hidden_dialogs: Default::default(),
             layout_mode: Default::default(),
             terminals: Default::default(),
+            session_jump_failure: None,
+            resume_selection: None,
             terminal_updates_degraded: false,
             activity_animation: Default::default(),
             terminal_background: None,
@@ -1125,8 +1116,16 @@ impl View {
             Some(Modal::CommitInfo(info))
         } else if let Some(info) = &self.info {
             Some(Modal::SessionInfo(info))
+        } else if self.preparing {
+            Some(Modal::PreparingResume)
+        } else if let Some(failure) = &self.session_jump_failure {
+            Some(Modal::SessionJumpFailure(failure))
         } else if let Some(picker) = &self.open_sessions {
-            Some(Modal::OpenSessions(picker))
+            if self.help {
+                Some(Modal::Help)
+            } else {
+                Some(Modal::OpenSessions(picker))
+            }
         } else if let Some(modal) = &self.relink {
             Some(Modal::Relink(modal))
         } else if self.editing {
@@ -2064,9 +2063,11 @@ enum Modal<'a> {
     Bindings(&'a bindings::Editor),
     CheckoutSetup,
     CheckoutReview,
+    PreparingResume,
     TerminalRecovery(&'a crate::terminal_recovery::Dialog),
     Error(&'a crate::error_dialog::ErrorDialog),
     SessionRelease(&'a crate::session_release_ui::Modal),
+    SessionJumpFailure(&'a session_navigation::JumpFailure),
     OpenSessions(&'a OpenSessionPicker),
     Discard(&'a crate::worktree_discard_ui::Modal),
     WorktreeCreate(&'a crate::worktree_create_ui::Modal),
@@ -2082,6 +2083,7 @@ enum Modal<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DialogOwner {
     OpenSessions,
+    SessionJumpFailure,
     Worktrees,
     Preview,
     Review,
@@ -2102,6 +2104,7 @@ impl Modal<'_> {
     fn control_owner(&self, view: &View) -> Option<DialogOwner> {
         Some(match self {
             Self::OpenSessions(_) => DialogOwner::OpenSessions,
+            Self::SessionJumpFailure(_) => DialogOwner::SessionJumpFailure,
             Self::WorktreePicker(_) => DialogOwner::Worktrees,
             Self::CheckoutSetup => DialogOwner::Preview,
             Self::CheckoutReview => DialogOwner::Review,
@@ -2150,7 +2153,7 @@ fn draw_frame(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mut 
         .set(LayoutMode::for_size(area.width, area.height));
 
     let active = view.terminals.borrow().active;
-    let fullscreen_terminal = !view.drawer_open && !view.preparing && active.is_some();
+    let fullscreen_terminal = !view.drawer_open && active.is_some();
     let modal = if let Some(modal) = view.workflow_modal() {
         Some(modal)
     } else if view.attention.enabled && attention::shows_modal(view) {
@@ -2780,6 +2783,10 @@ fn draw_modal(
         Modal::Attention => attention::draw_focus(frame, browser, view, hits),
         Modal::Bindings(editor) => editor.draw(frame, &view.bindings, hits),
         Modal::CheckoutSetup => view.checkout_preview.draw_dialog(frame, &hint),
+        Modal::PreparingResume => {
+            let inner = crate::modal::shell(frame, "Preparing resume", 42, 5);
+            frame.render_widget(Paragraph::new("Esc cancels"), inner);
+        }
         Modal::CheckoutReview => {
             let terminals = view.terminals.borrow();
             let title = terminals
@@ -2794,6 +2801,7 @@ fn draw_modal(
             dialog.draw_with_animation(frame, None, &|s| view.bindings.footer(browser, view, s))
         }
         Modal::SessionRelease(modal) => modal.draw_with_hints(frame, &hint),
+        Modal::SessionJumpFailure(failure) => failure.draw(frame),
         Modal::OpenSessions(picker) => picker.draw(
             frame,
             browser,
@@ -2889,7 +2897,7 @@ impl OpenSessionPicker {
         let title = format!("Open sessions ({open_count})");
         let body = crate::modal::shell(frame, &title, 78, size.clamp(5, 100));
         let hints = Paragraph::new(format!(
-            "{} → Open  │  {} → Stop  │  {} → Info  │  {} → Close",
+            "{} → Open  │  {} → Stop  │  {} → Info  │  ? → Actions  │  {} → Close",
             bindings.hint("open.select", "Enter"),
             bindings.hint("session.stop", STOP_SESSION_SHORTCUT),
             bindings.hint("session.info", "i"),
@@ -2960,17 +2968,18 @@ impl OpenSessionPicker {
         }
         if actions > 0 {
             let row = Rect::new(body.x, body.bottom() - footer - 1, body.width, 1);
-            let actions = ["Close", "Info", "Stop", "Open"].map(|label| crate::modal::Button {
-                action: (),
-                label,
-                enabled: match label {
-                    "Close" => true,
-                    "Stop" => rows.get(selected).is_some_and(|row| row.is_open),
-                    _ => !rows.is_empty(),
-                },
-                primary: label == "Open",
-            });
-            let buttons = if row.width >= 38 {
+            let actions =
+                ["Close", "Info", "Stop", "Actions", "Open"].map(|label| crate::modal::Button {
+                    action: (),
+                    label,
+                    enabled: match label {
+                        "Close" => true,
+                        "Stop" => rows.get(selected).is_some_and(|row| row.is_open),
+                        _ => !rows.is_empty(),
+                    },
+                    primary: label == "Open",
+                });
+            let buttons = if row.width >= 50 {
                 &actions[..]
             } else {
                 &actions[..1]
@@ -3698,6 +3707,8 @@ enum Command {
     Bindings,
     ToggleDrawer,
     NextAttention,
+    MoveToSession(u64),
+    SpectateSession(u64),
     OpenSessions,
     OpenFolderSession,
     CreateWorktree,
@@ -3779,6 +3790,8 @@ fn available_when_folders_hidden(command: Command) -> bool {
             | Command::FolderToggle
             | Command::OpenSessions
             | Command::NextAttention
+            | Command::MoveToSession(_)
+            | Command::SpectateSession(_)
             | Command::BackgroundTerminal
             | Command::Help
             | Command::Quit
@@ -3800,6 +3813,7 @@ pub struct MenuEntry {
     command: Command,
     section: &'static str,
     group: &'static str,
+    destination: Option<crate::terminal_host::Destination>,
     shortcut: String,
     pub label: &'static str,
 }
@@ -3825,6 +3839,10 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
         }
     }
     use Command::*;
+    let navigation_entries = session_navigation::menu_entries(browser, view);
+    if view.open_sessions.is_some() {
+        return navigation_entries.into_iter().collect();
+    }
     let stop_session = |section| {
         (
             ReleaseSession,
@@ -4243,6 +4261,7 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
         .map(|(command, section, shortcut, label)| MenuEntry {
             command,
             section,
+            destination: None,
             group: if section == tab_section
                 || matches!(
                     command,
@@ -4277,6 +4296,7 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
             (1, false, rank)
         }
     });
+    entries.extend(navigation_entries);
     entries
 }
 
@@ -4455,6 +4475,14 @@ fn unavailable(command: Command, browser: &Browser, view: &View) -> Option<Strin
         }
         Command::Resume
             if view.context() == 1 && view.selected_session_terminal(browser).is_some() =>
+        {
+            None
+        }
+        Command::Resume
+            if browser
+                .selected
+                .as_ref()
+                .is_some_and(|key| view.terminals.borrow().hosted_session_id(key).is_some()) =>
         {
             None
         }
@@ -6528,15 +6556,21 @@ fn open_conversation(
 ) -> Action {
     let hosted = view.terminals.borrow().hosted_session_id(&key);
     if let Some(id) = hosted {
-        view.folder_navigation.selected_child = None;
-        view.folder_navigation.return_from_sessions = None;
-        open_session_terminal(browser, view, id);
-        if view.message.is_none() {
+        // Do not mutate the browser before an existing session's route is known.
+        return session_navigation::open_conversation_terminal(browser, view, id, key);
+    }
+    let previous = view.terminals.borrow().active;
+    if promote_session_preview(view, &key) {
+        let active = view.terminals.borrow().active;
+        if let Some(id) = active.filter(|_| view.message.is_none()) {
+            session_navigation::open_local(browser, view, id, previous);
             browser.selected = Some(key);
         }
         return Action::Continue;
     }
     let Some(session) = browser.saved_session(&key) else {
+        view.editing = false;
+        view.open_sessions = None;
         view.folder_navigation.selected_child = None;
         if view.git_focus
             && let Some(annotation) =
@@ -6550,24 +6584,40 @@ fn open_conversation(
         view.message = Some("Codex has not made this session available to open yet.".into());
         return Action::Continue;
     };
-    view.folder_navigation.selected_child = None;
-    view.folder_navigation.return_from_sessions = None;
-    view.session_preview
-        .borrow_mut()
-        .promote(&mut view.terminals.borrow_mut(), &key);
-    browser.query.clear();
-    if let Some(cwd) = session.cwd.filter(|path| path.is_absolute()) {
-        browser.open_folder(cwd);
+    if crate::domain::classify_folder(session.cwd.as_deref())
+        == crate::domain::FolderStatus::Unlinked
+    {
+        view.editing = false;
+        view.open_sessions = None;
+        view.worktree_picker = None;
+        view.folder_navigation.selected_child = None;
+        view.folder_navigation.return_from_sessions = None;
+        browser.query.clear();
+        if let Some(cwd) = session.cwd.filter(|path| path.is_absolute()) {
+            if view.git_focus
+                && let Some(main) = view
+                    .history
+                    .repository()
+                    .as_ref()
+                    .and_then(|id| browser.repositories.get(id))
+                    .and_then(|repo| repo.worktrees.first())
+            {
+                browser
+                    .expanded
+                    .extend(main.path.ancestors().map(PathBuf::from));
+            }
+            open_session_folder(browser, &cwd);
+        } else {
+            browser.select_folder(FolderFilter::Unknown);
+        }
+        browser.selected = Some(key);
+        show_terminal(view);
+        view.selected_session_terminal = None;
+        Action::OpenRelink
     } else {
-        browser.select_folder(FolderFilter::Unknown);
+        view.resume_selection = Some(key);
+        Action::ResumeSelected
     }
-    browser.selected = Some(key);
-    view.selected_session_terminal = None;
-    view.session_create_folder = None;
-    view.git_focus = false;
-    view.focus = 1;
-    view.message = None;
-    execute_command(Command::Resume, browser, view)
 }
 
 fn preview_shortcut(browser: &mut Browser, view: &mut View) -> Action {
@@ -6639,8 +6689,14 @@ fn preview_shortcut(browser: &mut Browser, view: &mut View) -> Action {
         }
         return Action::Continue;
     }
-    match open_conversation(browser, view, key) {
+    match open_conversation(browser, view, key.clone()) {
         Action::ResumeSelected => Action::ResumePreview,
+        Action::Continue => {
+            if view.message.is_none() {
+                session_navigation::finish_resume_preview(browser, view, &key);
+            }
+            Action::Continue
+        }
         action => action,
     }
 }
@@ -6701,12 +6757,24 @@ fn enter_folder(browser: &mut Browser, view: &mut View) -> Action {
     let FolderFilter::Path(folder) = browser.folder.clone() else {
         return Action::Continue;
     };
-    focus_sessions_at_folder(browser, view, &folder);
+    enter_folder_at(browser, view, &folder)
+}
+
+fn enter_folder_at(browser: &mut Browser, view: &mut View, folder: &Path) -> Action {
     let mut choices: BTreeSet<_> = browser
-        .visible()
-        .into_iter()
-        .filter(|session| !session.archived)
-        .map(|session| session.key)
+        .catalog()
+        .iter()
+        .filter(|session| {
+            !session.archived
+                && session.cwd.as_deref().is_some_and(|path| {
+                    browser.folder_matches_path(folder, path)
+                        && browser
+                            .focus_root
+                            .as_ref()
+                            .is_none_or(|root| browser.path_in_subtree(path, root))
+                })
+        })
+        .map(|session| session.key.clone())
         .collect();
     choices.extend(
         browser
@@ -6716,7 +6784,7 @@ fn enter_folder(browser: &mut Browser, view: &mut View) -> Action {
                 session
                     .cwd
                     .as_ref()
-                    .is_some_and(|path| browser.folder_matches_path(&folder, path))
+                    .is_some_and(|path| browser.folder_matches_path(folder, path))
                     .then_some(session.key)
             }),
     );
@@ -6725,7 +6793,7 @@ fn enter_folder(browser: &mut Browser, view: &mut View) -> Action {
         terminals
             .open_terminals()
             .filter(|terminal| {
-                browser.folder_matches_path(&folder, &terminal.folder)
+                browser.folder_matches_path(folder, &terminal.folder)
                     && terminals.conversation_key(terminal).is_none()
             })
             .map(|terminal| terminal.id)
@@ -6734,15 +6802,18 @@ fn enter_folder(browser: &mut Browser, view: &mut View) -> Action {
     if choices.is_empty()
         && let [id] = unresolved.as_slice()
     {
-        open_session_terminal(browser, view, *id);
+        session_navigation::open(browser, view, *id);
         return Action::Continue;
     }
     if browser.loading() || browser.diagnostics().iter().any(|source| !source.complete) {
+        browse_folder_sessions(browser, view, folder);
         return Action::Continue;
     }
     if unresolved.is_empty() {
         match choices.len() {
-            0 => return create_session(browser, view, true),
+            0 if !creation_sources(browser).is_empty() => {
+                return choose_new_session(browser, view, folder.to_path_buf(), true);
+            }
             1 => {
                 if let Some(key) = choices.into_iter().next() {
                     return open_conversation(browser, view, key);
@@ -6751,7 +6822,33 @@ fn enter_folder(browser: &mut Browser, view: &mut View) -> Action {
             _ => {}
         }
     }
+    browse_folder_sessions(browser, view, folder);
     Action::Continue
+}
+
+fn browse_folder_sessions(browser: &mut Browser, view: &mut View, folder: &Path) {
+    if !matches!(&browser.folder, FolderFilter::Path(path) if path == folder) {
+        open_session_folder(browser, folder);
+    }
+    view.folders_hidden = false;
+    focus_sessions_at_folder(browser, view, folder);
+}
+
+// A linked worktree can be displayed below a main checkout with a different parent.
+fn open_session_folder(browser: &mut Browser, folder: &Path) {
+    if let Some(main) = browser.repositories.values().find_map(|repository| {
+        repository
+            .worktrees
+            .iter()
+            .any(|worktree| worktree.path == folder)
+            .then(|| repository.worktrees.first())
+            .flatten()
+    }) {
+        browser
+            .expanded
+            .extend(main.path.ancestors().map(PathBuf::from));
+    }
+    browser.open_folder(folder.to_path_buf());
 }
 
 fn open_terminal(view: &mut View, id: u64) {
@@ -6772,6 +6869,10 @@ fn open_terminal(view: &mut View, id: u64) {
         view.message = Some(message.into());
         return;
     }
+    show_terminal(view);
+}
+
+fn show_terminal(view: &mut View) {
     if view.drawer_open {
         view.toggle_drawer();
     }
@@ -6781,35 +6882,47 @@ fn open_terminal(view: &mut View, id: u64) {
     view.message = None;
 }
 
-fn open_session_terminal(browser: &mut Browser, view: &mut View, id: u64) {
-    open_terminal(view, id);
-    if view.message.is_none() {
-        view.selected_session_terminal = None;
-        browser.query.clear();
-        let folder = view.terminals.borrow().active_folder();
-        if let Some(folder) = folder
-            && !matches!(&browser.folder, FolderFilter::Path(path) if path == &folder)
-        {
-            browser.open_folder(folder);
-        }
+fn show_session_terminal(browser: &mut Browser, view: &mut View) {
+    show_terminal(view);
+    view.selected_session_terminal = None;
+    browser.query.clear();
+    let folder = view.terminals.borrow().active_folder();
+    if let Some(folder) = folder
+        && !matches!(&browser.folder, FolderFilter::Path(path) if path == &folder)
+    {
+        open_session_folder(browser, &folder);
     }
 }
 
-fn create_session(browser: &mut Browser, view: &mut View, automatic: bool) -> Action {
+// F5 and the legacy Attention review workflow intentionally open in this view.
+fn open_session_terminal(browser: &mut Browser, view: &mut View, id: u64) {
+    open_terminal(view, id);
+    if view.message.is_none() {
+        show_session_terminal(browser, view);
+    }
+}
+
+fn create_session(browser: &mut Browser, view: &mut View) -> Action {
     if let Some(reason) = unavailable(Command::Create, browser, view) {
         view.message = Some(reason);
         return Action::Continue;
     }
-    if view.drawer_open {
-        view.toggle_drawer();
-    }
-    view.focus = 1;
-    view.creation_folder = match &browser.folder {
-        FolderFilter::Path(path) => Some(path.clone()),
-        _ => None,
+    show_terminal(view);
+    let FolderFilter::Path(folder) = &browser.folder else {
+        return Action::Continue;
     };
-    view.automatic_creation = automatic;
+    choose_new_session(browser, view, folder.clone(), false)
+}
+
+fn choose_new_session(
+    browser: &Browser,
+    view: &mut View,
+    folder: PathBuf,
+    automatic: bool,
+) -> Action {
     let sources = creation_sources(browser);
+    view.creation_folder = Some(folder);
+    view.automatic_creation = automatic;
     if sources.len() == 1 {
         return Action::CreateNew(sources[0]);
     }
@@ -6819,12 +6932,7 @@ fn create_session(browser: &mut Browser, view: &mut View, automatic: bool) -> Ac
     Action::Continue
 }
 
-fn reusable_terminal(view: &mut View, key: &crate::domain::SessionKey) -> bool {
-    let owned = view.terminals.borrow().hosted_session_id(key);
-    if let Some(id) = owned {
-        open_terminal(view, id);
-        return true;
-    }
+fn promote_session_preview(view: &mut View, key: &crate::domain::SessionKey) -> bool {
     let mut preview = view.session_preview.borrow_mut();
     if !preview.terminals.owns(key) {
         return false;
@@ -6946,7 +7054,10 @@ fn handle_mapped_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> A
         }
         return Action::Continue;
     }
-    if view.error_dialog.is_some() || view.terminal_recovery.is_some() {
+    if view.error_dialog.is_some()
+        || view.terminal_recovery.is_some()
+        || view.session_jump_failure.is_some()
+    {
         return handle_area_key(browser, view, key);
     }
     if let Some(modal) = &mut view.session_release {
@@ -7024,7 +7135,16 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
         }
         return Action::Continue;
     }
-    if let Some(mut picker) = view.worktree_picker.take() {
+    if view.preparing {
+        return match key.code {
+            KeyCode::Esc => Action::CancelResume,
+            KeyCode::Char('q') => Action::Quit,
+            _ => Action::Continue,
+        };
+    }
+    if view.source_picker.is_none()
+        && let Some(mut picker) = view.worktree_picker.take()
+    {
         match key.code {
             KeyCode::Esc => return Action::Continue,
             KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End => {
@@ -7040,7 +7160,11 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
                 picker.selected = (picker.selected + 1).min(picker.matches.len().saturating_sub(1))
             }
             KeyCode::Enter if key.kind != KeyEventKind::Repeat => {
-                return select_git_worktree(browser, view, &picker);
+                let action = select_git_worktree(browser, view, &picker);
+                if view.git_focus {
+                    view.worktree_picker = Some(picker);
+                }
+                return action;
             }
             _ => {}
         }
@@ -7073,7 +7197,13 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
             }
         }
     }
-    if let Some(mut picker) = view.open_sessions.take() {
+    if view.session_jump_failure.is_some() {
+        session_navigation::handle_jump_failure(browser, view, key);
+        return Action::Continue;
+    }
+    if !view.help
+        && let Some(mut picker) = view.open_sessions.take()
+    {
         let rows = OpenSessionPicker::rows(browser);
         let index = picker.selection(&rows);
         let selected = rows.get(index);
@@ -7081,19 +7211,14 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
             KeyCode::Esc | KeyCode::Char('g' | 'o' | 'O') => return Action::Continue,
             KeyCode::Enter if key.kind == KeyEventKind::Press => {
                 if let Some(row) = selected {
-                    if view.attention.reviewing() {
-                        if view
-                            .checkout_preview_owner(browser)
-                            .and_then(|owner| owner.key)
-                            .as_ref()
-                            == Some(&row.session.key)
-                        {
-                            return Action::Continue;
-                        }
-                        attention::exit(view);
-                    }
+                    view.open_sessions = Some(picker);
                     return open_conversation(browser, view, row.session.key.clone());
                 }
+            }
+            KeyCode::Char('?') if key.kind == KeyEventKind::Press => {
+                view.open_sessions = Some(picker);
+                open_help(browser, view);
+                return Action::Continue;
             }
             _ if stop_session_key(key) => {
                 if let Some(row) = selected.filter(|row| row.is_open) {
@@ -7218,13 +7343,6 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
     }
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
         return Action::Quit;
-    }
-    if view.preparing {
-        return match key.code {
-            KeyCode::Esc => Action::CancelResume,
-            KeyCode::Char('q') => Action::Quit,
-            _ => Action::Continue,
-        };
     }
     if let Some(selected) = view.source_picker.as_mut() {
         if key.kind == KeyEventKind::Repeat && key.code == KeyCode::Enter {
@@ -7383,7 +7501,6 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
                     && (key.code == KeyCode::Enter || view.search_control == 2) =>
             {
                 if let Some(session) = results.get(index) {
-                    view.editing = false;
                     return open_conversation(browser, view, session.key.clone());
                 }
             }
@@ -7662,24 +7779,29 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
     match command {
         Command::ToggleDrawer => view.toggle_drawer(),
         Command::NextAttention => attention::next(browser, view),
+        Command::MoveToSession(id) | Command::SpectateSession(id) => {
+            let key = view.help_entries.as_ref().and_then(|entries| {
+                entries
+                    .iter()
+                    .find(|entry| entry.command == command)?
+                    .destination
+                    .as_ref()?
+                    .key
+                    .clone()
+            });
+            if matches!(command, Command::MoveToSession(_)) {
+                session_navigation::open_key(browser, view, id, key.as_ref());
+            } else {
+                session_navigation::spectate(browser, view, id, key.as_ref());
+            }
+            return Action::Continue;
+        }
         Command::BackgroundTerminal => view.terminals.borrow_mut().background(),
         Command::GitSelectWorktree => {
             if view.git_hidden || view.git_size_limited {
                 return Action::Continue;
             }
             if let Some(annotation) = selected_git_session(browser, view) {
-                if !browser.is_unsaved_live_session(&annotation.session.key)
-                    && let Some(main) = view
-                        .history
-                        .repository()
-                        .as_ref()
-                        .and_then(|id| browser.repositories.get(id))
-                        .and_then(|r| r.worktrees.first())
-                {
-                    browser
-                        .expanded
-                        .extend(main.path.ancestors().map(PathBuf::from));
-                }
                 return open_conversation(browser, view, annotation.session.key);
             }
             if let Some(stash) = view
@@ -8029,21 +8151,25 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
                 }
             }
         }
-        Command::Create => return create_session(browser, view, false),
+        Command::Create => return create_session(browser, view),
         Command::Resume => {
             if view.context() == 1
                 && let Some(id) = view.selected_session_terminal(browser)
             {
-                open_session_terminal(browser, view, id);
+                session_navigation::open(browser, view, id);
                 return Action::Continue;
             }
-            if view.drawer_open {
-                view.toggle_drawer();
+            if let Some(key) = browser.selected.clone() {
+                let hosted = view.terminals.borrow().hosted_session_id(&key);
+                if let Some(id) = hosted {
+                    return session_navigation::open_conversation_terminal(browser, view, id, key);
+                }
             }
             if selected_session(browser).is_some_and(|s| {
                 crate::domain::classify_folder(s.cwd.as_deref())
                     == crate::domain::FolderStatus::Unlinked
             }) {
+                show_terminal(view);
                 return Action::OpenRelink;
             }
             return Action::ResumeSelected;
@@ -8148,6 +8274,7 @@ pub async fn run_with_browser_settings(
     let mut guard = TerminalGuard { active: false };
     let terminal_setup = trace.span("ui_terminal_setup");
     guard.activate()?;
+    let platform = session_navigation::discover_platform();
     let mut input_reader = crate::terminal_input::Reader::default();
     let mut outer_focused = true;
     let mut terminal_copy: Option<tokio::task::JoinHandle<std::result::Result<(), String>>> = None;
@@ -8192,14 +8319,29 @@ pub async fn run_with_browser_settings(
         view.message = Some(reason.into());
     }
     let host = std::rc::Rc::new(std::cell::RefCell::new(client));
-    let retry_terminal_host = || {
+    let registered_view = std::cell::Cell::new(false);
+    let retry_terminal_host = |view: &View| {
         host.borrow_mut().retry_startup(|stage| {
             terminal_host_trace.terminal_host(stage, crate::terminal_host::VERSION);
-        })
+        })?;
+        if !registered_view.get() {
+            view.terminals
+                .borrow()
+                .register_view(platform.clone())
+                .map_err(|error| error.to_string())?;
+            registered_view.set(true);
+        }
+        Ok::<(), String>(())
     };
     *view.terminals.get_mut() = crate::inline_terminal::Manager::connected(host.clone(), false);
     view.session_preview.get_mut().terminals =
         crate::inline_terminal::Manager::connected(host.clone(), true);
+    if host.borrow().online()
+        && let Err(error) = retry_terminal_host(&view)
+    {
+        view.message = Some(error);
+    }
+    let mut published_display = None;
     if let Some(path) = browser.state_path.as_deref() {
         match crate::state::drawer_shortcut_learned(path) {
             Ok(true) => {
@@ -8813,35 +8955,43 @@ pub async fn run_with_browser_settings(
                                 "Resume folder changed to {}. Review it, then press Enter again.",
                                 command.cwd.display()
                             ));
-                        } else if reusable_terminal(&mut view, &command.session.key) {
-                            if view.message.is_none() && browser.folder == ready.origin {
-                                if let Some(folder) = view.terminals.borrow().active_folder() {
-                                    browser.open_folder(folder);
-                                }
-                                if ready.preview && let Some(owner) = view.checkout_preview_owner(&browser)
-                                    .filter(|owner| owner.key.as_ref() == Some(&command.session.key))
-                                {
-                                    attention::open_preview(&mut view, owner);
-                                }
-                            }
                         } else {
-                            save_folder(&mut browser, last_folder.as_deref(), &mut view);
-                            let result = view.terminals.borrow_mut().launch(&command.launch, Some(command.session.key.clone()), command.session.title.clone());
-                            if result.is_ok() {
-                                candidates_dirty |= view.sync_terminal_folders(&mut browser);
-                            }
-                            if result.is_ok() && browser.folder == ready.origin {
-                                browser.open_folder(command.cwd.clone());
-                                view.terminals.borrow_mut().sync_folder(Some(&command.cwd));
-                                view.focus = 1;
-                                view.git_focus = false;
-                                if ready.preview && let Some(owner) = view.checkout_preview_owner(&browser)
-                                    .filter(|owner| owner.key.as_ref() == Some(&command.session.key))
-                                {
-                                    attention::open_preview(&mut view, owner);
+                            use session_navigation::OpenOutcome;
+                            let previous = view.terminals.borrow().active;
+                            let key = &command.session.key;
+                            let result = match session_navigation::reuse(&mut browser, &mut view, key, ready.preview) {
+                                Some(outcome) => Ok(outcome),
+                                None => {
+                                    save_folder(&mut browser, last_folder.as_deref(), &mut view);
+                                    if ready.preview {
+                                        view.terminals.borrow_mut().launch(&command.launch, Some(key.clone()), command.session.title.clone())
+                                            .map(|()| OpenOutcome::Opened)
+                                    } else {
+                                        session_navigation::launch(
+                                            &mut browser, &mut view, &command.launch, Some(key.clone()),
+                                            command.session.title.clone(), false,
+                                        ).map_err(Into::into)
+                                    }
                                 }
+                            };
+                            match result {
+                                Ok(OpenOutcome::Opened) => {
+                                    if browser.folder == ready.origin {
+                                        open_session_folder(&mut browser, &command.cwd);
+                                    }
+                                    let active = view.terminals.borrow().active;
+                                    if let Some(id) = active {
+                                        session_navigation::open_local(&mut browser, &mut view, id, previous);
+                                    }
+                                    browser.selected = Some(key.clone());
+                                    candidates_dirty |= view.sync_terminal_folders(&mut browser);
+                                    if ready.preview {
+                                        session_navigation::finish_resume_preview(&browser, &mut view, key);
+                                    }
+                                }
+                                Ok(OpenOutcome::Jumped | OpenOutcome::Failed) => (),
+                                Err(error) => view.message = Some(format!("Could not resume Codex: {error}")),
                             }
-                            if let Err(error) = result { view.message = Some(format!("Could not resume Codex: {error}")); }
                         }
                     }
                     Ok(Err(error)) => view.message = Some(error),
@@ -8874,6 +9024,12 @@ pub async fn run_with_browser_settings(
                 draw_frame(frame, &browser, &view, &mut hits);
                 animation_deadline = view.activity_animation.finish(frame, std::time::Instant::now());
             })?;
+            let displayed = session_navigation::manager_display(&view);
+            if registered_view.get() && displayed != published_display
+                && view.terminals.borrow().publish_display(displayed).is_ok()
+            {
+                published_display = displayed;
+            }
             pointer.publish(hits, &mut view);
             frame_timing.finish("ok", None);
             if trace.enabled() {
@@ -8952,8 +9108,13 @@ pub async fn run_with_browser_settings(
                     action
                 } else {
                     pointer.clear_click();
-                    if matches!(incoming, Event::Key(_)) && let Some(surface) = view.list_surface() {view.mouse_scroll.remove(surface);}
-                    view.mouse_folder_top=None;
+                    if matches!(incoming, Event::Key(key)
+                        if !matches!(key.code, KeyCode::Enter | KeyCode::Char(' ' | '?'))
+                            && !open_sessions_shortcut(&view, key) && !attention_shortcut(key))
+                    {
+                        if let Some(surface) = view.list_surface() { view.mouse_scroll.remove(surface); }
+                        view.mouse_folder_top = None;
+                    }
                     if let Some(editor) = &mut view.binding_editor
                         && matches!(incoming, Event::Key(_) | Event::Paste(_))
                     {
@@ -8986,7 +9147,7 @@ pub async fn run_with_browser_settings(
                     if !forward_released_key && (attention::exit_shortcut(&incoming, &mut view) || !view.modal_open() && attention::focus_input(&incoming, &mut view)) {
                         continue;
                     }
-                    if view.checkout_preview.has_dialog() {
+                    if view.checkout_preview.has_dialog() && view.session_jump_failure.is_none() && !view.preparing {
                         view.checkout_preview.input(incoming, |owner| preview_runtime(&browser, owner));
                         continue;
                     }
@@ -9415,15 +9576,25 @@ pub async fn run_with_browser_settings(
                         Action::CreateNew(index) => {
                             let Some(path) = view.creation_folder.take() else { continue; };
                             let automatic = std::mem::take(&mut view.automatic_creation);
-                            if automatic && (browser.loading()
-                                || browser.diagnostics().iter().any(|source| !source.complete)
-                                || browser.folder_has_unarchived_sessions(&FolderFilter::Path(path.clone()))
-                                || view.terminals.borrow().open_terminals().any(|terminal| browser.folder_matches_path(&path, &terminal.folder)))
-                            {
-                                view.message = Some("Folder sessions changed. Press Enter to select an existing session.".into());
-                                continue;
+                            if automatic {
+                                let matching: Vec<_> = view.terminals.borrow().open_terminals()
+                                    .filter(|terminal| browser.folder_matches_path(&path, &terminal.folder))
+                                    .map(|terminal| terminal.id).collect();
+                                let has_sessions = browser.folder_has_unarchived_sessions(&FolderFilter::Path(path.clone()));
+                                if let [id] = matching.as_slice()
+                                    && !has_sessions
+                                {
+                                    session_navigation::open(&mut browser, &mut view, *id);
+                                    continue;
+                                }
+                                if has_sessions || !matching.is_empty() || browser.loading()
+                                    || browser.diagnostics().iter().any(|source| !source.complete)
+                                {
+                                    view.message = Some("Folder sessions changed. Press Enter to select an existing session.".into());
+                                    continue;
+                                }
                             }
-                            if let Err(reason) = retry_terminal_host() {
+                            if let Err(reason) = retry_terminal_host(&view) {
                                 view.message = Some(reason);
                                 continue;
                             }
@@ -9438,45 +9609,51 @@ pub async fn run_with_browser_settings(
                             };
                             let title = crate::inline_terminal::titles::untitled(&path);
                             save_folder(&mut browser, last_folder.as_deref(), &mut view);
-                            let result = if automatic {
-                                view.terminals.borrow_mut().launch_in_empty_folder(&command, title)
+                            if automatic {
+                                let previous = view.terminals.borrow().active;
+                                match session_navigation::launch(&mut browser, &mut view, &command, None, title, true) {
+                                    Ok(session_navigation::OpenOutcome::Opened) => {
+                                        let active = view.terminals.borrow().active;
+                                        if let Some(id) = active {
+                                            session_navigation::open_local(&mut browser, &mut view, id, previous);
+                                        }
+                                    }
+                                    Ok(session_navigation::OpenOutcome::Jumped | session_navigation::OpenOutcome::Failed) => (),
+                                    Err(error) => view.message = Some(format!("Could not start session: {error}")),
+                                }
                             } else {
-                                view.terminals.borrow_mut().launch(&command, None, title)
-                            };
-                            view.focus = 1;
-                            view.git_focus = false;
-                            match result {
-                                Ok(()) => view.session_create_folder = None,
-                                Err(error) => view.message = Some(format!("Could not start session: {error}")),
+                                match view.terminals.borrow_mut().launch(&command, None, title) {
+                                    Ok(()) => view.session_create_folder = None,
+                                    Err(error) => view.message = Some(format!("Could not start session: {error}")),
+                                }
+                                view.focus = 1;
+                                view.git_focus = false;
                             }
                         }
                         Action::ResumeSelected | Action::ResumePreview => {
                             let preview = matches!(action, Action::ResumePreview);
-                            if browser.selected.as_ref().is_some_and(|key| reusable_terminal(&mut view, key)) {
-                                if view.message.is_none() {
-                                    if let Some(folder) = view.terminals.borrow().active_folder() {
-                                        browser.open_folder(folder);
+                            let key = view.resume_selection.take().or_else(|| browser.selected.clone());
+                            let Some(key) = key else { continue; };
+                            let previous = view.terminals.borrow().active;
+                            if let Some(outcome) = session_navigation::reuse(&mut browser, &mut view, &key, preview) {
+                                if outcome == session_navigation::OpenOutcome::Opened {
+                                    let active = view.terminals.borrow().active;
+                                    if let Some(id) = active {
+                                        session_navigation::open_local(&mut browser, &mut view, id, previous);
                                     }
-                                    if preview && let Some(owner) = view.checkout_preview_owner(&browser)
-                                        .filter(|owner| owner.key.as_ref() == browser.selected.as_ref())
-                                    {
-                                        attention::open_preview(&mut view, owner);
-                                    }
+                                    browser.selected = Some(key.clone());
+                                    if preview { session_navigation::finish_resume_preview(&browser, &mut view, &key); }
                                 }
                                 continue;
                             }
-                            if let Some(session) = browser
-                                .visible()
-                                .into_iter()
-                                .find(|s| Some(&s.key) == browser.selected.as_ref())
-                            {
+                            if let Some(session) = browser.saved_session(&key) {
                                 if let Some(reason) = crate::domain::resume_blocker(&session) {
                                     view.message = Some(reason.into());
                                     continue;
                                 }
                                 match browser.resume_provider(&session.key) {
                                     Ok(provider) => {
-                                        if let Err(reason) = retry_terminal_host() {
+                                        if let Err(reason) = retry_terminal_host(&view) {
                                             view.message = Some(reason);
                                             continue;
                                         }
@@ -11652,7 +11829,7 @@ mod cleanup_tests {
     }
 
     #[test]
-    fn folder_entry_dispatches_by_count_and_clears_search() {
+    fn folder_entry_preserves_scope_until_a_session_opens() {
         for count in 0..=2 {
             let mut browser = entry_fixture(count, 1);
             browser.query = "does not match".into();
@@ -11666,11 +11843,17 @@ mod cleanup_tests {
                     _ => Action::Continue,
                 }
             );
-            assert_eq!(view.focus, 1);
-            assert!(!view.drawer_open);
-            assert!(browser.query.is_empty());
+            if count == 2 {
+                assert_eq!(view.focus, 1);
+                assert!(!view.drawer_open);
+                assert!(browser.query.is_empty());
+            } else {
+                assert_eq!(view.focus, 0);
+                assert!(view.drawer_open);
+                assert_eq!(browser.query, "does not match");
+            }
             if count == 1 {
-                assert_eq!(browser.selected, Some(browser.visible()[0].key.clone()));
+                assert_eq!(view.resume_selection, Some(browser.all()[0].key.clone()));
             }
         }
     }
@@ -11695,13 +11878,14 @@ mod cleanup_tests {
     }
 
     #[test]
-    fn empty_sessions_pane_clears_filters_before_deciding_to_create() {
+    fn empty_sessions_pane_looks_past_filters_without_clearing_them() {
         let mut browser = entry_fixture(1, 1);
         browser.query = "does not match".into();
         let mut view = View::default();
         assert!(browser.visible().is_empty());
         assert_eq!(enter(&mut browser, &mut view), Action::ResumeSelected);
-        assert_eq!(browser.visible().len(), 1);
+        assert!(browser.visible().is_empty());
+        assert_eq!(view.resume_selection, Some(browser.all()[0].key.clone()));
         assert!(view.creation_folder.is_none());
     }
 
@@ -11744,7 +11928,7 @@ mod cleanup_tests {
     #[test]
     fn reusing_a_session_promotes_its_preview_and_waits_for_closing() {
         let temp = tempfile::tempdir().unwrap();
-        let browser = entry_fixture(1, 1);
+        let mut browser = entry_fixture(1, 1);
         let key = browser.visible()[0].key.clone();
         let mut view = View::default();
         view.session_preview.borrow_mut().key = Some(key.clone());
@@ -11762,16 +11946,16 @@ mod cleanup_tests {
                 "Existing preview".into(),
             )
             .unwrap();
-        assert!(reusable_terminal(&mut view, &key));
+        assert!(session_navigation::reuse(&mut browser, &mut view, &key, false).is_some());
         assert!(view.session_preview.borrow().terminals.is_empty());
         let id = view.terminals.borrow().active.unwrap();
-        assert!(reusable_terminal(&mut view, &key));
+        assert!(session_navigation::reuse(&mut browser, &mut view, &key, false).is_some());
         assert_eq!(view.terminals.borrow().active, Some(id));
         let mut manager = view.terminals.borrow_mut();
         let reviewed = manager.session_terminals(&key);
         manager.close_session_terminals(&key, &reviewed).unwrap();
         drop(manager);
-        assert!(reusable_terminal(&mut view, &key));
+        assert!(session_navigation::reuse(&mut browser, &mut view, &key, false).is_some());
         assert!(
             view.message
                 .as_deref()
@@ -11874,8 +12058,8 @@ mod cleanup_tests {
                         _ => Action::Continue,
                     }
                 );
-                assert_eq!(view.context(), 1);
-                assert!(!view.drawer_open);
+                assert_eq!(view.context(), if count == 2 { 1 } else { 2 });
+                assert_eq!(view.drawer_open, count != 2);
             }
         }
     }
@@ -12210,6 +12394,8 @@ mod cleanup_tests {
                 ..folder_view()
             };
             press(&mut browser, &mut view, KeyCode::Down);
+            let original = browser.folder.clone();
+            let selected = browser.selected.clone();
             assert!(matches!(
                 handle_key(
                     &mut browser,
@@ -12218,10 +12404,11 @@ mod cleanup_tests {
                 ),
                 Action::ResumeSelected
             ));
-            assert_eq!(browser.selected, Some(key));
-            assert_eq!(browser.folder, FolderFilter::Path(cwd.path().into()));
-            assert_eq!(view.context(), 1);
-            assert!(!view.drawer_open);
+            assert_eq!(view.resume_selection, Some(key));
+            assert_eq!(browser.selected, selected);
+            assert_eq!(browser.folder, original);
+            assert_eq!(view.context(), 2);
+            assert!(view.drawer_open);
         }
     }
 
@@ -14241,8 +14428,8 @@ mod cleanup_tests {
                     _ => Action::Continue,
                 }
             );
-            assert!(!view.drawer_open);
-            assert_eq!(view.context(), 1);
+            assert_eq!(view.drawer_open, count != 2);
+            assert_eq!(view.context(), if count == 2 { 1 } else { 0 });
         }
     }
 
