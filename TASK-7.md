@@ -3,7 +3,7 @@
 - Feature `switch-window-focus`
 - Criteria AC-01, AC-02, AC-03, AC-04, AC-05, AC-06, AC-07, AC-08, AC-09, AC-10, AC-11, AC-12, AC-13, AC-14, AC-15, AC-16, AC-17, AC-18, AC-19, AC-20
 - Dependencies `[5, 6]`
-- Status in progress
+- Status done
 
 ## Outcome
 
@@ -21,7 +21,7 @@ Run relevant synthetic multiprocess PTY acceptance and direct live focus checks.
 
 ## Progress and attempts
 
-- Attempt 1 assigned to `based-task/switch-window-focus/task-7` at `/home/seb/Work/Based.Tracr/.worktrees/switch-window-focus-task-7`. Verified starting tip `fdd1f1190aeb3805d29d3e1a04a9b6361c37b9e1`. Landing pending.
+- Attempt 1 assigned to `based-task/switch-window-focus/task-7` at `/home/seb/Work/Based.Tracr/.worktrees/switch-window-focus-task-7`. Verified starting tip `fdd1f1190aeb3805d29d3e1a04a9b6361c37b9e1`. Landed as `bf0048e36de91d5e0c0f80250f10d5505d1fbe21`.
 
 ## Integrated acceptance
 
@@ -84,3 +84,21 @@ creation, worktree overlay, and worktree discard. The idle-release fixture
 asserts full paths that the fixed-width dialog clips under this long canonical
 scratch path. That assertion fails identically on the baseline binary with
 the same scratch configuration.
+
+
+### Coordinator verification
+
+On the rebased Task 7 tip, formatting, strict all-target Clippy, 10 navigation
+tests, the archived-search PTY fixture and the explicit Attention PTY fixture
+passed again. A shorter canonical temporary directory let the baseline idle
+release assertion display complete paths and pass.
+
+The integrated desktop runs on Hyprland 0.56.2 and Foot verified focus and
+keyboard delivery on the same workspace, in fullscreen across workspaces,
+and across monitors. Next attention reached the existing waiting terminal.
+Spectating preserved the original input controller when Enter was pressed,
+while new PTY output appeared in both views. An empty view received the
+running session and its pending Stop confirmation on swap. On Herdr 0.9.5,
+both default activation and Next attention focused the outer Hyprland
+window and selected the exact workspace, tab, and split pane. The next
+keyboard input reached the existing session. All fixtures were disposable.
