@@ -3,7 +3,7 @@
 - Feature `switch-window-focus`
 - Criteria AC-15, AC-16, AC-17, AC-18, AC-19, AC-20
 - Dependencies `[3, 4, 8, 10, 11]`
-- Status in progress
+- Status done
 
 ## Outcome
 
@@ -32,3 +32,4 @@ Exercise three controllers, mixed priorities, newly arrived request, marked revi
 - `env -u TRACR_DEV_CONTROL TMPDIR="$PWD/.tmp" GIT_CEILING_DIRECTORIES="$PWD/.tmp" cargo test --locked --offline --target-dir .tmp/task-6-target --jobs 4 --lib --test browsing --test search --test live_status --quiet` passed 356 library, 44 browsing, 3 search, and 7 live-status tests, with five ignored. The three-controller fixture used real host commands and PTY activity with a controlled platform focus callback. It covered priority, a shared visit cycle, a failed focus, hosted and native same-kind replacement, stale validation, and review acknowledgement across a swap.
 - `attention_legacy_check.py`, `checkout_preview_check.py`, and `drawer_check.py` passed against the Task 6 binary. They covered explicit F5, no focus change on reply or readiness, no preview on Next attention, and the shortcut and Actions entry from browser and review surfaces.
 - Clippy passed with two pre-existing Git list rendering warnings. Rustfmt on the changed Rust files and `git diff --check` passed. Live Hyprland and Herdr focus verification remains in Task 7.
+- Landed d33409f61833ffe336f452e2e5a9e0edf3f778e8 after rebasing onto the repaired startup registration. The 357 library, 44 browsing, 3 search, and 7 live-status tests passed again with 5 ignored. Two live Hyprland trials used Alt+~ in a disposable Tracr browser to jump to a waiting session on another workspace, then confirmed Wayland input reached that existing terminal.
