@@ -1,4 +1,7 @@
-use std::io;
+use std::{
+    io,
+    time::{Duration, Instant},
+};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 use ratatui::{Frame, layout::Rect, widgets::Paragraph};
@@ -15,50 +18,70 @@ use crate::{
     },
 };
 
-#[derive(Default)]
-pub(super) enum PlatformDiscovery {
-    #[default]
-    FirstFrame,
-    FirstSession,
-    Complete,
+const PLATFORM_DISCOVERY_ATTEMPTS: u8 = 4;
+const PLATFORM_DISCOVERY_RETRY_DELAY: Duration = Duration::from_millis(150);
+
+pub(super) struct PlatformDiscovery {
+    attempts_left: u8,
+    retry_at: Option<Instant>,
+}
+
+impl Default for PlatformDiscovery {
+    fn default() -> Self {
+        Self {
+            attempts_left: PLATFORM_DISCOVERY_ATTEMPTS,
+            retry_at: None,
+        }
+    }
 }
 
 impl PlatformDiscovery {
+    pub(super) fn retry_deadline(&self) -> Option<Instant> {
+        self.retry_at
+    }
+
     pub(super) fn register_after_draw(
         &mut self,
         terminals: &mut Manager,
         displayed: Option<u64>,
     ) -> io::Result<()> {
-        self.register_with(terminals, displayed, session_focus::discover_current)
+        self.register_with(
+            terminals,
+            displayed,
+            Instant::now,
+            session_focus::discover_current,
+        )
     }
 
     fn register_with(
         &mut self,
         terminals: &mut Manager,
         displayed: Option<u64>,
+        clock: impl Fn() -> Instant,
         discover: impl FnOnce() -> Result<String, FocusError>,
     ) -> io::Result<()> {
-        match self {
-            Self::Complete => return Ok(()),
-            Self::FirstSession if displayed.is_none() => return Ok(()),
-            _ => {}
+        if displayed.is_none() {
+            self.retry_at = None;
+            return Ok(());
         }
+        if self.attempts_left == 0 || self.retry_at.is_some_and(|retry_at| clock() < retry_at) {
+            return Ok(());
+        }
+        self.attempts_left -= 1;
+        self.retry_at = None;
         match discover() {
             Ok(payload) => {
+                self.attempts_left = 0;
                 terminals.register_view(Some(PlatformRegistration {
                     version: REGISTRATION_VERSION,
                     payload,
                 }))?;
             }
-            Err(FocusError::Stale) if matches!(self, Self::FirstFrame) => {
-                // The title marker can arrive before the compositor maps the
-                // window. Try once more when a hosted session is first drawn.
-                *self = Self::FirstSession;
-                return Ok(());
+            Err(FocusError::Platform | FocusError::Stale) if self.attempts_left > 0 => {
+                self.retry_at = Some(clock() + PLATFORM_DISCOVERY_RETRY_DELAY);
             }
-            Err(_) => {}
+            Err(_) => self.attempts_left = 0,
         }
-        *self = Self::Complete;
         Ok(())
     }
 }
@@ -531,7 +554,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn platform_registration_retries_once_when_a_session_is_drawn() {
+    fn platform_registration_retries_transient_discovery_on_idle_redraw() {
         paired_session(|_, view, owner, _, id, _| {
             owner.register_view(None).unwrap();
             let other = view.terminals.get_mut();
@@ -543,17 +566,29 @@ pub(super) mod tests {
             assert!(previous.platform.is_none());
 
             let mut discovery = PlatformDiscovery::default();
+            let now = Instant::now();
             discovery
-                .register_with(owner, None, || Err(FocusError::Stale))
+                .register_with(owner, None, || now, || unreachable!())
+                .unwrap();
+            assert_eq!(discovery.retry_deadline(), None);
+            discovery
+                .register_with(owner, Some(id), || now, || Err(FocusError::Stale))
+                .unwrap();
+            let retry_at = discovery.retry_deadline().unwrap();
+            discovery
+                .register_with(owner, Some(id), || now, || unreachable!())
                 .unwrap();
             discovery
-                .register_with(owner, None, || unreachable!())
+                .register_with(owner, Some(id), || retry_at, || Err(FocusError::Platform))
                 .unwrap();
+            let next_retry_at = discovery.retry_deadline().unwrap();
+            assert!(next_retry_at > retry_at);
             discovery
-                .register_with(owner, Some(id), || Ok("{}".into()))
+                .register_with(owner, Some(id), || next_retry_at, || Ok("{}".into()))
                 .unwrap();
+            assert_eq!(discovery.retry_deadline(), None);
             discovery
-                .register_with(owner, Some(id), || unreachable!())
+                .register_with(owner, Some(id), || next_retry_at, || unreachable!())
                 .unwrap();
 
             let registered = lookup(other);
@@ -564,15 +599,51 @@ pub(super) mod tests {
             assert_eq!(owner.destination(id).unwrap(), DestinationLookup::Here);
             assert!(other.revalidate_destination(registered).unwrap());
             assert!(!other.revalidate_destination(previous).unwrap());
-
-            let mut unsupported = PlatformDiscovery::default();
-            unsupported
-                .register_with(owner, None, || Err(FocusError::Unsupported))
-                .unwrap();
-            unsupported
-                .register_with(owner, Some(id), || unreachable!())
-                .unwrap();
         });
+    }
+
+    #[test]
+    fn platform_registration_pauses_without_a_display_and_stops_after_bounded_retries() {
+        let mut manager = Manager::default();
+        let mut discovery = PlatformDiscovery::default();
+        let mut now = Instant::now();
+        discovery
+            .register_with(&mut manager, Some(1), || now, || Err(FocusError::Platform))
+            .unwrap();
+        now = discovery.retry_deadline().unwrap();
+        discovery
+            .register_with(&mut manager, None, || now, || unreachable!())
+            .unwrap();
+        assert_eq!(discovery.retry_deadline(), None);
+
+        for attempt in 2..=PLATFORM_DISCOVERY_ATTEMPTS {
+            discovery
+                .register_with(&mut manager, Some(1), || now, || Err(FocusError::Stale))
+                .unwrap();
+            if attempt < PLATFORM_DISCOVERY_ATTEMPTS {
+                now = discovery.retry_deadline().unwrap();
+            }
+        }
+        assert_eq!(discovery.retry_deadline(), None);
+        discovery
+            .register_with(&mut manager, Some(1), || now, || unreachable!())
+            .unwrap();
+    }
+
+    #[test]
+    fn platform_registration_does_not_retry_permanent_failures() {
+        let mut manager = Manager::default();
+        let now = Instant::now();
+        for error in [FocusError::Unsupported, FocusError::Ambiguous] {
+            let mut discovery = PlatformDiscovery::default();
+            discovery
+                .register_with(&mut manager, Some(1), || now, || Err(error))
+                .unwrap();
+            assert_eq!(discovery.retry_deadline(), None);
+            discovery
+                .register_with(&mut manager, Some(1), || now, || unreachable!())
+                .unwrap();
+        }
     }
 
     #[test]

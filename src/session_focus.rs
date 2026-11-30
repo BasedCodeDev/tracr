@@ -123,8 +123,12 @@ mod linux {
     }
 
     impl WindowInfo {
+        fn on_special_workspace(&self) -> bool {
+            self.workspace.name.starts_with("special:")
+        }
+
         fn eligible(&self) -> bool {
-            self.mapped && !self.hidden && !self.workspace.name.starts_with("special:")
+            self.mapped && !self.hidden && !self.on_special_workspace()
         }
     }
 
@@ -370,25 +374,31 @@ mod linux {
             terminal.flush().map_err(self::platform)?;
             let deadline = Instant::now() + TITLE_REPLY_TIMEOUT;
             loop {
-                if let Some(window) = window_by_title(platform, title)?
-                    && window.mapped
-                {
-                    if !window.eligible() {
+                let retry_reason = match window_by_title(platform, title) {
+                    Ok(Some(window)) if window.on_special_workspace() => {
                         return Err(FocusError::Unsupported);
                     }
-                    let stable_id = window
-                        .stable_id
-                        .filter(|id| valid_id(id))
-                        .ok_or(FocusError::Unsupported)?;
-                    return Ok(Window {
-                        instance,
-                        stable_id,
-                    });
+                    Ok(Some(window)) if window.eligible() => {
+                        let stable_id = window
+                            .stable_id
+                            .filter(|id| valid_id(id))
+                            .ok_or(FocusError::Unsupported)?;
+                        return Ok(Window {
+                            instance,
+                            stable_id,
+                        });
+                    }
+                    // A mapped window can still be hidden during initialization.
+                    // Keep the exact marker active until the window is eligible.
+                    Ok(_) => FocusError::Stale,
+                    Err(FocusError::Platform) => FocusError::Platform,
+                    Err(error) => return Err(error),
+                };
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(retry_reason);
                 }
-                if Instant::now() >= deadline {
-                    return Err(FocusError::Stale);
-                }
-                thread::sleep(Duration::from_millis(15));
+                thread::sleep(remaining.min(Duration::from_millis(15)));
             }
         })();
         terminal
@@ -728,10 +738,13 @@ mod linux {
         fn discovery_requires_exact_unique_marker_and_restores_title() {
             const RESPONSE: &str = r#"[{"stableId":"18000001","title":"marker-extra","pid":12,"mapped":true,"hidden":false,"workspace":{"name":"2"}},{"stableId":"180000ab","title":"marker","pid":12,"mapped":true,"hidden":false,"workspace":{"name":"8"}}]"#;
             const UNMAPPED: &str = r#"[{"stableId":"180000ab","title":"marker","mapped":false,"hidden":true,"workspace":{"name":""}}]"#;
+            const HIDDEN: &str = r#"[{"stableId":"180000ab","title":"marker","mapped":true,"hidden":true,"workspace":{"name":"8"}}]"#;
             let platform = Fixture::default();
             platform.commands.borrow_mut().extend([
                 (vec!["-j", "clients"], "[]"),
+                (vec!["-j", "clients"], "incomplete IPC response"),
                 (vec!["-j", "clients"], UNMAPPED),
+                (vec!["-j", "clients"], HIDDEN),
                 (vec!["-j", "clients"], RESPONSE),
             ]);
             let mut tty = Vec::new();
@@ -752,6 +765,33 @@ mod linux {
             assert_eq!(result.unwrap_err(), FocusError::Ambiguous);
             assert!(tty.ends_with(b"\x1b[23;2t"));
             platform.assert_finished();
+        }
+
+        #[test]
+        fn discovery_never_uses_a_special_workspace_or_missing_stable_id() {
+            let platform = Fixture::default();
+            for response in [
+                r#"[{"stableId":"180000ab","title":"marker","mapped":true,"hidden":true,"workspace":{"name":"special:scratch"}}]"#,
+                r#"[{"title":"marker","mapped":true,"hidden":false,"workspace":{"name":"8"}}]"#,
+            ] {
+                platform
+                    .commands
+                    .borrow_mut()
+                    .push_back((vec!["-j", "clients"], response));
+                let mut tty = Vec::new();
+                assert_eq!(
+                    discover_window_with_title(
+                        &platform,
+                        "hypr-instance".into(),
+                        &mut tty,
+                        "marker"
+                    )
+                    .unwrap_err(),
+                    FocusError::Unsupported
+                );
+                assert!(tty.ends_with(b"\x1b[23;2t"));
+                platform.assert_finished();
+            }
         }
 
         #[test]

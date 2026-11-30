@@ -9101,7 +9101,8 @@ pub async fn run_with_browser_settings(
             }
             idle.deadline = next_age_update(&browser, &view, size.height)
                 .into_iter().chain(view.drawer_reminder.get().deadline).chain(animation_deadline)
-                .chain(view.attention.deadline().filter(|deadline| *deadline > now)).min();
+                .chain(view.attention.deadline().filter(|deadline| *deadline > now))
+                .chain(platform_discovery.retry_deadline().filter(|_| host.borrow().online())).min();
             }
             let busy = view.session_preview.borrow().active() || terminal_copy.is_some() || !view.terminals.borrow().is_empty() || browser.loading() || git_discovery.pending() || view.history.loading() || pending.iter().any(Option::is_some) || relink_task.iter().any(Option::is_some) || folder_task.iter().any(Option::is_some)
                 || view.relink.is_some() || view.folder_move.is_some() || view.worktree_create.is_some() || view.discard.is_some() || view.session_release.is_some()
