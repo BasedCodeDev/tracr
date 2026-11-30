@@ -3,7 +3,7 @@
 - Feature — Native-feeling typing in Tracr
 - Spec criteria — LAT-02, LAT-03, LAT-04, LAT-06
 - Blocking task IDs — [1, 3]
-- Status — in progress
+- Status — done
 
 ## Outcome
 
@@ -54,5 +54,6 @@ terminal runtime code only for a bottleneck identified in a recorded trace.
 - The full Rust suite and focused protocol, startup, focus, and scrolling
   fixtures passed. The real Codex runs also checked ordered Unicode edits,
   cursor motion, Backspace, and paste.
+- After restarting Tracr and resuming the affected session, the user
+  confirmed that the session worked and typing felt responsive.
 - [Results and reproduction commands](docs/input-latency-benchmark.md#real-codex-composer).
-  The subjective side-by-side typing check remains open.

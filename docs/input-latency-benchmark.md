@@ -255,8 +255,8 @@ deletions. The 59.951 Hz display refresh took 16.68 ms.
 | Release | 65.12 / 82.43 / 83.73 | 65.33 / 82.16 / 82.70 | −0.27 |
 
 Both builds met the one-refresh p95 budget. No embedded sample exceeded
-the standalone maximum by a refresh. The separate, subjective check of
-alternating between the two composers remains open.
+the standalone maximum by a refresh. After restarting Tracr, the user
+resumed the affected session and confirmed that it felt responsive.
 
 ### Regression coverage
 

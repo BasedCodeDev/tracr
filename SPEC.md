@@ -4,7 +4,7 @@
 | --- | --- |
 | Feature branch | `performance-optimization` |
 | Local merge target | `main` |
-| Status | Ready for task breakdown |
+| Status | Verified for closeout |
 | Interview | Round 1 · Q1 resolved |
 
 ## Problem and evidence
@@ -98,3 +98,27 @@ between compatible windows and use the existing host lifecycle for the
 upgrade. Faster polling for older Tracr hosts and per-worktree host
 isolation are unnecessary. The matched-host comparison determines whether
 any additional latency optimization is needed.
+
+## Verification
+
+Reviewed feature `24d0c95` against local `main` at `53a3268`. The
+closeout also simplified a conditional in the changed-row regression test.
+
+- LAT-01, LAT-05, LAT-06 — The isolated terminal transport fixture
+  passed for an older host, same-window retry after replacement,
+  subscription rejection, side-channel loss, and same-child reattachment.
+  The startup trace fixture passed.
+- LAT-02, LAT-03 — Both profiles met the PTY and Ghostty budgets recorded
+  in the benchmark report. After restarting, the user resumed the affected
+  session and confirmed that it felt responsive.
+- LAT-04 — The real composer input checks and focused focus, scroll, resize,
+  ownership, and handoff checks passed. The full Rust suite passed 475
+  tests with 10 ignored, and the Python unit suite passed 61 tests.
+
+Checked with `cargo test --locked --offline -j 4`,
+`python -m unittest discover -s tests`, and the isolated startup and
+terminal transport fixtures. The repository-wide formatting and strict
+Clippy failures reproduce on the target baseline. The extended share
+fixture also hits the same final title assertion on the archived and
+current builds. These baseline findings leave the feature criteria above
+verified.

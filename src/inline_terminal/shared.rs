@@ -660,9 +660,11 @@ impl Manager {
 mod tests {
     fn update(host: &vt100::Parser, viewer: &mut vt100::Parser, incremental: bool) -> usize {
         let known = incremental.then(|| viewer.screen().history_cursor());
-        let rows = incremental
-            .then(|| viewer.screen().row_revisions().collect::<Vec<_>>())
-            .unwrap_or_default();
+        let rows = if incremental {
+            viewer.screen().row_revisions().collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         let bytes = serde_json::to_vec(&host.screen().view_delta(known, &rows)).unwrap();
         viewer.apply_view(serde_json::from_slice(&bytes).unwrap());
         bytes.len()
