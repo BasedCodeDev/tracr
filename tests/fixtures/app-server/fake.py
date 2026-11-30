@@ -185,6 +185,11 @@ with (home / 'requests.jsonl').open('a', buffering=1) as log:
             item = dict(id=suffix, name='Task '+suffix, preview='', cwd=str(home / 'listed'),
                         createdAt=100, updatedAt=200, source='exec', gitInfo={'branch':'main'})
             result = {'data':[item], 'nextCursor':None if archived or cursor else 'page-2'}
+            if not archived and not cursor:
+                result['data'].extend(
+                    dict(item, id=f'benchmark-{i}', cwd=folder, updatedAt=100)
+                    for i, folder in enumerate(settings.get('benchmark_folders', []))
+                )
             if settings.get('session_title_fixture') and params['useStateDbOnly'] and not archived and not cursor:
                 result['data'].extend(dict(item, id=thread_id)
                                       for thread_id in settings.get('session_titles', {}))

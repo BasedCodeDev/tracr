@@ -8,6 +8,7 @@ from pathlib import Path
 import random
 import re
 import select
+import shutil
 import statistics
 import subprocess
 import sys
@@ -54,6 +55,93 @@ def elapsed_ms(start, end):
     return (end - start) / 1_000_000
 
 
+class DiscoveryLoad:
+    def __init__(self, directory, env, mode):
+        self.mode = mode
+        self.started = directory / 'git-started'
+        self.release = directory / 'git-release'
+        self.trace = directory / 'trace'
+        self.trace.mkdir()
+        env['TRACR_STARTUP_TRACE_DIR'] = str(self.trace)
+        if mode != 'active':
+            return
+        real_git = shutil.which('git', path=env['PATH'])
+        tools = directory / 'bin'
+        tools.mkdir()
+        git = tools / 'git'
+        git.write_text(f"""#!/usr/bin/env python3
+import os, sys, time
+from pathlib import Path
+args = sys.argv[1:]
+if len(args) > 4 and Path(args[2]).name.startswith('child-') and '--git-common-dir' in args:
+    Path({str(self.started)!r}).touch()
+    release = Path({str(self.release)!r})
+    deadline = time.monotonic() + 30
+    while not release.exists() and time.monotonic() < deadline:
+        time.sleep(.01)
+    time.sleep(.25)
+os.execv({real_git!r}, [{real_git!r}, *args])
+""")
+        git.chmod(0o700)
+        env['PATH'] = str(tools) + os.pathsep + env['PATH']
+
+    def settled(self):
+        return any(b'"stage":"startup_settled"' in p.read_bytes()
+                   for p in self.trace.glob('*.jsonl'))
+
+    def begin(self, window):
+        if self.mode == 'active':
+            window.wait(self.started.exists, timeout=30)
+            self.release.touch()
+        if self.mode == 'settled':
+            window.wait(self.settled, timeout=90)
+
+    def finish(self, window):
+        if self.mode == 'active':
+            window.wait(self.settled, timeout=90)
+
+
+def idle_frames(window):
+    deadline = time.monotonic() + .5
+    output = bytearray()
+    while (remaining := deadline - time.monotonic()) > 0:
+        if select.select([window.master], [], [], remaining)[0]:
+            output.extend(os.read(window.master, 65536))
+    window.output.extend(output)
+    return len(FRAME.findall(output))
+
+
+def scroll_burst(window, args, wheel, down, state):
+    if wheel:
+        code = 65 if down else 64
+        press = f'\x1b[<{code};{args.size[1] - 10};8M'.encode()
+        repeat, release = press, b''
+    else:
+        direction = 'B' if down else 'A'
+        press = f'\x1b[1;1:1{direction}'.encode()
+        repeat = f'\x1b[1;1:2{direction}'.encode()
+        release = f'\x1b[1;1:3{direction}'.encode()
+    previous = state(window.text())
+    moves = []
+    start = time.monotonic_ns()
+    for i in range(9):
+        window.send(press if i == 0 else repeat if i < 8 else release)
+        until = time.monotonic() + .035
+        while (remaining := until - time.monotonic()) > 0:
+            if select.select([window.master], [], [], remaining)[0]:
+                chunk = os.read(window.master, 65536)
+                arrived = time.monotonic_ns()
+                window.output.extend(chunk)
+                if FRAME.search(chunk) and (current := state(window.text())) != previous:
+                    moves.append(arrived)
+                    previous = current
+    # The legacy baseline can still have directional events queued at release
+    window.wait(lambda: bool(moves) or state(window.text()) != previous, timeout=5)
+    if not moves:
+        moves.append(time.monotonic_ns())
+    return elapsed_ms(start, moves[0]), [elapsed_ms(a, b) for a, b in zip(moves, moves[1:])]
+
+
 def browser(args, directory, env):
     folder = directory / 'project'
     folder.mkdir()
@@ -82,6 +170,7 @@ def browser(args, directory, env):
     def selected(index):
         return re.compile(rf'> [^│]*Bench session {index:05d}\b')
 
+    discovery = DiscoveryLoad(directory, env, args.discovery)
     command = [args.binary, 'browse', str(folder), '--fixture', str(fixture)]
     window = BenchmarkWindow(command, env, args.size)
     try:
@@ -96,16 +185,41 @@ def browser(args, directory, env):
         key_latency(window, b'\x1b[B', confirms=selected(args.folders).search)
         key_latency(window, b'\x1b[A', confirms=first.search)
 
+        discovery.begin(window)
         nav = []
+        during = []
         for i in range(args.samples):
             down = i % 2 == 0
             key = b'\x1b[B' if down else b'\x1b[A'
             target = selected(args.folders if down else 0)
+            active = not discovery.settled()
             nav.append(elapsed_ms(*key_latency(window, key, confirms=target.search)))
+            if active:
+                during.append(nav[-1])
+        samples = {'navigation': nav}
+        if during and args.discovery == 'active':
+            samples['navigation_during_discovery'] = during
+        if args.scroll:
+            window.send(b'\x1b[?0u')
+            for wheel in (False, True):
+                def state(screen):
+                    pattern = r'Bench session (\d+)' if wheel else r'> [^│]*Bench session (\d+)'
+                    match = re.search(pattern, screen)
+                    return int(match[1]) if match else None
+                name = 'wheel' if wheel else 'held_key'
+                first = samples[f'{name}_first'] = []
+                gaps = []
+                for i in range(10):
+                    latency, intervals = scroll_burst(window, args, wheel, i % 2 == 0, state)
+                    first.append(latency)
+                    gaps.extend(intervals)
+                if gaps:
+                    samples[f'{name}_frame_gap'] = gaps
+        discovery.finish(window)
 
         if args.navigation_only:
             window.finish()
-            return {'navigation': nav}
+            return samples
 
         def escape_samples(key, count):
             samples = []
@@ -121,12 +235,12 @@ def browser(args, directory, env):
         window.send(b'\x1b[?0u')  # Reply to the keyboard protocol support query.
         explicit = escape_samples(b'\x1b[27u', 20)
         window.finish()
-        return {'navigation': nav, 'legacy_escape': legacy, 'explicit_escape': explicit}
+        return {**samples, 'legacy_escape': legacy, 'explicit_escape': explicit}
     finally:
         window.close()
 
 
-def make_echo_child(directory, streaming):
+def make_echo_child(directory, streaming, folders):
     fake = directory / 'codex'
     original = FIXTURES / 'fake.py'
     echo_log = directory / 'echo.log'
@@ -160,14 +274,22 @@ with open({str(echo_log)!r}, 'w', buffering=1) as log:
         log.write(f"{{key.hex()}} {{received}} {{write_started}}\\n")
 ''')
     fake.chmod(0o700)
-    (directory / 'fake.json').write_text(json.dumps({'read_cwd': str(directory / 'listed')}))
+    (directory / 'fake.json').write_text(json.dumps({
+        'read_cwd': str(directory / 'listed'), 'benchmark_folders': [str(path) for path in folders],
+    }))
     (directory / 'listed').mkdir()
     return fake, echo_log
 
 
 def embedded(args, directory, env):
     streaming = args.case == 'stream'
-    fake, echo_log = make_echo_child(directory, streaming)
+    folders = []
+    if args.discovery == 'active':
+        folders = [directory / f'child-{i:04d}' for i in range(160)]
+        for folder in folders:
+            folder.mkdir()
+    fake, echo_log = make_echo_child(directory, streaming, folders)
+    discovery = DiscoveryLoad(directory, env, args.discovery)
     command = [
         args.binary, '--codex-home', str(directory), '--codex-bin', str(fake),
         str(directory / 'listed'),
@@ -183,9 +305,13 @@ def embedded(args, directory, env):
             return requests.exists() and 'thread/read' in requests.read_text()
 
         window.wait(read_requested)
+        if args.discovery == 'settled':
+            discovery.begin(window)
         window.send(b'\r')
         window.expect('BENCH READY')
-        time.sleep(.2)
+        if args.discovery == 'active':
+            discovery.begin(window)
+        idle = idle_frames(window) if not streaming else None
         samples = []
         rng = random.Random(42)
         for i in range(args.samples):
@@ -194,6 +320,8 @@ def embedded(args, directory, env):
             start, end = key_latency(window, key, re.compile(key.upper() * 12))
             samples.append((key, start, end))
 
+        if args.discovery == 'active' and discovery.settled():
+            raise RuntimeError('Git discovery settled before the embedded samples finished')
         window.send(b'!')
         window.expect('Sessions')
         window.finish()
@@ -209,6 +337,8 @@ def embedded(args, directory, env):
             timings['end_to_end'].append(elapsed_ms(start, end))
             timings['key_to_child'].append(elapsed_ms(start, received))
             timings['echo_to_pty'].append(elapsed_ms(writing, end))
+        if idle is not None:
+            args.quiet_frames_in_500ms = idle
         return timings
     finally:
         window.close()
@@ -240,10 +370,14 @@ def main():
     parser.add_argument('case', choices=['browser', 'embedded', 'stream'])
     parser.add_argument('--count', type=int, default=20, help='session count for browser case')
     parser.add_argument('--folders', type=int, default=1, help='folder count for browser case')
+    parser.add_argument('--discovery', choices=['default', 'active', 'settled'], default='default')
+    parser.add_argument('--scroll', action='store_true', help='include held keys and wheel bursts')
     parser.add_argument('--navigation-only', action='store_true', help='skip Escape probes in browser case')
     parser.add_argument('--size', type=terminal_size, default=(30, 120))
     parser.add_argument('--samples', type=int, default=60, help='number of navigation or echo samples')
     args = parser.parse_args()
+    if args.case == 'browser' and args.discovery == 'active' and args.folders < 2:
+        parser.error('active discovery requires multiple browser folders')
     if args.samples < 1:
         parser.error('--samples must be positive')
     if args.case == 'browser' and (args.folders < 1 or args.count <= args.folders):
@@ -269,6 +403,11 @@ def main():
         for key in git_vars:
             env.pop(key, None)
         subprocess.run(['git', 'init', '-q', str(directory)], check=True, env=env)
+        subprocess.run([
+            'git', '-C', str(directory), '-c', 'core.hooksPath=/dev/null',
+            '-c', 'user.name=Benchmark', '-c', 'user.email=benchmark@example.invalid',
+            '-c', 'commit.gpgSign=false', 'commit', '-qm', 'Benchmark fixture', '--allow-empty',
+        ], check=True, env=env)
         measure = browser if args.case == 'browser' else embedded
         samples = measure(args, directory, env)
         print(json.dumps({
