@@ -60,6 +60,7 @@ class DiscoveryLoad:
         self.mode = mode
         self.started = directory / 'git-started'
         self.release = directory / 'git-release'
+        self.completed = directory / 'git-first-completed'
         self.trace = directory / 'trace'
         self.trace.mkdir()
         env['TRACR_STARTUP_TRACE_DIR'] = str(self.trace)
@@ -80,6 +81,7 @@ if len(args) > 4 and Path(args[2]).name.startswith('child-') and '--git-common-d
     while not release.exists() and time.monotonic() < deadline:
         time.sleep(.01)
     time.sleep(.25)
+    Path({str(self.completed)!r}).touch()
 os.execv({real_git!r}, [{real_git!r}, *args])
 """)
         git.chmod(0o700)
@@ -93,6 +95,7 @@ os.execv({real_git!r}, [{real_git!r}, *args])
         if self.mode == 'active':
             window.wait(self.started.exists, timeout=30)
             self.release.touch()
+            window.wait(self.completed.exists, timeout=30)
         if self.mode == 'settled':
             window.wait(self.settled, timeout=90)
 
@@ -101,14 +104,28 @@ os.execv({real_git!r}, [{real_git!r}, *args])
             window.wait(self.settled, timeout=90)
 
 
-def idle_frames(window):
+def idle_activity(window):
+    def writes():
+        try:
+            counters = Path(f'/proc/{window.child.pid}/io').read_text().splitlines()
+        except OSError:
+            return None
+        return next((int(line.split()[1]) for line in counters if line.startswith('syscw:')), None)
+
+    while select.select([window.master], [], [], 0)[0]:
+        window.output.extend(os.read(window.master, 65536))
+    before = writes()
     deadline = time.monotonic() + .5
     output = bytearray()
     while (remaining := deadline - time.monotonic()) > 0:
         if select.select([window.master], [], [], remaining)[0]:
             output.extend(os.read(window.master, 65536))
+    after = writes()
     window.output.extend(output)
-    return len(FRAME.findall(output))
+    return {
+        'frames': len(FRAME.findall(output)),
+        'write_syscalls': (after - before) if before is not None and after is not None else None,
+    }
 
 
 def scroll_burst(window, args, wheel, down, state):
@@ -121,25 +138,39 @@ def scroll_burst(window, args, wheel, down, state):
         press = f'\x1b[1;1:1{direction}'.encode()
         repeat = f'\x1b[1;1:2{direction}'.encode()
         release = f'\x1b[1;1:3{direction}'.encode()
-    previous = state(window.text())
+    initial = previous = state(window.text())
     moves = []
-    start = time.monotonic_ns()
-    for i in range(9):
-        window.send(press if i == 0 else repeat if i < 8 else release)
-        until = time.monotonic() + .035
+
+    def observe(until):
+        nonlocal previous
         while (remaining := until - time.monotonic()) > 0:
-            if select.select([window.master], [], [], remaining)[0]:
-                chunk = os.read(window.master, 65536)
-                arrived = time.monotonic_ns()
-                window.output.extend(chunk)
-                if FRAME.search(chunk) and (current := state(window.text())) != previous:
-                    moves.append(arrived)
-                    previous = current
-    # The legacy baseline can still have directional events queued at release
-    window.wait(lambda: bool(moves) or state(window.text()) != previous, timeout=5)
+            if not select.select([window.master], [], [], remaining)[0]:
+                continue
+            chunk = os.read(window.master, 65536)
+            arrived = time.monotonic_ns()
+            window.output.extend(chunk)
+            if FRAME.search(chunk) and (current := state(window.text())) != previous:
+                moves.append(arrived)
+                previous = current
+
+    start = time.monotonic_ns()
+    for i in range(8):
+        window.send(press if i == 0 else repeat)
+        observe(time.monotonic() + .035)
+    if release:
+        window.send(release)
+    observe(time.monotonic() + .05)
+    late_start = len(moves)
+    observe(time.monotonic() + .08)
+    late = len(moves) - late_start
     if not moves:
-        moves.append(time.monotonic_ns())
-    return elapsed_ms(start, moves[0]), [elapsed_ms(a, b) for a, b in zip(moves, moves[1:])]
+        # A slow baseline may only move after processing the entire burst.
+        observe(time.monotonic() + 2)
+        late += len(moves)
+    if not moves:
+        raise RuntimeError('No visible scroll movement')
+    intervals = [elapsed_ms(a, b) for a, b in zip(moves, moves[1:])]
+    return elapsed_ms(start, moves[0]), intervals, (initial, previous, late)
 
 
 def browser(args, directory, env):
@@ -189,6 +220,7 @@ def browser(args, directory, env):
         nav = []
         during = []
         for i in range(args.samples):
+            time.sleep(.025)
             down = i % 2 == 0
             key = b'\x1b[B' if down else b'\x1b[A'
             target = selected(args.folders if down else 0)
@@ -209,12 +241,22 @@ def browser(args, directory, env):
                 name = 'wheel' if wheel else 'held_key'
                 first = samples[f'{name}_first'] = []
                 gaps = []
+                observations = []
                 for i in range(10):
-                    latency, intervals = scroll_burst(window, args, wheel, i % 2 == 0, state)
+                    down = i % 2 == 0
+                    active = not discovery.settled()
+                    latency, intervals, (initial, final, late) = scroll_burst(
+                        window, args, wheel, down, state,
+                    )
                     first.append(latency)
                     gaps.extend(intervals)
+                    observations.append({
+                        'direction': 'down' if down else 'up', 'initial': initial,
+                        'final': final, 'late_changes': late, 'discovery_pending': active,
+                    })
                 if gaps:
                     samples[f'{name}_frame_gap'] = gaps
+                vars(args)[f'{name}_observations'] = observations
         discovery.finish(window)
 
         if args.navigation_only:
@@ -311,7 +353,7 @@ def embedded(args, directory, env):
         window.expect('BENCH READY')
         if args.discovery == 'active':
             discovery.begin(window)
-        idle = idle_frames(window) if not streaming else None
+        idle = idle_activity(window) if not streaming else None
         samples = []
         rng = random.Random(42)
         for i in range(args.samples):
@@ -338,7 +380,7 @@ def embedded(args, directory, env):
             timings['key_to_child'].append(elapsed_ms(start, received))
             timings['echo_to_pty'].append(elapsed_ms(writing, end))
         if idle is not None:
-            args.quiet_frames_in_500ms = idle
+            args.activity_in_500ms_before_typing = idle
         return timings
     finally:
         window.close()
