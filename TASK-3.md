@@ -3,7 +3,7 @@
 - Feature `switch-window-focus`
 - Criteria AC-01, AC-02, AC-03, AC-04, AC-05, AC-07, AC-10
 - Dependencies `[1, 2]`
-- Status done
+- Status in progress
 
 ## Outcome
 
@@ -33,6 +33,8 @@ Exercise keyboard and mouse routes from folders, sessions, worktrees, search and
 - `env -u TRACR_DEV_CONTROL CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 cargo test --locked --offline --target-dir .tmp/task-3-target --lib --test browsing --test search -- --test-threads=4 --quiet` passed 359 library tests, 44 browsing tests and 3 search tests, with 5 ignored. The new checks exercise an absent and then unmapped exact title marker, a successful retry at the first hosted session, and unsupported environments that skip the retry. Rustfmt on the changed Rust files and `git diff --check` passed.
 - Five unmodified Foot fixture runs and one fault-injected run passed. The fault-injected fixture shim suppressed only the first exact Hyprland title marker, and the session registered successfully when drawn. Each run focused the existing session and sent keyboard input on the same workspace, in fullscreen on another workspace, and on another monitor. A separate Foot run verified that Swap Here transfers the pending Stop session dialog. The Herdr fixture reached the exact workspace, tab and pane and sent input to the existing session. The fixtures restored the previously focused window and removed their disposable windows and hosts.
 - Attempt 2 landed 44d3d99bc70bd0ea4d5f1ff960d5ddf126dd1658 after the coordinator reran the two focused registration tests on the verified tip.
+
+- Attempt 3 assigned to `based-task/switch-window-focus/task-3-retry-3` at `/home/seb/Work/Based.Tracr/.worktrees/switch-window-focus-task-3-retry-3`. Integrated acceptance reopened AC-01, AC-03 and AC-07. The multiprocess terminal sharing fixture reaches a hosted session whose title reports a shortened native thread ID. The TUI resolves it to the full key, but the host rejects OpenExisting because it lacks the TUI's title resolver. Use live provider/source/thread evidence to restore valid activation and keep exact or stale session protection. A destination snapshot must invalidate when a terminal's observed conversation changes, even if no exact key was available. Preserve both earlier landings and rerun the multiprocess fixture.
 
 ## Handoff
 
