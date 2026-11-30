@@ -1,11 +1,13 @@
-//! A review command belongs to the active terminal and this Tracr process.
+//! Configure and control approved checkout previews.
 mod dialogs;
+pub(crate) mod execution;
 mod markdown;
 mod review;
 pub(crate) mod settings;
 
 use self::{
     dialogs::{Action, Confirmation, Dialog, Editor, Failure},
+    execution::{Execution, ExecutionRecipe, ExecutionStatus, Location},
     review::Review,
     settings::{Change, Checkout, Settings},
 };
@@ -13,17 +15,12 @@ use crate::domain::{RuntimeStatus, SessionKey};
 use crossterm::event::Event;
 use ratatui::Frame;
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
-    io::{self, Read},
-    os::unix::{fs::MetadataExt, net::UnixStream, process::CommandExt},
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
     time::Duration,
 };
-use tokio::{sync::oneshot, task::JoinHandle, time::Instant};
+use tokio::{task::JoinHandle, time::Instant};
 
-const OUTPUT_LIMIT: usize = 64 * 1024;
-const STOP_GRACE: Duration = Duration::from_secs(1);
 const COMPLETION_TIME: Duration = Duration::from_secs(4);
 
 /// Save a checkout-specific preview command and return the resolved checkout root.
@@ -52,28 +49,6 @@ enum Approval {
     Override(PathBuf, Vec<String>),
 }
 
-#[derive(Clone, PartialEq, Eq)]
-struct Location {
-    path: PathBuf,
-    device: u64,
-    inode: u64,
-}
-
-impl Location {
-    fn read(path: PathBuf) -> io::Result<Self> {
-        let stat = std::fs::symlink_metadata(&path)?;
-        Ok(Self {
-            path,
-            device: stat.dev(),
-            inode: stat.ino(),
-        })
-    }
-
-    fn still_present(&self) -> bool {
-        Self::read(self.path.clone()).is_ok_and(|current| current == *self)
-    }
-}
-
 struct Recipe {
     locations: [Location; 3],
     command: Vec<String>,
@@ -85,8 +60,11 @@ impl Recipe {
         &self.locations[0].path
     }
 
-    fn present(&self) -> bool {
-        self.locations.iter().all(Location::still_present)
+    fn into_execution(self) -> ExecutionRecipe {
+        ExecutionRecipe {
+            locations: self.locations,
+            command: self.command,
+        }
     }
 }
 
@@ -104,11 +82,6 @@ pub struct Controller {
 struct Completion {
     owner: Owner,
     expires: Option<Instant>,
-}
-
-enum Outcome {
-    Completed,
-    Stopped,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -131,8 +104,7 @@ enum State {
     Running {
         owner: Owner,
         root: PathBuf,
-        stop: Option<oneshot::Sender<()>>,
-        task: JoinHandle<Result<Outcome, String>>,
+        execution: Execution,
         status: RuntimeStatus,
         catalog_in_checkout: bool,
         review: Review,
@@ -182,8 +154,11 @@ impl Controller {
             // Finish the write without reopening the editor or launching the preview.
             editor.take();
         }
-        if let Some(State::Running { stop, review, .. }) = &mut self.state {
-            stop.take();
+        if let Some(State::Running {
+            execution, review, ..
+        }) = &mut self.state
+        {
+            execution.stop();
             review.stop_loading();
         }
         self.clear_pending_review();
@@ -198,12 +173,12 @@ impl Controller {
         match &mut self.state {
             Some(State::Running {
                 owner: previous,
-                stop,
+                execution,
                 review,
                 ..
             }) if start != Start::Edit => {
-                // Closing the sender wakes the worker. It retains the slot through cleanup.
-                stop.take();
+                // The running state retains the slot through process cleanup.
+                execution.stop();
                 review.stop_loading();
                 if *previous != owner || start == Start::Review {
                     self.next = Some((owner, start));
@@ -249,7 +224,7 @@ impl Controller {
     }
 
     pub(crate) fn shows_review(&self, terminal: Option<u64>) -> bool {
-        matches!(&self.state, Some(State::Running { owner, stop: Some(_), .. }) if terminal == Some(owner.id))
+        matches!(&self.state, Some(State::Running { owner, execution, .. }) if terminal == Some(owner.id) && execution.can_stop())
     }
 
     pub(crate) fn attention_branch<'a>(
@@ -273,21 +248,22 @@ impl Controller {
 
     pub(crate) fn draw_review(&self, frame: &mut Frame<'_>, title: &str, branch: Option<&str>) {
         if let Some(State::Running {
-            stop: Some(_),
-            review,
-            ..
+            execution, review, ..
         }) = &self.state
+            && execution.can_stop()
         {
             review.draw(frame, title, branch);
         }
     }
 
     pub(crate) fn review_input(&mut self, event: Event) {
-        if let Some(State::Running { stop, review, .. }) = &mut self.state
-            && stop.is_some()
+        if let Some(State::Running {
+            execution, review, ..
+        }) = &mut self.state
+            && execution.can_stop()
             && review.input(event)
         {
-            stop.take();
+            execution.stop();
             review.stop_loading();
         }
     }
@@ -296,10 +272,10 @@ impl Controller {
         match &mut self.state {
             Some(State::Running {
                 owner,
-                stop: Some(_),
+                execution,
                 review,
                 ..
-            }) => review.poll(browser, owner.key.as_ref()).await,
+            }) if execution.can_stop() => review.poll(browser, owner.key.as_ref()).await,
             _ => match &mut self.pending_review {
                 Some((owner, review)) => review.poll(browser, owner.key.as_ref()).await,
                 None => false,
@@ -338,8 +314,8 @@ impl Controller {
         match &self.state {
             Some(State::Resolving(owner, ..)) if owner.id == terminal => "Preparing preview…",
             Some(State::Running {
-                owner, stop: None, ..
-            }) if owner.id == terminal => "Stopping preview…",
+                owner, execution, ..
+            }) if owner.id == terminal && !execution.can_stop() => "Stopping preview…",
             None if self.completed_recently(terminal) => "Preview complete · F5 Preview",
             _ => "F5 Preview · Shift+F5 Edit",
         }
@@ -420,9 +396,9 @@ impl Controller {
     }
 
     fn launch(&mut self, owner: Owner, recipe: Recipe, status: RuntimeStatus) {
-        let (stop, stopped) = oneshot::channel();
+        let recipe = recipe.into_execution();
         let root = recipe.root().to_owned();
-        let task = tokio::spawn(run(recipe, stopped));
+        let execution = Execution::start(recipe);
         let review = match self.pending_review.take() {
             Some((target, review)) if target == owner => review,
             Some((_, mut review)) => {
@@ -434,8 +410,7 @@ impl Controller {
         self.state = Some(State::Running {
             owner,
             root,
-            stop: Some(stop),
-            task,
+            execution,
             status,
             catalog_in_checkout: false,
             review,
@@ -539,23 +514,32 @@ impl Controller {
                     self.record(owner, error);
                 }
             }
-            Some(State::Running { task, .. }) if task.is_finished() => {
+            Some(State::Running { execution, .. }) if execution.is_finished() => {
                 let Some(State::Running {
-                    owner, task, stop, ..
+                    owner, execution, ..
                 }) = self.state.take()
                 else {
                     unreachable!("finished command must own the task");
                 };
-                match task.await {
-                    Ok(Ok(Outcome::Completed)) if stop.is_some() && active == Some(&owner) => {
+                match execution.wait().await {
+                    ExecutionStatus::Completed
+                        if execution.can_stop() && active == Some(&owner) =>
+                    {
                         self.completion = Some(Completion {
                             owner,
                             expires: visible.then_some(now + COMPLETION_TIME),
                         });
                     }
-                    Ok(Ok(_)) => {}
-                    Ok(Err(error)) => self.record(owner, error),
-                    Err(error) => self.record(owner, format!("Preview task failed: {error}")),
+                    ExecutionStatus::Failed(error) => {
+                        let snapshot = execution.snapshot();
+                        let error = if snapshot.output.is_empty() {
+                            error
+                        } else {
+                            format!("{error}\n\n{}", snapshot.output)
+                        };
+                        self.record(owner, error);
+                    }
+                    _ => {}
                 }
                 if let Some((next, start)) = self.next.take()
                     && active == Some(&next)
@@ -570,11 +554,11 @@ impl Controller {
                 owner,
                 root,
                 status,
-                stop,
+                execution,
                 catalog_in_checkout: previous_catalog_match,
                 review,
                 ..
-            }) if stop.is_some() => {
+            }) if execution.can_stop() => {
                 let next = status_for(owner);
                 let resumed = next == RuntimeStatus::Running
                     && matches!(*status, RuntimeStatus::Idle | RuntimeStatus::Waiting { .. });
@@ -587,7 +571,7 @@ impl Controller {
                 if active == Some(owner) && !resumed && !relocated {
                     return completion_changed;
                 }
-                stop.take();
+                execution.stop();
                 review.stop_loading();
             }
             _ => {
@@ -632,170 +616,19 @@ impl Controller {
             Some(State::Saving(_, _, _, task)) => {
                 let _ = task.await;
             }
-            Some(State::Running { stop, task, .. }) => {
-                drop(stop);
-                let _ = task.await;
+            Some(State::Running { mut execution, .. }) => {
+                execution.stop();
+                let _ = execution.wait().await;
             }
             _ => {}
         }
     }
 }
 
-struct Process(Option<Child>);
-
-impl Process {
-    fn group_signal(&self, signal: i32) {
-        if let Some(child) = &self.0 {
-            // The unreaped leader reserves this process-group ID through cleanup.
-            unsafe {
-                libc::kill(-(child.id() as i32), signal);
-            }
-        }
-    }
-
-    fn exited(&self) -> io::Result<bool> {
-        let child = self.0.as_ref().expect("preview leader is still owned");
-        // Observe a launcher exit without releasing its PID before signaling workers.
-        unsafe {
-            let mut info: libc::siginfo_t = std::mem::zeroed();
-            let result = libc::waitid(
-                libc::P_PID,
-                child.id(),
-                &mut info,
-                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-            );
-            if result == -1 {
-                let error = io::Error::last_os_error();
-                if error.kind() == io::ErrorKind::Interrupted {
-                    return Ok(false);
-                }
-                return Err(error);
-            }
-            Ok(info.si_pid() != 0)
-        }
-    }
-
-    fn reap_after_kill(&mut self) -> io::Result<std::process::ExitStatus> {
-        self.group_signal(libc::SIGKILL);
-        self.0.take().expect("preview leader is still owned").wait()
-    }
-}
-
-impl Drop for Process {
-    fn drop(&mut self) {
-        if self.0.is_some() {
-            let _ = self.reap_after_kill();
-        }
-    }
-}
-
-fn drain(reader: &mut UnixStream, output: &mut VecDeque<u8>) -> io::Result<()> {
-    let mut buffer = [0; 8192];
-    // Keep up with a busy command without starving the stop or exit checks.
-    for _ in 0..32 {
-        match reader.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(count) => {
-                let excess = (output.len() + count).saturating_sub(OUTPUT_LIMIT);
-                output.drain(..excess);
-                output.extend(&buffer[..count]);
-            }
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(())
-}
-
-async fn run(recipe: Recipe, mut stop: oneshot::Receiver<()>) -> Result<Outcome, String> {
-    if !matches!(stop.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
-        return Ok(Outcome::Stopped);
-    }
-    if !recipe.present() {
-        return Err("The preview checkout changed before launch.".into());
-    }
-    let root = recipe.root();
-    let executable = Path::new(&recipe.command[0]);
-    let program = if executable.is_relative() && recipe.command[0].contains('/') {
-        root.join(executable)
-    } else {
-        executable.to_owned()
-    };
-    let (mut reader, writer) = UnixStream::pair().map_err(|error| error.to_string())?;
-    reader
-        .set_nonblocking(true)
-        .map_err(|error| error.to_string())?;
-    let stderr = writer.try_clone().map_err(|error| error.to_string())?;
-    let child = Command::new(program)
-        .args(&recipe.command[1..])
-        .current_dir(root)
-        .process_group(0)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(std::os::fd::OwnedFd::from(writer)))
-        .stderr(Stdio::from(std::os::fd::OwnedFd::from(stderr)))
-        .spawn()
-        .map_err(|error| {
-            format!(
-                "Could not launch {:?} in {root:?}: {error}",
-                recipe.command[0]
-            )
-        })?;
-    let mut process = Process(Some(child));
-    let mut output = VecDeque::with_capacity(OUTPUT_LIMIT);
-    let mut check = tokio::time::interval(Duration::from_millis(25));
-    let mut scan_checkout = Instant::now();
-    let exited = loop {
-        tokio::select! {
-            biased;
-            _ = &mut stop => break false,
-            _ = check.tick() => {}
-        }
-        drain(&mut reader, &mut output)
-            .map_err(|error| format!("Could not read preview output: {error}"))?;
-        if process
-            .exited()
-            .map_err(|error| format!("Could not observe preview process: {error}"))?
-        {
-            break true;
-        }
-        if Instant::now() >= scan_checkout {
-            if !recipe.present() {
-                break false;
-            }
-            scan_checkout = Instant::now() + Duration::from_millis(250);
-        }
-    };
-    process.group_signal(libc::SIGTERM);
-    process.group_signal(libc::SIGCONT);
-    let deadline = Instant::now() + STOP_GRACE;
-    while Instant::now() < deadline {
-        check.tick().await;
-        let _ = drain(&mut reader, &mut output);
-    }
-    let status = process
-        .reap_after_kill()
-        .map_err(|error| format!("Could not reap preview: {error}"))?;
-    let _ = drain(&mut reader, &mut output);
-    if exited && !status.success() {
-        let output = String::from_utf8_lossy(output.make_contiguous());
-        let output = output
-            .lines()
-            .map(crate::browser::safe_text)
-            .collect::<Vec<_>>()
-            .join("\n");
-        return Err(format!("Preview exited with {status}.\n\n{output}"));
-    }
-    Ok(if exited {
-        Outcome::Completed
-    } else {
-        Outcome::Stopped
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     #[tokio::test]
     async fn leaving_review_during_a_save_clears_the_editor_and_skips_launch() {
