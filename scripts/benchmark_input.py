@@ -407,10 +407,15 @@ def isolated_codex(directory):
     return project, env
 
 
-def embedded_runtime(window, binary, codex):
+def process_terminal_size(pid):
+    with open(f'/proc/{pid}/fd/0', 'rb', buffering=0) as tty:
+        return list(struct.unpack('HHHH', fcntl.ioctl(tty, termios.TIOCGWINSZ, bytes(8)))[:2])
+
+
+def embedded_runtime(window_pid, runtime, binary, codex):
     # Resolve the host through the private runtime's socket. The probe opens
     # its own connection and leaves the already-connected window alone.
-    directory = Path(terminal_runtime()) / 'tracr'
+    directory = Path(runtime) / 'tracr'
     fd = os.open(directory, os.O_DIRECTORY)
     try:
         with socket.socket(socket.AF_UNIX) as peer:
@@ -419,11 +424,11 @@ def embedded_runtime(window, binary, codex):
     finally:
         os.close(fd)
     if uid != os.getuid() or any(not os.path.samefile(binary, f'/proc/{pid}/exe')
-                                 for pid in (host, window.child.pid)):
+                                 for pid in (host, window_pid)):
         raise RuntimeError('The benchmark window and its isolated host are not running the same build')
     sockets = subprocess.check_output(['ss', '-xnpH'], text=True)
     window_sockets = [line.split()[5] for line in sockets.splitlines()
-                      if f'pid={window.child.pid},' in line]
+                      if f'pid={window_pid},' in line]
     links = sum(1 for line in sockets.splitlines()
                 if f'pid={host},' in line and line.split()[7] in window_sockets)
     if links != 2:
@@ -438,10 +443,8 @@ def embedded_runtime(window, binary, codex):
         try:
             if not os.path.samefile(codex, f'/proc/{child}/exe'):
                 continue
-            with open(f'/proc/{child}/fd/0', 'rb', buffering=0) as tty:
-                rows, cols = struct.unpack('HHHH', fcntl.ioctl(tty, termios.TIOCGWINSZ, bytes(8)))[:2]
-            return {'host_pid': host, 'window_pid': window.child.pid,
-                    'notifications': True, 'composer_size': [rows, cols]}
+            return {'host_pid': host, 'window_pid': window_pid, 'notifications': True,
+                    'composer_size': process_terminal_size(child)}
         except (FileNotFoundError, OSError):
             continue
     raise RuntimeError('Could not verify the Codex child terminal dimensions')
@@ -494,11 +497,20 @@ def real_composer(args, directory):
                 return 'OpenAI Codex' in text and '›' in text
             window.wait(composer_ready, timeout=30)
             if mode == 'embedded':
-                versions.update(embedded_runtime(window, args.binary, args.codex))
+                versions.update(embedded_runtime(window.child.pid, terminal_runtime(), args.binary, args.codex))
             samples = measure_composer(window, args.samples)
-            # Clear the benchmark text, then invoke Codex's local exit command.
+            # Verify real editing outside the timed samples. All text stays
+            # in the composer and only Codex's local exit command is submitted.
             window.send(b'\x03')
             window.wait(lambda: 'latencyfixture' not in window.text())
+            window.send('rapid-éλ-123'.encode())
+            window.expect('› rapid-éλ-123')
+            window.send(b'\x1b[D\x7f')
+            window.expect('› rapid-éλ-13')
+            window.send(b'\x1b[200~paste-check\x1b[201~')
+            window.expect('› rapid-éλ-1paste-check3')
+            window.send(b'\x03')
+            window.wait(lambda: 'rapid-éλ' not in window.text())
             window.send(b'/exit')
             window.expect('› /exit')
             window.send(b'\r')

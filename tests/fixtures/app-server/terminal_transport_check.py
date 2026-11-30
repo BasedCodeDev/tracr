@@ -15,6 +15,9 @@ import time
 from pty_support import Terminal, terminal_runtime
 
 
+PROTOCOL = 4
+
+
 def wait_for(predicate, timeout=8):
     deadline = time.monotonic() + timeout
     while not predicate():
@@ -159,7 +162,7 @@ class Fixture:
                 for line in path.read_bytes().splitlines(keepends=True) if line.endswith(b'\n')
                 if (record := json.loads(line))['stage'] == stage and record['event'] == event]
 
-    def expect_trace(self, terminal, stage, event='mark', count=3):
+    def expect_trace(self, terminal, stage, event='mark', count=PROTOCOL):
         terminal.wait(lambda: self.trace_events(terminal, stage, event))
         assert [record.get('count') for record in self.trace_events(terminal, stage, event)] == [count]
 
@@ -188,7 +191,7 @@ def legacy_replacement(binary, legacy, fixture):
     old = fixture.open(legacy)
     fixture.start_composer(old)
     rejected = fixture.open(binary)
-    rejected.expect('Tracr terminal host is from an older or different version.')
+    rejected.expect('Tracr host version mismatch. Finish sessions, close old windows, reopen Tracr.')
     fixture.expect_trace(rejected, 'terminal_host_incompatible')
     old.send(b'b')
     old.expect('SHARED-UPDATE-1')

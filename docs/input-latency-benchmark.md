@@ -132,9 +132,9 @@ Use `--navigation-only` to skip the Escape probes when comparing catalogs.
 
 ## After the latency changes
 
-The implementation uses an optional terminal readiness channel, reuses the
-browser's catalog and derived rows, gives input a turn between Git discovery
-batches, and checks the Escape deadline before returning a poll timeout.
+The first pass used an optional terminal readiness channel, reused the
+browser's catalog and derived rows, gave input a turn between Git discovery
+batches, and checked the Escape deadline before returning a poll timeout.
 The [implementation plan](input-latency-plan.md) defines the workloads and
 targets. The baseline below was rebuilt from `0e5ae11` on the same machine.
 
@@ -178,4 +178,111 @@ python3 -B scripts/benchmark_input.py target/release/tracr browser --discovery a
   --navigation-only --scroll --count 5000 --folders 100 --samples 40
 python3 -B scripts/benchmark_input.py target/release/tracr browser --discovery settled \
   --navigation-only --scroll --count 5000 --folders 100 --samples 40
+```
+
+## Real Codex composer
+
+The earlier synthetic workloads measured Tracr's terminal path. This follow-up
+uses Codex CLI 0.172.0 and verifies that each timed edit changes the real
+composer as expected. Each PTY run uses a disposable Codex home and Tracr
+runtime. The harness confirms that the window and host run the same Tracr
+executable, that both command and notification sockets are connected, and that
+both Codex PTYs have the same dimensions. No prompt is submitted.
+
+### Where the debug build spent time
+
+A separately instrumented debug build recorded 48 edits with a matched
+notification host. It correlated the edits with the child PTY, host response,
+and outer frame through monotonic timestamps. It recorded stage names and
+timestamps only.
+
+| Phase | p50 (ms) | p95 (ms) |
+| --- | ---: | ---: |
+| Input injection to write to the child PTY | 0.16 | 3.52 |
+| Child write to matching Codex output | 13.80 | 27.64 |
+| Read and parse the matching output in the host | 0.11 | 0.15 |
+| Host parser update to window display request | 2.50 | 4.22 |
+| Display request and reply round trip | 5.65 | 7.72 |
+| Apply the reply and prepare to draw | 0.34 | 0.42 |
+| Paint the outer frame | 2.09 | 3.25 |
+| Flush the outer terminal backend | 0.58 | 1.03 |
+
+The instrumented run measured 42.06 ms embedded and 22.00 ms standalone at
+p95. Several edits produce an intermediate cursor update, so the individual
+phase percentiles need not add up to the end-to-end percentile.
+
+The host now sends changed live rows and missing history. Each window reports
+the row revisions it has received, so multiple windows can follow the same
+terminal at their own pace. Drawing now reads one row at a time, skips unstyled
+blank cells, and uses a direct write for regular ASCII and styled blanks.
+Styled cells, Unicode, clipping, and selection still use the embedded terminal
+state.
+
+The final host protocol is v4. The version handshake and notification
+subscription are mandatory at startup. If the side channel subsequently closes,
+the window reports degraded updates and polls for the existing terminal until
+the window reconnects.
+
+### PTY results
+
+Each comparison sampled 120 edits per path with a 120-column by 29-row Codex
+PTY. The baseline used a matched v2 window and host with notifications. The
+updated runs verified the matched v4 window and host and both sockets.
+
+| Build | Standalone p50 / p95 / p99 / max (ms) | Tracr p50 / p95 / p99 / max (ms) | Added p95 (ms) |
+| --- | ---: | ---: | ---: |
+| Debug, before | 11.29 / 22.17 / 22.30 / 23.08 | 29.99 / 40.58 / 41.44 / 42.06 | +18.42 |
+| Debug, after | 14.57 / 21.98 / 22.25 / 23.26 | 20.00 / 26.29 / 26.88 / 27.88 | +4.31 |
+| Release, before | 11.46 / 22.05 / 22.69 / 23.57 | 13.66 / 24.93 / 25.22 / 25.46 | +2.88 |
+| Release, after | 11.50 / 22.14 / 22.50 / 22.81 | 17.35 / 24.52 / 24.75 / 25.27 | +2.39 |
+
+Both updated profiles meet the 5 ms p95 budget. The real Codex fixture also
+verifies a rapid Unicode edit, cursor motion, Backspace, and paste outside
+the timed samples.
+
+### Ghostty results
+
+The two composers used identical 152-column by 63-row Codex PTYs inside
+1529 × 1362-pixel Ghostty windows. Each path sampled 30 insertions and
+deletions. The 59.951 Hz display refresh took 16.68 ms.
+
+| Build | Standalone p50 / p95 / max (ms) | Tracr p50 / p95 / max (ms) | Added p95 (ms) |
+| --- | ---: | ---: | ---: |
+| Debug | 64.19 / 81.17 / 82.07 | 65.59 / 82.55 / 82.56 | +1.38 |
+| Release | 65.12 / 82.43 / 83.73 | 65.33 / 82.16 / 82.70 | −0.27 |
+
+Both builds met the one-refresh p95 budget. No embedded sample exceeded
+the standalone maximum by a refresh. The separate, subjective check of
+alternating between the two composers remains open.
+
+### Regression coverage
+
+The Rust suite passed 475 tests with 10 ignored. Isolated PTY checks
+passed for host upgrade and notification loss, startup diagnostics, focus,
+and wheel scrolling through a resize. The transport fixture verifies
+ordered input after a notification loss and confirms reattachment to the
+same child PID with a fresh notification channel.
+
+The longer `terminal_share_check.py` reached its final title-based reattach
+assertion. The archived v2 build and the updated v4 build both failed that
+same assertion after the picker displayed `Task first` for the remaining
+session.
+
+### Reproduce the comparison
+
+Build both profiles, then run the measurements separately while the machine
+is otherwise idle. The Ghostty benchmark needs Hyprland, `grim`, and `wtype`.
+It opens and focuses disposable windows, verifies that both Codex PTYs have
+the same dimensions, and compares the first visible matching glyph crop at
+the display's active refresh rate. The visible measurement includes input
+injection and compositor capture time for both paths.
+
+```sh
+cargo build --locked --offline
+cargo build --locked --offline --release
+codex_bin="$(command -v codex)"
+python3 -B scripts/benchmark_input.py target/debug/tracr codex --codex "$codex_bin" --samples 120
+python3 -B scripts/benchmark_input.py target/release/tracr codex --codex "$codex_bin" --samples 120
+python3 -B scripts/benchmark_ghostty_composer.py target/debug/tracr "$codex_bin" --samples 30
+python3 -B scripts/benchmark_ghostty_composer.py target/release/tracr "$codex_bin" --samples 30
 ```

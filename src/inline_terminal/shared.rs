@@ -289,10 +289,15 @@ impl Manager {
         self.last_poll = Some(Instant::now());
         self.last_polled_active = self.active;
         let previous = self.sessions.iter().find(|s| Some(s.id) == self.active);
+        let cursor = previous.and_then(|s| s.remote.as_ref()?.cursor);
         let request = Request::Poll {
             preview: self.preview,
             active: self.active,
-            cursor: previous.and_then(|s| s.remote.as_ref()?.cursor),
+            cursor,
+            rows: previous
+                .filter(|_| cursor.is_some())
+                .map(|s| s.parser.screen().row_revisions().collect())
+                .unwrap_or_default(),
             exits: self.exit_cursor,
         };
         let client = client.clone();
@@ -479,6 +484,7 @@ impl Manager {
         preview: bool,
         id: u64,
         known: Option<host::ViewCursor>,
+        rows: &[u64],
     ) -> Option<host::Display> {
         let s = self
             .sessions
@@ -496,7 +502,10 @@ impl Manager {
                 reset: s.reset,
                 history: screen.history_cursor(),
             },
-            screen: screen.view(known.map(|cursor| cursor.history)),
+            screen: screen.view_delta(
+                known.map(|cursor| cursor.history),
+                if known.is_some() { rows } else { &[] },
+            ),
             modes: s.modes.clone(),
             alternate_scroll: s.alternate_scroll,
         })
@@ -649,10 +658,48 @@ impl Manager {
 
 #[cfg(test)]
 mod tests {
-    fn update(host: &vt100::Parser, viewer: &mut vt100::Parser, incremental: bool) {
+    fn update(host: &vt100::Parser, viewer: &mut vt100::Parser, incremental: bool) -> usize {
         let known = incremental.then(|| viewer.screen().history_cursor());
-        let bytes = serde_json::to_vec(&host.screen().view(known)).unwrap();
+        let rows = incremental
+            .then(|| viewer.screen().row_revisions().collect::<Vec<_>>())
+            .unwrap_or_default();
+        let bytes = serde_json::to_vec(&host.screen().view_delta(known, &rows)).unwrap();
         viewer.apply_view(serde_json::from_slice(&bytes).unwrap());
+        bytes.len()
+    }
+
+    #[test]
+    fn display_deltas_keep_independent_viewers_current_across_edits_and_resize() {
+        let mut host = vt100::Parser::new(4, 20, 10);
+        let mut writer = vt100::Parser::new(1, 1, 10);
+        let mut reader = vt100::Parser::new(1, 1, 10);
+        host.process("first row\r\nsecond row\r\n界e\u{301}\r\nlast row".as_bytes());
+        let full_size = update(&host, &mut writer, false);
+        update(&host, &mut reader, false);
+
+        host.process(b"\x1b[2;4H");
+        let cursor_size = update(&host, &mut writer, true);
+        assert_eq!(writer.screen().cursor_position(), (1, 3));
+        assert_eq!(writer.screen().contents(), host.screen().contents());
+        assert!(cursor_size < full_size / 2);
+
+        host.process(b"\x1b[1;3r\x1b[3;1H\n\x1b[2;1H\x1b[44m\x1b[K");
+        update(&host, &mut writer, true);
+        update(&host, &mut reader, true);
+        for viewer in [&writer, &reader] {
+            assert_eq!(viewer.screen().contents(), host.screen().contents());
+            for row in 0..4 {
+                for col in 0..20 {
+                    assert_eq!(viewer.screen().cell(row, col), host.screen().cell(row, col));
+                }
+            }
+        }
+
+        host.set_size(5, 14);
+        host.process(b"\x1b[5;1Hnew size");
+        update(&host, &mut writer, true);
+        assert_eq!(writer.screen().size(), (5, 14));
+        assert_eq!(writer.screen().contents(), host.screen().contents());
     }
 
     #[test]

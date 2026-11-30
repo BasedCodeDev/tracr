@@ -1579,40 +1579,58 @@ impl Manager {
             .selection
             .as_ref()
             .map(|selection| selection.bounds(screen));
-        for y in 0..inner.height {
+        let height = if reader_view.is_some() {
+            inner.height
+        } else {
+            inner.height.min(screen.size().0)
+        };
+        let buffer = frame.buffer_mut();
+        for y in 0..height {
             let line = top_row + u64::from(y);
-            for x in 0..inner.width {
-                let cell = if reader_view.is_some() {
-                    screen.history_cell(line, x)
+            let Some(cells) = screen.history_row_cells(line) else {
+                continue;
+            };
+            for (x, cell) in cells.iter().take(usize::from(inner.width)).enumerate() {
+                if cell.is_wide_continuation() {
+                    continue;
+                }
+                let x = x as u16;
+                let point = crate::terminal_selection::Point(line, x);
+                let selected =
+                    selected_bounds.is_some_and(|(start, end)| point >= start && point < end);
+                // Ratatui starts each frame with a cleared buffer. Keep its
+                // default empty cells, including after an erase in the PTY.
+                if cell.is_blank() && !selected {
+                    continue;
+                }
+                let mut style = Style::default()
+                    .fg(color(cell.fgcolor()))
+                    .bg(color(cell.bgcolor()));
+                for (enabled, modifier) in [
+                    (cell.bold(), Modifier::BOLD),
+                    (cell.italic(), Modifier::ITALIC),
+                    (cell.underline(), Modifier::UNDERLINED),
+                    (cell.inverse(), Modifier::REVERSED),
+                ] {
+                    if enabled {
+                        style = style.add_modifier(modifier);
+                    }
+                }
+                if selected {
+                    style = style.bg(Color::Blue).fg(Color::White);
+                }
+                let position = (inner.x + x, inner.y + y);
+                if !cell.has_contents() {
+                    buffer[position].set_symbol(" ").set_style(style);
+                } else if let Some(ch) = cell.ascii() {
+                    buffer[position]
+                        .set_symbol(ch.encode_utf8(&mut [0; 4]))
+                        .set_style(style);
                 } else {
-                    screen.cell(y, x)
-                };
-                if let Some(cell) = cell {
-                    if cell.is_wide_continuation() {
-                        continue;
-                    }
-                    let text = cell.contents();
-                    let mut style = Style::default()
-                        .fg(color(cell.fgcolor()))
-                        .bg(color(cell.bgcolor()));
-                    for (enabled, modifier) in [
-                        (cell.bold(), Modifier::BOLD),
-                        (cell.italic(), Modifier::ITALIC),
-                        (cell.underline(), Modifier::UNDERLINED),
-                        (cell.inverse(), Modifier::REVERSED),
-                    ] {
-                        if enabled {
-                            style = style.add_modifier(modifier);
-                        }
-                    }
-                    let point = crate::terminal_selection::Point(line, x);
-                    if selected_bounds.is_some_and(|(start, end)| point >= start && point < end) {
-                        style = style.bg(Color::Blue).fg(Color::White);
-                    }
-                    frame.buffer_mut().set_stringn(
-                        inner.x + x,
-                        inner.y + y,
-                        if text.is_empty() { " " } else { &text },
+                    buffer.set_stringn(
+                        position.0,
+                        position.1,
+                        cell.contents(),
                         usize::from(inner.width - x),
                         style,
                     );

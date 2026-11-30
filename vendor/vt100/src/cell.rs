@@ -82,6 +82,19 @@ impl Cell {
         self.len > 0
     }
 
+    /// Whether this is an empty, unstyled cell.
+    #[must_use]
+    pub fn is_blank(&self) -> bool {
+        self.len == 0 && self.attrs == crate::attrs::Attrs::default()
+    }
+
+    /// The printable ASCII character when this cell holds just one.
+    #[must_use]
+    pub fn ascii(&self) -> Option<char> {
+        let ch = self.contents[0];
+        (self.len == 1 && (ch == ' ' || ch.is_ascii_graphic())).then_some(ch)
+    }
+
     /// Returns whether the text data in the cell represents a wide character.
     #[must_use]
     pub fn is_wide(&self) -> bool {

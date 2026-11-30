@@ -31,8 +31,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(crate) const VERSION: u16 = 3;
-const UPGRADE_MESSAGE: &str = "Tracr terminal host is from an older or different version. Finish its live terminals, close its original Tracr windows, then reopen this Tracr window.";
+pub(crate) const VERSION: u16 = 4;
+const UPGRADE_MESSAGE: &str =
+    "Tracr host version mismatch. Finish sessions, close old windows, reopen Tracr.";
 const SOCKET: &str = "terminals.sock";
 const MAX_REQUEST: usize = 32 * 1024 * 1024;
 const MAX_REPLY: usize = 128 * 1024 * 1024;
@@ -169,6 +170,7 @@ pub(crate) enum Request {
         preview: bool,
         active: Option<u64>,
         cursor: Option<ViewCursor>,
+        rows: Vec<u64>,
         exits: u64,
     },
     Launch {
@@ -797,6 +799,7 @@ impl Host {
                 preview,
                 active,
                 cursor,
+                rows,
                 exits,
             } => {
                 for channel in self.notifications.values_mut() {
@@ -813,7 +816,7 @@ impl Host {
                 Ok(Reply::Poll {
                     terminals: manager.host_catalog(client, preview),
                     display: active
-                        .and_then(|id| manager.host_display(client, preview, id, cursor))
+                        .and_then(|id| manager.host_display(client, preview, id, cursor, &rows))
                         .map(Box::new),
                     exits: self
                         .exits
@@ -985,7 +988,10 @@ mod tests {
     }
 
     fn size(host: &Host, client: u64, id: u64) -> (u16, u16) {
-        let display = host.manager.host_display(client, false, id, None).unwrap();
+        let display = host
+            .manager
+            .host_display(client, false, id, None, &[])
+            .unwrap();
         let mut parser = vt100::Parser::default();
         parser.apply_view(display.screen);
         parser.screen().size()
@@ -1044,6 +1050,7 @@ mod tests {
             preview: false,
             active: Some(terminal.id),
             cursor: None,
+            rows: Vec::new(),
             exits: 0,
         };
         host.request(1, poll()).unwrap();

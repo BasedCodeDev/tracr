@@ -13,17 +13,25 @@ import tempfile
 import time
 import uuid
 
-from benchmark_input import ROOT, isolated_codex, summarize
+from benchmark_input import ROOT, embedded_runtime, isolated_codex, process_terminal_size, summarize
 from real_check import stop_daemons
 
 
 def window():
     return json.loads(subprocess.check_output(['hyprctl', 'activewindow', '-j']))
 
-class_name = f'io.tracr.composer.{uuid.uuid4().hex[:12]}'
+class_name = f'io.tracr.composer.fixture{uuid.uuid4().hex[:12]}'
 
 def focused():
     return window().get('class') == class_name
+
+
+def focus_fixture():
+    clients = json.loads(subprocess.check_output(['hyprctl', 'clients', '-j']))
+    target = next((client for client in clients if client['class'] == class_name), None)
+    if target:
+        subprocess.run(['hyprctl', 'dispatch', 'focuswindow', f"address:{target['address']}"],
+                       check=True, stdout=subprocess.DEVNULL)
 
 def type_keys(*keys):
     if not focused():
@@ -58,7 +66,7 @@ def host_stop(runtime):
     finally:
         os.close(fd)
 
-def compare_one(base, mode, tracr, codex, count):
+def compare_one(base, mode, tracr, codex, count, size=None):
     project, env = isolated_codex(base / mode)
     runtime = base / mode / 'runtime'
     runtime.mkdir(mode=0o700)
@@ -68,16 +76,30 @@ def compare_one(base, mode, tracr, codex, count):
         cmd = [codex, '--cd', str(project)]
     else:
         cmd = [tracr, '--codex-home', env['CODEX_HOME'], '--codex-bin', codex, str(project)]
+    pid_path = base / mode / 'pid'
+    # Keep the outer windows identical and match the direct composer to the
+    # embedded PTY, whose last outer row belongs to the Tracr footer.
+    wrapper = base / mode / 'launch'
+    wrapper.write_text(
+        'pid_path=$1\nshift\n'
+        'if [ "$1" != "-" ]; then sleep .5; stty rows "$1" cols "$2" || exit; fi\n'
+        'shift 2\nprintf "%s\\n" "$$" > "$pid_path"\nexec "$@"\n'
+    )
+    dimensions = tuple(map(str, size)) if size else ('-', '-')
     full = ['ghostty', '--gtk-single-instance=false', f'--class={class_name}', '--title=Composer latency fixture',
             '--config-default-files=false', '--cursor-style-blink=false', '--window-width=120', '--window-height=30',
-            '-e', '/usr/bin/env', '-i', *(f'{key}={value}' for key, value in env.items()), *cmd]
-    log = (base / f'ghostty-{mode}.log').open('wb')
+            '-e', '/usr/bin/env', '-i', *(f'{key}={value}' for key, value in env.items()),
+            '/bin/sh', str(wrapper), str(pid_path), *dimensions, *cmd]
+    log_path = base / f'ghostty-{mode}.log'
+    log = log_path.open('wb')
     gui = subprocess.Popen(full, stdout=log, stderr=log)
     try:
         deadline = time.monotonic() + 5
         while not focused():
             if time.monotonic() > deadline or gui.poll() is not None:
-                raise RuntimeError('Fixture window did not open')
+                detail = log_path.read_text(errors='replace')[-1500:]
+                raise RuntimeError(f'Fixture window did not become focused ({gui.poll()}): {detail}')
+            focus_fixture()
             time.sleep(.05)
         time.sleep(1)
         if mode == 'embedded':
@@ -85,9 +107,20 @@ def compare_one(base, mode, tracr, codex, count):
             time.sleep(.35)
             type_keys('-k', 'Return')
             time.sleep(1.35)
+        pid = int(pid_path.read_text())
+        if mode == 'embedded':
+            measurement = embedded_runtime(pid, runtime, tracr, codex)
+        else:
+            measurement = {'composer_size': process_terminal_size(pid)}
+            if not os.path.samefile(codex, f'/proc/{pid}/exe'):
+                raise RuntimeError('The standalone composer has a different executable')
+            if measurement['composer_size'] != size:
+                raise RuntimeError(f"The standalone PTY is {measurement['composer_size']}, expected {size}")
         type_keys('latencyfixture')
         time.sleep(.55)
         state = window()
+        if state.get('class') != class_name:
+            raise RuntimeError('Fixture window lost focus')
         x, y = state['at']
         width, height = state['size']
         whole = geometry((x, y, width, height))
@@ -131,7 +164,7 @@ def compare_one(base, mode, tracr, codex, count):
                     break
                 if arrived-started > 800_000_000:
                     raise RuntimeError(f'Timed out sampling {mode} glyph')
-        return {'window_geometry': [width,height], 'glyph_crop': [right-left,bottom-top],
+        return {**measurement, 'window_geometry': [width,height], 'glyph_crop': [right-left,bottom-top],
                 'capture_ms':summarize(capture_cost), 'latency_ms':summarize(samples), 'samples':samples}
     finally:
         gui.terminate()
@@ -160,8 +193,10 @@ def main():
                    if m['focused'])
     results = {'refresh_hz': monitor['refreshRate']}
     with tempfile.TemporaryDirectory(prefix='composer-ghostty-', dir=scratch) as directory:
-        for mode in ('direct', 'embedded'):
-            results[mode] = compare_one(Path(directory), mode, args.tracr, args.codex, args.samples)
+        base = Path(directory)
+        results['embedded'] = compare_one(base, 'embedded', args.tracr, args.codex, args.samples)
+        results['direct'] = compare_one(base, 'direct', args.tracr, args.codex, args.samples,
+                                        results['embedded']['composer_size'])
     if results['direct']['window_geometry'] != results['embedded']['window_geometry']:
         raise RuntimeError('Fixture windows were drawn at different sizes')
     print(json.dumps(results, indent=2))
