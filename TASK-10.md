@@ -3,7 +3,7 @@
 - Feature `switch-window-focus`
 - Criteria AC-16, AC-19
 - Dependencies `[1]`
-- Status in progress
+- Status done
 
 ## Outcome
 
@@ -28,6 +28,6 @@ A hosted fixture observes two same-kind waiting requests separated by Working in
 
 ## Progress and attempts
 
-- Attempt 1 assigned to `based-task/switch-window-focus/task-10` at `/home/seb/Work/Based.Tracr/.worktrees/switch-window-focus-task-10`, starting from `bcd80224a393d38e8de7ae8f44253ea5255aff5f`. Landing pending.
+- Attempt 1 assigned to `based-task/switch-window-focus/task-10` at `/home/seb/Work/Based.Tracr/.worktrees/switch-window-focus-task-10`, starting from `bcd80224a393d38e8de7ae8f44253ea5255aff5f`. Landed 9e39629eafecb6665cef5da40d2a742d089e3594 after the rebased host occurrence check and all seven live-status tests passed.
 - `cargo test --offline --locked --jobs 2 --lib --test live_status --quiet` passed 343 library tests and all 7 live-status tests. Four library tests remained ignored. The run unset `TRACR_DEV_CONTROL` and used the worktree's `.tmp` for `TMPDIR` and `GIT_CEILING_DIRECTORIES` to accommodate Unix sockets and keep fixture Git discovery isolated.
 - `git diff --check` and `rustfmt --check --edition 2024 --config skip_children=true` passed on the changed Rust files. The repository-wide formatter also reports pre-existing differences in unrelated files.
