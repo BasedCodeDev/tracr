@@ -2,7 +2,7 @@
 
 - Feature branch `switch-window-focus`
 - Local merge target `main`
-- Status: ready for task breakdown
+- Status: feature verified
 - Held question ID: Q11
 
 ## User problem
@@ -75,3 +75,39 @@ Herdr 0.9.5 supports exact pane focus over its socket. Source review shows that 
 ## Held decision
 
 - Q11 · Whether Swap Here and Spectate here remain available when Tracr knows the controlling view but the platform cannot activate it. Held at the user's request.
+
+## Integrated verification
+
+Reviewed source tip `1fd21b36f96ea88dab8e66900fea650828491025` against local `main` at
+`f3264e600362e06c25cf1e11a96338434514c583`. Q11 remains held.
+
+| Criteria | Evidence |
+| --- | --- |
+| AC-01–05, AC-07, AC-10 | The keyboard, mouse, browsing, search, and host tests cover activation routes, exact displayed ownership, local reuse, retained picker state, spectating, and View here. The shortened Codex title fixture exercises a legacy resolved session key. Snapshot tests reject a different locally running conversation. The live Foot spectator retained the original input controller after Enter and received subsequent PTY output. |
+| AC-06 and AC-11 | In Hyprland 0.56.2 and Foot, default activation focused the registered session window on the same workspace, in fullscreen on an ordinary second workspace, and on the second monitor. The next Wayland key reached the existing session. An adapter spike distinguished windows with identical titles and the same Foot server PID. In Herdr 0.9.5, default activation and Next attention reached the exact hidden workspace, tab, and split pane and focused its outer Hyprland window. |
+| AC-08–09, AC-12–14 | The multiprocess terminal-host tests exercised one- and two-session swaps, different pending dialogs and review steps, input and scrollback, stale and conflicting swaps, and a Stop action that affects only its original PTY. A running preview retained its PID, output and controls after the outgoing window exited. The live Foot fixture transferred a running session and its pending Stop dialog into an empty view, then continued input to the same session. |
+| AC-15–20 | A live Alt+~ request reached the waiting session across Hyprland workspaces and in Herdr. Three-view host tests covered priority, age, shared visits, fresh requests, acknowledgement of the exact turn across a swap, and an unreachable or failed destination. UI and synthetic PTY tests covered explicit Done & next, no jump on reply or activity, no automatic preview on arrival, and F5 for local review. |
+
+Format, offline build, strict all-target Clippy, 513 Rust tests, and 61
+Python tests passed on the integrated feature. Ten Rust tests were ignored
+by the existing suite. The targeted search, mouse, focus, terminal, drawer,
+checkout-preview, and Attention PTY checks passed. The registration fix
+also passed a live probe with 420 ms of simulated compositor query failures
+and 150 ms of temporarily hidden title matches, which left the previous
+build unregistered.
+
+The repository-wide `scripts/check.sh --offline` comparison passed 34 of 42
+stages on the integrated tree immediately before the final adapter-only
+registration fix. Eight PTY failures reproduced at the same assertions on
+the original local target with the same short scratch setup. They were Git
+lifecycle, Git sessions, inline resize, terminal sharing's later picker
+title, session release, worktree creation, worktree overlay, and worktree
+discard. The final fix was verified with strict checks, both complete unit
+suites, the targeted PTY checks, and the live compositor checks. The
+feature met its acceptance criteria.
+
+The first baseline run exposed long socket path constraints in a nested
+worktree. The integrated comparison used a short, canonical repository-local
+temporary directory and a clean test environment. Desktop probes waited for
+host registration before sending input. Disposable windows, session hosts,
+and the Herdr server were cleaned up after each run.
