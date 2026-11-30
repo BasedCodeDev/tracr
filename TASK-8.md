@@ -3,7 +3,7 @@
 - Feature `switch-window-focus`
 - Criteria AC-16, AC-17, AC-19, AC-20
 - Dependencies `[1]`
-- Status in progress
+- Status done
 
 ## Outcome
 
@@ -21,7 +21,7 @@ Exercise three candidates across different sources with mixed priorities, determ
 
 ## Progress and attempts
 
-- Attempt 1 assigned to `based-task/switch-window-focus/task-8` at `/home/seb/Work/Based.Tracr/.worktrees/switch-window-focus-task-8`. Verify the starting tip from the coordinator record. Checks and landing pending.
+- Attempt 1 assigned to `based-task/switch-window-focus/task-8` at `/home/seb/Work/Based.Tracr/.worktrees/switch-window-focus-task-8`. Started at 5e3999dc9dc06a42795c7e7fa0e2cc8848302dae. Landed 14f20f573e2b8e3b5aaaa4b263a9a78a02c16fc0 after all seven focused tests passed again on the rebased result.
 
 ### Attempt 1 implementation handoff
 
