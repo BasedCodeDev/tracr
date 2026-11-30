@@ -89,7 +89,6 @@ enum Start {
     Launch,
     Review,
     Edit,
-    ApprovedOnly,
 }
 
 enum State {
@@ -118,10 +117,6 @@ impl Controller {
 
     pub(crate) fn press(&mut self, owner: Owner, edit: bool) {
         self.request(owner, if edit { Start::Edit } else { Start::Launch });
-    }
-
-    pub(crate) fn start_approved(&mut self, owner: Owner) {
-        self.request(owner, Start::ApprovedOnly);
     }
 
     pub(crate) fn prepare_review(&mut self, owner: Owner) {
@@ -183,12 +178,6 @@ impl Controller {
                 if *previous != owner || start == Start::Review {
                     self.next = Some((owner, start));
                 }
-            }
-            Some(State::Resolving(previous, Start::ApprovedOnly, task))
-                if *previous != owner || start != Start::ApprovedOnly =>
-            {
-                task.abort();
-                self.resolve(owner, start);
             }
             Some(_) => {}
             None => self.resolve(owner, start),
@@ -429,12 +418,7 @@ impl Controller {
         let now = Instant::now();
         let completion_changed = self.update_completion(active, visible, now);
         match &mut self.state {
-            Some(State::Resolving(owner, start, task))
-                if active != Some(owner)
-                    || !interactive
-                    || (*start == Start::ApprovedOnly
-                        && (!focused || status_for(owner) != RuntimeStatus::Idle)) =>
-            {
+            Some(State::Resolving(owner, _, task)) if active != Some(owner) || !interactive => {
                 task.abort();
                 self.state = None;
             }
@@ -451,17 +435,16 @@ impl Controller {
                             if start != Start::Review && self.approved.contains(&recipe.approval) {
                                 let status = status_for(&owner);
                                 self.launch(owner, recipe, status);
-                            } else if start != Start::ApprovedOnly {
+                            } else {
                                 self.state = Some(State::Dialog(
                                     owner,
                                     Dialog::Confirm(Confirmation::new(recipe)),
                                 ));
                             }
-                        } else if start != Start::ApprovedOnly {
+                        } else {
                             self.configure(owner, settings);
                         }
                     }
-                    Err(_) | Ok(Err(_)) if start == Start::ApprovedOnly => {}
                     Ok(Err(error)) => self.record(owner, error),
                     Err(error) => self.record(owner, format!("Preview setup failed: {error}")),
                 }
@@ -544,8 +527,6 @@ impl Controller {
                 if let Some((next, start)) = self.next.take()
                     && active == Some(&next)
                     && interactive
-                    && (start != Start::ApprovedOnly
-                        || (focused && status_for(&next) == RuntimeStatus::Idle))
                 {
                     self.request(next, start);
                 }
@@ -711,33 +692,6 @@ mod tests {
             .output()
             .unwrap();
         assert!(output.status.success(), "{:?}: {:?}", args, output);
-    }
-
-    #[tokio::test]
-    async fn automatic_preview_cancels_setup_on_focus_change_or_resumed_work() {
-        let owner = Owner {
-            id: 1,
-            key: None,
-            folder: PathBuf::from("/checkout"),
-        };
-        let mut controller = Controller::default();
-        for (active, focused, status) in [
-            (None, true, RuntimeStatus::Idle),
-            (Some(&owner), false, RuntimeStatus::Idle),
-            (Some(&owner), true, RuntimeStatus::Running),
-        ] {
-            let task = tokio::spawn(std::future::pending());
-            let pending = task.abort_handle();
-            controller.state = Some(State::Resolving(owner.clone(), Start::ApprovedOnly, task));
-            assert!(
-                controller
-                    .update(active, true, focused, |_| status, |_, _| None)
-                    .await
-            );
-            assert!(controller.state.is_none());
-            tokio::task::yield_now().await;
-            assert!(pending.is_finished());
-        }
     }
 
     #[tokio::test]

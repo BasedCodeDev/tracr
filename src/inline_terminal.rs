@@ -156,7 +156,7 @@ pub(crate) struct Session {
     pub(crate) key: Option<SessionKey>,
     pub(crate) codex_activity: Option<RuntimeStatus>,
     pub(crate) codex_started_at: Option<u64>,
-    codex_waiting: Option<host::HostedWaiting>,
+    pub(crate) codex_waiting: Option<host::HostedWaiting>,
     waiting_sequence: u64,
     pub(crate) title: String,
     title_thread: Option<titles::Thread>,
@@ -434,13 +434,7 @@ pub struct ExitNotice {
 pub enum Input {
     Pass,
     Consumed,
-    Submitted(Submission),
     Reattached,
-}
-
-pub struct Submission {
-    pub(crate) started: Instant,
-    pub(crate) monotonic_ns: Option<u64>,
 }
 
 // CLOCK_MONOTONIC is shared by the UI and the terminal host.
@@ -1430,10 +1424,7 @@ impl Manager {
         Ok(Input::Consumed)
     }
     pub fn input(&mut self, event: &Event) -> io::Result<Input> {
-        self.input_rich(event, None).map(|result| match result {
-            Input::Submitted(_) => Input::Consumed,
-            other => other,
-        })
+        self.input_rich(event, None)
     }
     pub fn input_rich(
         &mut self,
@@ -1520,18 +1511,9 @@ impl Manager {
                 _ => Vec::new(),
             };
             if !bytes.is_empty() {
-                let submission = matches!(event, Event::Key(key) if key.code == KeyCode::Enter
-                    && key.kind == KeyEventKind::Press && key.modifiers == KeyModifiers::NONE)
-                .then(|| Submission {
-                    started: Instant::now(),
-                    monotonic_ns: monotonic_ns(),
-                });
                 s.write(bytes)?;
                 s.parser.set_scrollback(0);
                 s.selection = None;
-                if let Some(submission) = submission {
-                    return Ok(Input::Submitted(submission));
-                }
             }
         }
         Ok(Input::Consumed)

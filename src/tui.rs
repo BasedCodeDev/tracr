@@ -2111,14 +2111,11 @@ impl Modal<'_> {
             Self::WorktreePicker(_) => DialogOwner::Worktrees,
             Self::CheckoutSetup => DialogOwner::Preview,
             Self::CheckoutReview => DialogOwner::Review,
-            Self::Attention if !view.attention.in_queue() && view.checkout_preview.has_dialog() => {
-                DialogOwner::Preview
-            }
+            Self::Attention if view.checkout_preview.has_dialog() => DialogOwner::Preview,
             Self::Attention
-                if !view.attention.in_queue()
-                    && view
-                        .checkout_preview
-                        .shows_review(view.terminals.borrow().active) =>
+                if view
+                    .checkout_preview
+                    .shows_review(view.terminals.borrow().active) =>
             {
                 DialogOwner::Review
             }
@@ -2172,7 +2169,10 @@ fn draw_frame(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mut 
         None
     };
 
-    if view.open_sessions.is_some() && view.attention.reviewing() && fullscreen_terminal {
+    if (view.open_sessions.is_some() || view.help)
+        && view.attention.reviewing()
+        && fullscreen_terminal
+    {
         attention::draw_focus(frame, browser, view, hits);
     } else if fullscreen_terminal {
         draw_fullscreen_terminal(frame, browser, view, modal.is_none(), hits);
@@ -2240,6 +2240,15 @@ fn draw_frame(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mut 
                 }
             },
         );
+        if let Some(notice) = view.attention.notice() {
+            let width = area.width.min(notice.len() as u16);
+            if area.height > 0 && width > 0 {
+                frame.render_widget(
+                    Paragraph::new(notice).style(Style::default().fg(Color::Cyan).bg(Color::Black)),
+                    Rect::new(area.right() - width, area.y, width, 1),
+                );
+            }
+        }
     }
 }
 
@@ -2260,21 +2269,25 @@ fn draw_fullscreen_terminal(
             .active
             .map(|id| view.checkout_preview.label(id))
             .unwrap_or_default();
-        let controls = std::iter::once(("[Drawer]", Some(mouse::Target::Drawer)))
-            .chain(
-                view.terminal_updates_degraded
-                    .then_some((TERMINAL_UPDATE_WARNING, None)),
+        let controls = [
+            ("[Drawer]", Some(mouse::Target::Drawer)),
+            ("Actions", Some(mouse::Target::Actions)),
+        ]
+        .into_iter()
+        .chain(
+            view.terminal_updates_degraded
+                .then_some((TERMINAL_UPDATE_WARNING, None)),
+        )
+        .chain(preview.split(" · ").map(|part| {
+            (
+                part,
+                match part {
+                    "F5 Preview" => Some(mouse::Target::PreviewCommand(false)),
+                    "Shift+F5 Edit" => Some(mouse::Target::PreviewCommand(true)),
+                    _ => None,
+                },
             )
-            .chain(preview.split(" · ").map(|part| {
-                (
-                    part,
-                    match part {
-                        "F5 Preview" => Some(mouse::Target::PreviewCommand(false)),
-                        "Shift+F5 Edit" => Some(mouse::Target::PreviewCommand(true)),
-                        _ => None,
-                    },
-                )
-            }));
+        }));
         for (i, (label, target)) in controls.enumerate() {
             let label = view.bindings.coding_footer(label);
             let gap = match i {
@@ -7050,11 +7063,7 @@ fn handle_mapped_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> A
         };
     }
     if attention_shortcut(key) {
-        if key.kind == KeyEventKind::Press
-            && !view.modal_open()
-            && !view.checkout_preview.has_dialog()
-            && !view.review_captures_input()
-        {
+        if key.kind == KeyEventKind::Press {
             return execute_command(Command::NextAttention, browser, view);
         }
         return Action::Continue;
@@ -7783,7 +7792,10 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
     let previous_context = view.context();
     match command {
         Command::ToggleDrawer => view.toggle_drawer(),
-        Command::NextAttention => attention::next(browser, view),
+        Command::NextAttention => {
+            attention::next(browser, view);
+            return Action::Continue;
+        }
         Command::SwapSession(_, source) => {
             if let Some(destination) = view.help_entries.as_ref().and_then(|entries| {
                 entries
@@ -8507,7 +8519,6 @@ pub async fn run_with_browser_settings(
                             };
                             (span, count)
                         });
-                        view.attention.observe_live(browser.generation, &update);
                         if browser.update_changes(&update) {
                             let paths_changed = matches!(&update, crate::browser::Update::Page { .. } | crate::browser::Update::Finished { .. } | crate::browser::Update::Live { .. } | crate::browser::Update::StandaloneLive { .. });
                             session_metadata_changed |= paths_changed;
@@ -8529,13 +8540,18 @@ pub async fn run_with_browser_settings(
                 }
             }
             view.attention.update(&browser, view.terminals.get_mut()).await;
+            if registered_view.get() {
+                let displayed = session_navigation::manager_display(&view);
+                view.attention.publish(&browser, view.terminals.get_mut(), displayed);
+            }
             if attention::poll_focus(&browser, &mut view) {
                 idle.wake();
             }
             if view.checkout_preview.needs_poll() {
                 let review_captures_input = view.review_captures_input();
                 let owner = view.checkout_preview_owner(&browser);
-                let interactive = view.terminal_focused();
+                let interactive = view.terminal_focused()
+                    || view.help && view.attention.reviewing() && !view.drawer_open && view.context() == 1;
                 if view.checkout_preview.update(
                     owner.as_ref(),
                     interactive,
@@ -9048,7 +9064,9 @@ pub async fn run_with_browser_settings(
                     idle.wake();
                 }
                 let stop = session_navigation::displayed_stop(&view, displayed);
-                let _ = view.terminals.get_mut().publish_view(displayed, stop);
+                if view.terminals.get_mut().publish_view(displayed, stop).unwrap_or(false) {
+                    view.attention.publish(&browser, view.terminals.get_mut(), displayed);
+                }
             }
             pointer.publish(hits, &mut view);
             frame_timing.finish("ok", None);
@@ -9095,20 +9113,6 @@ pub async fn run_with_browser_settings(
                 && !view.checkout_preview.has_dialog() && !review_captures_input
                 && !attention::holds_terminal(&view);
             if let Err(error) = view.terminals.borrow_mut().sync_focus(terminal_focus) { view.message = Some(error.to_string()); }
-            if view.attention.handoff_ready(&browser, view.terminals.get_mut(), terminal_focus)
-                && !input_reader.has_pending_input()?
-            {
-                attention::complete_handoff(&mut view);
-                idle.wake();
-                continue;
-            }
-            if view.attention.in_queue() && outer_focused && !view.modal_open()
-                && !input_reader.has_pending_input()?
-                && attention::focus_next(&mut browser, &mut view)
-            {
-                idle.wake();
-                continue;
-            }
             let backlogged = !review_captures_input && view.terminals.borrow().input_backlogged();
             let notification_fd = host.borrow().notification_fd();
             if backlogged && notification_fd.is_none() {tokio::time::sleep(wait).await;}
@@ -9121,8 +9125,6 @@ pub async fn run_with_browser_settings(
                     || view.worktree_create.as_ref().is_some_and(|m| m.executing)
                     || view.hidden_dialogs.worktree_create.as_ref().is_some_and(|m| m.executing);
                 let action = if let Event::Mouse(mouse) = incoming {
-                    let interrupted = mouse.kind != event::MouseEventKind::Moved && view.attention.cancel_handoff();
-                    if interrupted { idle.wake(); }
                     let Some(action)=pointer.dispatch(mouse,&mut browser,&mut view) else { continue; };
                     idle.wake();
                     action
@@ -9154,24 +9156,25 @@ pub async fn run_with_browser_settings(
                     }
                     idle.wake();
                     if matches!(incoming, Event::FocusLost | Event::Resize(..)) { pointer.invalidate(&mut view); }
-                    let interrupted_handoff = match &incoming {
-                        Event::Resize(..) | Event::FocusGained => false,
-                        Event::Key(key) if key.kind == KeyEventKind::Release => false,
-                        _ => view.attention.cancel_handoff(),
-                    };
                     if matches!(incoming, Event::FocusGained | Event::FocusLost) {
                         outer_focused = matches!(incoming, Event::FocusGained);
                         if view.folder_navigation.pending() { view.folder_navigation.deadline = Some(std::time::Instant::now()); }
                         continue;
                     }
-                    if !forward_released_key && (attention::exit_shortcut(&incoming, &mut view) || !view.modal_open() && attention::focus_input(&incoming, &mut view)) {
+                    if !forward_released_key && let Event::Key(key) = incoming
+                        && attention_shortcut(key)
+                    {
+                        handle_mapped_key(&mut browser, &mut view, key);
                         continue;
                     }
-                    if view.checkout_preview.has_dialog() && view.session_release.is_none() && view.session_jump_failure.is_none() && !view.preparing {
+                    if !forward_released_key && (attention::exit_shortcut(&incoming, &mut view) || !view.modal_open() && attention::focus_input(&incoming, &browser, &mut view)) {
+                        continue;
+                    }
+                    if view.checkout_preview.has_dialog() && !view.help && view.session_release.is_none() && view.session_jump_failure.is_none() && !view.preparing {
                         view.checkout_preview.input(incoming, |owner| preview_runtime(&browser, owner));
                         continue;
                     }
-                    if review_captures_input
+                    if review_captures_input && !view.help
                         && !matches!(&incoming, Event::Key(key) if drawer_shortcut(*key))
                     {
                         view.checkout_preview.review_input(incoming);
@@ -9191,10 +9194,6 @@ pub async fn run_with_browser_settings(
                     if !forward_released_key && let Event::Key(key) = &incoming {
                         if open_sessions_shortcut(&view, *key) {
                             toggle_open_sessions(&mut browser, &mut view, *key);
-                            continue;
-                        }
-                        if attention_shortcut(*key) {
-                            handle_mapped_key(&mut browser, &mut view, *key);
                             continue;
                         }
                         if drawer_shortcut(*key) {
@@ -9221,12 +9220,6 @@ pub async fn run_with_browser_settings(
                         view.terminals.borrow_mut().input_rich(&incoming, packet.key.as_ref())
                     } else { Ok(crate::inline_terminal::Input::Pass) };
                     match terminal_input {
-                        Ok(crate::inline_terminal::Input::Submitted(submission)) => {
-                            if terminal_focus && !interrupted_handoff {
-                                view.attention.submitted(&browser, view.terminals.get_mut(), submission);
-                            }
-                            continue;
-                        },
                         Ok(result @ (crate::inline_terminal::Input::Consumed | crate::inline_terminal::Input::Reattached)) => {
                             let active = view.terminals.borrow().active;
                             if previous_terminal != active || matches!(result, crate::inline_terminal::Input::Reattached) {
@@ -9784,7 +9777,7 @@ mod cleanup_tests {
     }
 
     #[test]
-    fn attention_waiting_dims_the_browser_and_keeps_controls_readable() {
+    fn attention_review_keeps_controls_readable() {
         let browser = entry_fixture(3, 1);
         let mut view = folder_view();
         view.attention.enabled = true;
@@ -9803,9 +9796,9 @@ mod cleanup_tests {
                     .all(|cell| cell.fg == color && cell.modifier == modifier)
             );
         };
-        assert_label("Folders", Color::DarkGray, Modifier::DIM);
-        assert_label("Attention mode", Color::Cyan, Modifier::empty());
+        assert_label("Request a revision", Color::Cyan, Modifier::empty());
         assert_label("Exit Attention mode", Color::Cyan, Modifier::empty());
+        assert_label("Actions", Color::Cyan, Modifier::empty());
     }
 
     #[test]
@@ -9887,8 +9880,8 @@ mod cleanup_tests {
         );
     }
 
-    #[test]
-    fn terminal_dialogs_dim_the_agent_and_leave_its_cursor_inactive() {
+    #[tokio::test]
+    async fn terminal_dialogs_dim_the_agent_and_leave_its_cursor_inactive() {
         let folder = tempfile::tempdir().unwrap();
         let browser = Browser::new(vec![]);
         let mut view = View {
@@ -9960,9 +9953,10 @@ mod cleanup_tests {
         };
         assert_overlay(&view, "Open sessions");
         view.open_sessions = None;
-        view.attention.enabled = true;
-        assert_overlay(&view, "Waiting for input or a result to review");
-        view.attention.enabled = false;
+        let owner = view.checkout_preview_owner(&browser).unwrap();
+        attention::open_preview(&mut view, owner);
+        assert_overlay(&view, "Preparing preview");
+        attention::exit(&mut view);
         terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
         assert_eq!(terminal.backend().buffer()[(0, 0)], original);
         terminal.backend_mut().assert_cursor_position((14, 0));
@@ -13893,7 +13887,7 @@ mod cleanup_tests {
     }
 
     #[test]
-    fn attention_shortcut_recognizes_shift_variants_and_respects_modals() {
+    fn attention_shortcut_recognizes_shift_variants_from_modal_views() {
         let mut browser = Browser::new(vec![]);
         for (code, modifiers) in [
             (KeyCode::Char('~'), KeyModifiers::ALT),
@@ -13909,7 +13903,7 @@ mod cleanup_tests {
             }
             view.help = true;
             handle_key(&mut browser, &mut view, key);
-            assert!(view.help && view.attention.deadline().is_none());
+            assert!(view.help && view.attention.deadline().is_some());
             view.help = false;
             handle_key(&mut browser, &mut view, key);
             assert!(!view.drawer_open);

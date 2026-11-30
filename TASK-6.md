@@ -22,3 +22,13 @@ Exercise three controllers, mixed priorities, newly arrived request, marked revi
 ## Progress and attempts
 
 - Attempt 1 assigned to `based-task/switch-window-focus/task-6` at `/home/seb/Work/Based.Tracr/.worktrees/switch-window-focus-task-6`. Verify the starting tip from the coordinator record. Checks and landing pending.
+
+
+### Attempt 1 implementation handoff
+
+- Verified starting tip `ed4811aa789f3c08dfc01f5b9e0618345311a74a` on `based-task/switch-window-focus/task-6`. Integration target `switch-window-focus`.
+- The TUI publishes its currently displayed, controlled conversation with the exact hosted key and control token. Successful publications are cached. Hosted waiting sequences and verified native call IDs identify new requests. Flag-only observations retain their identity across controller changes until a transition clears eligibility.
+- Alt+~ and the Actions entry share the destination adapter with Move to. The host ranks candidates and records visits after validated focus. Failed or stale targets are skipped during that request. F7 and the Done & next button acknowledge the stored completed turn before routing. F5 still starts local review. Replies and fresh readiness leave focus in the same view.
+- `env -u TRACR_DEV_CONTROL TMPDIR="$PWD/.tmp" GIT_CEILING_DIRECTORIES="$PWD/.tmp" cargo test --locked --offline --target-dir .tmp/task-6-target --jobs 4 --lib --test browsing --test search --test live_status --quiet` passed 356 library, 44 browsing, 3 search, and 7 live-status tests, with five ignored. The three-controller fixture used real host commands and PTY activity with a controlled platform focus callback. It covered priority, a shared visit cycle, a failed focus, hosted and native same-kind replacement, stale validation, and review acknowledgement across a swap.
+- `attention_legacy_check.py`, `checkout_preview_check.py`, and `drawer_check.py` passed against the Task 6 binary. They covered explicit F5, no focus change on reply or readiness, no preview on Next attention, and the shortcut and Actions entry from browser and review surfaces.
+- Clippy passed with two pre-existing Git list rendering warnings. Rustfmt on the changed Rust files and `git diff --check` passed. Live Hyprland and Herdr focus verification remains in Task 7.

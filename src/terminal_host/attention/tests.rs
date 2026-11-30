@@ -217,6 +217,41 @@ fn publication_and_review_follow_the_exact_hosted_session() {
 }
 
 #[test]
+fn flag_only_wait_keeps_its_identity_when_the_controller_changes() {
+    with_test_connections(|[(mut a, _), (mut b, _), (mut observer, _)]| {
+        for view in [&mut a, &mut b, &mut observer] {
+            view.register_view(Some(platform())).unwrap();
+        }
+        let key = key("flag-only");
+        let terminal = open(&mut a, &key);
+        let now = monotonic_ns().unwrap();
+        let first = AttentionItem::Waiting(format!("{FLAG_WAITING_PREFIX}{terminal}:first"));
+        let later = AttentionItem::Waiting(format!("{FLAG_WAITING_PREFIX}{terminal}:later"));
+        assert!(
+            a.publish_attention(terminal, &key, observation(first.clone(), now))
+                .unwrap()
+        );
+
+        b.spectate(terminal, Some(&key)).unwrap();
+        assert!(b.activate(terminal));
+        b.publish_display(Some(terminal)).unwrap();
+        assert!(
+            b.publish_attention(terminal, &key, observation(later.clone(), now))
+                .unwrap()
+        );
+        assert_eq!(select(&observer, &[], &key, terminal).target.item, first);
+
+        assert!(b.publish_attention(terminal, &key, None).unwrap());
+        assert!(observer.select_attention(&[]).unwrap().is_none());
+        assert!(
+            b.publish_attention(terminal, &key, observation(later.clone(), now))
+                .unwrap()
+        );
+        assert_eq!(select(&observer, &[], &key, terminal).target.item, later);
+    });
+}
+
+#[test]
 fn selection_is_one_use_and_bounded_per_command_connection() {
     with_test_connections(|[(mut a, _), (mut b, _), (observer, _)]| {
         a.register_view(Some(platform())).unwrap();

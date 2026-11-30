@@ -13,6 +13,7 @@ use std::{
 };
 
 pub(crate) const MAX_ATTENTION_EXCLUSIONS: usize = super::MAX_CLIENTS;
+pub(crate) const FLAG_WAITING_PREFIX: &str = "flags:";
 const MAX_ITEM_BYTES: usize = 1024;
 const MAX_KEY_COMPONENT_BYTES: usize = 1024;
 
@@ -65,6 +66,7 @@ pub(super) struct HostAttention {
 struct Publication {
     terminal: u64,
     hosted_waiting_sequence: Option<u64>,
+    flag_waiting: Option<AttentionItem>,
 }
 
 pub(super) struct PendingAttention {
@@ -216,17 +218,32 @@ impl Host {
             }
             None => observation.first_observed_ns,
         };
+        let mut item = observation.item;
+        let flag_waiting = matches!(&item, AttentionItem::Waiting(id)
+            if id.starts_with(FLAG_WAITING_PREFIX))
+            && observation.hosted_waiting_sequence.is_none();
+        if flag_waiting
+            && let Some(previous) = self.attention.published.get(&key)
+            && previous.terminal == terminal
+            && let Some(previous_item) = &previous.flag_waiting
+            && self.attention.queue.is_current(&AttentionTarget {
+                session: key.clone(),
+                item: previous_item.clone(),
+            })
+        {
+            // A new controller observing identical flags has no proof of a new request.
+            item = previous_item.clone();
+        }
         self.attention.published.insert(
             key.clone(),
             Publication {
                 terminal,
                 hosted_waiting_sequence: observation.hosted_waiting_sequence,
+                flag_waiting: flag_waiting.then(|| item.clone()),
             },
         );
         let waiting_since = self.attention.waiting_since(first_observed_ns);
-        self.attention
-            .queue
-            .publish(&key, observation.item, waiting_since);
+        self.attention.queue.publish(&key, item, waiting_since);
         true
     }
 

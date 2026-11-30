@@ -1638,7 +1638,7 @@ pub(crate) mod tests {
         });
     }
 
-    pub(super) fn with_test_connections<const N: usize>(
+    pub(crate) fn with_test_connections<const N: usize>(
         test: impl FnOnce([(Manager, std::thread::JoinHandle<()>); N]),
     ) {
         let (events, received) = mpsc::sync_channel(MAX_CLIENTS);

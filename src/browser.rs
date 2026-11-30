@@ -929,13 +929,6 @@ impl Browser {
             })
             .collect()
     }
-    pub(crate) fn live_status(&self, key: &SessionKey) -> Option<(usize, RuntimeStatus)> {
-        self.sources
-            .iter()
-            .enumerate()
-            .find_map(|(index, source)| Some((index, *source.live.get(key)?)))
-    }
-
     pub fn runtime_status(&self, key: &SessionKey) -> RuntimeStatus {
         if let Some(status) = self.sources.iter().find_map(|source| source.live.get(key)) {
             return *status;

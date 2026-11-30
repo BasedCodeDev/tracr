@@ -466,125 +466,55 @@ while True:
         stopped(terminal, switched)
         terminal.expect('F5 Preview')
 
-        # Both terminals need attention. Check their live status in the picker
-        # and identify the attached terminal by its visible composer.
+        # Remembered terminals are not separate Attention destinations.
         approval = dict(type='active', activeFlags=['waitingOnApproval'])
-        user_input = dict(type='active', activeFlags=['waitingOnUserInput'])
-        titles = {session: {'name': f'Task {session}'} for session in ('first', 'second')}
-        settings(live_threads=dict(first=approval, second=user_input), live_metadata=titles)
-        terminal.resize(30, 120)
-
-        def expect_attached(session, waiting):
-            terminal.send(b'\x1b`o')
-            terminal.expect('Open sessions (2)')
-            terminal.expect('Approval · Task first')
-            if waiting == 2:
-                terminal.expect('Input · Task second')
-            terminal.expect(f'COMPOSER {session}')
-
-        def close_picker():
-            terminal.send(b'\x1b')
-            terminal.wait(lambda: 'Open sessions (2)' not in terminal.text())
-
-        expect_attached('second', 2)
-        inputs = received()
-        terminal.send(b'\x1b~')
-        close_picker()
-        terminal.action('Next attention')
-        terminal.wait(lambda: 'Actions & shortcuts' not in terminal.text() and not terminal.drawer_focused())
-        terminal.expect('F5 Preview')
-        expect_attached('first', 2)
-        close_picker()
-        terminal.send(b'\x1b`')
-        terminal.expect('F5 Preview')
-        # Shifted backtick in CSI-u with a press, repeat, and release.
-        terminal.send(b'\x1b[96;4u\x1b[96;4:2u\x1b[96;4:3u')
-        expect_attached('second', 2)
-        close_picker()
-        terminal.send(b'\x1b~')
-        terminal.expect('F5 Preview')
-        expect_attached('first', 2)
-        close_picker()
-
-        # An idle terminal is eligible once its latest completed turn is verified.
         idle = dict(type='idle', activeFlags=[])
+        titles = {session: {'name': f'Task {session}'} for session in ('first', 'second')}
         completed = turn('already-completed', 'completed', 'Check the ready checkout.')
-        idle_preview = dict(live_threads=dict(first=approval, second=idle),
-                            live_metadata=titles, attention_turns=dict(second=[completed]))
-        settings(**idle_preview, attention_gate='initial')
-        terminal.wait((home / 'attention-initial.waiting').exists)
-        terminal.send(b'o')
+        settings(live_threads=dict(first=approval, second=idle), live_metadata=titles,
+                 attention_turns=dict(second=[completed]))
+        terminal.resize(30, 120)
+        terminal.send(ALT_BACKTICK + b'o')
         terminal.expect('Open sessions (2)')
-        terminal.expect('Idle · Task second')
-        close_picker()
-        terminal.send(b'\x1b`\x1b~')
-        terminal.expect('Checking for completed work')
+        terminal.expect('Approval · Task first')
+        terminal.expect('COMPOSER second')
+        terminal.send(b'\x1b~')
+        terminal.expect('No reachable sessions need attention')
+        assert 'Open sessions (2)' in terminal.text()
+        terminal.send(b'\x1b')
+        terminal.wait(lambda: 'Open sessions (2)' not in terminal.text())
+        terminal.action('Next attention')
+        terminal.expect('No reachable sessions need attention')
+        terminal.send(ALT_BACKTICK)
+        terminal.expect('COMPOSER second')
+        assert 'Launch checkout preview?' not in terminal.text()
+
         record.unlink(missing_ok=True)
         command_path.write_text('command = ["python3", "./preview.py", "live", "ready"]\n')
-        (home / 'attention-initial.release').touch()
-        terminal.wait(lambda: 'Checking for completed work' not in terminal.text(), timeout=4)
-        terminal.send(b'\x1b~')
-        expect_attached('second', 1)
-        assert 'Launch checkout preview?' not in terminal.text()
-        assert not record.exists()
-        close_picker()
-        terminal.send(b'\x1b`' + F5)
+        terminal.send(F5)
         terminal.expect('Launch checkout preview?')
+        terminal.expect('Check the ready checkout.')
         approve(terminal)
         manual = preview_moment(terminal, 'live')
         assert manual['args'] == ['ready']
         terminal.expect('Preview running')
+        terminal.send(b'\x1b[96;4u\x1b[96;4:2u\x1b[96;4:3u')
+        terminal.expect('No reachable sessions need attention')
+        assert 'Preview running' in terminal.text()
+        footer_row = terminal.dimensions[0] - 1
+        actions = terminal.line(footer_row).index(' Actions ')
+        click(terminal, actions + 1, footer_row)
+        terminal.expect('Actions & shortcuts')
+        terminal.send(b'Next attention\r')
+        terminal.wait(lambda: 'Actions & shortcuts' not in terminal.text())
+        assert 'Preview running' in terminal.text()
         terminal.send(F5)
         stopped(terminal, manual)
+        terminal.expect('Request a revision')
+        terminal.send(b'\x1b[18~')
+        terminal.expect('No reachable sessions need attention')
+        assert 'COMPOSER second' in terminal.text()
         terminal.expect('F5 Preview')
-        exit_attention(terminal)
-
-        # With both destinations available, a waiting session takes precedence.
-        terminal.send(b'\x02')
-        terminal.expect('Sessions')
-        terminal.action('Next attention')
-        terminal.wait(lambda: 'Actions & shortcuts' not in terminal.text() and not terminal.drawer_focused())
-        expect_attached('first', 1)
-        close_picker()
-        assert received() == inputs, received()[len(inputs):]
-
-        # The completed turn stays eligible and the now-approved preview launches.
-        record.unlink()
-        terminal.send(b'\x1b~')
-        auto = preview_moment(terminal, 'live')
-        terminal.expect('Check the ready checkout.')
-        assert auto['args'] == ['ready']
-        terminal.send(F5)
-        stopped(terminal, auto)
-        terminal.expect('F5 Preview')
-
-        # Revisions followed by an interruption leave the session out of review.
-        active = dict(type='active', activeFlags=[])
-        settings(live_threads=dict(first=approval, second=active), live_metadata=titles)
-        expect_attached('second', 1)
-        terminal.expect('Running · Task second')
-        close_picker()
-        terminal.send(b'\x1b~')
-        expect_attached('first', 1)
-        close_picker()
-        interrupted = turn('revision', 'interrupted', 'Stopped')
-        settings(**{**idle_preview, 'attention_turns': dict(second=[interrupted, completed])})
-        terminal.send(b'o')
-        terminal.expect('Open sessions (2)')
-        terminal.expect('Idle · Task second')
-        close_picker()
-        terminal.send(b'\x1b`')
-        terminal.expect('F5 Preview')
-        terminal.send(b'\x1b~')
-        # If a request is still in flight, give it time to finish before retrying.
-        terminal.wait(lambda: 'Checking for completed work' in terminal.text()
-                      or 'No other sessions waiting or ready for review' in terminal.text())
-        if 'Checking for completed work' in terminal.text():
-            terminal.wait(lambda: 'Checking for completed work' not in terminal.text(), timeout=4)
-            terminal.send(b'\x1b~')
-        terminal.expect('No other sessions waiting or ready for review')
-        expect_attached('first', 1)
-        close_picker()
         settings()
     finally:
         terminal.close()
@@ -616,8 +546,7 @@ while True:
         assert overridden['args'] == preview_args[3:]
         git(main, 'worktree', 'remove', '--force', str(checkout))
         stopped(terminal, overridden)
-        terminal.expect('Waiting for input or a result to review')
-        exit_attention(terminal)
+        terminal.wait(lambda: 'Exit Attention mode' not in terminal.text())
     finally:
         terminal.close()
 
