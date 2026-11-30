@@ -3,7 +3,7 @@
 - Feature — Native-feeling typing in Tracr
 - Spec criteria — LAT-01, LAT-05, LAT-06
 - Blocking task IDs — [1]
-- Status — blocked
+- Status — done
 
 ## Outcome
 
@@ -48,5 +48,11 @@ terminal-host test fixtures. Task 3 follows this task in the same areas.
 
 ## Progress and verification
 
-- Waiting for the real Codex baseline in Task 1.
-- Verification results — pending.
+- Protocol v3 requires the display notification subscription before opening
+  terminals. The startup trace records the success or failure stage and
+  the protocol version.
+- The isolated `terminal_transport_check.py` passed with the archived v2
+  build and the v3 release build. The older host kept its live terminal,
+  exited normally, and was replaced on reopen. The current host kept the
+  existing terminal during a rejected subscription and the reopened window
+  reattached to the same child PID and exchanged visible updates.

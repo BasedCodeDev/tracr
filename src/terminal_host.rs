@@ -31,7 +31,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-const VERSION: u16 = 2;
+pub(crate) const VERSION: u16 = 3;
+const UPGRADE_MESSAGE: &str = "Tracr terminal host is from an older or different version. Finish its live terminals, close its original Tracr windows, then reopen this Tracr window.";
 const SOCKET: &str = "terminals.sock";
 const MAX_REQUEST: usize = 32 * 1024 * 1024;
 const MAX_REPLY: usize = 128 * 1024 * 1024;
@@ -208,13 +209,33 @@ pub(crate) enum Reply {
     },
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ConnectError {
+    #[error("{UPGRADE_MESSAGE}")]
+    Incompatible,
+    #[error("Terminal notifications are unavailable. Reopen Tracr to retry. {0}")]
+    Notifications(io::Error),
+    #[error(transparent)]
+    Transport(#[from] io::Error),
+}
+
+impl ConnectError {
+    pub(crate) fn trace_stage(&self) -> &'static str {
+        match self {
+            Self::Incompatible => "terminal_host_incompatible",
+            Self::Notifications(_) => "terminal_host_notification_failed",
+            Self::Transport(_) => "terminal_host_connection_failed",
+        }
+    }
+}
+
 pub(crate) struct Client {
     stream: Option<UnixStream>,
     notifications: Option<UnixStream>,
 }
 
 impl Client {
-    pub fn connect() -> io::Result<Shared> {
+    pub fn connect() -> Result<Shared, ConnectError> {
         let runtime = Runtime::open()?;
         let socket = runtime.socket();
         let start = Instant::now();
@@ -225,16 +246,27 @@ impl Client {
                     verify_peer(&stream)?;
                     stream.set_read_timeout(Some(DEADLINE))?;
                     stream.set_write_timeout(Some(DEADLINE))?;
-                    let mut client = Self {
-                        stream: Some(stream),
-                        notifications: None,
-                    };
-                    match client.ok(Request::Hello(VERSION)) {
-                        Ok(()) => {
-                            client.notifications = open_notifications(&socket, &mut client).ok();
+                    let mut stream = stream;
+                    match send(&mut stream, &Request::Hello(VERSION), MAX_REQUEST)
+                        .and_then(|()| receive(&mut stream, MAX_REPLY))
+                    {
+                        Ok(Reply::Ok) => {
+                            let mut client = Self {
+                                stream: Some(stream),
+                                notifications: None,
+                            };
+                            client.notifications = Some(
+                                open_notifications(&socket, &mut client)
+                                    .map_err(ConnectError::Notifications)?,
+                            );
                             return Ok(Rc::new(RefCell::new(client)));
                         }
-                        Err(error) if client.online() => return Err(error),
+                        Ok(Reply::Error(_)) => return Err(ConnectError::Incompatible),
+                        Ok(_) => {
+                            return Err(
+                                io::Error::other("Unexpected terminal host handshake").into()
+                            );
+                        }
                         Err(error) => error,
                     }
                 }
@@ -251,10 +283,10 @@ impl Client {
                     }
                     error
                 }
-                Err(error) => return Err(error),
+                Err(error) => return Err(error.into()),
             };
             if start.elapsed() >= DEADLINE {
-                return Err(error);
+                return Err(error.into());
             }
             std::thread::sleep(Duration::from_millis(15));
         }
@@ -318,8 +350,7 @@ impl Client {
 }
 
 fn open_notifications(socket: &Path, client: &mut Client) -> io::Result<UnixStream> {
-    // Probe on a second connection. A host without notification support may
-    // close this socket while leaving the established command connection intact.
+    // Keep readiness messages separate from framed command replies.
     let mut stream = UnixStream::connect(socket)?;
     verify_peer(&stream)?;
     stream.set_read_timeout(Some(DEADLINE))?;
@@ -502,7 +533,7 @@ fn serve_stream(id: u64, mut stream: UnixStream, events: mpsc::SyncSender<Event>
                 let _ = stream.set_read_timeout(None);
                 Reply::Ok
             } else {
-                Reply::Error("Incompatible Tracr terminal host. Close its terminals with the original Tracr version before upgrading.".into())
+                Reply::Error(UPGRADE_MESSAGE.into())
             }
         } else {
             let (respond, received) = mpsc::channel();

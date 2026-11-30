@@ -8167,10 +8167,15 @@ pub async fn run_with_browser_settings(
             .map_err(|e| format!("{}: {e}", path.display()))?;
         view.checkout_preview.set_config(config);
     }
+    let host_protocol = Some(usize::from(crate::terminal_host::VERSION));
     let host = match crate::terminal_host::Client::connect() {
-        Ok(host) => host,
+        Ok(host) => {
+            trace.mark("terminal_host_notifications", host_protocol);
+            host
+        }
         Err(error) => {
-            view.message = Some(format!("Could not connect to the terminal host: {error}"));
+            trace.mark(error.trace_stage(), host_protocol);
+            view.message = Some(error.to_string());
             crate::terminal_host::Client::unavailable()
         }
     };
