@@ -2,12 +2,12 @@
 
 - Feature `switch-window-focus`
 - Criteria AC-09, AC-12, AC-14
-- Dependencies `[4]`
+- Dependencies `[4, 9]`
 - Status blocked
 
 ## Outcome
 
-Transfer per-session active Attention review state and preview controls to the receiving view, including when both sessions are in review. Decouple running preview ownership from the originating TUI so a swap never restarts the process and existing output and controls remain available. Preserve existing preview safety and cleanup for normal stop, review exit, and stopped sessions.
+Transfer per-session active Attention review state and preview controls to the receiving view, including when both sessions are in review. Use task 9's execution handle in the shared host for running previews so a swap never restarts the process and existing output and controls remain available. Preserve existing preview safety and cleanup for normal stop, review exit, and stopped sessions.
 
 Q11 remains deferred.
 
