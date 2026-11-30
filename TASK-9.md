@@ -3,7 +3,7 @@
 - Feature `switch-window-focus`
 - Criteria AC-14
 - Dependencies `[]`
-- Status in progress
+- Status done
 
 ## Outcome
 
@@ -21,7 +21,7 @@ Existing preview controller tests and isolated synthetic checkout preview flow s
 
 ## Progress and attempts
 
-- Attempt 1 assigned to `based-task/switch-window-focus/task-9` at `/home/seb/Work/Based.Tracr/.worktrees/switch-window-focus-task-9`. Started at `1746998f498838b05df63e5ec8330b527134cb79`. Implementation and focused checks are complete. Coordinator verification and landing are pending.
+- Attempt 1 assigned to `based-task/switch-window-focus/task-9` at `/home/seb/Work/Based.Tracr/.worktrees/switch-window-focus-task-9`. Started at `1746998f498838b05df63e5ec8330b527134cb79`. Landed 532bd6f6f81331ae31061eb537e027bf4bbf20df after all 20 focused checkout-preview tests passed again on the rebased result.
 
 - `checkout_preview::execution` exposes a serializable `ExecutionRecipe` with exact argv and byte-preserving checkout paths. The worker rechecks the root, marker, and Git directory device and inode before launch and while running. The existing controller still owns approval and configuration.
 - `Execution::start` starts one worker independently of the host event loop. `snapshot` returns the execution status and a sanitized output tail of at most 64 KiB. `stop` requests process-group cleanup, `is_finished` checks completion synchronously, and `wait` observes the final status after the child is reaped. The existing local controller uses this same API.
