@@ -3,7 +3,7 @@
 - Feature `switch-window-focus`
 - Criteria AC-15, AC-16, AC-17, AC-18, AC-19, AC-20
 - Dependencies `[3, 4, 8, 10, 11]`
-- Status blocked
+- Status in progress
 
 ## Outcome
 
@@ -21,4 +21,4 @@ Exercise three controllers, mixed priorities, newly arrived request, marked revi
 
 ## Progress and attempts
 
-No attempts recorded. Record each attempt's branch, worktree, starting tip, check results, and landed commit here.
+- Attempt 1 assigned to `based-task/switch-window-focus/task-6` at `/home/seb/Work/Based.Tracr/.worktrees/switch-window-focus-task-6`. Verify the starting tip from the coordinator record. Checks and landing pending.

@@ -3,7 +3,7 @@
 - Feature `switch-window-focus`
 - Criteria AC-09, AC-12, AC-14
 - Dependencies `[4, 9]`
-- Status blocked
+- Status in progress
 
 ## Outcome
 
@@ -21,4 +21,4 @@ Exercise review before preview, while preview is running, and both views reviewi
 
 ## Progress and attempts
 
-No attempts recorded. Record each attempt's branch, worktree, starting tip, check results, and landed commit here.
+- Attempt 1 assigned to `based-task/switch-window-focus/task-5` at `/home/seb/Work/Based.Tracr/.worktrees/switch-window-focus-task-5`. Verify the starting tip from the coordinator record. Checks and landing pending.

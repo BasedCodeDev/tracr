@@ -3,7 +3,7 @@
 - Feature `switch-window-focus`
 - Criteria AC-04, AC-08, AC-09, AC-13
 - Dependencies `[3]`
-- Status in progress
+- Status done
 
 ## Outcome
 
@@ -27,6 +27,7 @@ Two live terminals exchange control and rendered state; empty view receives a ru
 - With `TRACR_DEV_CONTROL` unset and `TMPDIR` and `GIT_CEILING_DIRECTORIES` set to the task worktree's absolute `.tmp` path, `cargo test --locked --offline --target-dir .tmp/task-4-target --lib --test browsing --test search -- --test-threads=4 --quiet` passed 354 library, 44 browsing, and 3 search tests with 5 ignored.
 - Four new tests used real command sockets, synthetic PTYs, and the rendered Actions picker. They covered empty-view receipt, return to history, two live sessions behind the picker and Stop modal, readable retained scrollback, input after exchange from a previously read-only attachment, lost registrations, stale source and destination revisions, stale frame and resize commands, and competing swap requests. The Stop fixture checked the exact transferred target, invoked the normal confirmation action, rejected a replacement PTY, and closed only the reviewed PTY. It used a synthetic provider target.
 - `env -u TRACR_DEV_CONTROL cargo clippy --locked --offline --target-dir .tmp/task-4-target --lib --no-deps` passed with existing Attention queue and Git list warnings. Rustfmt on the six changed Rust files and `git diff --check` passed.
+- Landed 46e97dedee365c7d62cf0b43a1902db1225cc550 after reconciling the new swap-aware registry with task 11. On that result 358 library, 44 browsing, and 3 search tests passed again, with 5 ignored.
 
 ## Handoff
 
