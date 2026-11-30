@@ -1989,7 +1989,7 @@ mod tests {
         assert!(!manager.owns(&original));
         assert!(
             manager
-                .host_reuse_launch(1, Some(&original), &launch.cwd, false, false)
+                .host_existing_launch(Some(&original), &launch.cwd, false, false)
                 .unwrap()
                 .is_none()
         );

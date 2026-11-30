@@ -31,7 +31,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(crate) const VERSION: u16 = 4;
+pub(crate) const VERSION: u16 = 5;
 const UPGRADE_MESSAGE: &str =
     "Tracr host version mismatch. Finish sessions, close old windows, then retry.";
 const DISCONNECTED: &str = "Terminal host disconnected. Reopen Tracr to reconnect.";
@@ -40,6 +40,7 @@ const MAX_REQUEST: usize = 32 * 1024 * 1024;
 const MAX_REPLY: usize = 128 * 1024 * 1024;
 const DEADLINE: Duration = Duration::from_secs(2);
 const MAX_CLIENTS: usize = 64;
+const MAX_PLATFORM_PAYLOAD: usize = 4096;
 
 pub(crate) type Shared = Rc<RefCell<Client>>;
 
@@ -162,11 +163,44 @@ pub(crate) struct Display {
     pub alternate_scroll: bool,
 }
 
+/// The platform adapter owns the schema and interpretation of this payload.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct PlatformRegistration {
+    pub version: u16,
+    pub payload: String,
+}
+
+/// A snapshot of an exact display and controller. Revalidate before platform activation.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct Destination {
+    pub view: u64,
+    pub terminal: u64,
+    pub key: Option<SessionKey>,
+    pub platform: Option<PlatformRegistration>,
+    display_generation: u64,
+    control: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) enum DestinationLookup {
+    Absent,
+    Here,
+    Elsewhere(Destination),
+}
+
 #[derive(Deserialize, Serialize)]
 pub(crate) enum Request {
     Hello(u16),
     NotificationChannel,
     WatchDisplays(u64),
+    RegisterView(Option<PlatformRegistration>),
+    PublishDisplay(Option<u64>),
+    LookupDestination(u64),
+    RevalidateDestination(Destination),
+    OpenExisting {
+        id: u64,
+        fallback: bool,
+    },
     Poll {
         preview: bool,
         active: Option<u64>,
@@ -181,6 +215,7 @@ pub(crate) enum Request {
         size: (u16, u16),
         preview: bool,
         only_if_empty: bool,
+        observe_existing: bool,
     },
     Attach(u64),
     Promote(u64),
@@ -204,12 +239,22 @@ pub(crate) enum Reply {
         exits: Vec<ExitNotice>,
         exit_cursor: u64,
     },
-    Launched(Terminal),
+    Launched(Box<Terminal>),
+    Existing(u64),
+    Registered(u64),
+    Destination(DestinationLookup),
+    Validated(bool),
     Attached(u64),
     Reviewed {
         changed: bool,
         terminals: Vec<DiscardTerminal>,
     },
+}
+
+impl Reply {
+    fn launched(terminal: Terminal) -> Self {
+        Self::Launched(Box::new(terminal))
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -288,6 +333,7 @@ impl Client {
                                 open_notifications(&socket, &mut client)
                                     .map_err(ConnectError::Notifications)?,
                             );
+                            client.register_view(None)?;
                             return Ok(client);
                         }
                         Ok(Reply::Error(_)) => return Err(ConnectError::Incompatible),
@@ -333,6 +379,18 @@ impl Client {
         match self.unavailable_reason() {
             Some(reason) => Err(reason.into()),
             None => Ok(()),
+        }
+    }
+
+    pub(crate) fn register_view(
+        &mut self,
+        platform: Option<PlatformRegistration>,
+    ) -> io::Result<u64> {
+        match self.call(Request::RegisterView(platform))? {
+            Reply::Registered(view) => Ok(view),
+            _ => Err(io::Error::other(
+                "Unexpected terminal view registration reply",
+            )),
         }
     }
 
@@ -671,7 +729,7 @@ async fn serve(listener: UnixListener) -> io::Result<()> {
                 {
                     next_client += 1;
                     let id = next_client;
-                    host.clients.insert(id, None);
+                    host.clients.insert(id, ClientState::default());
                     let tx = tx.clone();
                     std::thread::spawn(move || serve_stream(id, stream, tx));
                 }
@@ -720,9 +778,22 @@ struct NotificationChannel {
 }
 
 #[derive(Default)]
+struct ClientState {
+    reservation: Option<Target>,
+    view: Option<RegisteredView>,
+}
+
+#[derive(Default)]
+struct RegisteredView {
+    platform: Option<PlatformRegistration>,
+    terminal: Option<u64>,
+    generation: u64,
+}
+
+#[derive(Default)]
 struct Host {
     manager: Manager,
-    clients: BTreeMap<u64, Option<Target>>,
+    clients: BTreeMap<u64, ClientState>,
     notifications: BTreeMap<u64, NotificationChannel>,
     exit_cursor: u64,
     exits: std::collections::VecDeque<(u64, ExitNotice)>,
@@ -817,6 +888,19 @@ impl Host {
         }
     }
 
+    fn destination(&self, id: u64) -> Option<Destination> {
+        let (view, control, key) = self.manager.host_session_controller(id)?;
+        let registration = self.clients.get(&view)?.view.as_ref()?;
+        (registration.terminal == Some(id)).then(|| Destination {
+            view,
+            terminal: id,
+            key: key.cloned(),
+            platform: registration.platform.clone(),
+            display_generation: registration.generation,
+            control,
+        })
+    }
+
     fn request(&mut self, client: u64, request: Request) -> io::Result<Reply> {
         let manager = &mut self.manager;
         match request {
@@ -831,6 +915,71 @@ impl Host {
                     .ok_or_else(|| io::Error::other("Terminal notification channel unavailable"))?;
                 channel.window = Some((client, DisplayWatch::default()));
                 Ok(Reply::Ok)
+            }
+            Request::RegisterView(platform) => {
+                if platform.as_ref().is_some_and(|platform| {
+                    platform.version == 0 || platform.payload.len() > MAX_PLATFORM_PAYLOAD
+                }) {
+                    return Err(io::Error::other(
+                        "Invalid terminal view platform registration",
+                    ));
+                }
+                let view = self
+                    .clients
+                    .get_mut(&client)
+                    .expect("connected client")
+                    .view
+                    .get_or_insert_with(RegisteredView::default);
+                if view.platform != platform {
+                    view.platform = platform;
+                    view.generation += 1;
+                }
+                Ok(Reply::Registered(client))
+            }
+            Request::PublishDisplay(terminal) => {
+                let view = self
+                    .clients
+                    .get_mut(&client)
+                    .and_then(|client| client.view.as_mut())
+                    .ok_or_else(|| {
+                        io::Error::other("Terminal view must register before publishing")
+                    })?;
+                // A terminal can exit between the UI selecting it and publishing.
+                // Clear the old display even when the new one is already gone.
+                let terminal = terminal.filter(|id| manager.host_has_session(*id));
+                if terminal != view.terminal {
+                    view.terminal = terminal;
+                    view.generation += 1;
+                }
+                Ok(Reply::Ok)
+            }
+            Request::LookupDestination(id) => {
+                let lookup = match self.destination(id) {
+                    Some(destination) if destination.view == client => DestinationLookup::Here,
+                    Some(destination) => DestinationLookup::Elsewhere(destination),
+                    None => DestinationLookup::Absent,
+                };
+                Ok(Reply::Destination(lookup))
+            }
+            Request::RevalidateDestination(destination) => Ok(Reply::Validated(
+                self.destination(destination.terminal).as_ref() == Some(&destination),
+            )),
+            Request::OpenExisting { id, fallback } => {
+                match self.destination(id) {
+                    Some(destination) if destination.view == client => (),
+                    Some(_) if fallback => (),
+                    Some(destination) if destination.platform.is_some() => {
+                        return Ok(Reply::Destination(DestinationLookup::Elsewhere(
+                            destination,
+                        )));
+                    }
+                    _ => {
+                        self.manager.host_attach(client, id)?;
+                    }
+                }
+                self.manager
+                    .host_session_entry(client, id)
+                    .map(Reply::launched)
             }
             Request::Poll {
                 preview,
@@ -878,33 +1027,37 @@ impl Host {
                 size,
                 preview,
                 only_if_empty,
+                observe_existing,
             } => {
                 let command = LaunchCommand::from(*command);
                 if self
                     .clients
                     .values()
-                    .flatten()
+                    .filter_map(|client| client.reservation.as_ref())
                     .any(|target| target.matches(key.as_ref(), &command.cwd))
                 {
                     return Err(io::Error::other(
                         "A session or worktree operation is using this folder",
                     ));
                 }
-                if let Some(terminal) = manager.host_reuse_launch(
-                    client,
+                if let Some(id) = manager.host_existing_launch(
                     key.as_ref(),
                     &command.cwd,
                     preview,
                     only_if_empty,
                 )? {
-                    return Ok(Reply::Launched(terminal));
+                    if observe_existing {
+                        return Ok(Reply::Existing(id));
+                    }
+                    manager.host_attach(client, id)?;
+                    return manager.host_session_entry(client, id).map(Reply::launched);
                 }
                 if !manager.host_can_launch(client, preview) {
                     return Err(io::Error::other("Too many Tracr terminals are open"));
                 }
                 manager
                     .host_launch(client, &command, key, title, size, preview)
-                    .map(Reply::Launched)
+                    .map(Reply::launched)
             }
             Request::Attach(id) => manager.host_attach(client, id).map(Reply::Attached),
             Request::Promote(id) => {
@@ -945,13 +1098,17 @@ impl Host {
                 if self
                     .clients
                     .values()
-                    .any(|held| held.as_ref() == Some(&target))
+                    .any(|client| client.reservation.as_ref() == Some(&target))
                 {
                     return Err(io::Error::other(
                         "Another Tracr window is operating on this target",
                     ));
                 }
-                let held = self.clients.get_mut(&client).expect("connected client");
+                let held = &mut self
+                    .clients
+                    .get_mut(&client)
+                    .expect("connected client")
+                    .reservation;
                 if held.is_some() {
                     return Err(io::Error::other("Tracr is already performing an operation"));
                 }
@@ -959,7 +1116,10 @@ impl Host {
                 Ok(Reply::Ok)
             }
             Request::Release => {
-                *self.clients.get_mut(&client).expect("connected client") = None;
+                self.clients
+                    .get_mut(&client)
+                    .expect("connected client")
+                    .reservation = None;
                 Ok(Reply::Ok)
             }
         }
@@ -986,7 +1146,7 @@ mod tests {
 
     fn host_with_clients() -> Host {
         Host {
-            clients: [(1, None), (2, None)].into(),
+            clients: [(1, ClientState::default()), (2, ClientState::default())].into(),
             ..Host::default()
         }
     }
@@ -1002,26 +1162,79 @@ mod tests {
         key: Option<SessionKey>,
         only_if_empty: bool,
     ) -> io::Result<Terminal> {
-        let reply = host.request(
-            client,
-            Request::Launch {
-                command: Box::new(Launch::from(&LaunchCommand {
-                    executable: "/bin/sleep".into(),
-                    cwd: std::env::current_dir()?,
-                    args: vec!["60".into()],
-                    env: Vec::new(),
-                })),
-                key,
-                title: "fixture".into(),
-                size: (20, 80),
-                preview,
-                only_if_empty,
-            },
-        )?;
+        let reply = host.request(client, launch_request(preview, key, only_if_empty, false)?)?;
         let Reply::Launched(terminal) = reply else {
             panic!("unexpected launch reply");
         };
-        Ok(terminal)
+        Ok(*terminal)
+    }
+
+    fn launch_request(
+        preview: bool,
+        key: Option<SessionKey>,
+        only_if_empty: bool,
+        observe_existing: bool,
+    ) -> io::Result<Request> {
+        Ok(Request::Launch {
+            command: Box::new(Launch::from(&LaunchCommand {
+                executable: "/bin/sleep".into(),
+                cwd: std::env::current_dir()?,
+                args: vec!["60".into()],
+                env: Vec::new(),
+            })),
+            key,
+            title: "fixture".into(),
+            size: (20, 80),
+            preview,
+            only_if_empty,
+            observe_existing,
+        })
+    }
+
+    fn register(host: &mut Host, client: u64, payload: &str) -> u64 {
+        let request = Request::RegisterView(Some(PlatformRegistration {
+            version: 1,
+            payload: payload.into(),
+        }));
+        let Reply::Registered(id) = host.request(client, request).unwrap() else {
+            panic!("view did not register");
+        };
+        id
+    }
+
+    fn lookup(host: &mut Host, client: u64, terminal: u64) -> DestinationLookup {
+        let Reply::Destination(destination) = host
+            .request(client, Request::LookupDestination(terminal))
+            .unwrap()
+        else {
+            panic!("unexpected destination reply");
+        };
+        destination
+    }
+
+    fn publish(host: &mut Host, client: u64, id: Option<u64>) {
+        assert!(matches!(
+            host.request(client, Request::PublishDisplay(id)).unwrap(),
+            Reply::Ok
+        ));
+    }
+
+    fn valid(host: &mut Host, client: u64, destination: &Destination) -> bool {
+        let Reply::Validated(valid) = host
+            .request(client, Request::RevalidateDestination(destination.clone()))
+            .unwrap()
+        else {
+            panic!("unexpected validation reply");
+        };
+        valid
+    }
+
+    fn session_key(native_id: &str) -> SessionKey {
+        SessionKey {
+            provider: crate::domain::ProviderId("codex".into()),
+            source_id: crate::domain::SourceId("source".into()),
+            native_id: native_id.into(),
+        }
     }
 
     fn size(host: &Host, client: u64, id: u64) -> (u16, u16) {
@@ -1108,6 +1321,195 @@ mod tests {
         host.manager.shutdown().await;
         host.notify_displays();
         assert_eq!(reader.read(&mut bytes).unwrap(), 1);
+    }
+
+    #[test]
+    fn registry_lifetime_follows_the_command_connections() {
+        let (events, received) = mpsc::sync_channel(MAX_CLIENTS);
+        let host = std::thread::spawn(move || {
+            let mut host = host_with_clients();
+            while let Ok(event) = received.recv() {
+                host.event(event);
+            }
+        });
+        let connect = |id| {
+            let (mut stream, peer) = UnixStream::pair().unwrap();
+            stream.set_read_timeout(Some(DEADLINE)).unwrap();
+            let events = events.clone();
+            let worker = std::thread::spawn(move || serve_stream(id, peer, events));
+            send(&mut stream, &Request::Hello(VERSION), MAX_REQUEST).unwrap();
+            assert!(matches!(
+                receive(&mut stream, MAX_REPLY).unwrap(),
+                Reply::Ok
+            ));
+            let client = Client {
+                stream: Some(stream),
+                notifications: None,
+                startup_error: None,
+            };
+            (
+                Manager::connected(Rc::new(RefCell::new(client)), false),
+                worker,
+            )
+        };
+        let (mut first, first_worker) = connect(1);
+        let (mut second, second_worker) = connect(2);
+        drop(events);
+        let first_view = first
+            .register_view(Some(PlatformRegistration {
+                version: 1,
+                payload: "{}".into(),
+            }))
+            .unwrap();
+        assert_ne!(first_view, second.register_view(None).unwrap());
+
+        assert_eq!(
+            first
+                .launch_for_navigation(
+                    &LaunchCommand {
+                        executable: "/bin/sleep".into(),
+                        cwd: std::env::current_dir().unwrap(),
+                        args: vec!["60".into()],
+                        env: Vec::new(),
+                    },
+                    Some(session_key("wire")),
+                    "fixture".into(),
+                    false
+                )
+                .unwrap(),
+            None,
+        );
+        let terminal = first.active.unwrap();
+        first.publish_display(Some(terminal)).unwrap();
+        let Some(destination) = second.open_existing(terminal, false).unwrap() else {
+            panic!("expected a wire destination");
+        };
+        assert_eq!(destination.view, first_view);
+        assert!(second.revalidate_destination(destination.clone()).unwrap());
+        drop(first);
+        first_worker.join().unwrap();
+        assert_eq!(
+            second.destination(terminal).unwrap(),
+            DestinationLookup::Absent
+        );
+        assert!(!second.revalidate_destination(destination).unwrap());
+        assert_eq!(second.open_existing(terminal, false).unwrap(), None);
+        assert_eq!(second.active, Some(terminal));
+
+        drop(second);
+        second_worker.join().unwrap();
+        host.join().unwrap();
+    }
+
+    #[test]
+    fn destinations_follow_the_displayed_exact_terminal_and_controller() {
+        let mut host = host_with_clients();
+        let key = session_key("first");
+        let first = launch_with_policy(&mut host, 1, false, Some(key.clone()), false).unwrap();
+        let second = launch(&mut host, 1, false).unwrap();
+        assert!(
+            host.request(1, Request::PublishDisplay(Some(first.id)))
+                .is_err()
+        );
+        assert_ne!(register(&mut host, 1, "{}"), register(&mut host, 2, "{}"));
+        let oversized = PlatformRegistration {
+            version: 1,
+            payload: "é".repeat(MAX_PLATFORM_PAYLOAD / 2 + 1),
+        };
+        assert!(
+            host.request(1, Request::RegisterView(Some(oversized)))
+                .is_err()
+        );
+
+        publish(&mut host, 2, Some(first.id)); // A display without control is ineligible.
+        assert_eq!(lookup(&mut host, 2, first.id), DestinationLookup::Absent);
+        publish(&mut host, 1, Some(first.id));
+        assert_eq!(lookup(&mut host, 1, first.id), DestinationLookup::Here);
+        let DestinationLookup::Elsewhere(selected) = lookup(&mut host, 2, first.id) else {
+            panic!("expected a remote destination");
+        };
+        assert_eq!(selected.view, 1);
+        assert_eq!(selected.terminal, first.id);
+        assert_eq!(selected.key, Some(key));
+        assert_eq!(selected.platform.as_ref().unwrap().payload, "{}");
+        assert!(valid(&mut host, 2, &selected));
+        assert_eq!(
+            host.manager
+                .host_session_entry(1, first.id)
+                .unwrap()
+                .control,
+            first.control
+        );
+        assert_eq!(size(&host, 1, first.id), (20, 80));
+
+        publish(&mut host, 1, Some(u64::MAX));
+        assert_eq!(lookup(&mut host, 2, first.id), DestinationLookup::Absent);
+        publish(&mut host, 1, Some(second.id));
+        assert_eq!(lookup(&mut host, 2, first.id), DestinationLookup::Absent);
+        assert!(!valid(&mut host, 2, &selected));
+        publish(&mut host, 1, Some(first.id));
+        assert!(!valid(&mut host, 2, &selected)); // A switch away and back still invalidates.
+        let DestinationLookup::Elsewhere(selected) = lookup(&mut host, 2, first.id) else {
+            panic!("expected a refreshed destination");
+        };
+        host.request(1, Request::RegisterView(None)).unwrap();
+        assert!(!valid(&mut host, 2, &selected));
+        assert!(matches!(
+            lookup(&mut host, 2, first.id),
+            DestinationLookup::Elsewhere(Destination { platform: None, .. })
+        ));
+        let Reply::Attached(_) = host.request(2, Request::Attach(first.id)).unwrap() else {
+            panic!("control transfer failed");
+        };
+        let DestinationLookup::Elsewhere(selected) = lookup(&mut host, 1, first.id) else {
+            panic!("expected the new controller");
+        };
+        assert_eq!(selected.view, 2);
+        host.event(Event::Disconnected(2));
+        assert_eq!(lookup(&mut host, 1, first.id), DestinationLookup::Absent);
+        assert!(!valid(&mut host, 1, &selected));
+        assert!(host.request(2, Request::PublishDisplay(None)).is_err());
+    }
+
+    #[test]
+    fn navigation_launch_observes_a_concurrent_winner_before_guarded_open() {
+        let mut host = host_with_clients();
+        register(&mut host, 1, "{}");
+        register(&mut host, 2, "{}");
+        let key = session_key("race");
+        let first = launch_with_policy(&mut host, 1, false, Some(key.clone()), true).unwrap();
+
+        // Even before the winning client publishes, a racing launch leaves the PTY alone.
+        for (key, only_if_empty) in [(Some(key), false), (None, true)] {
+            let request = launch_request(false, key, only_if_empty, true).unwrap();
+            assert!(
+                matches!(host.request(2, request).unwrap(), Reply::Existing(id) if id == first.id)
+            );
+        }
+        publish(&mut host, 1, Some(first.id));
+        let open = |fallback| Request::OpenExisting {
+            id: first.id,
+            fallback,
+        };
+        assert!(matches!(host.request(2, open(false)).unwrap(),
+            Reply::Destination(DestinationLookup::Elsewhere(destination)) if destination.view == 1));
+        assert!(matches!(host.request(1, open(false)).unwrap(),
+            Reply::Launched(terminal) if terminal.control == first.control));
+        assert!(matches!(host.request(2, open(true)).unwrap(),
+            Reply::Launched(terminal) if terminal.control.is_none()));
+        assert_eq!(
+            host.manager
+                .host_session_entry(1, first.id)
+                .unwrap()
+                .control,
+            first.control
+        );
+        assert_eq!(size(&host, 1, first.id), (20, 80));
+
+        publish(&mut host, 1, None);
+        assert!(matches!(host.request(2, open(true)).unwrap(),
+            Reply::Launched(terminal) if terminal.id == first.id && terminal.control.is_some()));
+        assert_eq!(host.manager.host_catalog(2, false).len(), 1);
     }
 
     #[test]

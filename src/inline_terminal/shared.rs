@@ -146,6 +146,91 @@ impl Session {
 }
 
 impl Manager {
+    fn command_connection(&self) -> io::Result<&host::Shared> {
+        self.remote
+            .as_ref()
+            .filter(|_| !self.preview)
+            .ok_or_else(|| io::Error::other("A shared Tracr session view is unavailable"))
+    }
+
+    pub(crate) fn register_view(
+        &self,
+        platform: Option<host::PlatformRegistration>,
+    ) -> io::Result<u64> {
+        self.command_connection()?
+            .borrow_mut()
+            .register_view(platform)
+    }
+
+    pub(crate) fn publish_display(&self, terminal: Option<u64>) -> io::Result<()> {
+        self.command_connection()?
+            .borrow_mut()
+            .ok(Request::PublishDisplay(terminal))
+    }
+
+    pub(crate) fn destination(&self, id: u64) -> io::Result<host::DestinationLookup> {
+        match self
+            .command_connection()?
+            .borrow_mut()
+            .call(Request::LookupDestination(id))?
+        {
+            Reply::Destination(destination) => Ok(destination),
+            _ => Err(io::Error::other("Unexpected terminal destination reply")),
+        }
+    }
+
+    pub(crate) fn revalidate_destination(
+        &self,
+        destination: host::Destination,
+    ) -> io::Result<bool> {
+        match self
+            .command_connection()?
+            .borrow_mut()
+            .call(Request::RevalidateDestination(destination))?
+        {
+            Reply::Validated(valid) => Ok(valid),
+            _ => Err(io::Error::other(
+                "Unexpected terminal destination validation reply",
+            )),
+        }
+    }
+
+    /// Open under the current host policy, or return the current destination without attaching.
+    /// The fallback views the terminal read-only while another view displays and controls it.
+    pub(crate) fn open_existing(
+        &mut self,
+        id: u64,
+        fallback: bool,
+    ) -> io::Result<Option<host::Destination>> {
+        let client = self.command_connection()?.clone();
+        let reply = client
+            .borrow_mut()
+            .call(Request::OpenExisting { id, fallback })?;
+        match reply {
+            Reply::Launched(terminal) => {
+                self.adopt_remote(client, *terminal);
+                Ok(None)
+            }
+            Reply::Destination(host::DestinationLookup::Elsewhere(destination)) => {
+                Ok(Some(destination))
+            }
+            _ => Err(io::Error::other("Unexpected terminal open reply")),
+        }
+    }
+
+    /// Keep reuse and attachment distinct when the host finds a concurrent launch.
+    /// Returns the already hosted terminal ID without opening it, or None after opening a new PTY.
+    pub(crate) fn launch_for_navigation(
+        &mut self,
+        command: &LaunchCommand,
+        key: Option<SessionKey>,
+        title: String,
+        only_if_empty: bool,
+    ) -> io::Result<Option<u64>> {
+        let client = self.command_connection()?.clone();
+        self.request_launch(client, command, key, title, only_if_empty, true)
+    }
+
     pub(crate) fn connected(client: host::Shared, preview: bool) -> Self {
         Self {
             remote: Some(client),
@@ -221,7 +306,20 @@ impl Manager {
         only_if_empty: bool,
     ) -> io::Result<()> {
         self.last_poll = None;
-        let client = self.remote.as_ref().expect("remote manager");
+        let client = self.remote.as_ref().expect("remote manager").clone();
+        self.request_launch(client, command, key, title, only_if_empty, false)
+            .map(|_| ())
+    }
+
+    fn request_launch(
+        &mut self,
+        client: host::Shared,
+        command: &LaunchCommand,
+        key: Option<SessionKey>,
+        title: String,
+        only_if_empty: bool,
+        observe_existing: bool,
+    ) -> io::Result<Option<u64>> {
         let reply = client.borrow_mut().call(Request::Launch {
             command: Box::new(command.into()),
             key,
@@ -229,24 +327,32 @@ impl Manager {
             size: host_size((self.area.height, self.area.width)),
             preview: self.preview,
             only_if_empty,
+            observe_existing,
         })?;
-        let Reply::Launched(terminal) = reply else {
-            return Err(io::Error::other("Unexpected terminal launch reply"));
-        };
+        match reply {
+            Reply::Launched(terminal) => {
+                self.adopt_remote(client, *terminal);
+                Ok(None)
+            }
+            Reply::Existing(id) if observe_existing => Ok(Some(id)),
+            _ => Err(io::Error::other("Unexpected terminal launch reply")),
+        }
+    }
+
+    fn adopt_remote(&mut self, client: host::Shared, terminal: host::Terminal) {
+        self.last_poll = None;
         let id = terminal.id;
         let folder = terminal.folder.path();
-        let session = Session::from_host(client.clone(), terminal);
         if let Some(existing) = self.sessions.iter_mut().find(|session| session.id == id) {
-            *existing = session;
+            existing.update_catalog(terminal);
         } else {
-            self.sessions.push(session);
+            self.sessions.push(Session::from_host(client, terminal));
         }
         self.known.insert(id);
         self.active = Some(id);
         if !self.preview {
             self.folder_views.insert(folder, id);
         }
-        Ok(())
     }
 
     pub(super) fn stop_remote_preview(&mut self) {
@@ -381,14 +487,13 @@ impl Manager {
                     .any(|s| s.preview_owner == Some(client) && s.stopping.is_none()))
     }
 
-    pub(crate) fn host_reuse_launch(
-        &mut self,
-        client: u64,
+    pub(crate) fn host_existing_launch(
+        &self,
         key: Option<&SessionKey>,
         folder: &std::path::Path,
         preview: bool,
         only_if_empty: bool,
-    ) -> io::Result<Option<host::Terminal>> {
+    ) -> io::Result<Option<u64>> {
         let mut matches = self.sessions.iter().filter(|session| {
             (key.is_some_and(|key| {
                 session
@@ -424,13 +529,32 @@ impl Manager {
         if preview || session.preview_owner.is_some() {
             return Err(io::Error::other("The session is already open."));
         }
-        let id = session.id;
-        self.host_attach(client, id)?;
-        Ok(self
-            .sessions
+        Ok(Some(session.id))
+    }
+
+    fn host_session(&self, id: u64) -> Option<&Session> {
+        self.sessions
             .iter()
-            .find(|session| session.id == id)
-            .map(|session| session.catalog_entry(client)))
+            .find(|s| s.id == id && s.preview_owner.is_none() && !s.is_closing())
+    }
+
+    pub(crate) fn host_has_session(&self, id: u64) -> bool {
+        self.host_session(id).is_some()
+    }
+
+    pub(crate) fn host_session_controller(
+        &self,
+        id: u64,
+    ) -> Option<(u64, u64, Option<&SessionKey>)> {
+        let session = self.host_session(id)?;
+        let (client, control) = session.controller?;
+        Some((client, control, self.conversation_key(session)))
+    }
+
+    pub(crate) fn host_session_entry(&self, client: u64, id: u64) -> io::Result<host::Terminal> {
+        self.host_session(id)
+            .map(|session| session.catalog_entry(client))
+            .ok_or_else(missing)
     }
 
     pub(crate) fn host_launch(
