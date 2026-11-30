@@ -3,7 +3,7 @@
 - Feature `switch-window-focus`
 - Criteria AC-01, AC-02, AC-03, AC-04, AC-05, AC-07, AC-10
 - Dependencies `[1, 2]`
-- Status blocked
+- Status in progress
 
 ## Outcome
 
@@ -21,4 +21,4 @@ Exercise keyboard and mouse routes from folders, sessions, worktrees, search and
 
 ## Progress and attempts
 
-No attempts recorded. Record each attempt's branch, worktree, starting tip, check results, and landed commit here.
+- Attempt 1 assigned to `based-task/switch-window-focus/task-3` at `/home/seb/Work/Based.Tracr/.worktrees/switch-window-focus-task-3`. Verify the starting tip from the coordinator record. Checks and landing pending.

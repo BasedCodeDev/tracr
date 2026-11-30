@@ -3,7 +3,7 @@
 - Feature `switch-window-focus`
 - Criteria AC-06, AC-07, AC-11
 - Dependencies `[]`
-- Status in progress
+- Status done
 
 ## Outcome
 
@@ -21,7 +21,7 @@ Run fixture tests for discovered, ambiguous, stale, and failed destinations with
 
 ## Progress and attempts
 
-- Attempt 1 assigned to `based-task/switch-window-focus/task-2` at `/home/seb/Work/Based.Tracr/.worktrees/switch-window-focus-task-2`. Verify the starting tip from the coordinator record. Checks and landing pending.
+- Attempt 1 assigned to `based-task/switch-window-focus/task-2` at `/home/seb/Work/Based.Tracr/.worktrees/switch-window-focus-task-2`. Started at a08fd687638be158c289221d6915971d07544d95. Landed a5b1becb5c9aeb0f7ba6b9c59d6e1e2ebd0f2b85 after all seven adapter tests passed again on the rebased result.
 
 ## Adapter contract and acceptance evidence
 
