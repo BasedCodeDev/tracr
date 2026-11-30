@@ -1,0 +1,24 @@
+# Task 5 · Transfer active Attention reviews and preview processes
+
+- Feature `switch-window-focus`
+- Criteria AC-09, AC-12, AC-14
+- Dependencies `[4]`
+- Status blocked
+
+## Outcome
+
+Transfer per-session active Attention review state and preview controls to the receiving view, including when both sessions are in review. Decouple running preview ownership from the originating TUI so a swap never restarts the process and existing output and controls remain available. Preserve existing preview safety and cleanup for normal stop, review exit, and stopped sessions.
+
+Q11 remains deferred.
+
+## Shared edit areas
+
+Checkout preview and Attention controller, terminal host and swap notification application.
+
+## Acceptance checks
+
+Exercise review before preview, while preview is running, and both views reviewing. Verify unchanged process identity and output continuation, and stop the preview from the receiving view.
+
+## Progress and attempts
+
+No attempts recorded. Record each attempt's branch, worktree, starting tip, check results, and landed commit here.
