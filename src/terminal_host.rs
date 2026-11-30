@@ -234,6 +234,13 @@ pub(crate) struct Client {
     notifications: Option<UnixStream>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DisplayNotice {
+    Idle,
+    Ready,
+    Lost,
+}
+
 impl Client {
     pub fn connect() -> Result<Shared, ConnectError> {
         let runtime = Runtime::open()?;
@@ -307,19 +314,24 @@ impl Client {
         self.notifications.as_ref().map(AsRawFd::as_raw_fd)
     }
 
-    pub(crate) fn take_display_notification(&mut self) -> bool {
+    pub(crate) fn take_display_notification(&mut self) -> DisplayNotice {
         let mut buffer = [0; 32];
         let Some(stream) = &mut self.notifications else {
-            return false;
+            return DisplayNotice::Idle;
         };
         match stream.read(&mut buffer) {
-            Ok(n) if n != 0 => true,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => false,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => true,
+            Ok(n) if n != 0 => DisplayNotice::Ready,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                DisplayNotice::Idle
+            }
             _ => {
                 self.notifications = None;
-                // Check through the command socket immediately on fallback.
-                true
+                DisplayNotice::Lost
             }
         }
     }
@@ -993,6 +1005,26 @@ mod tests {
         wake.pending.store(false, Ordering::Release);
         wake.signal();
         assert!(matches!(events.try_recv(), Ok(Event::OutputReady)));
+    }
+
+    #[test]
+    fn lost_notification_is_reported_once_and_leaves_command_socket_online() {
+        let (command, _command_peer) = UnixStream::pair().unwrap();
+        let (notification, mut publisher) = UnixStream::pair().unwrap();
+        notification.set_nonblocking(true).unwrap();
+        let mut client = Client {
+            stream: Some(command),
+            notifications: Some(notification),
+        };
+
+        assert!(client.take_display_notification() == DisplayNotice::Idle);
+        publisher.write_all(&[1]).unwrap();
+        assert!(client.take_display_notification() == DisplayNotice::Ready);
+        drop(publisher);
+        assert!(client.take_display_notification() == DisplayNotice::Lost);
+        assert!(client.notification_fd().is_none());
+        assert!(client.take_display_notification() == DisplayNotice::Idle);
+        assert!(client.online());
     }
 
     #[tokio::test]

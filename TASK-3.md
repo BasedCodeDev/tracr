@@ -3,7 +3,7 @@
 - Feature — Native-feeling typing in Tracr
 - Spec criteria — LAT-04, LAT-05
 - Blocking task IDs — [2]
-- Status — blocked
+- Status — done
 
 ## Outcome
 
@@ -36,5 +36,11 @@ terminal-host fixture coverage introduced by Task 2.
 
 ## Progress and verification
 
-- Waiting for strict startup negotiation and diagnostics in Task 2.
-- Verification results — pending.
+- A dropped side channel is removed from polling, triggers a display refresh,
+  and shows a persistent status. The opt-in trace records the loss after
+  startup has settled.
+- Seven terminal host unit tests passed. The disposable
+  `terminal_transport_check.py` and `startup_trace_check.py` passed. The
+  test dropped only the owner's side channel, verified one loss event and
+  ordered input with visible echo, then attached another window to the same
+  child with working notifications.

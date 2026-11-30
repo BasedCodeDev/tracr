@@ -43,6 +43,8 @@ class NotificationProxy:
         self.listener = listener
         self.destination = destination
         self.reject = threading.Event()
+        self.channels = []
+        self.channels_lock = threading.Lock()
         self.stopped = threading.Event()
         self.thread = threading.Thread(target=self.accept, daemon=True)
         self.listener.settimeout(.1)
@@ -68,9 +70,12 @@ class NotificationProxy:
                 request = frame(peer)
                 if not request:
                     return
-                if request[4:] == b'"NotificationChannel"' and self.reject.is_set():
-                    self.reject.clear()
-                    return
+                if request[4:] == b'"NotificationChannel"':
+                    if self.reject.is_set():
+                        self.reject.clear()
+                        return
+                    with self.channels_lock:
+                        self.channels.append(peer)
                 upstream.sendall(request)
                 while True:
                     ready, _, _ = select.select([peer, upstream], [], [])
@@ -86,6 +91,10 @@ class NotificationProxy:
     def close(self):
         self.stopped.set()
         self.thread.join()
+
+    def drop_first_subscription(self):
+        with self.channels_lock:
+            self.channels[0].shutdown(socket.SHUT_RDWR)
 
 
 @contextmanager
@@ -145,18 +154,14 @@ class Fixture:
         self.windows.append(terminal)
         return terminal
 
+    def trace_events(self, terminal, stage, event):
+        return [record for path in terminal.trace.glob('tracr-startup-*.jsonl')
+                for line in path.read_bytes().splitlines(keepends=True) if line.endswith(b'\n')
+                if (record := json.loads(line))['stage'] == stage and record['event'] == event]
+
     def expect_trace(self, terminal, stage, event='mark', count=3):
-        def matched():
-            for path in terminal.trace.glob('tracr-startup-*.jsonl'):
-                for line in path.read_bytes().splitlines(keepends=True):
-                    if not line.endswith(b'\n'):
-                        continue
-                    record = json.loads(line)
-                    if record['stage'] == stage and record['event'] == event:
-                        assert record.get('count') == count, record
-                        return True
-            return False
-        terminal.wait(matched)
+        terminal.wait(lambda: self.trace_events(terminal, stage, event))
+        assert [record.get('count') for record in self.trace_events(terminal, stage, event)] == [count]
 
     def start_composer(self, terminal):
         terminal.wait(terminal.drawer_focused)
@@ -209,12 +214,23 @@ def current_host(binary, fixture, proxy):
     owner.send(b'b')
     owner.expect('SHARED-UPDATE-1')
     rejected.finish()
+
+    fixture.expect_trace(owner, 'startup_settled', count=None)
+    proxy.drop_first_subscription()
+    owner.expect('Terminal updates degraded')
+    fixture.expect_trace(owner, 'terminal_host_notifications_lost', 'host')
+    # Read the live echo and the child's input log after only the side channel closes.
+    owner.send(b'jkb')
+    owner.expect('SHARED-UPDATE-2')
+    assert (fixture.root / 'terminal-input.bin').read_bytes() == b'bjkb'
+
     reopened = fixture.open(binary)
     fixture.expect_trace(reopened, 'terminal_host_notifications')
     fixture.attach(reopened)
     reopened.send(b'b')
-    reopened.expect('SHARED-UPDATE-2')
-    owner.expect('SHARED-UPDATE-2')
+    reopened.expect('SHARED-UPDATE-3')
+    owner.expect('SHARED-UPDATE-3')
+    fixture.expect_trace(owner, 'terminal_host_notifications_lost', 'host')
     assert json.loads((fixture.root / 'launch.json').read_text())['pid'] == pid
     assert len(list(fixture.root.glob('launch-*.json'))) == 1
     reopened.send(b'x')
@@ -243,7 +259,7 @@ def main():
                 current_host(args.binary, fixture, proxy)
             finally:
                 fixture.close()
-    print('terminal host negotiation and live-session sharing passed')
+    print('host negotiation, notification loss, and live-session sharing passed')
 
 
 if __name__ == '__main__':

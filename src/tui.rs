@@ -1,6 +1,7 @@
 use crate::activity_animation::{ActivityAnimation, IDLE_COLOR, WAITING_COLOR};
 use crate::browser::{Browser, Discovery, FolderFilter, FolderRow, safe_text};
 use crate::scrollbar;
+use crate::terminal_host::DisplayNotice;
 use crossterm::{
     event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
     execute,
@@ -23,6 +24,9 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+
+const TERMINAL_UPDATE_WARNING: &str =
+    "Terminal updates degraded · Reopen Tracr to restore notifications";
 
 mod attention;
 pub(crate) mod bindings;
@@ -628,6 +632,8 @@ pub struct View {
     pub layout_mode: std::cell::Cell<LayoutMode>,
     pub terminals: std::cell::RefCell<crate::inline_terminal::Manager>,
     #[doc(hidden)]
+    pub terminal_updates_degraded: bool,
+    #[doc(hidden)]
     pub activity_animation: ActivityAnimation,
     #[doc(hidden)]
     pub terminal_background: Option<[u8; 3]>,
@@ -722,6 +728,7 @@ impl Default for View {
             hidden_dialogs: Default::default(),
             layout_mode: Default::default(),
             terminals: Default::default(),
+            terminal_updates_degraded: false,
             activity_animation: Default::default(),
             terminal_background: None,
             session_preview: Default::default(),
@@ -1917,6 +1924,9 @@ fn browser_footer(_area: Rect, browser: &Browser, view: &View) -> (String, u16) 
             ));
         }
     }
+    if view.terminal_updates_degraded {
+        issues.push(TERMINAL_UPDATE_WARNING.into());
+    }
     let message = if view.preparing {
         "Preparing resume… Esc cancels".into()
     } else if let Some(notice) = view.attention.notice() {
@@ -2244,8 +2254,12 @@ fn draw_fullscreen_terminal(
             .active
             .map(|id| view.checkout_preview.label(id))
             .unwrap_or_default();
-        let controls = std::iter::once(("[Drawer]", Some(mouse::Target::Drawer))).chain(
-            preview.split(" · ").map(|part| {
+        let controls = std::iter::once(("[Drawer]", Some(mouse::Target::Drawer)))
+            .chain(
+                view.terminal_updates_degraded
+                    .then_some((TERMINAL_UPDATE_WARNING, None)),
+            )
+            .chain(preview.split(" · ").map(|part| {
                 (
                     part,
                     match part {
@@ -2254,8 +2268,7 @@ fn draw_fullscreen_terminal(
                         _ => None,
                     },
                 )
-            }),
-        );
+            }));
         for (i, (label, target)) in controls.enumerate() {
             let label = view.bindings.coding_footer(label);
             let gap = match i {
@@ -2280,8 +2293,13 @@ fn draw_fullscreen_terminal(
             if let Some(target) = target {
                 hits.add(field, target);
             }
+            let color = if label == TERMINAL_UPDATE_WARNING {
+                Color::Yellow
+            } else {
+                Color::Cyan
+            };
             frame.render_widget(
-                Paragraph::new(label).style(Style::default().fg(Color::Cyan)),
+                Paragraph::new(label).style(Style::default().fg(color)),
                 field,
             );
             bar.x += width;
@@ -8168,6 +8186,7 @@ pub async fn run_with_browser_settings(
         view.checkout_preview.set_config(config);
     }
     let host_protocol = Some(usize::from(crate::terminal_host::VERSION));
+    let terminal_host_trace = trace.clone();
     let host = match crate::terminal_host::Client::connect() {
         Ok(host) => {
             trace.mark("terminal_host_notifications", host_protocol);
@@ -8277,9 +8296,18 @@ pub async fn run_with_browser_settings(
             if terminal_copy.is_none() {
                 if let Some(text)=view.terminals.borrow_mut().copy_request.take() {terminal_copy=Some(tokio::spawn(crate::clipboard::copy(text)));}
             }
-            if host.borrow_mut().take_display_notification() {
+            let display_notice = host.borrow_mut().take_display_notification();
+            if display_notice != DisplayNotice::Idle {
                 view.terminals.get_mut().wake_display_poll();
                 view.session_preview.get_mut().terminals.wake_display_poll();
+            }
+            if display_notice == DisplayNotice::Lost {
+                view.terminal_updates_degraded = true;
+                terminal_host_trace.terminal_host(
+                    "terminal_host_notifications_lost",
+                    crate::terminal_host::VERSION,
+                );
+                idle.wake();
             }
             if tick_session_preview(&browser, &view) { idle.wake(); }
             let (terminal_changed, terminal_exits) = view.terminals.borrow_mut().poll();
