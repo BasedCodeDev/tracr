@@ -3,7 +3,7 @@
 - Feature `switch-window-focus`
 - Criteria AC-01, AC-02, AC-03, AC-04, AC-05, AC-07, AC-10
 - Dependencies `[1, 2]`
-- Status done
+- Status in progress
 
 ## Outcome
 
@@ -27,6 +27,7 @@ Exercise keyboard and mouse routes from folders, sessions, worktrees, search and
 - The two-view tests exercised real terminal-host command sockets and a synthetic PTY. They covered a focus-only success fixture, concurrent launch reuse, keyboard and mouse Search, Move to in the picker, actual terminal display under a picker, Spectate here and View here preserving control on Enter, and View here taking input after the other display cleared. Live compositor and Herdr evidence is recorded in Task 2.
 - `env -u TRACR_DEV_CONTROL cargo clippy --locked --offline --target-dir .tmp/task-3-target --lib --no-deps` passed with two existing Git list rendering warnings. Rustfmt on the changed Rust files and `git diff --check` passed.
 - Landed 523711648a455624de642f58d69dab816f39012f after 350 library, 44 browsing and 3 search tests passed again, with 5 ignored. The rebased binary moved keyboard focus from a disposable Tracr Open sessions picker to an existing fullscreen Tracr window on another Hyprland workspace. The following keystroke produced output in the selected session. Both fixture windows and their isolated host were cleaned up.
+- Attempt 2 assigned to `based-task/switch-window-focus/task-3-retry-2` at `/home/seb/Work/Based.Tracr/.worktrees/switch-window-focus-task-3-retry-2`. Reopened AC-02, AC-06, and AC-07 on an intermittent live startup failure. In the disposable Hyprland and Foot fixture, the target was shown with the exact active controller but the host destination had no platform registration. An earlier repetition had attached locally. Resolve the startup timing and keep exact window matching. Rerun repeated startup and live focus, including the case where capture is unavailable on the first attempt. The prior implementation remains landed.
 
 ## Handoff
 
