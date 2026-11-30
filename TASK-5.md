@@ -3,7 +3,7 @@
 - Feature `switch-window-focus`
 - Criteria AC-09, AC-12, AC-14
 - Dependencies `[4, 9]`
-- Status in progress
+- Status done
 
 ## Outcome
 
@@ -29,6 +29,7 @@ Exercise review before preview, while preview is running, and both views reviewi
 - `cargo build --locked --offline --target-dir .tmp/b --bin tracr` and the existing `tests/fixtures/app-server/checkout_preview_check.py .tmp/b/debug/tracr` passed. The interactive run used `PYTHONDONTWRITEBYTECODE=1`, a shortened temporary directory prefix for the Linux socket path limit, an isolated terminal host, and a synthetic Codex daemon. It exercised approval, explicit retry, settings changes, and preview process-group cleanup on owning-window exit.
 
 - Rustfmt on changed Rust files and git diff --check passed. cargo clippy --locked --offline --target-dir .tmp/b --lib --no-deps passed with the existing Attention and Git list warnings.
+- Landed 9ea4636923e5680b3a3f0df542b5d6ad1eefa4e3 after preserving both global Attention shortcuts and review transfer through the rebase. All 359 library, 44 browsing, 7 live-status, and 3 search tests passed again, with five ignored. Combined synthetic `checkout_preview_check.py`, `attention_legacy_check.py`, and `drawer_check.py` passed.
 
 ## Handoff
 

@@ -3,7 +3,7 @@
 - Feature `switch-window-focus`
 - Criteria AC-01, AC-02, AC-03, AC-04, AC-05, AC-06, AC-07, AC-08, AC-09, AC-10, AC-11, AC-12, AC-13, AC-14, AC-15, AC-16, AC-17, AC-18, AC-19, AC-20
 - Dependencies `[5, 6]`
-- Status blocked
+- Status in progress
 
 ## Outcome
 
@@ -21,4 +21,4 @@ Run relevant synthetic multiprocess PTY acceptance and direct live focus checks.
 
 ## Progress and attempts
 
-No attempts recorded. Record each attempt's branch, worktree, starting tip, check results, and landed commit here.
+- Attempt 1 assigned to `based-task/switch-window-focus/task-7` at `/home/seb/Work/Based.Tracr/.worktrees/switch-window-focus-task-7`. Verify the starting tip from the coordinator record. Checks and landing pending.
