@@ -193,7 +193,37 @@ pub(crate) struct Destination {
     pub key: Option<SessionKey>,
     pub platform: Option<PlatformRegistration>,
     display_generation: u64,
+    conversation_revision: u64,
     control: u64,
+}
+
+impl Destination {
+    pub(crate) fn navigation_target(&self) -> NavigationTarget {
+        NavigationTarget {
+            id: self.terminal,
+            key: self.key.clone(),
+            conversation_revision: Some(self.conversation_revision),
+        }
+    }
+}
+
+/// Guard an existing terminal by the caller's known session identity and,
+/// for a previously selected destination, the host's conversation revision.
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct NavigationTarget {
+    pub id: u64,
+    pub key: Option<SessionKey>,
+    pub conversation_revision: Option<u64>,
+}
+
+impl NavigationTarget {
+    pub(crate) fn new(id: u64, key: Option<&SessionKey>) -> Self {
+        Self {
+            id,
+            key: key.cloned(),
+            conversation_revision: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -257,14 +287,10 @@ pub(crate) enum Request {
     LookupDestination(u64),
     RevalidateDestination(Destination),
     OpenExisting {
-        id: u64,
+        target: NavigationTarget,
         fallback: bool,
-        key: Option<SessionKey>,
     },
-    Spectate {
-        id: u64,
-        key: Option<SessionKey>,
-    },
+    Spectate(NavigationTarget),
     Poll {
         preview: bool,
         active: Option<u64>,
@@ -1002,6 +1028,7 @@ impl Host {
 
     fn destination(&self, id: u64) -> Option<Destination> {
         let (view, control, key) = self.manager.host_session_controller(id)?;
+        let conversation_revision = self.manager.host_conversation_revision(id)?;
         let registration = self.clients.get(&view)?.view.as_ref()?;
         (registration.pending_swap.is_none() && registration.display.terminal == Some(id)).then(
             || Destination {
@@ -1010,6 +1037,7 @@ impl Host {
                 key: key.cloned(),
                 platform: registration.platform.clone(),
                 display_generation: registration.generation,
+                conversation_revision,
                 control,
             },
         )
@@ -1228,15 +1256,14 @@ impl Host {
             Request::RevalidateDestination(destination) => Ok(Reply::Validated(
                 self.destination(destination.terminal).as_ref() == Some(&destination),
             )),
-            Request::OpenExisting { id, fallback, key } => {
+            Request::OpenExisting { target, fallback } => {
+                let id = target.id;
                 if self.swap_in_progress(id) {
                     return Err(io::Error::other(
                         "This session is being swapped. Try opening it again shortly.",
                     ));
                 }
-                if let Some(key) = key.as_ref() {
-                    self.manager.host_check_conversation(id, key)?;
-                }
+                self.manager.host_check_navigation_target(&target)?;
                 match self.destination(id) {
                     Some(destination) if destination.view == client => (),
                     Some(_) if fallback => (),
@@ -1253,11 +1280,9 @@ impl Host {
                     .host_session_entry(client, id)
                     .map(Reply::launched)
             }
-            Request::Spectate { id, key } => {
-                if let Some(key) = key.as_ref() {
-                    manager.host_check_conversation(id, key)?;
-                }
-                let terminal = manager.host_session_entry(client, id)?;
+            Request::Spectate(target) => {
+                manager.host_check_navigation_target(&target)?;
+                let terminal = manager.host_session_entry(client, target.id)?;
                 if terminal.control.is_some() {
                     return Err(io::Error::other("This view already controls the session"));
                 }
@@ -1738,7 +1763,10 @@ pub(crate) mod tests {
             );
             let terminal = first.active.unwrap();
             first.publish_display(Some(terminal)).unwrap();
-            let Some(destination) = second.open_existing(terminal, false, None).unwrap() else {
+            let Some(destination) = second
+                .open_existing(NavigationTarget::new(terminal, None), false)
+                .unwrap()
+            else {
                 panic!("expected a wire destination");
             };
             assert_eq!(destination.view, first_view);
@@ -1750,7 +1778,12 @@ pub(crate) mod tests {
                 DestinationLookup::Absent
             );
             assert!(!second.revalidate_destination(destination).unwrap());
-            assert_eq!(second.open_existing(terminal, false, None).unwrap(), None);
+            assert_eq!(
+                second
+                    .open_existing(NavigationTarget::new(terminal, None), false)
+                    .unwrap(),
+                None
+            );
             assert_eq!(second.active, Some(terminal));
         });
     }
@@ -1938,6 +1971,133 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn legacy_title_navigation_checks_session_source_and_host_revision() {
+        let mut host = host_with_clients();
+        register(&mut host, 1, "{}");
+        register(&mut host, 2, "{}");
+        let home = Path::new("/legacy-codex-fixture");
+        let provider = crate::domain::ProviderId("codex".into());
+        let source_id = crate::config::source_id(&provider, home);
+        let key = |native_id: &str| SessionKey {
+            provider: provider.clone(),
+            source_id: source_id.clone(),
+            native_id: native_id.into(),
+        };
+        let original = key("01a20206-cc1c-7902-b7de-aaaaa1234567");
+        let switched = key("01a20206-cc1c-7902-b7de-bbbbb1234567");
+        let script = format!(
+            "stty -echo; printf '\\033]0;{original}...\\007'; read -r _; \
+             printf '\\033]0;{switched}...\\007'; read -r _; \
+             printf '\\033]0;{original}...\\007'; read -r _",
+            original = &original.native_id[..29],
+            switched = &switched.native_id[..29],
+        );
+        let Reply::Launched(terminal) = host
+            .request(
+                1,
+                Request::Launch {
+                    command: Box::new(Launch::from(&LaunchCommand {
+                        executable: "/bin/sh".into(),
+                        cwd: std::env::current_dir().unwrap(),
+                        args: vec![
+                            "-c".into(),
+                            script.into(),
+                            "-c".into(),
+                            crate::providers::codex::SESSION_ID_TITLE.into(),
+                        ],
+                        env: vec![("CODEX_HOME".into(), home.as_os_str().into())],
+                    })),
+                    key: None,
+                    title: "legacy title fixture".into(),
+                    size: (20, 80),
+                    preview: false,
+                    only_if_empty: false,
+                    observe_existing: false,
+                },
+            )
+            .unwrap()
+        else {
+            panic!("fixture terminal did not launch");
+        };
+        let id = terminal.id;
+        let wait_for_revision = |host: &mut Host, revision| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while host.manager.host_conversation_revision(id) != Some(revision) {
+                host.tick();
+                assert!(Instant::now() < deadline, "title revision not observed");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let open = |key: &SessionKey| Request::OpenExisting {
+            target: NavigationTarget::new(id, Some(key)),
+            fallback: false,
+        };
+        wait_for_revision(&mut host, 1);
+        publish(&mut host, 1, Some(id));
+        let Reply::Destination(DestinationLookup::Elsewhere(selected)) =
+            host.request(2, open(&original)).unwrap()
+        else {
+            panic!("shortened title did not resolve to the selected session");
+        };
+        assert!(selected.key.is_none());
+        assert!(host.manager.host_check_conversation(id, &original).is_err());
+        assert!(matches!(
+            host.request(1, open(&original)).unwrap(),
+            Reply::Launched(opened) if opened.id == id && opened.control == terminal.control
+        ));
+        let mut different_home = original.clone();
+        different_home.source_id =
+            crate::config::source_id(&provider, Path::new("/another-codex-fixture"));
+        let mut different_provider = original.clone();
+        different_provider.provider = crate::domain::ProviderId("other".into());
+        let incomplete = key(&original.native_id[..29]);
+        for rejected in [&switched, &different_home, &different_provider, &incomplete] {
+            assert!(host.request(2, open(rejected)).is_err());
+        }
+        let target = selected.navigation_target();
+        assert!(matches!(
+            host.request(2, Request::Spectate(target.clone())).unwrap(),
+            Reply::Launched(opened) if opened.id == id && opened.control.is_none()
+        ));
+
+        let advance = |host: &mut Host| {
+            host.request(
+                1,
+                Request::Input(id, terminal.control.unwrap(), b"\n".to_vec()),
+            )
+            .unwrap();
+        };
+        advance(&mut host);
+        wait_for_revision(&mut host, 2);
+        assert!(!valid(&mut host, 2, &selected));
+        assert!(host.request(2, open(&original)).is_err());
+        assert!(matches!(
+            host.request(2, open(&switched)).unwrap(),
+            Reply::Destination(DestinationLookup::Elsewhere(_))
+        ));
+        assert!(host.request(2, Request::Spectate(target.clone())).is_err());
+
+        advance(&mut host);
+        wait_for_revision(&mut host, 3);
+        assert!(!valid(&mut host, 2, &selected));
+        publish(&mut host, 1, None);
+        assert!(
+            host.request(
+                2,
+                Request::OpenExisting {
+                    target,
+                    fallback: true
+                }
+            )
+            .is_err()
+        );
+        assert!(matches!(
+            host.request(2, open(&original)).unwrap(),
+            Reply::Launched(opened) if opened.id == id && opened.control.is_some()
+        ));
+    }
+
+    #[test]
     fn navigation_launch_observes_a_concurrent_winner_before_guarded_open() {
         let mut host = host_with_clients();
         register(&mut host, 1, "{}");
@@ -1954,9 +2114,8 @@ pub(crate) mod tests {
         }
         publish(&mut host, 1, Some(first.id));
         let open = |fallback| Request::OpenExisting {
-            id: first.id,
+            target: NavigationTarget::new(first.id, None),
             fallback,
-            key: None,
         };
         assert!(matches!(host.request(2, open(false)).unwrap(),
             Reply::Destination(DestinationLookup::Elsewhere(destination)) if destination.view == 1));

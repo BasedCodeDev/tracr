@@ -175,7 +175,8 @@ fn publication_and_review_follow_the_exact_hosted_session() {
         b.publish_display(Some(tb)).unwrap();
         let pending = select(&c, &[], &kb, tb);
         assert!(c.revalidate_attention(&pending).unwrap());
-        a.spectate(tb, Some(&kb)).unwrap();
+        a.spectate(crate::terminal_host::NavigationTarget::new(tb, Some(&kb)))
+            .unwrap();
         assert!(a.activate(tb));
         a.publish_display(Some(tb)).unwrap();
         assert!(!b.publish_attention(tb, &kb, None).unwrap());
@@ -232,7 +233,11 @@ fn flag_only_wait_keeps_its_identity_when_the_controller_changes() {
                 .unwrap()
         );
 
-        b.spectate(terminal, Some(&key)).unwrap();
+        b.spectate(crate::terminal_host::NavigationTarget::new(
+            terminal,
+            Some(&key),
+        ))
+        .unwrap();
         assert!(b.activate(terminal));
         b.publish_display(Some(terminal)).unwrap();
         assert!(

@@ -10,8 +10,8 @@ use crate::{
     modal,
     session_focus::{self, FocusError, REGISTRATION_VERSION},
     terminal_host::{
-        Destination, DestinationLookup, PlatformRegistration, StopConfirmation, SwapSource,
-        SwappedView,
+        Destination, DestinationLookup, NavigationTarget, PlatformRegistration, StopConfirmation,
+        SwapSource, SwappedView,
     },
 };
 
@@ -174,7 +174,15 @@ pub(super) fn open_key(
     id: u64,
     key: Option<&SessionKey>,
 ) -> OpenOutcome {
-    open_with_focus(browser, view, id, key, |terminals, destination| {
+    open_target(browser, view, NavigationTarget::new(id, key))
+}
+
+pub(super) fn open_target(
+    browser: &mut Browser,
+    view: &mut View,
+    target: NavigationTarget,
+) -> OpenOutcome {
+    open_with_focus(browser, view, target, |terminals, destination| {
         focus_session_destination(terminals, destination, || true)
     })
 }
@@ -182,10 +190,10 @@ pub(super) fn open_key(
 fn open_with_focus(
     browser: &mut Browser,
     view: &mut View,
-    id: u64,
-    key: Option<&SessionKey>,
+    target: NavigationTarget,
     focus: impl FnOnce(&Manager, &Destination) -> Result<(), FocusError>,
 ) -> OpenOutcome {
+    let id = target.id;
     let previous = view.terminals.borrow().active;
     if !view.terminals.borrow().is_hosted() {
         super::open_terminal(view, id);
@@ -196,7 +204,7 @@ fn open_with_focus(
         return OpenOutcome::Opened;
     }
 
-    let attachment = view.terminals.borrow_mut().open_existing(id, false, key);
+    let attachment = view.terminals.borrow_mut().open_existing(target, false);
     match attachment {
         Ok(None) => {
             open_local(browser, view, id, previous);
@@ -206,8 +214,7 @@ fn open_with_focus(
             Ok(()) => OpenOutcome::Jumped,
             Err(error) => {
                 view.session_jump_failure = Some(JumpFailure {
-                    id,
-                    key: destination.key,
+                    target: destination.navigation_target(),
                     error,
                     focus: 0,
                 });
@@ -230,9 +237,10 @@ pub(super) fn open_conversation_terminal(
     Action::Continue
 }
 
-pub(super) fn spectate(browser: &mut Browser, view: &mut View, id: u64, key: Option<&SessionKey>) {
+pub(super) fn spectate(browser: &mut Browser, view: &mut View, target: NavigationTarget) {
+    let id = target.id;
     let previous = view.terminals.borrow().active;
-    let result = view.terminals.borrow_mut().spectate(id, key);
+    let result = view.terminals.borrow_mut().spectate(target);
     match result {
         Ok(()) => open_local(browser, view, id, previous),
         Err(error) => {
@@ -403,8 +411,7 @@ pub(super) fn finish_resume_preview(browser: &Browser, view: &mut View, key: &Se
 }
 
 pub struct JumpFailure {
-    id: u64,
-    key: Option<SessionKey>,
+    target: NavigationTarget,
     error: FocusError,
     pub(super) focus: usize,
 }
@@ -457,12 +464,12 @@ pub(super) fn handle_jump_failure(browser: &mut Browser, view: &mut View, key: K
             };
             let failure = view.session_jump_failure.take().expect("open move dialog");
             if view_here {
-                let id = failure.id;
+                let id = failure.target.id;
                 let previous = view.terminals.borrow().active;
-                let opened =
-                    view.terminals
-                        .borrow_mut()
-                        .open_existing(id, true, failure.key.as_ref());
+                let opened = view
+                    .terminals
+                    .borrow_mut()
+                    .open_existing(failure.target, true);
                 match opened {
                     Ok(_) => open_local(browser, view, id, previous),
                     Err(error) => {
@@ -578,15 +585,20 @@ pub(super) mod tests {
             let unmatched = "does not match";
             browser.query = unmatched.into();
             assert!(
-                open_with_focus(browser, view, id, Some(&key), |terminals, destination| {
-                    assert_eq!(destination.terminal, id);
-                    assert!(
-                        terminals
-                            .revalidate_destination(destination.clone())
-                            .unwrap()
-                    );
-                    Ok(())
-                }) == OpenOutcome::Jumped
+                open_with_focus(
+                    browser,
+                    view,
+                    NavigationTarget::new(id, Some(&key)),
+                    |terminals, destination| {
+                        assert_eq!(destination.terminal, id);
+                        assert!(
+                            terminals
+                                .revalidate_destination(destination.clone())
+                                .unwrap()
+                        );
+                        Ok(())
+                    }
+                ) == OpenOutcome::Jumped
             );
             assert_eq!(view.terminals.borrow().active, None);
             assert!(view.editing);
@@ -643,7 +655,7 @@ pub(super) mod tests {
             assert!(view.session_jump_failure.is_some());
             assert_eq!(keypress(view, browser, KeyCode::Esc), Action::Continue);
             view.open_sessions = None;
-            spectate(browser, view, id, None);
+            spectate(browser, view, NavigationTarget::new(id, None));
             assert_eq!(view.terminals.borrow().active, Some(id));
             let enter = KeyEvent::from(KeyCode::Enter);
             view.terminals
@@ -1039,8 +1051,15 @@ pub(super) mod tests {
             first.poll();
             browser.set_hosted_sessions(first.hosted_sessions(&browser));
             // A previously cached spectator must gain input after the swap.
-            first.spectate(b, Some(&stop_key)).unwrap();
-            assert!(first.open_existing(a, false, None).unwrap().is_none());
+            first
+                .spectate(NavigationTarget::new(b, Some(&stop_key)))
+                .unwrap();
+            assert!(
+                first
+                    .open_existing(NavigationTarget::new(a, None), false)
+                    .unwrap()
+                    .is_none()
+            );
 
             let mut requester = View::default();
             *requester.terminals.get_mut() = first;
@@ -1204,7 +1223,7 @@ pub(super) mod tests {
     #[test]
     fn session_navigation_registers_the_drawn_terminal_under_the_picker() {
         paired_session(|browser, view, _, _, id, _| {
-            spectate(browser, view, id, None);
+            spectate(browser, view, NavigationTarget::new(id, None));
             view.open_sessions = Some(OpenSessionPicker::default());
             let mut display =
                 ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 20)).unwrap();

@@ -19,6 +19,7 @@ impl Session {
             waiting_sequence: 0,
             title: terminal.title,
             title_thread: terminal.title_thread,
+            conversation_revision: 0,
             tracks_title: terminal.tracks_title,
             switched_conversation: terminal.switched_conversation,
             folder: terminal.folder.path(),
@@ -440,16 +441,13 @@ impl Manager {
     /// The fallback views the terminal read-only while another view displays and controls it.
     pub(crate) fn open_existing(
         &mut self,
-        id: u64,
+        target: host::NavigationTarget,
         fallback: bool,
-        key: Option<&SessionKey>,
     ) -> io::Result<Option<host::Destination>> {
         let client = self.command_connection()?.clone();
-        let reply = client.borrow_mut().call(Request::OpenExisting {
-            id,
-            fallback,
-            key: key.cloned(),
-        })?;
+        let reply = client
+            .borrow_mut()
+            .call(Request::OpenExisting { target, fallback })?;
         match reply {
             Reply::Launched(terminal) => {
                 let spectating = fallback && terminal.control.is_none();
@@ -463,12 +461,9 @@ impl Manager {
         }
     }
 
-    pub(crate) fn spectate(&mut self, id: u64, key: Option<&SessionKey>) -> io::Result<()> {
+    pub(crate) fn spectate(&mut self, target: host::NavigationTarget) -> io::Result<()> {
         let client = self.command_connection()?.clone();
-        let reply = client.borrow_mut().call(Request::Spectate {
-            id,
-            key: key.cloned(),
-        })?;
+        let reply = client.borrow_mut().call(Request::Spectate(target))?;
         let Reply::Launched(terminal) = reply else {
             return Err(io::Error::other("Unexpected terminal spectate reply"));
         };
@@ -823,6 +818,35 @@ impl Manager {
             ));
         }
         Ok(())
+    }
+
+    pub(crate) fn host_check_navigation_target(
+        &self,
+        target: &host::NavigationTarget,
+    ) -> io::Result<()> {
+        let terminal = self.host_session(target.id).ok_or_else(missing)?;
+        let same_revision = target
+            .conversation_revision
+            .is_none_or(|revision| terminal.conversation_revision == revision);
+        let same_key = target.key.as_ref().is_none_or(|key| {
+            if let Some(exact) = self.conversation_key(terminal) {
+                return exact == key;
+            }
+            // The view resolves shortened legacy titles to full keys. Corroborate
+            // the selection against the live title and its configured source.
+            crate::providers::codex::is_thread_id(&key.native_id)
+                && terminal.matches_conversation(key)
+        });
+        if !same_revision || !same_key {
+            return Err(io::Error::other(
+                "This terminal now displays a different session",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn host_conversation_revision(&self, id: u64) -> Option<u64> {
+        Some(self.host_session(id)?.conversation_revision)
     }
 
     pub(crate) fn host_has_session(&self, id: u64) -> bool {

@@ -160,6 +160,7 @@ pub(crate) struct Session {
     waiting_sequence: u64,
     pub(crate) title: String,
     title_thread: Option<titles::Thread>,
+    conversation_revision: u64,
     tracks_title: bool,
     switched_conversation: bool,
     pub(crate) folder: std::path::PathBuf,
@@ -978,6 +979,7 @@ impl Manager {
             waiting_sequence: 0,
             title,
             title_thread: None,
+            conversation_revision: 0,
             tracks_title: title_source.is_some(),
             switched_conversation: false,
             folder: command.cwd.clone(),
@@ -1077,13 +1079,14 @@ impl Manager {
                                 Some(thread) => !thread.matches_key(key),
                                 None => s.title_thread.is_some(),
                             });
-                            if s.title_thread != observed
-                                && (s.title_thread.is_some() || leaves_launch)
-                            {
-                                // Activity emitted before the identity changed belongs to the old thread.
-                                s.codex_activity = None;
-                                s.codex_started_at = None;
-                                s.codex_waiting = None;
+                            if s.title_thread != observed {
+                                s.conversation_revision += 1;
+                                if s.title_thread.is_some() || leaves_launch {
+                                    // Activity emitted before the identity changed belongs to the old thread.
+                                    s.codex_activity = None;
+                                    s.codex_started_at = None;
+                                    s.codex_waiting = None;
+                                }
                             }
                             // After an in-terminal switch, attach through the terminal ID.
                             s.switched_conversation |= leaves_launch;

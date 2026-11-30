@@ -7815,20 +7815,20 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
             }
             return Action::Continue;
         }
-        Command::MoveToSession(id) | Command::SpectateSession(id) => {
-            let key = view.help_entries.as_ref().and_then(|entries| {
+        Command::MoveToSession(_) | Command::SpectateSession(_) => {
+            if let Some(target) = view.help_entries.as_ref().and_then(|entries| {
                 entries
                     .iter()
                     .find(|entry| entry.command == command)?
                     .destination
-                    .as_ref()?
-                    .key
-                    .clone()
-            });
-            if matches!(command, Command::MoveToSession(_)) {
-                session_navigation::open_key(browser, view, id, key.as_ref());
-            } else {
-                session_navigation::spectate(browser, view, id, key.as_ref());
+                    .as_ref()
+                    .map(crate::terminal_host::Destination::navigation_target)
+            }) {
+                if matches!(command, Command::MoveToSession(_)) {
+                    session_navigation::open_target(browser, view, target);
+                } else {
+                    session_navigation::spectate(browser, view, target);
+                }
             }
             return Action::Continue;
         }
