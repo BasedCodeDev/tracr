@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use tracr::{
-    browser::{Browser, FolderFilter, FolderStatusCounts, SourceSpec, Update},
+    browser::{Browser, FolderFilter, FolderStatusCounts, NativeWaiting, SourceSpec, Update},
     config::{SourceConfig, source_id},
     domain::{FolderStatus, ProviderId, RuntimeStatus, SessionKey, SessionSummary},
     providers::codex_live::LiveClient,
@@ -188,13 +188,27 @@ fn standalone_status_survives_daemon_failure_and_yields_to_loaded_threads() {
     };
     let mut browser = Browser::new(vec![SourceSpec::Codex { binary, source }]);
     browser.begin_refresh();
-    browser.apply(Update::StandaloneLive {
+    let update_standalone = |call_id: &str, first_observed_ns| Update::StandaloneLive {
         poll_started: std::time::Instant::now(),
         generation: 1,
         source: 0,
-        threads: BTreeMap::from([(key.clone(), (waiting, Some(thread)))]),
-    });
+        threads: BTreeMap::from([(key.clone(), (waiting, Some(thread.clone())))]),
+        waiting: BTreeMap::from([(
+            key.clone(),
+            NativeWaiting {
+                call_id: call_id.into(),
+                first_observed_ns: Some(first_observed_ns),
+            },
+        )]),
+    };
+    browser.apply(update_standalone("ask", 10));
     assert_eq!(browser.runtime_status(&key), waiting);
+    assert!(!browser.update_changes(&update_standalone("ask", 10)));
+    assert!(browser.update_changes(&update_standalone("ask-again", 20)));
+    browser.apply(update_standalone("ask-again", 20));
+    let request = browser.standalone_waiting(&key).unwrap();
+    assert_eq!(request.call_id, "ask-again");
+    assert_eq!(request.first_observed_ns, Some(20));
     let update_daemon = |statuses, error| Update::Live {
         poll_started: std::time::Instant::now(),
         unsaved: Default::default(),
@@ -219,8 +233,10 @@ fn standalone_status_survives_daemon_failure_and_yields_to_loaded_threads() {
         generation: 1,
         source: 0,
         threads: BTreeMap::new(),
+        waiting: BTreeMap::new(),
     });
     assert_eq!(browser.runtime_status(&key), RuntimeStatus::Unknown);
+    assert!(browser.standalone_waiting(&key).is_none());
 }
 
 #[test]

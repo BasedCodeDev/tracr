@@ -123,6 +123,14 @@ impl Provider {
     }
 }
 
+/// A pending input request identified by verified Codex rollout history.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeWaiting {
+    pub call_id: String,
+    /// CLOCK_MONOTONIC nanoseconds at the first poll that saw this call.
+    pub first_observed_ns: Option<u64>,
+}
+
 pub enum Update {
     Live {
         generation: u64,
@@ -140,6 +148,7 @@ pub enum Update {
         source: usize,
         poll_started: Instant,
         threads: BTreeMap<SessionKey, (RuntimeStatus, Option<SessionSummary>)>,
+        waiting: BTreeMap<SessionKey, NativeWaiting>,
     },
     Ready {
         generation: u64,
@@ -212,6 +221,7 @@ pub struct SourceState {
     live_sessions: BTreeMap<SessionKey, SessionSummary>,
     unsaved_live_sessions: BTreeMap<SessionKey, SessionSummary>,
     standalone: BTreeMap<SessionKey, (RuntimeStatus, Option<SessionSummary>)>,
+    standalone_waiting: BTreeMap<SessionKey, NativeWaiting>,
     live_titles: BTreeMap<SessionKey, String>,
     committed: BTreeMap<SessionKey, SessionSummary>,
     staging: BTreeMap<SessionKey, SessionSummary>,
@@ -829,6 +839,7 @@ impl Browser {
             source.live_sessions.clear();
             source.unsaved_live_sessions.clear();
             source.standalone.clear();
+            source.standalone_waiting.clear();
             source.live_checked = false;
             source.live_error = None;
             source.loading = true;
@@ -851,6 +862,7 @@ impl Browser {
             source.live_folders.remove(key);
             source.live_sessions.remove(key);
             source.standalone.remove(key);
+            source.standalone_waiting.remove(key);
             source.live_titles.remove(key);
         }
         self.details.remove(key);
@@ -917,13 +929,6 @@ impl Browser {
             })
             .collect()
     }
-    pub(crate) fn live_status(&self, key: &SessionKey) -> Option<(usize, RuntimeStatus)> {
-        self.sources
-            .iter()
-            .enumerate()
-            .find_map(|(index, source)| Some((index, *source.live.get(key)?)))
-    }
-
     pub fn runtime_status(&self, key: &SessionKey) -> RuntimeStatus {
         if let Some(status) = self.sources.iter().find_map(|source| source.live.get(key)) {
             return *status;
@@ -952,6 +957,12 @@ impl Browser {
         self.sources
             .iter()
             .find_map(|source| source.standalone.get(key).map(|(status, _)| *status))
+    }
+
+    pub fn standalone_waiting(&self, key: &SessionKey) -> Option<&NativeWaiting> {
+        self.sources
+            .iter()
+            .find_map(|source| source.standalone_waiting.get(key))
     }
 
     pub(crate) fn saved_session(&self, key: &SessionKey) -> Option<SessionSummary> {
@@ -1690,8 +1701,14 @@ impl Browser {
         }
         match update {
             Update::StandaloneLive {
-                source, threads, ..
-            } => self.sources[*source].standalone != *threads,
+                source,
+                threads,
+                waiting,
+                ..
+            } => {
+                let state = &self.sources[*source];
+                state.standalone != *threads || state.standalone_waiting != *waiting
+            }
             Update::Live {
                 source,
                 statuses,
@@ -1765,9 +1782,13 @@ impl Browser {
             .unwrap_or(0);
         match update {
             Update::StandaloneLive {
-                source, threads, ..
+                source,
+                threads,
+                waiting,
+                ..
             } => {
                 self.sources[source].standalone = threads;
+                self.sources[source].standalone_waiting = waiting;
             }
             Update::Live {
                 source,
@@ -2160,19 +2181,21 @@ async fn poll_standalone(
     config: SourceConfig,
 ) {
     let mut metadata = BTreeMap::<SessionKey, SessionSummary>::new();
+    let mut waiting = BTreeMap::<SessionKey, NativeWaiting>::new();
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         interval.tick().await;
         let poll_started = Instant::now();
+        let first_observed_ns = crate::inline_terminal::monotonic_ns();
         let config_for_scan = config.clone();
-        let statuses = tokio::task::spawn_blocking(move || {
+        let observations = tokio::task::spawn_blocking(move || {
             crate::providers::codex_standalone::snapshot(&config_for_scan)
         })
         .await
         .unwrap_or_default();
-        metadata.retain(|key, _| statuses.contains_key(key));
-        let pending: Vec<_> = statuses
+        metadata.retain(|key, _| observations.contains_key(key));
+        let pending: Vec<_> = observations
             .keys()
             .filter(|key| !metadata.contains_key(*key))
             .collect();
@@ -2189,19 +2212,32 @@ async fn poll_standalone(
             })
             .await;
         }
-        let threads = statuses
+        let mut next_waiting = BTreeMap::new();
+        let threads = observations
             .into_iter()
-            .map(|(key, status)| {
+            .map(|(key, observation)| {
+                if let Some(call_id) = observation.request_id {
+                    let event = waiting
+                        .remove(&key)
+                        .filter(|event| event.call_id == call_id)
+                        .unwrap_or(NativeWaiting {
+                            call_id,
+                            first_observed_ns,
+                        });
+                    next_waiting.insert(key.clone(), event);
+                }
                 let summary = metadata.get(&key).cloned();
-                (key, (status, summary))
+                (key, (observation.status, summary))
             })
             .collect();
+        waiting = next_waiting;
         if tx
             .send(Update::StandaloneLive {
                 generation,
                 source,
                 poll_started,
                 threads,
+                waiting: waiting.clone(),
             })
             .is_err()
         {

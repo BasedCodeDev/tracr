@@ -1,11 +1,15 @@
-use super::{View, open_session_terminal};
+use super::{View, session_navigation};
 use crate::{
-    browser::{Browser, Update},
-    checkout_preview::Owner,
+    attention_queue::AttentionItem,
+    browser::Browser,
+    checkout_preview::{Owner, ReviewTransfer},
     domain::{RuntimeStatus, SessionKey},
-    git_discovery::Outcome,
-    inline_terminal::{Manager, Session, Submission},
+    inline_terminal::{Manager, Session, monotonic_ns},
     providers::codex::{LatestTurn, TurnState, latest_turn},
+    terminal_host::{
+        AttentionDestination, AttentionObservation, MAX_ATTENTION_EXCLUSIONS,
+        attention::FLAG_WAITING_PREFIX,
+    },
 };
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::{
@@ -17,15 +21,11 @@ use ratatui::{
 };
 use std::{
     collections::BTreeMap,
-    path::Path,
     time::{Duration, Instant},
 };
 
 use tokio::task::JoinHandle;
 
-const HISTORY_LIMIT: usize = 2;
-const HANDOFF_TIMEOUT: Duration = Duration::from_secs(6);
-const WAITING_REFRESH_GRACE: Duration = Duration::from_secs(4);
 pub(super) const ENABLED_LABEL: &str = "Attention mode on";
 
 #[derive(Default)]
@@ -33,9 +33,8 @@ pub struct Attention {
     sessions: BTreeMap<SessionKey, SessionAttention>,
     notice: Option<(Instant, &'static str)>,
     pub(super) enabled: bool,
-    handoff: Option<Handoff>,
     focus: Option<FocusedItem>,
-    reviewed: BTreeMap<SessionKey, String>,
+    published: Option<Publication>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,6 +42,7 @@ pub(super) enum Control {
     Exit,
     Done,
     Preview,
+    Actions,
 }
 
 struct FocusedItem {
@@ -51,40 +51,12 @@ struct FocusedItem {
     turn: Option<String>,
 }
 
-struct Handoff {
+#[derive(PartialEq, Eq)]
+struct Publication {
     terminal: u64,
+    control: u64,
     key: SessionKey,
-    source: usize,
-    submitted: Instant,
-    terminal_after: Option<u64>,
-    legacy_terminal_was_resting: bool,
-    shared_was_resting: bool,
-    standalone_was_resting: bool,
-    confirmed: Option<Instant>,
-}
-
-impl Handoff {
-    fn hosted_started(&self, status: Option<RuntimeStatus>, started_at: Option<u64>) -> bool {
-        match (started_at, self.terminal_after) {
-            (Some(report), Some(submission)) => report > submission,
-            // Older hosts can confirm an edge from the resting state seen
-            // before the input request to Running in a subsequent poll.
-            (None, Some(_)) => {
-                self.legacy_terminal_was_resting && status == Some(RuntimeStatus::Running)
-            }
-            _ => false,
-        }
-    }
-}
-
-fn resting(status: RuntimeStatus) -> bool {
-    matches!(status, RuntimeStatus::Idle | RuntimeStatus::Waiting { .. })
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Priority {
-    Waiting,
-    Review,
+    observation: Option<AttentionObservation>,
 }
 
 #[derive(Default)]
@@ -97,26 +69,28 @@ enum Lookup {
 
 struct SessionAttention {
     status: RuntimeStatus,
-    since: Instant,
+    waiting_since_ns: Option<u64>,
     latest: Option<String>,
-    ready_since: Option<Instant>,
+    ready: bool,
+    ready_since_ns: Option<u64>,
+    hosted_started_at: Option<u64>,
     revised: bool,
     lookup: Lookup,
     can_retry: bool,
-    waiting_refresh_until: Option<Instant>,
 }
 
 impl SessionAttention {
-    fn new(now: Instant) -> Self {
+    fn new() -> Self {
         Self {
             status: RuntimeStatus::Unknown,
-            since: now,
+            waiting_since_ns: None,
             latest: None,
-            ready_since: None,
+            ready: false,
+            ready_since_ns: None,
+            hosted_started_at: None,
             revised: false,
             lookup: Lookup::Settled,
             can_retry: false,
-            waiting_refresh_until: None,
         }
     }
 
@@ -124,9 +98,10 @@ impl SessionAttention {
         if self.status == status {
             return;
         }
-        self.waiting_refresh_until = None;
-        if !matches!(self.status, RuntimeStatus::Waiting { .. }) {
-            self.since = now;
+        if matches!(status, RuntimeStatus::Waiting { .. }) && self.waiting_since_ns.is_none() {
+            self.waiting_since_ns = monotonic_ns();
+        } else if matches!(status, RuntimeStatus::Running | RuntimeStatus::Idle) {
+            self.waiting_since_ns = None;
         }
         self.status = status;
         if status == RuntimeStatus::Idle {
@@ -141,7 +116,8 @@ impl SessionAttention {
                 RuntimeStatus::Running | RuntimeStatus::Waiting { .. }
             ) {
                 self.revised = true;
-                self.ready_since = None;
+                self.ready = false;
+                self.ready_since_ns = None;
             }
         }
     }
@@ -153,18 +129,21 @@ impl SessionAttention {
                 let changed = self.latest.as_ref() != Some(&turn.id);
                 let completed = turn.state == TurnState::Completed;
                 if completed && (changed || !self.revised) {
-                    if changed || self.ready_since.is_none() {
-                        self.ready_since = Some(now);
+                    if changed || !self.ready {
+                        self.ready_since_ns = monotonic_ns();
                     }
+                    self.ready = true;
                     self.revised = false;
                 } else {
-                    self.ready_since = None;
+                    self.ready = false;
+                    self.ready_since_ns = None;
                 }
                 self.latest = Some(turn.id);
                 completed && self.revised
             }
             _ => {
-                self.ready_since = None;
+                self.ready = false;
+                self.ready_since_ns = None;
                 true
             }
         };
@@ -175,14 +154,61 @@ impl SessionAttention {
         }
     }
 
-    fn rank(&self) -> Option<(Priority, Instant)> {
-        match self.status {
-            RuntimeStatus::Waiting { .. } => Some((Priority::Waiting, self.since)),
-            RuntimeStatus::Idle if matches!(self.lookup, Lookup::Settled) => {
-                self.ready_since.map(|since| (Priority::Review, since))
+    fn completed(&self) -> Option<&str> {
+        (self.status == RuntimeStatus::Idle && matches!(self.lookup, Lookup::Settled) && self.ready)
+            .then_some(self.latest.as_deref())
+            .flatten()
+    }
+
+    fn observation(
+        &self,
+        browser: &Browser,
+        key: &SessionKey,
+        terminal: &Session,
+    ) -> Option<AttentionObservation> {
+        let (item, first_observed_ns, hosted_waiting_sequence) = match self.status {
+            RuntimeStatus::Waiting { .. } => {
+                if let Some(waiting) = terminal.codex_waiting
+                    && matches!(terminal.codex_activity, Some(RuntimeStatus::Waiting { .. }))
+                {
+                    (
+                        AttentionItem::Waiting(format!(
+                            "hosted:{}:{}",
+                            terminal.id, waiting.sequence
+                        )),
+                        waiting.first_observed_ns,
+                        Some(waiting.sequence),
+                    )
+                } else if let Some(waiting) = browser.standalone_waiting(key) {
+                    (
+                        AttentionItem::Waiting(format!("native:{}", waiting.call_id)),
+                        waiting.first_observed_ns,
+                        None,
+                    )
+                } else {
+                    (
+                        AttentionItem::Waiting(format!(
+                            "{FLAG_WAITING_PREFIX}{}:{}",
+                            terminal.id,
+                            self.waiting_since_ns.unwrap_or_default(),
+                        )),
+                        self.waiting_since_ns,
+                        None,
+                    )
+                }
             }
-            _ => None,
-        }
+            RuntimeStatus::Idle => (
+                AttentionItem::Completed(self.completed()?.into()),
+                self.ready_since_ns,
+                None,
+            ),
+            _ => return None,
+        };
+        Some(AttentionObservation {
+            item,
+            first_observed_ns,
+            hosted_waiting_sequence,
+        })
     }
 }
 
@@ -195,200 +221,109 @@ impl Drop for SessionAttention {
 }
 
 impl Attention {
-    pub(super) fn in_queue(&self) -> bool {
-        self.enabled && self.focus.is_none()
-    }
-
     pub(super) fn reviewing(&self) -> bool {
         self.enabled && self.focus.as_ref().is_some_and(|item| item.review)
     }
 
-    pub(super) fn cancel_handoff(&mut self) -> bool {
-        self.handoff.take().is_some()
-    }
-
-    pub(super) fn submitted(
-        &mut self,
-        browser: &Browser,
-        terminals: &Manager,
-        submission: Submission,
-    ) {
-        if !self.enabled {
-            return;
-        }
-        let Some((key, terminal)) =
-            focused_codex(browser, terminals).filter(|(_, terminal)| terminal.writable())
-        else {
-            return;
-        };
-        let shared = browser.live_status(key).map(|(_, status)| status);
-        let standalone = browser.standalone_status(key);
-        let hosted = terminal.codex_activity;
-        let statuses = [shared, hosted, standalone];
-        if !statuses.into_iter().flatten().any(resting) {
-            if !statuses.contains(&Some(RuntimeStatus::Running)) {
-                self.notice = Some((
-                    Instant::now() + Duration::from_secs(4),
-                    "Could not read Codex status. Staying in this session.",
-                ));
-            }
-            return;
-        }
-        let Some(source) = browser
-            .specs
-            .iter()
-            .position(|spec| spec.creation_source_id() == Some(&key.source_id))
-        else {
-            return;
-        };
-        self.notice = None;
-        self.handoff = Some(Handoff {
-            terminal: terminal.id,
-            key: key.clone(),
-            source,
-            submitted: submission.started,
-            terminal_after: submission.monotonic_ns,
-            legacy_terminal_was_resting: hosted.is_some_and(resting),
-            shared_was_resting: shared != Some(RuntimeStatus::Running),
-            standalone_was_resting: standalone != Some(RuntimeStatus::Running),
-            confirmed: None,
-        });
-    }
-
-    pub(super) fn observe_live(&mut self, generation: u64, update: &Update) {
-        let Some(handoff) = &mut self.handoff else {
-            return;
-        };
-        let (observed_generation, source, started, status, standalone) = match update {
-            Update::Live {
-                generation,
-                source,
-                poll_started,
-                statuses,
-                error: None,
-                ..
-            } => (
-                *generation,
-                *source,
-                *poll_started,
-                statuses.get(&handoff.key).copied(),
-                false,
-            ),
-            Update::StandaloneLive {
-                generation,
-                source,
-                poll_started,
-                threads,
-            } => (
-                *generation,
-                *source,
-                *poll_started,
-                threads.get(&handoff.key).map(|(status, _)| *status),
-                true,
-            ),
-            _ => return,
-        };
-        if observed_generation != generation
-            || source != handoff.source
-            || started <= handoff.submitted
-        {
-            return;
-        }
-        let was_resting = if standalone {
-            &mut handoff.standalone_was_resting
-        } else {
-            &mut handoff.shared_was_resting
-        };
-        if !*was_resting {
-            *was_resting = status.is_some_and(resting);
-            return;
-        }
-        if status == Some(RuntimeStatus::Running) {
-            handoff.confirmed = Some(
-                handoff
-                    .confirmed
-                    .map_or(started, |earlier| earlier.max(started)),
-            );
-        }
-    }
-
-    pub(super) fn handoff_ready(
-        &mut self,
-        browser: &Browser,
-        terminals: &Manager,
-        interactive: bool,
-    ) -> bool {
-        let Some(handoff) = &self.handoff else {
-            return false;
-        };
-        let focused = focused_codex(browser, terminals).filter(|(key, terminal)| {
-            terminal.id == handoff.terminal && **key == handoff.key && terminal.writable()
-        });
-        if !interactive || focused.is_none() {
-            self.cancel_handoff();
-            return false;
-        }
-        focused.is_some_and(|(_, terminal)| {
-            handoff.hosted_started(terminal.codex_activity, terminal.codex_started_at)
-        }) || handoff
-            .confirmed
-            .is_some_and(|confirmed| confirmed > handoff.submitted)
-    }
-
     pub(super) async fn update(&mut self, browser: &Browser, terminals: &Manager) {
         let now = Instant::now();
-        let observed: BTreeMap<_, _> = codex_terminals(browser, terminals)
-            .map(|(key, terminal)| {
-                let status = browser.runtime_status(key);
-                let status = if status == RuntimeStatus::Idle && !eligible(browser, key, terminal) {
-                    RuntimeStatus::Unknown
-                } else {
-                    status
-                };
-                (key.clone(), status)
+        let observed = terminals
+            .open_terminals()
+            .find(|terminal| Some(terminal.id) == terminals.active && !terminal.is_closing())
+            .and_then(|terminal| {
+                let key = terminals.context_key(terminal, browser)?;
+                (key.provider.0 == "codex"
+                    && !browser
+                        .session_record(key)
+                        .is_some_and(|session| session.archived))
+                .then_some((key, terminal))
+            });
+        let Some((key, terminal)) = observed else {
+            self.sessions.clear();
+            return;
+        };
+        self.sessions.retain(|previous, _| previous == key);
+        let session = self
+            .sessions
+            .entry(key.clone())
+            .or_insert_with(SessionAttention::new);
+        let status = terminal
+            .codex_activity
+            .filter(|status| {
+                matches!(status, RuntimeStatus::Waiting { .. }) && terminal.codex_waiting.is_some()
             })
-            .collect();
-        self.sessions.retain(|key, _| observed.contains_key(key));
-        for (key, status) in observed {
-            self.sessions
-                .entry(key)
-                .or_insert_with(|| SessionAttention::new(now))
-                .observe(status, now);
-        }
+            .unwrap_or_else(|| browser.runtime_status(key));
 
-        let mut running = 0;
-        for session in self.sessions.values_mut() {
-            if let Lookup::Checking(task) = &mut session.lookup {
-                if task.is_finished() {
-                    let turn = task.await.ok().flatten();
-                    session.checked(turn, now);
-                } else {
-                    running += 1;
-                }
+        // A fast turn can start and finish between two UI polls.
+        if terminal.codex_started_at > session.hosted_started_at {
+            if session.status == RuntimeStatus::Idle {
+                session.observe(RuntimeStatus::Running, now);
             }
+            session.hosted_started_at = terminal.codex_started_at;
         }
-        for (key, session) in &mut self.sessions {
-            if running >= HISTORY_LIMIT {
-                break;
-            }
-            if !matches!(session.lookup, Lookup::Queued(after) if after <= now) {
-                continue;
-            }
-            let source = browser
-                .specs
-                .iter()
-                .find(|spec| spec.creation_source_id() == Some(&key.source_id));
-            if let Some(crate::browser::SourceSpec::Codex { binary, source }) = source {
-                let (binary, source, thread) =
-                    (binary.clone(), source.clone(), key.native_id.clone());
-                session.lookup = Lookup::Checking(tokio::spawn(async move {
-                    latest_turn(&binary, &source, &thread).await
-                }));
-                running += 1;
-            } else {
-                session.lookup = Lookup::Settled;
-                session.ready_since = None;
-            }
+        session.observe(status, now);
+
+        if let Lookup::Checking(task) = &mut session.lookup
+            && task.is_finished()
+        {
+            let turn = task.await.ok().flatten();
+            session.checked(turn, now);
+        }
+        if !matches!(session.lookup, Lookup::Queued(after) if after <= now) {
+            return;
+        }
+        let source = browser
+            .specs
+            .iter()
+            .find(|spec| spec.creation_source_id() == Some(&key.source_id));
+        if let Some(crate::browser::SourceSpec::Codex { binary, source }) = source {
+            let (binary, source, thread) = (binary.clone(), source.clone(), key.native_id.clone());
+            session.lookup = Lookup::Checking(tokio::spawn(async move {
+                latest_turn(&binary, &source, &thread).await
+            }));
+        } else {
+            session.lookup = Lookup::Settled;
+            session.ready = false;
+            session.ready_since_ns = None;
+        }
+    }
+
+    pub(super) fn publish(
+        &mut self,
+        browser: &Browser,
+        terminals: &Manager,
+        displayed: Option<u64>,
+    ) {
+        let Some((terminal, key, control)) = terminals
+            .open_terminals()
+            .find(|terminal| Some(terminal.id) == displayed && !terminal.is_closing())
+            .and_then(|terminal| {
+                let key = terminals.conversation_key(terminal)?;
+                Some((
+                    terminal,
+                    key,
+                    terminals.attention_control(terminal.id, key)?,
+                ))
+            })
+        else {
+            self.published = None;
+            return;
+        };
+        let publication = Publication {
+            terminal: terminal.id,
+            control,
+            key: key.clone(),
+            observation: self
+                .sessions
+                .get(key)
+                .and_then(|state| state.observation(browser, key, terminal)),
+        };
+        if self.published.as_ref() != Some(&publication)
+            && terminals
+                .publish_attention(publication.terminal, key, publication.observation.clone())
+                .unwrap_or(false)
+        {
+            self.published = Some(publication);
         }
     }
 
@@ -404,25 +339,12 @@ impl Attention {
 }
 
 pub(super) fn poll_focus(browser: &Browser, view: &mut View) -> bool {
-    if view
-        .attention
-        .handoff
-        .as_ref()
-        .is_some_and(|handoff| handoff.submitted.elapsed() >= HANDOFF_TIMEOUT)
-    {
-        view.attention.cancel_handoff();
-        view.attention.notice = Some((
-            Instant::now() + Duration::from_secs(4),
-            "Could not confirm Codex started. Staying in this session.",
-        ));
-        return true;
-    }
     if let Some(item) = &view.attention.focus
         && !view
             .checkout_preview_owner(browser)
             .is_some_and(|owner| owner == item.owner && owner.folder.is_dir())
     {
-        advance(view);
+        exit(view);
         return true;
     }
     let attention = &mut view.attention;
@@ -441,10 +363,10 @@ fn latest_review(
     sessions: &BTreeMap<SessionKey, SessionAttention>,
     owner: &Owner,
 ) -> Option<String> {
-    let session = sessions.get(owner.key.as_ref()?)?;
-    (session.rank()?.0 == Priority::Review)
-        .then(|| session.latest.clone())
-        .flatten()
+    sessions
+        .get(owner.key.as_ref()?)?
+        .completed()
+        .map(String::from)
 }
 
 fn active_title(browser: &Browser, view: &View) -> String {
@@ -470,7 +392,7 @@ pub(super) fn revision_prompt(view: &View) -> bool {
 }
 
 pub(super) fn holds_terminal(view: &View) -> bool {
-    view.attention.in_queue() || view.checkout_preview.preparing_review()
+    view.checkout_preview.preparing_review()
 }
 
 pub(super) fn shows_modal(view: &View) -> bool {
@@ -479,6 +401,49 @@ pub(super) fn shows_modal(view: &View) -> bool {
         || view
             .checkout_preview
             .shows_review(view.terminals.borrow().active)
+}
+
+pub(super) fn displayed_review(view: &View) -> Option<u64> {
+    let item = view.attention.focus.as_ref()?;
+    (view.attention.enabled && item.review).then_some(item.owner.id)
+}
+
+pub(super) fn transfer_review(view: &View, terminal: Option<u64>) -> Option<ReviewTransfer> {
+    let item = view.attention.focus.as_ref()?;
+    if displayed_review(view) != terminal || terminal != Some(item.owner.id) {
+        return None;
+    }
+    view.checkout_preview
+        .transfer(&item.owner, item.turn.clone())
+}
+
+pub(super) fn detach_review(view: &mut View) {
+    if let Some(item) = view.attention.focus.take() {
+        view.checkout_preview.detach_review(&item.owner);
+    }
+    view.attention.enabled = false;
+    view.attention.notice = None;
+}
+
+pub(super) fn restore_review(browser: &Browser, view: &mut View, transfer: ReviewTransfer) {
+    let Some(owner) = view
+        .checkout_preview_owner(browser)
+        .filter(|owner| owner.id == transfer.terminal && owner.key.as_ref() == Some(&transfer.key))
+    else {
+        return;
+    };
+    let Some(channel) = view.terminals.borrow().checkout_preview_channel(&owner) else {
+        return;
+    };
+    view.attention.enabled = true;
+    view.attention.focus = Some(FocusedItem {
+        owner: owner.clone(),
+        review: true,
+        turn: transfer.turn.clone(),
+    });
+    let status = super::preview_runtime(browser, &owner);
+    view.checkout_preview
+        .restore_review(owner, transfer, channel, status);
 }
 
 pub(super) fn draw_focus(
@@ -492,25 +457,9 @@ pub(super) fn draw_focus(
     let title = active_title(browser, view);
     let area = frame.area();
     let preview_active = preview_has_control(view);
-    let heading = if attention.reviewing() {
-        "Request a revision"
-    } else {
-        match attention
-            .focus
-            .as_ref()
-            .and_then(|item| item.owner.key.as_ref())
-            .map(|key| browser.runtime_status(key))
-        {
-            Some(RuntimeStatus::Waiting { approval: true, .. }) => "Approval needed",
-            Some(RuntimeStatus::Waiting { input: true, .. }) => "Input needed",
-            _ => "Codex",
-        }
-    };
+    let heading = "Request a revision";
 
-    if attention.in_queue() {
-        let inner = crate::modal::shell(frame, "Attention mode", 56, 7);
-        crate::modal::static_body(frame, inner, "Waiting for input or a result to review");
-    } else if view.checkout_preview.has_dialog() {
+    if view.checkout_preview.has_dialog() {
         hits.block(area, Target::Barrier);
         view.checkout_preview.draw_attention_dialog(
             frame,
@@ -592,6 +541,7 @@ pub(super) fn draw_focus(
             (Some(exit_label), Control::Exit),
             (actions.then_some(done_label), Control::Done),
             (actions.then_some(preview_label), Control::Preview),
+            (Some(" Actions ".into()), Control::Actions),
         ] {
             let Some(label) = label else { continue };
             let width = left.width.min(label.len() as u16);
@@ -624,10 +574,8 @@ pub(super) fn exit_shortcut(event: &Event, view: &mut View) -> bool {
 pub(super) fn click(control: Control, browser: &mut Browser, view: &mut View) {
     match control {
         Control::Exit => exit(view),
-        Control::Done => {
-            retire_review(&mut view.attention);
-            advance(view);
-        }
+        Control::Done => done(browser, view),
+        Control::Actions => super::open_help(browser, view),
         Control::Preview => {
             if let Some(owner) = view.checkout_preview_owner(browser) {
                 open_preview(view, owner);
@@ -636,7 +584,7 @@ pub(super) fn click(control: Control, browser: &mut Browser, view: &mut View) {
     }
 }
 
-pub(super) fn focus_input(event: &Event, view: &mut View) -> bool {
+pub(super) fn focus_input(event: &Event, browser: &Browser, view: &mut View) -> bool {
     if !view.attention.enabled {
         return false;
     }
@@ -646,67 +594,15 @@ pub(super) fn focus_input(event: &Event, view: &mut View) -> bool {
     };
     let pressed =
         |code| key.is_some_and(|key| key.code == code && key.modifiers == KeyModifiers::NONE);
-    if view.attention.in_queue() && pressed(KeyCode::Esc) {
-        exit(view);
-        return true;
-    }
     if holds_terminal(view) {
         return true;
     }
     if view.attention.reviewing() && !preview_has_control(view) && pressed(KeyCode::F(7)) {
-        retire_review(&mut view.attention);
-        advance(view);
+        done(browser, view);
         return true;
     }
     matches!(event, Event::Key(key)
-        if super::attention_shortcut(*key)
-            || key.modifiers == KeyModifiers::NONE && key.code == KeyCode::F(7))
-}
-
-fn focused_codex<'a>(
-    browser: &'a Browser,
-    terminals: &'a Manager,
-) -> Option<(&'a SessionKey, &'a Session)> {
-    let id = terminals.active?;
-    codex_terminals(browser, terminals).find(|(_, terminal)| terminal.id == id)
-}
-
-fn codex_terminals<'a>(
-    browser: &'a Browser,
-    terminals: &'a Manager,
-) -> impl Iterator<Item = (&'a SessionKey, &'a Session)> {
-    terminals.open_terminals().filter_map(|terminal| {
-        let key = terminals.context_key(terminal, browser)?;
-        (!terminal.is_closing() && key.provider.0 == "codex").then_some((key, terminal))
-    })
-}
-
-fn eligible(browser: &Browser, key: &SessionKey, terminal: &Session) -> bool {
-    browser
-        .session_record(key)
-        .is_some_and(|session| !session.archived)
-        && linked_root(browser, &terminal.folder).is_some()
-}
-
-fn eligible_terminals<'a>(
-    browser: &'a Browser,
-    terminals: &'a Manager,
-) -> impl Iterator<Item = (&'a SessionKey, &'a Session)> {
-    codex_terminals(browser, terminals).filter(|(key, terminal)| eligible(browser, key, terminal))
-}
-
-fn linked_root<'a>(browser: &'a Browser, folder: &Path) -> Option<&'a Path> {
-    match browser.ownership.get(folder)?.effective()? {
-        Outcome::Repository {
-            repository,
-            root: Some(root),
-        } if repository.git_dir != repository.common_dir => Some(root),
-        _ => None,
-    }
-}
-
-fn available_worktree(browser: &Browser, folder: &Path) -> bool {
-    linked_root(browser, folder).is_some_and(|root| folder.is_dir() && root.join(".git").is_file())
+        if key.modifiers == KeyModifiers::NONE && key.code == KeyCode::F(7))
 }
 
 pub(super) fn exit(view: &mut View) {
@@ -723,12 +619,25 @@ pub(super) fn open_preview(view: &mut View, owner: Owner) {
     view.git_focus = false;
     view.attention.enabled = true;
     view.attention.notice = None;
-    let turn = latest_review(&view.attention.sessions, &owner);
+    let turn = view
+        .attention
+        .focus
+        .as_ref()
+        .filter(|item| item.owner == owner)
+        .and_then(|item| item.turn.clone())
+        .or_else(|| latest_review(&view.attention.sessions, &owner));
     view.attention.focus = Some(FocusedItem {
         owner: owner.clone(),
         review: true,
         turn,
     });
+    prepare_checkout_review(view, owner);
+}
+
+fn prepare_checkout_review(view: &mut View, owner: Owner) {
+    let channel = view.terminals.borrow().checkout_preview_channel(&owner);
+    view.checkout_preview
+        .bind_review_channel(owner.clone(), channel);
     view.checkout_preview.prepare_review(owner);
 }
 
@@ -736,133 +645,61 @@ pub(super) fn advance(view: &mut View) {
     if view.attention.reviewing() {
         view.checkout_preview.leave_review();
     }
-    view.attention.cancel_handoff();
     view.attention.focus = None;
 }
 
-pub(super) fn complete_handoff(view: &mut View) {
-    retire_review(&mut view.attention);
-    if let Some(handoff) = &view.attention.handoff
-        && let Some(session) = view.attention.sessions.get_mut(&handoff.key)
-        && matches!(session.status, RuntimeStatus::Waiting { .. })
+fn done(browser: &Browser, view: &mut View) {
+    let displayed = session_navigation::manager_display(view);
     {
-        // Let a slower status source catch up with the one that saw work start.
-        session.waiting_refresh_until = Some(Instant::now() + WAITING_REFRESH_GRACE);
-    }
-    advance(view);
-}
-
-fn retire_review(attention: &mut Attention) {
-    if let Some(item) = &attention.focus
-        && let Some(turn) = &item.turn
-        && let Some(key) = &item.owner.key
-    {
-        attention.reviewed.insert(key.clone(), turn.clone());
-    }
-}
-
-pub(super) fn focus_next(browser: &mut Browser, view: &mut View) -> bool {
-    let (targets, _) = targets(browser, view, true);
-    for (priority, _, key, id) in targets {
-        let turn = (priority == Priority::Review)
-            .then(|| view.attention.sessions.get(&key)?.latest.clone())
-            .flatten();
-        open_session_terminal(browser, view, id);
-        if let Some(owner) = view.checkout_preview_owner(browser)
-            && owner.id == id
-            && owner.key.as_ref() == Some(&key)
-        {
-            if turn.is_some() {
-                view.checkout_preview.prepare_review(owner.clone());
-            }
-            view.attention.focus = Some(FocusedItem {
-                owner,
-                review: priority == Priority::Review,
-                turn,
-            });
-            return true;
-        }
-        view.terminals.borrow_mut().input_error.take();
-    }
-    false
-}
-
-type Target = (Priority, Instant, SessionKey, u64);
-
-fn targets(browser: &Browser, view: &View, focus: bool) -> (Vec<Target>, bool) {
-    let (targets, checking) = {
         let terminals = view.terminals.borrow();
-        let current = terminals
-            .open_terminals()
-            .find(|terminal| Some(terminal.id) == terminals.active)
-            .and_then(|terminal| terminals.context_key(terminal, browser));
-        let mut targets = Vec::new();
-        let mut checking = false;
-        for (key, terminal) in eligible_terminals(browser, &terminals) {
-            if (!focus && (Some(terminal.id) == terminals.active || Some(key) == current))
-                || !available_worktree(browser, &terminal.folder)
-            {
-                continue;
-            }
-            let status = browser.runtime_status(key);
-            if let Some(session) = view.attention.sessions.get(key) {
-                if session.status != status {
-                    continue;
-                }
-                if let Some((priority, since)) = session.rank()
-                    && !(focus
-                        && priority == Priority::Waiting
-                        && session
-                            .waiting_refresh_until
-                            .is_some_and(|until| Instant::now() < until))
-                    && !(focus
-                        && priority == Priority::Review
-                        && view.attention.reviewed.get(key) == session.latest.as_ref())
-                {
-                    targets.push((priority, since, key.clone(), terminal.id));
-                }
-                checking |=
-                    status == RuntimeStatus::Idle && !matches!(session.lookup, Lookup::Settled);
-            } else if status == RuntimeStatus::Idle {
-                checking = true;
-            }
+        // A completed lookup may have settled since the last publication.
+        view.attention.publish(browser, &terminals, displayed);
+        if let Some(item) = &view.attention.focus
+            && let Some(turn) = &item.turn
+            && let Some(key) = &item.owner.key
+        {
+            let _ = terminals.acknowledge_attention(item.owner.id, key, turn);
         }
-        targets.sort_unstable();
-        (targets, checking)
-    };
-    (targets, checking)
+    }
+    exit(view);
+    next(browser, view);
 }
 
-pub(super) fn next(browser: &mut Browser, view: &mut View) {
-    if view.attention.enabled {
-        return;
-    }
-    let (targets, checking) = targets(browser, view, false);
-    let attempted = !targets.is_empty();
-    for (priority, _, key, id) in targets {
-        open_session_terminal(browser, view, id);
-        if view.terminals.borrow().active == Some(id) {
+pub(super) fn next(browser: &Browser, view: &mut View) {
+    next_with_focus(browser, view, |terminals, selection| {
+        session_navigation::focus_session_destination(terminals, &selection.destination, || {
+            terminals.revalidate_attention(selection).unwrap_or(false)
+        })
+        .is_ok()
+    });
+}
+
+fn next_with_focus(
+    browser: &Browser,
+    view: &mut View,
+    mut focus: impl FnMut(&Manager, &AttentionDestination) -> bool,
+) {
+    let displayed = session_navigation::manager_display(view);
+    let terminals = view.terminals.borrow();
+    view.attention.publish(browser, &terminals, displayed);
+    let mut excluded = Vec::new();
+    while excluded.len() < MAX_ATTENTION_EXCLUSIONS {
+        let Ok(Some(selection)) = terminals.select_attention(&excluded) else {
+            break;
+        };
+        let focused = focus(&terminals, &selection);
+        let _ = terminals.finish_attention(&selection, focused);
+        // Focus may already have moved if the destination changed during dispatch.
+        if focused {
             view.attention.notice = None;
-            if priority == Priority::Review
-                && let Some(owner) = view.checkout_preview_owner(browser)
-                && owner.key.as_ref() == Some(&key)
-            {
-                view.checkout_preview.start_approved(owner);
-            }
             return;
         }
-        // Attachment errors belong to the attempted target. Try the next one.
-        view.terminals.borrow_mut().input_error.take();
+        excluded.push(selection.target);
     }
-
-    let message = if attempted {
-        "Could not open a session that needs attention"
-    } else if checking {
-        "Checking for completed work…"
-    } else {
-        "No other sessions waiting or ready for review"
-    };
-    view.attention.notice = Some((Instant::now() + Duration::from_secs(2), message));
+    view.attention.notice = Some((
+        Instant::now() + Duration::from_secs(2),
+        "No reachable sessions need attention",
+    ));
 }
 
 #[cfg(test)]
@@ -892,82 +729,243 @@ mod tests {
     }
 
     #[test]
-    fn handoff_requires_a_fresh_running_snapshot_for_the_submitted_conversation() {
-        let key = SessionKey {
-            source_id: crate::domain::SourceId("source".into()),
-            provider: crate::domain::ProviderId("codex".into()),
-            native_id: "thread".into(),
+    fn shared_route_visits_three_controllers_and_keeps_exact_review_across_swap() {
+        use crate::{
+            browser::{NativeWaiting, SourceSpec, Update},
+            config::SourceConfig,
+            domain::{LaunchCommand, ProviderId, SourceId},
+            session_focus::REGISTRATION_VERSION,
+            terminal_host::{
+                DestinationLookup, PlatformRegistration, tests::with_test_connections,
+            },
         };
-        let submitted = Instant::now();
-        let mut attention = Attention {
-            enabled: true,
-            handoff: Some(Handoff {
-                terminal: 1,
-                key: key.clone(),
-                source: 3,
-                submitted,
-                terminal_after: Some(100),
-                legacy_terminal_was_resting: false,
-                shared_was_resting: false,
-                standalone_was_resting: false,
-                confirmed: None,
-            }),
-            ..Attention::default()
+
+        const WAITING: RuntimeStatus = RuntimeStatus::Waiting {
+            approval: false,
+            input: true,
         };
-        let shared =
-            |generation, source, poll_started, status: Option<RuntimeStatus>, error| Update::Live {
-                generation,
-                source,
-                poll_started,
-                statuses: status
-                    .into_iter()
-                    .map(|status| (key.clone(), status))
-                    .collect(),
-                folders: Default::default(),
-                sessions: Default::default(),
-                unsaved: Default::default(),
-                titles: Default::default(),
-                error,
+        const REQUEST_SCRIPT: &str = r#"import os, tty
+tty.setraw(0)
+waiting = b'\x1b]7501;state=blocked:app=codex:kind=permission\x07'
+os.write(1, waiting)
+os.read(0, 1)
+os.write(1, b'\x1b]7501;state=working:app=codex\x07' + waiting)
+os.read(0, 1)
+"#;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let source_id = SourceId("fixture".into());
+        let key = |id: &str| SessionKey {
+            provider: ProviderId("codex".into()),
+            source_id: source_id.clone(),
+            native_id: id.into(),
+        };
+        let (ka, kb, kc) = (key("a"), key("b"), key("c"));
+        let mut browser = Browser::new(vec![SourceSpec::Codex {
+            binary: "/bin/false".into(),
+            source: SourceConfig {
+                id: source_id,
+                home: fixture.path().into(),
+            },
+        }]);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let native = |browser: &mut Browser, call: &str| {
+            browser.apply(Update::StandaloneLive {
+                generation: browser.generation,
+                source: 0,
+                poll_started: Instant::now(),
+                threads: BTreeMap::from([(kc.clone(), (WAITING, None))]),
+                waiting: BTreeMap::from([(
+                    kc.clone(),
+                    NativeWaiting {
+                        call_id: call.into(),
+                        first_observed_ns: monotonic_ns(),
+                    },
+                )]),
+            });
+        };
+        let open = |mut manager: Manager, key: &SessionKey, command, args: Vec<String>| {
+            manager.register_view(Some(PlatformRegistration {
+                version: REGISTRATION_VERSION,
+                payload: r#"{"version":1,"window":{"instance":"fixture","stable_id":"abc"},"pane":null}"#.into(),
+            })).unwrap();
+            manager
+                .launch(
+                    &LaunchCommand {
+                        executable: command,
+                        cwd: fixture.path().to_owned(),
+                        args: args.into_iter().map(Into::into).collect(),
+                        env: vec![],
+                    },
+                    Some(key.clone()),
+                    key.native_id.clone(),
+                )
+                .unwrap();
+            manager.visible = true;
+            let id = manager.active.unwrap();
+            manager.publish_display(Some(id)).unwrap();
+            let mut view = View::default();
+            *view.terminals.get_mut() = manager;
+            (view, id)
+        };
+        let update = |view: &mut View, browser: &Browser| {
+            let displayed = session_navigation::manager_display(view);
+            runtime.block_on(view.attention.update(browser, view.terminals.get_mut()));
+            view.attention
+                .publish(browser, view.terminals.get_mut(), displayed);
+        };
+        let wait_for_sequence = |view: &mut View, id: u64, sequence| {
+            let manager = view.terminals.get_mut();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                manager.wake_display_poll();
+                manager.poll();
+                if manager.open_terminals().any(|terminal| {
+                    terminal.id == id
+                        && terminal
+                            .codex_waiting
+                            .is_some_and(|event| event.sequence == sequence)
+                }) {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "PTY waiting report did not arrive"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        with_test_connections(|[(ma, _), (mb, _), (mc, _)]| {
+            // No paths are linked Git worktrees.
+            let (mut a, ta) = open(ma, &ka, "/bin/sleep".into(), vec!["60".into()]);
+            let (mut b, tb) = open(
+                mb,
+                &kb,
+                "/usr/bin/python3".into(),
+                vec!["-c".into(), REQUEST_SCRIPT.into()],
+            );
+            let (mut c, tc) = open(mc, &kc, "/bin/sleep".into(), vec!["60".into()]);
+            let complete =
+                |view: &mut View, browser: &Browser, key: &SessionKey, id: u64, turn_id: &str| {
+                    let mut state = SessionAttention::new();
+                    state.observe(RuntimeStatus::Idle, Instant::now());
+                    state.checked(turn(turn_id, TurnState::Completed), Instant::now());
+                    view.attention.sessions.insert(key.clone(), state);
+                    view.attention
+                        .publish(browser, view.terminals.get_mut(), Some(id));
+                };
+            complete(&mut a, &browser, &ka, ta, "reviewed");
+            wait_for_sequence(&mut b, tb, 1);
+            update(&mut b, &browser);
+            native(&mut browser, "first-input");
+            update(&mut c, &browser);
+
+            let mut attempted = Vec::new();
+            next_with_focus(&browser, &mut a, |manager, selection| {
+                assert!(manager.revalidate_attention(selection).unwrap());
+                attempted.push(selection.destination.terminal);
+                // The older approval cannot be focused. Try the input request.
+                selection.destination.terminal == tc
+            });
+            assert_eq!(attempted, [tb, tc]);
+            assert!(a.attention.notice().is_none());
+            for (view, id) in [(&a, ta), (&b, tb), (&c, tc)] {
+                assert_eq!(view.terminals.borrow().active, Some(id));
+            }
+            assert!(!c.attention.enabled);
+
+            let route = |from: &mut View, browser: &Browser, target| {
+                let mut focused = Vec::new();
+                next_with_focus(browser, from, |manager, selection| {
+                    assert!(manager.revalidate_attention(selection).unwrap());
+                    focused.push(selection.destination.terminal);
+                    true
+                });
+                assert_eq!(focused, [target]);
             };
-        let standalone = |poll_started, key, status| Update::StandaloneLive {
-            generation: 2,
-            source: 3,
-            poll_started,
-            threads: BTreeMap::from([(key, (status, None))]),
-        };
-        let running = Some(RuntimeStatus::Running);
-        let fresh = submitted + Duration::from_millis(1);
-        attention.observe_live(2, &shared(2, 3, submitted, running, None));
-        attention.observe_live(2, &shared(1, 3, fresh, running, None));
-        attention.observe_live(2, &shared(2, 4, fresh, running, None));
-        attention.observe_live(2, &shared(2, 3, fresh, None, Some("offline".into())));
-        attention.observe_live(2, &shared(2, 3, fresh, running, None));
-        let handoff = attention.handoff.as_ref().unwrap();
-        assert!(handoff.confirmed.is_none());
-        assert!(!handoff.hosted_started(running, Some(99)));
-        assert!(!handoff.hosted_started(running, None));
-        assert!(handoff.hosted_started(Some(RuntimeStatus::Idle), Some(101)));
+            route(&mut c, &browser, tb);
+            route(&mut b, &browser, ta);
 
-        attention.observe_live(2, &standalone(fresh, key.clone(), RuntimeStatus::Running));
-        assert!(attention.handoff.as_ref().unwrap().confirmed.is_none());
-        attention.observe_live(2, &standalone(fresh, key.clone(), RuntimeStatus::Idle));
-        let mut other = key.clone();
-        other.native_id = "other".into();
-        attention.observe_live(2, &standalone(fresh, other, RuntimeStatus::Running));
-        attention.observe_live(
-            2,
-            &standalone(submitted, key.clone(), RuntimeStatus::Running),
-        );
-        assert!(attention.handoff.as_ref().unwrap().confirmed.is_none());
-        attention.observe_live(2, &standalone(fresh, key.clone(), RuntimeStatus::Running));
-        assert_eq!(attention.handoff.as_ref().unwrap().confirmed, Some(fresh));
+            native(&mut browser, "replacement-input");
+            update(&mut c, &browser);
+            let replacement = b.terminals.borrow().select_attention(&[]).unwrap().unwrap();
+            assert_eq!(
+                replacement.target.item,
+                AttentionItem::Waiting("native:replacement-input".into())
+            );
 
-        // A later resting snapshot doesn't erase evidence of a short turn.
-        attention.observe_live(2, &shared(2, 3, fresh, Some(RuntimeStatus::Idle), None));
-        assert_eq!(attention.handoff.as_ref().unwrap().confirmed, Some(fresh));
-        let later = fresh + Duration::from_millis(1);
-        attention.observe_live(2, &shared(2, 3, later, running, None));
-        assert_eq!(attention.handoff.as_ref().unwrap().confirmed, Some(later));
+            // Working plus the next same-kind request can arrive in a single PTY chunk.
+            let stale = a
+                .terminals
+                .borrow()
+                .select_attention(&[replacement.target])
+                .unwrap()
+                .unwrap();
+            assert_eq!(stale.destination.terminal, tb);
+            b.terminals
+                .get_mut()
+                .input(&Event::Key(KeyCode::Char('x').into()))
+                .unwrap();
+            wait_for_sequence(&mut b, tb, 2);
+            assert!(!a.terminals.borrow().revalidate_attention(&stale).unwrap());
+            update(&mut b, &browser);
+            complete(&mut c, &browser, &kc, tc, "unvisited");
+            route(&mut a, &browser, tb);
+
+            a.attention.enabled = true;
+            a.attention.focus = Some(FocusedItem {
+                owner: Owner {
+                    id: ta,
+                    key: Some(ka.clone()),
+                    folder: fixture.path().into(),
+                },
+                review: true,
+                turn: Some("reviewed".into()),
+            });
+            done(&browser, &mut a);
+            assert!(!a.attention.enabled);
+
+            let DestinationLookup::Elsewhere(destination) =
+                c.terminals.get_mut().destination(ta).unwrap()
+            else {
+                panic!("the completed session is still displayed across views");
+            };
+            let source = c.terminals.get_mut().swap_source(Some(tc)).unwrap();
+            c.terminals.get_mut().swap(source, destination).unwrap();
+            for (view, id) in [(&mut a, tc), (&mut c, ta)] {
+                let manager = view.terminals.get_mut();
+                manager.wake_display_poll();
+                manager.poll();
+                assert!(manager.take_swap().is_some());
+                assert_eq!(manager.active, Some(id));
+                manager.publish_display(Some(id)).unwrap();
+            }
+            complete(&mut c, &browser, &ka, ta, "reviewed");
+            assert_eq!(
+                b.terminals
+                    .borrow()
+                    .select_attention(&[])
+                    .unwrap()
+                    .unwrap()
+                    .target
+                    .session,
+                kc
+            );
+            a.terminals.get_mut().publish_display(None).unwrap();
+            assert!(
+                b.terminals
+                    .borrow()
+                    .select_attention(&[])
+                    .unwrap()
+                    .is_none()
+            );
+            complete(&mut c, &browser, &ka, ta, "later");
+            route(&mut b, &browser, ta);
+        });
     }
 
     fn turn(id: &str, state: TurnState) -> Option<LatestTurn> {
@@ -978,73 +976,41 @@ mod tests {
     }
 
     #[test]
-    fn waiting_precedes_review_and_tracks_the_first_observed_wait() {
-        let start = Instant::now();
-        let later = start + Duration::from_secs(1);
-        let approval = RuntimeStatus::Waiting {
-            approval: true,
-            input: false,
-        };
-        let input = RuntimeStatus::Waiting {
-            approval: false,
-            input: true,
-        };
-        let mut waiting = SessionAttention::new(start);
-        waiting.observe(approval, later);
-        waiting.observe(input, later + Duration::from_secs(1));
-        assert_eq!(waiting.rank(), Some((Priority::Waiting, later)));
-
-        let mut review = SessionAttention::new(start);
-        review.observe(RuntimeStatus::Idle, start);
-        review.checked(turn("completed-earlier", TurnState::Completed), start);
-        assert_eq!(review.rank(), Some((Priority::Review, start)));
-        assert!(waiting.rank() < review.rank());
-
-        waiting.observe(RuntimeStatus::Running, later);
-        assert!(waiting.rank().is_none());
-        waiting.observe(input, later + Duration::from_secs(1));
-        assert_eq!(
-            waiting.rank(),
-            Some((Priority::Waiting, later + Duration::from_secs(1)))
-        );
-    }
-
-    #[test]
     fn revisions_need_a_different_completed_latest_turn() {
         let start = Instant::now();
         let later = start + Duration::from_secs(1);
-        let mut session = SessionAttention::new(start);
+        let mut session = SessionAttention::new();
         session.observe(RuntimeStatus::Idle, start);
         session.checked(turn("first", TurnState::Completed), start);
-        assert_eq!(session.rank(), Some((Priority::Review, start)));
+        assert_eq!(session.completed(), Some("first"));
 
         session.observe(RuntimeStatus::Unknown, later);
-        assert!(session.rank().is_none());
+        assert!(session.completed().is_none());
         session.observe(RuntimeStatus::Idle, later);
-        assert!(session.rank().is_none());
+        assert!(session.completed().is_none());
         session.checked(turn("first", TurnState::Completed), later);
-        assert_eq!(session.rank(), Some((Priority::Review, start)));
+        assert_eq!(session.completed(), Some("first"));
 
         session.observe(RuntimeStatus::Running, later);
         session.observe(RuntimeStatus::Idle, later);
         session.checked(turn("first", TurnState::Completed), later);
-        assert!(session.rank().is_none());
+        assert!(session.completed().is_none());
         assert!(matches!(session.lookup, Lookup::Queued(_)));
         session.checked(turn("second", TurnState::InProgress), later);
-        assert!(session.rank().is_none());
+        assert!(session.completed().is_none());
         session.checked(turn("second", TurnState::Completed), later);
-        assert_eq!(session.rank(), Some((Priority::Review, later)));
+        assert_eq!(session.completed(), Some("second"));
 
         session.observe(RuntimeStatus::Running, later);
         session.observe(RuntimeStatus::Idle, later);
         session.checked(turn("interrupted", TurnState::Other), later);
-        assert!(session.rank().is_none());
+        assert!(session.completed().is_none());
     }
 
     #[tokio::test]
     async fn leaving_idle_cancels_inflight_history_and_failed_checks_stop_retrying() {
         let now = Instant::now();
-        let mut session = SessionAttention::new(now);
+        let mut session = SessionAttention::new();
         session.observe(RuntimeStatus::Idle, now);
         let pending = tokio::spawn(std::future::pending());
         let handle = pending.abort_handle();
@@ -1059,7 +1025,7 @@ mod tests {
         assert!(matches!(session.lookup, Lookup::Queued(_)));
         session.checked(None, now);
         assert!(matches!(session.lookup, Lookup::Settled));
-        assert!(session.rank().is_none());
+        assert!(session.completed().is_none());
     }
 
     #[tokio::test]
@@ -1144,7 +1110,7 @@ mod tests {
         snapshot(&mut browser, &[(&first, false)], None);
         assert_eq!(legacy_key(&terminals, &browser), Some(first.clone()));
         let mut attention = Attention::default();
-        let mut session = SessionAttention::new(Instant::now());
+        let mut session = SessionAttention::new();
         let task = tokio::spawn(std::future::pending());
         let handle = task.abort_handle();
         session.lookup = Lookup::Checking(task);
@@ -1174,37 +1140,5 @@ mod tests {
             Some(&first)
         );
         terminals.shutdown().await;
-    }
-
-    #[test]
-    fn a_checkout_needs_linked_worktree_metadata_and_a_marker() {
-        let root = tempfile::tempdir().unwrap();
-        let folder = root.path().join("nested");
-        std::fs::create_dir(&folder).unwrap();
-        let marker = root.path().join(".git");
-        std::fs::write(&marker, "").unwrap();
-        let mut browser = Browser::new(vec![]);
-        assert!(!available_worktree(&browser, &folder));
-        for (git_dir, available) in [
-            (marker.clone(), false),
-            (marker.join("worktrees/test"), true),
-        ] {
-            browser.apply_ownership(
-                browser.git_generation,
-                folder.clone(),
-                Outcome::Repository {
-                    repository: crate::git::Directory {
-                        common_dir: marker.clone(),
-                        git_dir,
-                    },
-                    root: Some(root.path().into()),
-                },
-            );
-            assert_eq!(available_worktree(&browser, &folder), available);
-        }
-        browser.invalidate_git();
-        assert!(available_worktree(&browser, &folder));
-        std::fs::remove_file(marker).unwrap();
-        assert!(!available_worktree(&browser, &folder));
     }
 }

@@ -449,7 +449,16 @@ pub(crate) async fn execute_exclusive(
     state: &Path,
     p: Preview,
 ) -> Outcome {
-    execute_operation(binary, source, state, p, false, None, WriterPreparation::Direct).await
+    execute_operation(
+        binary,
+        source,
+        state,
+        p,
+        false,
+        None,
+        WriterPreparation::Direct,
+    )
+    .await
 }
 
 async fn execute_operation(
@@ -463,7 +472,15 @@ async fn execute_operation(
 ) -> Outcome {
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(120),
-        execute_inner(binary, source, state, p.clone(), recovery, progress, preparation),
+        execute_inner(
+            binary,
+            source,
+            state,
+            p.clone(),
+            recovery,
+            progress,
+            preparation,
+        ),
     )
     .await
     .unwrap_or_else(|_| Err("Operation timed out; inspect the journal before retrying".into()));

@@ -13,6 +13,22 @@ use std::{
 };
 
 const READ_LIMIT: u64 = 1024 * 1024;
+const MAX_REQUEST_ID: usize = 256;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Observation {
+    pub status: RuntimeStatus,
+    pub request_id: Option<String>,
+}
+
+impl Observation {
+    fn status(status: RuntimeStatus) -> Self {
+        Self {
+            status,
+            request_id: None,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Writer {
@@ -47,7 +63,7 @@ fn writers() -> std::io::Result<HashSet<Writer>> {
         .collect())
 }
 
-pub(crate) fn snapshot(source: &SourceConfig) -> BTreeMap<SessionKey, RuntimeStatus> {
+pub(crate) fn snapshot(source: &SourceConfig) -> BTreeMap<SessionKey, Observation> {
     let Ok(locks) = source.home.join("thread-writer-locks").canonicalize() else {
         return BTreeMap::new();
     };
@@ -131,7 +147,7 @@ pub(crate) fn snapshot(source: &SourceConfig) -> BTreeMap<SessionKey, RuntimeSta
         .collect()
 }
 
-fn read_rollout(fd: &Path, path: &Path, id: &str) -> Option<RuntimeStatus> {
+fn read_rollout(fd: &Path, path: &Path, id: &str) -> Option<Observation> {
     let mut file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -168,28 +184,21 @@ fn read_rollout(fd: &Path, path: &Path, id: &str) -> Option<RuntimeStatus> {
     }
 }
 
-fn rollout_status(tail: &[u8]) -> Option<RuntimeStatus> {
+fn rollout_status(tail: &[u8]) -> Option<Observation> {
     // Ignore the final line while the writer is still appending it.
     let last_newline = tail.iter().rposition(|&byte| byte == b'\n')?;
     let mut resolved = HashSet::new();
-    let mut waiting = false;
+    let mut current = Observation::status(RuntimeStatus::Running);
     for line in tail[..last_newline].rsplit(|&byte| byte == b'\n') {
         let row: Value = serde_json::from_slice(line).ok()?;
         let payload = &row["payload"];
         let kind = payload["type"].as_str();
         match (row["type"].as_str(), kind) {
             (Some("event_msg"), Some("task_complete" | "turn_aborted")) => {
-                return Some(RuntimeStatus::Idle);
+                return Some(Observation::status(RuntimeStatus::Idle));
             }
             (Some("event_msg"), Some("task_started")) => {
-                return Some(if waiting {
-                    RuntimeStatus::Waiting {
-                        approval: false,
-                        input: true,
-                    }
-                } else {
-                    RuntimeStatus::Running
-                });
+                return Some(current);
             }
             (Some("retained_context"), Some("verified_answer"))
             | (Some("response_item"), Some("function_call_output")) => {
@@ -200,9 +209,22 @@ fn rollout_status(tail: &[u8]) -> Option<RuntimeStatus> {
             (Some("response_item"), Some("function_call"))
                 if payload["name"] == "request_user_input" =>
             {
-                waiting |= !resolved.contains(payload["call_id"].as_str()?);
+                let id = payload["call_id"].as_str()?;
+                // The first unresolved request in this reverse scan is the newest.
+                if current.status == RuntimeStatus::Running && !resolved.contains(id) {
+                    current.status = RuntimeStatus::Waiting {
+                        approval: false,
+                        input: true,
+                    };
+                    current.request_id = (!id.is_empty()
+                        && id.len() <= MAX_REQUEST_ID
+                        && id
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')))
+                    .then(|| id.to_owned());
+                }
             }
-            (Some("session_meta"), _) => return Some(RuntimeStatus::Idle),
+            (Some("session_meta"), _) => return Some(Observation::status(RuntimeStatus::Idle)),
             _ => {}
         }
     }
@@ -216,6 +238,7 @@ mod tests {
 
     const STARTED: &str = r#"{"type":"event_msg","payload":{"type":"task_started"}}"#;
     const QUESTION: &str = r#"{"type":"response_item","payload":{"type":"function_call","name":"request_user_input","call_id":"ask"}}"#;
+    const SECOND_QUESTION: &str = r#"{"type":"response_item","payload":{"type":"function_call","name":"request_user_input","call_id":"ask-again"}}"#;
     const ANSWER: &str =
         r#"{"type":"retained_context","payload":{"type":"verified_answer","call_id":"ask"}}"#;
     const OUTPUT: &str =
@@ -228,8 +251,9 @@ mod tests {
 
     #[test]
     fn active_turn_transitions_follow_verified_history() {
-        let status =
+        let observe =
             |events: &[&str]| rollout_status(format!("{}\n", events.join("\n")).as_bytes());
+        let status = |events: &[&str]| observe(events).map(|event| event.status);
         assert_eq!(status(&[QUESTION]), None);
         assert_eq!(status(&[STARTED]), Some(RuntimeStatus::Running));
         assert_eq!(status(&[STARTED, QUESTION]), Some(WAITING));
@@ -248,6 +272,15 @@ mod tests {
         assert_eq!(
             status(&[STARTED, QUESTION, ABORTED, STARTED]),
             Some(RuntimeStatus::Running)
+        );
+        let first = observe(&[STARTED, QUESTION]).unwrap();
+        let second = observe(&[STARTED, QUESTION, ANSWER, SECOND_QUESTION]).unwrap();
+        assert_eq!(first.status, second.status);
+        assert_eq!(first.request_id.as_deref(), Some("ask"));
+        assert_eq!(second.request_id.as_deref(), Some("ask-again"));
+        assert_eq!(
+            observe(&[STARTED, QUESTION, ANSWER, SECOND_QUESTION, SECOND_QUESTION]),
+            Some(second)
         );
     }
 
@@ -282,7 +315,10 @@ mod tests {
             source_id: source.id.clone(),
             native_id: "one".into(),
         };
-        assert_eq!(snapshot(&source).get(&key), Some(&WAITING));
+        let observed = snapshot(&source);
+        let observation = observed.get(&key).unwrap();
+        assert_eq!(observation.status, WAITING);
+        assert_eq!(observation.request_id.as_deref(), Some("ask"));
         write("two");
         assert!(snapshot(&source).is_empty());
         write("one");

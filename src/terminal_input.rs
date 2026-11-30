@@ -690,10 +690,6 @@ impl Reader {
     pub fn enhanced(&self) -> bool {
         self.decoder.enhanced
     }
-    pub(crate) fn has_pending_input(&mut self) -> io::Result<bool> {
-        Ok(self.poll(Duration::ZERO)? || self.decoder.since.is_some())
-    }
-
     pub fn poll(&mut self, timeout: Duration) -> io::Result<bool> {
         self.poll_with_display(timeout, None, true)
     }

@@ -1,6 +1,6 @@
 //! Same-user IPC for the PTYs that outlive a Tracr window.
 use crate::{
-    domain::{LaunchCommand, RuntimeStatus, SessionKey},
+    domain::{LaunchCommand, RuntimeStatus, SessionKey, SessionSummary, SourceId},
     inline_terminal::{DiscardTerminal, ExitNotice, Manager},
     terminal_input::Modes,
 };
@@ -31,7 +31,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(crate) const VERSION: u16 = 4;
+pub(crate) mod attention;
+pub(crate) mod checkout_preview;
+pub(crate) use attention::{AttentionDestination, AttentionObservation, MAX_ATTENTION_EXCLUSIONS};
+
+pub(crate) const VERSION: u16 = 5;
 const UPGRADE_MESSAGE: &str =
     "Tracr host version mismatch. Finish sessions, close old windows, then retry.";
 const DISCONNECTED: &str = "Terminal host disconnected. Reopen Tracr to reconnect.";
@@ -40,6 +44,7 @@ const MAX_REQUEST: usize = 32 * 1024 * 1024;
 const MAX_REPLY: usize = 128 * 1024 * 1024;
 const DEADLINE: Duration = Duration::from_secs(2);
 const MAX_CLIENTS: usize = 64;
+const MAX_PLATFORM_PAYLOAD: usize = 4096;
 
 pub(crate) type Shared = Rc<RefCell<Client>>;
 
@@ -144,6 +149,17 @@ pub(crate) struct Terminal {
     pub codex_activity: Option<RuntimeStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_started_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_waiting: Option<HostedWaiting>,
+}
+
+/// A lifecycle occurrence on one hosted terminal. Match the terminal's current
+/// exact conversation before using it, and pair the sequence with the terminal ID.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct HostedWaiting {
+    pub sequence: u64,
+    /// CLOCK_MONOTONIC nanoseconds when the host first received the report.
+    pub first_observed_ns: Option<u64>,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -162,17 +178,126 @@ pub(crate) struct Display {
     pub alternate_scroll: bool,
 }
 
+/// The platform adapter owns the schema and interpretation of this payload.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct PlatformRegistration {
+    pub version: u16,
+    pub payload: String,
+}
+
+/// A snapshot of an exact display and controller. Revalidate before platform activation.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct Destination {
+    pub view: u64,
+    pub terminal: u64,
+    pub key: Option<SessionKey>,
+    pub platform: Option<PlatformRegistration>,
+    display_generation: u64,
+    conversation_revision: u64,
+    control: u64,
+}
+
+impl Destination {
+    pub(crate) fn navigation_target(&self) -> NavigationTarget {
+        NavigationTarget {
+            id: self.terminal,
+            key: self.key.clone(),
+            conversation_revision: Some(self.conversation_revision),
+        }
+    }
+}
+
+/// Guard an existing terminal by the caller's known session identity and,
+/// for a previously selected destination, the host's conversation revision.
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct NavigationTarget {
+    pub id: u64,
+    pub key: Option<SessionKey>,
+    pub conversation_revision: Option<u64>,
+}
+
+impl NavigationTarget {
+    pub(crate) fn new(id: u64, key: Option<&SessionKey>) -> Self {
+        Self {
+            id,
+            key: key.cloned(),
+            conversation_revision: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) enum DestinationLookup {
+    Absent,
+    Here,
+    Elsewhere(Destination),
+}
+
+/// The reviewed target and dialog position travel together. The receiver resumes
+/// the ordinary Stop workflow against this snapshot.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct StopConfirmation {
+    pub state: OsPath,
+    pub binary: OsPath,
+    pub home: OsPath,
+    pub source_id: SourceId,
+    pub session: SessionSummary,
+    pub cwd: Option<OsPath>,
+    pub focus: usize,
+    pub scroll: u16,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct ViewDisplay {
+    pub swap_epoch: u64,
+    pub terminal: Option<u64>,
+    pub stop: Option<StopConfirmation>,
+    pub review: Option<crate::checkout_preview::ReviewTransfer>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct SwapSource {
+    pub generation: u64,
+    pub session: Option<(u64, u64)>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct SwappedView {
+    pub epoch: u64,
+    pub outgoing: Option<u64>,
+    pub outgoing_key: Option<SessionKey>,
+    pub incoming: Option<Terminal>,
+    pub stop: Option<StopConfirmation>,
+    pub review: Option<crate::checkout_preview::ReviewTransfer>,
+}
+
 #[derive(Deserialize, Serialize)]
 pub(crate) enum Request {
     Hello(u16),
     NotificationChannel,
     WatchDisplays(u64),
+    RegisterView(Option<PlatformRegistration>),
+    PublishDisplay(Box<ViewDisplay>),
+    BeginStop(u64, SessionKey),
+    Swap {
+        source: SwapSource,
+        epoch: u64,
+        destination: Destination,
+    },
+    LookupDestination(u64),
+    RevalidateDestination(Destination),
+    OpenExisting {
+        target: NavigationTarget,
+        fallback: bool,
+    },
+    Spectate(NavigationTarget),
     Poll {
         preview: bool,
         active: Option<u64>,
         cursor: Option<ViewCursor>,
         rows: Vec<u64>,
         exits: u64,
+        swap_epoch: u64,
     },
     Launch {
         command: Box<Launch>,
@@ -181,6 +306,7 @@ pub(crate) enum Request {
         size: (u16, u16),
         preview: bool,
         only_if_empty: bool,
+        observe_existing: bool,
     },
     Attach(u64),
     Promote(u64),
@@ -191,6 +317,8 @@ pub(crate) enum Request {
     CloseReviewed(Target, Vec<u64>),
     Reserve(Target),
     Release,
+    Attention(Box<attention::Command>),
+    CheckoutPreview(Box<checkout_preview::Command>),
 }
 
 #[derive(Deserialize, Serialize)]
@@ -203,13 +331,30 @@ pub(crate) enum Reply {
         display: Option<Box<Display>>,
         exits: Vec<ExitNotice>,
         exit_cursor: u64,
+        swap: Option<Box<SwappedView>>,
     },
-    Launched(Terminal),
+    Launched(Box<Terminal>),
+    Existing(u64),
+    Registered {
+        view: u64,
+        generation: u64,
+    },
+    Published(u64),
+    Destination(DestinationLookup),
+    Validated(bool),
     Attached(u64),
     Reviewed {
         changed: bool,
         terminals: Vec<DiscardTerminal>,
     },
+    AttentionSelection(Option<Box<AttentionDestination>>),
+    CheckoutPreview(Option<Box<checkout_preview::Observation>>),
+}
+
+impl Reply {
+    fn launched(terminal: Terminal) -> Self {
+        Self::Launched(Box::new(terminal))
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -288,6 +433,7 @@ impl Client {
                                 open_notifications(&socket, &mut client)
                                     .map_err(ConnectError::Notifications)?,
                             );
+                            client.register_view(None)?;
                             return Ok(client);
                         }
                         Ok(Reply::Error(_)) => return Err(ConnectError::Incompatible),
@@ -333,6 +479,18 @@ impl Client {
         match self.unavailable_reason() {
             Some(reason) => Err(reason.into()),
             None => Ok(()),
+        }
+    }
+
+    pub(crate) fn register_view(
+        &mut self,
+        platform: Option<PlatformRegistration>,
+    ) -> io::Result<(u64, u64)> {
+        match self.call(Request::RegisterView(platform))? {
+            Reply::Registered { view, generation } => Ok((view, generation)),
+            _ => Err(io::Error::other(
+                "Unexpected terminal view registration reply",
+            )),
         }
     }
 
@@ -671,7 +829,7 @@ async fn serve(listener: UnixListener) -> io::Result<()> {
                 {
                     next_client += 1;
                     let id = next_client;
-                    host.clients.insert(id, None);
+                    host.clients.insert(id, ClientState::default());
                     let tx = tx.clone();
                     std::thread::spawn(move || serve_stream(id, stream, tx));
                 }
@@ -699,6 +857,7 @@ async fn serve(listener: UnixListener) -> io::Result<()> {
             idle = Instant::now();
         }
     }
+    host.shutdown_checkout_previews().await;
     host.manager.shutdown().await;
     Ok(())
 }
@@ -706,6 +865,7 @@ async fn serve(listener: UnixListener) -> io::Result<()> {
 #[derive(Default)]
 struct DisplayWatch {
     panels: [Option<WatchedDisplay>; 2],
+    swap_epoch: u64,
 }
 
 struct WatchedDisplay {
@@ -720,17 +880,67 @@ struct NotificationChannel {
 }
 
 #[derive(Default)]
+struct ClientState {
+    reservation: Option<Target>,
+    view: Option<RegisteredView>,
+    pending_attention: Option<attention::PendingAttention>,
+}
+
+#[derive(Default)]
+struct RegisteredView {
+    platform: Option<PlatformRegistration>,
+    display: ViewDisplay,
+    generation: u64,
+    pending_swap: Option<OutgoingView>,
+}
+
+struct OutgoingView {
+    terminal: Option<u64>,
+    key: Option<SessionKey>,
+}
+
+#[derive(Default)]
 struct Host {
     manager: Manager,
-    clients: BTreeMap<u64, Option<Target>>,
+    clients: BTreeMap<u64, ClientState>,
     notifications: BTreeMap<u64, NotificationChannel>,
     exit_cursor: u64,
     exits: std::collections::VecDeque<(u64, ExitNotice)>,
+    attention: attention::HostAttention,
+    checkout_previews: BTreeMap<u64, checkout_preview::HostedExecution>,
+}
+
+fn notify(stream: &UnixStream) -> io::Result<()> {
+    let byte = 1u8;
+    // SAFETY: write one byte without blocking the host or raising SIGPIPE.
+    let result = unsafe {
+        libc::send(
+            stream.as_raw_fd(),
+            (&byte as *const u8).cast(),
+            1,
+            libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+        )
+    };
+    if result == 1 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    // A full socket already has unread wakeups.
+    if error.kind() == io::ErrorKind::WouldBlock {
+        Ok(())
+    } else {
+        Err(error)
+    }
 }
 
 impl Host {
     fn tick(&mut self) {
-        for exit in self.manager.poll().1 {
+        let (changed, exits) = self.manager.poll();
+        self.reconcile_checkout_previews();
+        if changed || !exits.is_empty() {
+            self.attention.prune(&self.manager);
+        }
+        for exit in exits {
             self.exit_cursor += 1;
             self.exits.push_back((self.exit_cursor, exit));
             if self.exits.len() > 256 {
@@ -744,6 +954,18 @@ impl Host {
             let Some((client, watch)) = &mut channel.window else {
                 return true;
             };
+            if let Some(view) = self
+                .clients
+                .get(client)
+                .and_then(|state| state.view.as_ref())
+                && watch.swap_epoch != view.display.swap_epoch
+            {
+                match notify(&channel.stream) {
+                    Ok(()) => watch.swap_epoch = view.display.swap_epoch,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => (),
+                    Err(_) => return false,
+                }
+            }
             for (index, panel) in watch.panels.iter_mut().enumerate() {
                 let Some(panel) = panel.as_mut() else {
                     continue;
@@ -753,25 +975,11 @@ impl Host {
                 {
                     continue;
                 }
-                let byte = 1u8;
-                // SAFETY: this writes a single byte without blocking the host
-                // or allowing a closed notification socket to raise SIGPIPE.
-                let result = unsafe {
-                    libc::send(
-                        channel.stream.as_raw_fd(),
-                        (&byte as *const u8).cast(),
-                        1,
-                        libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
-                    )
-                };
-                if result != 1 {
-                    match io::Error::last_os_error().kind() {
-                        io::ErrorKind::Interrupted => continue,
-                        io::ErrorKind::WouldBlock => (),
-                        _ => return false,
-                    }
+                match notify(&channel.stream) {
+                    Ok(()) => panel.notified = true,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => (),
+                    Err(_) => return false,
                 }
-                panel.notified = true;
             }
             true
         });
@@ -813,8 +1021,139 @@ impl Host {
                     true
                 });
                 self.manager.host_disconnect(id);
+                self.reconcile_checkout_previews();
             }
         }
+    }
+
+    fn destination(&self, id: u64) -> Option<Destination> {
+        let (view, control, key) = self.manager.host_session_controller(id)?;
+        let conversation_revision = self.manager.host_conversation_revision(id)?;
+        let registration = self.clients.get(&view)?.view.as_ref()?;
+        (registration.pending_swap.is_none() && registration.display.terminal == Some(id)).then(
+            || Destination {
+                view,
+                terminal: id,
+                key: key.cloned(),
+                platform: registration.platform.clone(),
+                display_generation: registration.generation,
+                conversation_revision,
+                control,
+            },
+        )
+    }
+
+    fn registered_view(&mut self, client: u64) -> io::Result<&mut RegisteredView> {
+        self.clients
+            .get_mut(&client)
+            .and_then(|client| client.view.as_mut())
+            .ok_or_else(|| io::Error::other("Terminal view must register before publishing"))
+    }
+
+    fn swap_in_progress(&self, terminal: u64) -> bool {
+        self.clients
+            .values()
+            .filter_map(|client| client.view.as_ref())
+            .any(|view| view.pending_swap.is_some() && view.display.terminal == Some(terminal))
+    }
+
+    fn swap(
+        &mut self,
+        client: u64,
+        source: SwapSource,
+        epoch: u64,
+        destination: &Destination,
+    ) -> io::Result<Reply> {
+        let stale =
+            || io::Error::other("The displayed sessions changed. Reopen Actions and try again.");
+        if client == destination.view
+            || self.destination(destination.terminal).as_ref() != Some(destination)
+        {
+            return Err(stale());
+        }
+        let requester = self
+            .clients
+            .get(&client)
+            .and_then(|state| state.view.as_ref())
+            .ok_or_else(stale)?;
+        if requester.pending_swap.is_some()
+            || requester.display.swap_epoch != epoch
+            || requester.generation != source.generation
+            || requester.display.terminal != source.session.map(|(id, _)| id)
+        {
+            return Err(stale());
+        }
+        let source_key = match source.session {
+            Some((id, token)) => {
+                let display = self.destination(id).ok_or_else(stale)?;
+                if (display.view, display.control) != (client, token) {
+                    return Err(stale());
+                }
+                display.key
+            }
+            None => None,
+        };
+        let remote = self.clients[&destination.view]
+            .view
+            .as_ref()
+            .expect("validated view");
+        let source_stop = requester
+            .display
+            .stop
+            .as_ref()
+            .filter(|stop| Some(&stop.session.key) == source_key.as_ref())
+            .cloned();
+        let destination_stop = remote
+            .display
+            .stop
+            .as_ref()
+            .filter(|stop| Some(&stop.session.key) == destination.key.as_ref())
+            .cloned();
+
+        let source_review = source
+            .session
+            .and_then(|(id, _)| requester.display.review_for(id, source_key.as_ref()));
+        let destination_review = remote
+            .display
+            .review_for(destination.terminal, destination.key.as_ref());
+
+        // The host handles requests serially. Both PTYs and both display
+        // registrations have been checked before changing either controller.
+        self.manager
+            .host_attach(client, destination.terminal)
+            .expect("validated hosted terminal");
+        if let Some((id, _)) = source.session {
+            self.manager
+                .host_attach(destination.view, id)
+                .expect("validated hosted terminal");
+        }
+        for (view, terminal, key, incoming, stop, review) in [
+            (
+                client,
+                source.session.map(|(id, _)| id),
+                source_key,
+                Some(destination.terminal),
+                destination_stop,
+                destination_review,
+            ),
+            (
+                destination.view,
+                Some(destination.terminal),
+                destination.key.clone(),
+                source.session.map(|(id, _)| id),
+                source_stop,
+                source_review,
+            ),
+        ] {
+            let state = self.registered_view(view).expect("validated view");
+            state.generation += 1;
+            state.display.swap_epoch += 1;
+            state.display.terminal = incoming;
+            state.display.stop = stop;
+            state.display.review = review;
+            state.pending_swap = Some(OutgoingView { terminal, key });
+        }
+        Ok(Reply::Ok)
     }
 
     fn request(&mut self, client: u64, request: Request) -> io::Result<Reply> {
@@ -832,17 +1171,161 @@ impl Host {
                 channel.window = Some((client, DisplayWatch::default()));
                 Ok(Reply::Ok)
             }
+            Request::RegisterView(platform) => {
+                if platform.as_ref().is_some_and(|platform| {
+                    platform.version == 0 || platform.payload.len() > MAX_PLATFORM_PAYLOAD
+                }) {
+                    return Err(io::Error::other(
+                        "Invalid terminal view platform registration",
+                    ));
+                }
+                let view = self
+                    .clients
+                    .get_mut(&client)
+                    .expect("connected client")
+                    .view
+                    .get_or_insert_with(RegisteredView::default);
+                if view.platform != platform {
+                    view.platform = platform;
+                    view.generation += 1;
+                }
+                Ok(Reply::Registered {
+                    view: client,
+                    generation: view.generation,
+                })
+            }
+            Request::PublishDisplay(mut display) => {
+                // The host can win a swap while the TUI draws an older frame.
+                // That frame must never overwrite the host's assignment.
+                let terminal = display.terminal.filter(|id| manager.host_has_session(*id));
+                display.terminal = terminal;
+                display.stop = display.stop.filter(|stop| {
+                    terminal.is_some_and(|id| {
+                        manager
+                            .host_check_conversation(id, &stop.session.key)
+                            .is_ok()
+                    })
+                });
+                display.review = display.review.filter(|review| {
+                    terminal == Some(review.terminal)
+                        && manager
+                            .host_session_controller(review.terminal)
+                            .is_some_and(|(owner, _, key)| {
+                                owner == client && key == Some(&review.key)
+                            })
+                });
+                let view = self.registered_view(client)?;
+                if display.swap_epoch != view.display.swap_epoch {
+                    return Ok(Reply::Validated(false));
+                }
+                if display.terminal != view.display.terminal {
+                    view.generation += 1;
+                }
+                view.display = *display;
+                view.pending_swap = None;
+                Ok(Reply::Published(view.generation))
+            }
+            Request::BeginStop(epoch, key) => {
+                let view = self.registered_view(client)?;
+                if view.display.swap_epoch != epoch {
+                    return Ok(Reply::Validated(false));
+                }
+                if view
+                    .display
+                    .stop
+                    .as_ref()
+                    .is_some_and(|stop| stop.session.key == key)
+                {
+                    view.display.stop = None;
+                }
+                Ok(Reply::Validated(true))
+            }
+            Request::Swap {
+                source,
+                epoch,
+                destination,
+            } => self.swap(client, source, epoch, &destination),
+            Request::LookupDestination(id) => {
+                let lookup = match self.destination(id) {
+                    Some(destination) if destination.view == client => DestinationLookup::Here,
+                    Some(destination) => DestinationLookup::Elsewhere(destination),
+                    None => DestinationLookup::Absent,
+                };
+                Ok(Reply::Destination(lookup))
+            }
+            Request::RevalidateDestination(destination) => Ok(Reply::Validated(
+                self.destination(destination.terminal).as_ref() == Some(&destination),
+            )),
+            Request::OpenExisting { target, fallback } => {
+                let id = target.id;
+                if self.swap_in_progress(id) {
+                    return Err(io::Error::other(
+                        "This session is being swapped. Try opening it again shortly.",
+                    ));
+                }
+                self.manager.host_check_navigation_target(&target)?;
+                match self.destination(id) {
+                    Some(destination) if destination.view == client => (),
+                    Some(_) if fallback => (),
+                    Some(destination) if destination.platform.is_some() => {
+                        return Ok(Reply::Destination(DestinationLookup::Elsewhere(
+                            destination,
+                        )));
+                    }
+                    _ => {
+                        self.manager.host_attach(client, id)?;
+                    }
+                }
+                self.manager
+                    .host_session_entry(client, id)
+                    .map(Reply::launched)
+            }
+            Request::Spectate(target) => {
+                manager.host_check_navigation_target(&target)?;
+                let terminal = manager.host_session_entry(client, target.id)?;
+                if terminal.control.is_some() {
+                    return Err(io::Error::other("This view already controls the session"));
+                }
+                Ok(Reply::launched(terminal))
+            }
             Request::Poll {
                 preview,
                 active,
                 cursor,
                 rows,
                 exits,
+                swap_epoch,
             } => {
+                let swap = (!preview)
+                    .then(|| self.clients[&client].view.as_ref())
+                    .flatten()
+                    .filter(|view| view.display.swap_epoch != swap_epoch)
+                    .and_then(|view| Some((view, view.pending_swap.as_ref()?)))
+                    .map(|(view, outgoing)| {
+                        let incoming = view
+                            .display
+                            .terminal
+                            .and_then(|id| manager.host_session_entry(client, id).ok());
+                        Box::new(SwappedView {
+                            epoch: view.display.swap_epoch,
+                            outgoing: outgoing.terminal,
+                            outgoing_key: outgoing.key.clone(),
+                            stop: incoming.as_ref().and(view.display.stop.clone()),
+                            review: incoming.as_ref().and(view.display.review.clone()),
+                            incoming,
+                        })
+                    });
+                let active = match &swap {
+                    Some(swap) => swap.incoming.as_ref().map(|terminal| terminal.id),
+                    None => active,
+                };
                 for channel in self.notifications.values_mut() {
                     if let Some((window, watch)) = &mut channel.window
                         && *window == client
                     {
+                        if !preview {
+                            watch.swap_epoch = swap.as_ref().map_or(swap_epoch, |swap| swap.epoch);
+                        }
                         watch.panels[usize::from(preview)] = active.map(|id| WatchedDisplay {
                             id,
                             revision: manager.host_revision(client, preview, id),
@@ -869,6 +1352,7 @@ impl Host {
                         .map(|(_, exit)| exit.clone())
                         .collect(),
                     exit_cursor: self.exit_cursor,
+                    swap,
                 })
             }
             Request::Launch {
@@ -878,35 +1362,54 @@ impl Host {
                 size,
                 preview,
                 only_if_empty,
+                observe_existing,
             } => {
                 let command = LaunchCommand::from(*command);
                 if self
                     .clients
                     .values()
-                    .flatten()
+                    .filter_map(|client| client.reservation.as_ref())
                     .any(|target| target.matches(key.as_ref(), &command.cwd))
                 {
                     return Err(io::Error::other(
                         "A session or worktree operation is using this folder",
                     ));
                 }
-                if let Some(terminal) = manager.host_reuse_launch(
-                    client,
+                if let Some(id) = manager.host_existing_launch(
                     key.as_ref(),
                     &command.cwd,
                     preview,
                     only_if_empty,
                 )? {
-                    return Ok(Reply::Launched(terminal));
+                    if observe_existing {
+                        return Ok(Reply::Existing(id));
+                    }
+                    if self.swap_in_progress(id) {
+                        return Err(io::Error::other(
+                            "This session is being swapped. Try opening it again shortly.",
+                        ));
+                    }
+                    self.manager.host_attach(client, id)?;
+                    return self
+                        .manager
+                        .host_session_entry(client, id)
+                        .map(Reply::launched);
                 }
                 if !manager.host_can_launch(client, preview) {
                     return Err(io::Error::other("Too many Tracr terminals are open"));
                 }
                 manager
                     .host_launch(client, &command, key, title, size, preview)
-                    .map(Reply::Launched)
+                    .map(Reply::launched)
             }
-            Request::Attach(id) => manager.host_attach(client, id).map(Reply::Attached),
+            Request::Attach(id) => {
+                if self.swap_in_progress(id) {
+                    return Err(io::Error::other(
+                        "This session is being swapped. Try opening it again shortly.",
+                    ));
+                }
+                self.manager.host_attach(client, id).map(Reply::Attached)
+            }
             Request::Promote(id) => {
                 manager.host_promote(client, id)?;
                 Ok(Reply::Ok)
@@ -945,13 +1448,17 @@ impl Host {
                 if self
                     .clients
                     .values()
-                    .any(|held| held.as_ref() == Some(&target))
+                    .any(|client| client.reservation.as_ref() == Some(&target))
                 {
                     return Err(io::Error::other(
                         "Another Tracr window is operating on this target",
                     ));
                 }
-                let held = self.clients.get_mut(&client).expect("connected client");
+                let held = &mut self
+                    .clients
+                    .get_mut(&client)
+                    .expect("connected client")
+                    .reservation;
                 if held.is_some() {
                     return Err(io::Error::other("Tracr is already performing an operation"));
                 }
@@ -959,9 +1466,14 @@ impl Host {
                 Ok(Reply::Ok)
             }
             Request::Release => {
-                *self.clients.get_mut(&client).expect("connected client") = None;
+                self.clients
+                    .get_mut(&client)
+                    .expect("connected client")
+                    .reservation = None;
                 Ok(Reply::Ok)
             }
+            Request::Attention(command) => self.attention_request(client, *command),
+            Request::CheckoutPreview(command) => self.checkout_preview_request(client, *command),
         }
     }
 }
@@ -981,12 +1493,12 @@ pub(crate) mod path_codec {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn host_with_clients() -> Host {
         Host {
-            clients: [(1, None), (2, None)].into(),
+            clients: [(1, ClientState::default()), (2, ClientState::default())].into(),
             ..Host::default()
         }
     }
@@ -1002,26 +1514,86 @@ mod tests {
         key: Option<SessionKey>,
         only_if_empty: bool,
     ) -> io::Result<Terminal> {
-        let reply = host.request(
-            client,
-            Request::Launch {
-                command: Box::new(Launch::from(&LaunchCommand {
-                    executable: "/bin/sleep".into(),
-                    cwd: std::env::current_dir()?,
-                    args: vec!["60".into()],
-                    env: Vec::new(),
-                })),
-                key,
-                title: "fixture".into(),
-                size: (20, 80),
-                preview,
-                only_if_empty,
-            },
-        )?;
+        let reply = host.request(client, launch_request(preview, key, only_if_empty, false)?)?;
         let Reply::Launched(terminal) = reply else {
             panic!("unexpected launch reply");
         };
-        Ok(terminal)
+        Ok(*terminal)
+    }
+
+    fn launch_request(
+        preview: bool,
+        key: Option<SessionKey>,
+        only_if_empty: bool,
+        observe_existing: bool,
+    ) -> io::Result<Request> {
+        Ok(Request::Launch {
+            command: Box::new(Launch::from(&LaunchCommand {
+                executable: "/bin/sleep".into(),
+                cwd: std::env::current_dir()?,
+                args: vec!["60".into()],
+                env: Vec::new(),
+            })),
+            key,
+            title: "fixture".into(),
+            size: (20, 80),
+            preview,
+            only_if_empty,
+            observe_existing,
+        })
+    }
+
+    fn register(host: &mut Host, client: u64, payload: &str) -> u64 {
+        let request = Request::RegisterView(Some(PlatformRegistration {
+            version: 1,
+            payload: payload.into(),
+        }));
+        let Reply::Registered { view: id, .. } = host.request(client, request).unwrap() else {
+            panic!("view did not register");
+        };
+        id
+    }
+
+    fn lookup(host: &mut Host, client: u64, terminal: u64) -> DestinationLookup {
+        let Reply::Destination(destination) = host
+            .request(client, Request::LookupDestination(terminal))
+            .unwrap()
+        else {
+            panic!("unexpected destination reply");
+        };
+        destination
+    }
+
+    fn publish(host: &mut Host, client: u64, id: Option<u64>) {
+        assert!(matches!(
+            host.request(
+                client,
+                Request::PublishDisplay(Box::new(ViewDisplay {
+                    terminal: id,
+                    ..Default::default()
+                }))
+            )
+            .unwrap(),
+            Reply::Published(_)
+        ));
+    }
+
+    fn valid(host: &mut Host, client: u64, destination: &Destination) -> bool {
+        let Reply::Validated(valid) = host
+            .request(client, Request::RevalidateDestination(destination.clone()))
+            .unwrap()
+        else {
+            panic!("unexpected validation reply");
+        };
+        valid
+    }
+
+    fn session_key(native_id: &str) -> SessionKey {
+        SessionKey {
+            provider: crate::domain::ProviderId("codex".into()),
+            source_id: crate::domain::SourceId("source".into()),
+            native_id: native_id.into(),
+        }
     }
 
     fn size(host: &Host, client: u64, id: u64) -> (u16, u16) {
@@ -1090,6 +1662,7 @@ mod tests {
             cursor: None,
             rows: Vec::new(),
             exits: 0,
+            swap_epoch: 0,
         };
         host.request(1, poll()).unwrap();
         host.notify_displays();
@@ -1108,6 +1681,461 @@ mod tests {
         host.manager.shutdown().await;
         host.notify_displays();
         assert_eq!(reader.read(&mut bytes).unwrap(), 1);
+    }
+
+    pub(crate) fn with_test_views(
+        test: impl FnOnce(Manager, Manager, std::thread::JoinHandle<()>),
+    ) {
+        with_test_connections(|[(first, first_worker), (second, second_worker)]| {
+            test(first, second, first_worker);
+            second_worker.join().unwrap();
+        });
+    }
+
+    pub(crate) fn with_test_connections<const N: usize>(
+        test: impl FnOnce([(Manager, std::thread::JoinHandle<()>); N]),
+    ) {
+        let (events, received) = mpsc::sync_channel(MAX_CLIENTS);
+        let host = std::thread::spawn(move || {
+            let mut host = Host {
+                clients: (1..=N as u64)
+                    .map(|id| (id, ClientState::default()))
+                    .collect(),
+                ..Host::default()
+            };
+            while let Ok(event) = received.recv() {
+                host.tick();
+                host.event(event);
+            }
+        });
+        let participants = std::array::from_fn(|index| {
+            let id = index as u64 + 1;
+            let (mut stream, peer) = UnixStream::pair().unwrap();
+            stream.set_read_timeout(Some(DEADLINE)).unwrap();
+            let events = events.clone();
+            let worker = std::thread::spawn(move || serve_stream(id, peer, events));
+            send(&mut stream, &Request::Hello(VERSION), MAX_REQUEST).unwrap();
+            assert!(matches!(
+                receive(&mut stream, MAX_REPLY).unwrap(),
+                Reply::Ok
+            ));
+            let client = Client {
+                stream: Some(stream),
+                notifications: None,
+                startup_error: None,
+            };
+            (
+                Manager::connected(Rc::new(RefCell::new(client)), false),
+                worker,
+            )
+        });
+        drop(events);
+        test(participants);
+        host.join().unwrap();
+    }
+
+    #[test]
+    fn registry_lifetime_follows_the_command_connections() {
+        with_test_views(|mut first, mut second, first_worker| {
+            let first_view = first
+                .register_view(Some(PlatformRegistration {
+                    version: 1,
+                    payload: "{}".into(),
+                }))
+                .unwrap();
+            assert_ne!(first_view, second.register_view(None).unwrap());
+
+            assert_eq!(
+                first
+                    .launch_for_navigation(
+                        &LaunchCommand {
+                            executable: "/bin/sleep".into(),
+                            cwd: std::env::current_dir().unwrap(),
+                            args: vec!["60".into()],
+                            env: Vec::new(),
+                        },
+                        Some(session_key("wire")),
+                        "fixture".into(),
+                        false
+                    )
+                    .unwrap(),
+                None,
+            );
+            let terminal = first.active.unwrap();
+            first.publish_display(Some(terminal)).unwrap();
+            let Some(destination) = second
+                .open_existing(NavigationTarget::new(terminal, None), false)
+                .unwrap()
+            else {
+                panic!("expected a wire destination");
+            };
+            assert_eq!(destination.view, first_view);
+            assert!(second.revalidate_destination(destination.clone()).unwrap());
+            drop(first);
+            first_worker.join().unwrap();
+            assert_eq!(
+                second.destination(terminal).unwrap(),
+                DestinationLookup::Absent
+            );
+            assert!(!second.revalidate_destination(destination).unwrap());
+            assert_eq!(
+                second
+                    .open_existing(NavigationTarget::new(terminal, None), false)
+                    .unwrap(),
+                None
+            );
+            assert_eq!(second.active, Some(terminal));
+        });
+    }
+
+    #[test]
+    fn swap_rejects_stale_source_destination_and_competing_requests_without_half_transfers() {
+        let mut host = host_with_clients();
+        register(&mut host, 1, "{}");
+        register(&mut host, 2, "{}");
+        let a = launch_with_policy(&mut host, 1, false, Some(session_key("a")), false).unwrap();
+        let b = launch_with_policy(&mut host, 2, false, Some(session_key("b")), false).unwrap();
+        publish(&mut host, 1, Some(a.id));
+        publish(&mut host, 2, Some(b.id));
+        let destination = host.destination(b.id).unwrap();
+        let source_for = |host: &Host, client: u64, terminal: &Terminal| SwapSource {
+            generation: host.clients[&client].view.as_ref().unwrap().generation,
+            session: Some((terminal.id, terminal.control.unwrap())),
+        };
+        let stale_source = source_for(&host, 1, &a);
+        publish(&mut host, 1, None);
+        publish(&mut host, 1, Some(a.id));
+        assert!(host.swap(1, stale_source, 0, &destination).is_err());
+        let current_source = source_for(&host, 1, &a);
+        publish(&mut host, 2, None);
+        publish(&mut host, 2, Some(b.id));
+        assert!(host.swap(1, current_source, 0, &destination).is_err());
+        assert_eq!(host.manager.host_session_controller(a.id).unwrap().0, 1);
+        assert_eq!(host.manager.host_session_controller(b.id).unwrap().0, 2);
+
+        let reverse_destination = host.destination(a.id).unwrap();
+        let reverse_source = source_for(&host, 2, &b);
+        let destination = host.destination(b.id).unwrap();
+        assert!(host.swap(1, current_source, 0, &destination).is_ok());
+        assert!(
+            host.swap(2, reverse_source, 0, &reverse_destination)
+                .is_err()
+        );
+        assert_eq!(host.manager.host_session_controller(a.id).unwrap().0, 2);
+        assert_eq!(host.manager.host_session_controller(b.id).unwrap().0, 1);
+        assert!(matches!(
+            host.request(
+                2,
+                Request::PublishDisplay(Box::new(ViewDisplay {
+                    terminal: Some(b.id),
+                    ..Default::default()
+                }))
+            )
+            .unwrap(),
+            Reply::Validated(false)
+        ));
+        assert!(matches!(
+            host.request(2, Request::BeginStop(0, session_key("b")))
+                .unwrap(),
+            Reply::Validated(false)
+        ));
+        assert!(host.request(2, Request::Attach(b.id)).is_err());
+        assert_eq!(
+            host.clients[&2].view.as_ref().unwrap().display.terminal,
+            Some(a.id)
+        );
+
+        // Commands from the old frame carry the controller token it held.
+        assert_eq!(size(&host, 2, a.id), (20, 80));
+        host.request(1, Request::Resize(a.id, a.control.unwrap(), (5, 12)))
+            .unwrap();
+        assert_eq!(size(&host, 2, a.id), (20, 80));
+        let new_token = host.manager.host_session_controller(a.id).unwrap().1;
+        host.request(2, Request::Resize(a.id, new_token, (10, 48)))
+            .unwrap();
+        assert_eq!(size(&host, 2, a.id), (10, 48));
+    }
+
+    #[test]
+    fn swap_notifies_an_empty_view_and_invalidates_disconnected_destinations() {
+        let mut host = host_with_clients();
+        register(&mut host, 1, "{}");
+        register(&mut host, 2, "{}");
+        let terminal = launch(&mut host, 2, false).unwrap();
+        publish(&mut host, 2, Some(terminal.id));
+        let destination = host.destination(terminal.id).unwrap();
+        let source = SwapSource {
+            generation: host.clients[&1].view.as_ref().unwrap().generation,
+            session: None,
+        };
+        let (writer, mut reader) = UnixStream::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        let (reply, received) = mpsc::channel();
+        host.event(Event::NotificationChannel(3, writer, reply));
+        received.recv().unwrap();
+        host.request(1, Request::WatchDisplays(3)).unwrap();
+        host.swap(1, source, 0, &destination).unwrap();
+        host.notify_displays();
+        let mut bytes = [0; 2];
+        assert_eq!(reader.read(&mut bytes).unwrap(), 1);
+        host.notify_displays();
+        assert!(reader.read(&mut bytes).is_err());
+        assert_eq!(
+            host.manager.host_session_controller(terminal.id).unwrap().0,
+            1
+        );
+
+        host.event(Event::Disconnected(1));
+        assert!(host.swap(2, source, 0, &destination).is_err());
+        assert!(host.manager.host_session_controller(terminal.id).is_none());
+        assert!(host.manager.host_has_session(terminal.id));
+    }
+
+    #[test]
+    fn destinations_follow_the_displayed_exact_terminal_and_controller() {
+        let mut host = host_with_clients();
+        let key = session_key("first");
+        let first = launch_with_policy(&mut host, 1, false, Some(key.clone()), false).unwrap();
+        let second = launch(&mut host, 1, false).unwrap();
+        assert!(
+            host.request(
+                1,
+                Request::PublishDisplay(Box::new(ViewDisplay {
+                    terminal: Some(first.id),
+                    ..Default::default()
+                }))
+            )
+            .is_err()
+        );
+        assert_ne!(register(&mut host, 1, "{}"), register(&mut host, 2, "{}"));
+        let oversized = PlatformRegistration {
+            version: 1,
+            payload: "é".repeat(MAX_PLATFORM_PAYLOAD / 2 + 1),
+        };
+        assert!(
+            host.request(1, Request::RegisterView(Some(oversized)))
+                .is_err()
+        );
+
+        publish(&mut host, 2, Some(first.id)); // A display without control is ineligible.
+        assert_eq!(lookup(&mut host, 2, first.id), DestinationLookup::Absent);
+        publish(&mut host, 1, Some(first.id));
+        assert_eq!(lookup(&mut host, 1, first.id), DestinationLookup::Here);
+        let DestinationLookup::Elsewhere(selected) = lookup(&mut host, 2, first.id) else {
+            panic!("expected a remote destination");
+        };
+        assert_eq!(selected.view, 1);
+        assert_eq!(selected.terminal, first.id);
+        assert_eq!(selected.key, Some(key));
+        assert_eq!(selected.platform.as_ref().unwrap().payload, "{}");
+        assert!(valid(&mut host, 2, &selected));
+        assert_eq!(
+            host.manager
+                .host_session_entry(1, first.id)
+                .unwrap()
+                .control,
+            first.control
+        );
+        assert_eq!(size(&host, 1, first.id), (20, 80));
+
+        publish(&mut host, 1, Some(u64::MAX));
+        assert_eq!(lookup(&mut host, 2, first.id), DestinationLookup::Absent);
+        publish(&mut host, 1, Some(second.id));
+        assert_eq!(lookup(&mut host, 2, first.id), DestinationLookup::Absent);
+        assert!(!valid(&mut host, 2, &selected));
+        publish(&mut host, 1, Some(first.id));
+        assert!(!valid(&mut host, 2, &selected)); // A switch away and back still invalidates.
+        let DestinationLookup::Elsewhere(selected) = lookup(&mut host, 2, first.id) else {
+            panic!("expected a refreshed destination");
+        };
+        host.request(1, Request::RegisterView(None)).unwrap();
+        assert!(!valid(&mut host, 2, &selected));
+        assert!(matches!(
+            lookup(&mut host, 2, first.id),
+            DestinationLookup::Elsewhere(Destination { platform: None, .. })
+        ));
+        let Reply::Attached(_) = host.request(2, Request::Attach(first.id)).unwrap() else {
+            panic!("control transfer failed");
+        };
+        let DestinationLookup::Elsewhere(selected) = lookup(&mut host, 1, first.id) else {
+            panic!("expected the new controller");
+        };
+        assert_eq!(selected.view, 2);
+        host.event(Event::Disconnected(2));
+        assert_eq!(lookup(&mut host, 1, first.id), DestinationLookup::Absent);
+        assert!(!valid(&mut host, 1, &selected));
+        assert!(
+            host.request(2, Request::PublishDisplay(Box::default()))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn legacy_title_navigation_checks_session_source_and_host_revision() {
+        let mut host = host_with_clients();
+        register(&mut host, 1, "{}");
+        register(&mut host, 2, "{}");
+        let home = Path::new("/legacy-codex-fixture");
+        let provider = crate::domain::ProviderId("codex".into());
+        let source_id = crate::config::source_id(&provider, home);
+        let key = |native_id: &str| SessionKey {
+            provider: provider.clone(),
+            source_id: source_id.clone(),
+            native_id: native_id.into(),
+        };
+        let original = key("01a20206-cc1c-7902-b7de-aaaaa1234567");
+        let switched = key("01a20206-cc1c-7902-b7de-bbbbb1234567");
+        let script = format!(
+            "stty -echo; printf '\\033]0;{original}...\\007'; read -r _; \
+             printf '\\033]0;{switched}...\\007'; read -r _; \
+             printf '\\033]0;{original}...\\007'; read -r _",
+            original = &original.native_id[..29],
+            switched = &switched.native_id[..29],
+        );
+        let Reply::Launched(terminal) = host
+            .request(
+                1,
+                Request::Launch {
+                    command: Box::new(Launch::from(&LaunchCommand {
+                        executable: "/bin/sh".into(),
+                        cwd: std::env::current_dir().unwrap(),
+                        args: vec![
+                            "-c".into(),
+                            script.into(),
+                            "-c".into(),
+                            crate::providers::codex::SESSION_ID_TITLE.into(),
+                        ],
+                        env: vec![("CODEX_HOME".into(), home.as_os_str().into())],
+                    })),
+                    key: None,
+                    title: "legacy title fixture".into(),
+                    size: (20, 80),
+                    preview: false,
+                    only_if_empty: false,
+                    observe_existing: false,
+                },
+            )
+            .unwrap()
+        else {
+            panic!("fixture terminal did not launch");
+        };
+        let id = terminal.id;
+        let wait_for_revision = |host: &mut Host, revision| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while host.manager.host_conversation_revision(id) != Some(revision) {
+                host.tick();
+                assert!(Instant::now() < deadline, "title revision not observed");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let open = |key: &SessionKey| Request::OpenExisting {
+            target: NavigationTarget::new(id, Some(key)),
+            fallback: false,
+        };
+        wait_for_revision(&mut host, 1);
+        publish(&mut host, 1, Some(id));
+        let Reply::Destination(DestinationLookup::Elsewhere(selected)) =
+            host.request(2, open(&original)).unwrap()
+        else {
+            panic!("shortened title did not resolve to the selected session");
+        };
+        assert!(selected.key.is_none());
+        assert!(host.manager.host_check_conversation(id, &original).is_err());
+        assert!(matches!(
+            host.request(1, open(&original)).unwrap(),
+            Reply::Launched(opened) if opened.id == id && opened.control == terminal.control
+        ));
+        let mut different_home = original.clone();
+        different_home.source_id =
+            crate::config::source_id(&provider, Path::new("/another-codex-fixture"));
+        let mut different_provider = original.clone();
+        different_provider.provider = crate::domain::ProviderId("other".into());
+        let incomplete = key(&original.native_id[..29]);
+        for rejected in [&switched, &different_home, &different_provider, &incomplete] {
+            assert!(host.request(2, open(rejected)).is_err());
+        }
+        let target = selected.navigation_target();
+        assert!(matches!(
+            host.request(2, Request::Spectate(target.clone())).unwrap(),
+            Reply::Launched(opened) if opened.id == id && opened.control.is_none()
+        ));
+
+        let advance = |host: &mut Host| {
+            host.request(
+                1,
+                Request::Input(id, terminal.control.unwrap(), b"\n".to_vec()),
+            )
+            .unwrap();
+        };
+        advance(&mut host);
+        wait_for_revision(&mut host, 2);
+        assert!(!valid(&mut host, 2, &selected));
+        assert!(host.request(2, open(&original)).is_err());
+        assert!(matches!(
+            host.request(2, open(&switched)).unwrap(),
+            Reply::Destination(DestinationLookup::Elsewhere(_))
+        ));
+        assert!(host.request(2, Request::Spectate(target.clone())).is_err());
+
+        advance(&mut host);
+        wait_for_revision(&mut host, 3);
+        assert!(!valid(&mut host, 2, &selected));
+        publish(&mut host, 1, None);
+        assert!(
+            host.request(
+                2,
+                Request::OpenExisting {
+                    target,
+                    fallback: true
+                }
+            )
+            .is_err()
+        );
+        assert!(matches!(
+            host.request(2, open(&original)).unwrap(),
+            Reply::Launched(opened) if opened.id == id && opened.control.is_some()
+        ));
+    }
+
+    #[test]
+    fn navigation_launch_observes_a_concurrent_winner_before_guarded_open() {
+        let mut host = host_with_clients();
+        register(&mut host, 1, "{}");
+        register(&mut host, 2, "{}");
+        let key = session_key("race");
+        let first = launch_with_policy(&mut host, 1, false, Some(key.clone()), true).unwrap();
+
+        // Even before the winning client publishes, a racing launch leaves the PTY alone.
+        for (key, only_if_empty) in [(Some(key), false), (None, true)] {
+            let request = launch_request(false, key, only_if_empty, true).unwrap();
+            assert!(
+                matches!(host.request(2, request).unwrap(), Reply::Existing(id) if id == first.id)
+            );
+        }
+        publish(&mut host, 1, Some(first.id));
+        let open = |fallback| Request::OpenExisting {
+            target: NavigationTarget::new(first.id, None),
+            fallback,
+        };
+        assert!(matches!(host.request(2, open(false)).unwrap(),
+            Reply::Destination(DestinationLookup::Elsewhere(destination)) if destination.view == 1));
+        assert!(matches!(host.request(1, open(false)).unwrap(),
+            Reply::Launched(terminal) if terminal.control == first.control));
+        assert!(matches!(host.request(2, open(true)).unwrap(),
+            Reply::Launched(terminal) if terminal.control.is_none()));
+        assert_eq!(
+            host.manager
+                .host_session_entry(1, first.id)
+                .unwrap()
+                .control,
+            first.control
+        );
+        assert_eq!(size(&host, 1, first.id), (20, 80));
+
+        publish(&mut host, 1, None);
+        assert!(matches!(host.request(2, open(true)).unwrap(),
+            Reply::Launched(terminal) if terminal.id == first.id && terminal.control.is_some()));
+        assert_eq!(host.manager.host_catalog(2, false).len(), 1);
     }
 
     #[test]

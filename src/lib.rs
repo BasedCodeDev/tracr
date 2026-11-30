@@ -70,6 +70,8 @@ pub mod inline_terminal;
 pub mod terminal_host;
 pub mod terminal_input;
 
+mod attention_queue;
+
 mod terminal_selection;
 
 pub mod search;
@@ -79,5 +81,6 @@ pub mod worktree_report;
 pub mod checkout_preview;
 pub mod move_session;
 mod session_archive;
+pub(crate) mod session_focus;
 pub mod session_preview;
 mod subagents;

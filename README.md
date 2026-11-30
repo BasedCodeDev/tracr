@@ -295,29 +295,28 @@ focused so the current location is visible. In normal mode, press
 **Alt+backtick** (the key below Escape, no Shift needed) to toggle the drawer.
 The drawer shortcut works while coding and over dialogs.
 
-Press **Alt+tilde** (Alt+Shift+backtick) or choose **Next attention** in the
-Actions menu to jump to an open Codex worktree terminal. Tracr prioritizes
-sessions waiting for approval or input, then idle sessions whose latest turn
-is complete. For a completed turn, Tracr starts a preview if its command is
-already approved.
-An older Codex terminal without a session ID can join the cycle when it and a
-live conversation are the only match in the same directory.
+Press **Alt+~** (Alt+Shift+backtick) or choose **Next attention** in Tracr’s
+Actions menu from the browser, a terminal, or an Attention review. Tracr goes
+to a reachable view that already controls a session in a folder or Git
+worktree. Approval and input requests come before completed turns, oldest
+first within each group. The visit cycle is shared across Tracr views, so
+repeated requests visit other eligible sessions before returning to a previous
+one. A new approval or input request can enter the current cycle immediately.
+When no destination is reachable, Tracr stays where it is and shows a message.
 
-Press **F5** to enter **Attention mode** and open the preview for the active
-terminal or the session selected in the focused panel. Choose **Launch** to
-run the preview and **Stop preview** to return to
-the revision prompt. **F5** reopens the preview from that prompt. Attention
-mode stays on between previews and when the queue is empty. In normal mode, **Shift+F5** edits
-the preview command.
+Press **F5** to start a local Attention review and open the preview for the
+active terminal or the session selected in the focused panel. Choose **Launch**
+to run the preview and **Stop preview** to return to the revision prompt.
+**F5** reopens the preview from that prompt. In normal mode, **Shift+F5** edits
+the preview command. During a review, **Shift+F5** or **Alt+backtick** stops the
+running preview and exits Attention mode.
 
-After you submit an answer or revision, Tracr advances when fresh activity
-confirms that the same Codex session started working within six seconds.
-Further typing or leaving the window cancels the handoff. If Tracr cannot
-confirm the change, it stays in the current session and shows a brief message.
-**F7 Done & next** dismisses the reviewed turn
-for this Tracr run. The waiting screen opens the next item
-when it arrives. Press **Shift+F5** or **Alt+backtick** to stop any running preview
-and exit Attention mode, which starts off each run.
+**F7 Done & next** acknowledges the current completed turn across all Tracr
+views, then looks for the next destination. A later completed turn or new
+request makes the session eligible again. Replying, the agent resuming work,
+and new items arriving all leave focus where it is. **Next attention** and
+**Done & next** show the destination’s current terminal or review. Press **F5**
+there to start a review.
 
 At 120 columns and 12 rows or larger, the drawer opens on the left and the coding
 area resizes beside it. While browsing sessions, the drawer stays visible and
@@ -461,7 +460,7 @@ without final-answer markers use their last unmarked agent reply.
 Focus a folder first to limit the search to its descendants and displayed
 worktrees—for example, focus sysadmin and search for `AltTab Ninja`. Every
 space-separated term must occur somewhere in the session; matching ignores case.
-Results show a matching excerpt. Enter opens the folder and selects the session.
+Results show a matching excerpt. Enter opens the selected session.
 The search dialog expands with your terminal, with spacing between results and
 compact controls to leave more room for matches.
 
@@ -675,11 +674,43 @@ a new conversation with the original history. In Git Worktrees, detached
 checkouts have their own headings and paths. Select a detached session and
 press **m** to move its conversation to a branch checkout in the same repository.
 
-Opening the same session from any of these views or from folder history reuses
-its running Codex UI and scrollback when available. Across Tracr windows, the
-latest attachment controls input and display size. Earlier attachments can
-still watch, scroll, and select text. Press **Enter** in a read-only view to
-take control.
+Opening a session from Folders, Sessions, Git Worktrees, search, or
+**Open sessions** uses the same rule. If another eligible Tracr view displays
+and controls it, opening the session focuses that view. The source keeps its
+list, selection, and scroll position. An open dialog or Attention review in
+the destination stays in place. If the session is already under your control,
+you stay there. If the previous view switched away or closed, opening the
+session locally reuses its running terminal and scrollback.
+
+For a session controlled by another eligible view, open its Actions menu to
+choose how to proceed.
+
+- **Move to** focuses the existing view.
+- **Swap Here** exchanges the sessions in the two views, including input
+  control. A session behind your picker or Actions menu counts. From an empty
+  view, the other view returns to its session list. The views stay in place
+  and the sessions keep their scrollback and pending agent approvals. An
+  Attention review moves with its session at the same step, including the
+  output and controls of any running preview. A pending **Stop session**
+  confirmation also moves with its session. The session keeps running until
+  you confirm **Stop** in the receiving view.
+- **Spectate here** opens a read-only view for watching, scrolling, and
+  copying. Enter leaves input with the controlling view. **Swap Here** can
+  take control from an empty view or exchange another controlled session.
+
+If a jump fails, choose **View here** to watch while the other view still
+controls the session. If it has switched away or closed, **View here** opens
+the terminal locally with input control. Jump actions require a running
+Tracr-managed session and an eligible destination. In environments without a
+focus integration, opening a session takes control locally. An earlier view
+can still watch or press Enter to take control back.
+
+On Hyprland, jumps work between separate terminal windows on the same or
+different workspaces and monitors, including fullscreen windows. They support
+workspaces, tabs, and panes in one attached local Herdr client, including
+focusing its enclosing Hyprland window. Terminal-emulator tabs, Omarchy
+scratchpads, named Herdr servers, multiple attached Herdr clients, and remote
+Herdr clients are outside this scope.
 
 Quitting Tracr keeps its sessions open in a per-user background process.
 Use Folders, Git, or **O** in a new Tracr window to return to them. Selecting
@@ -709,10 +740,10 @@ no account credentials or external model inference):
 python tests/fixtures/app-server/shared_check.py target/debug/tracr /absolute/path/to/codex
 ```
 
-The native check exercises one shared terminal. The latest attachment controls
-input and terminal size. Quitting a window leaves the terminal running, and
-confirming closure closes it for all viewers. A newly attached window can answer
-an existing Codex approval. The optional
+The native check exercises terminal sharing in PTYs without a desktop focus
+integration. The latest attachment controls input and terminal size. Quitting a
+window leaves the terminal running, and confirming closure closes it for all
+viewers. A newly attached window can answer an existing Codex approval. The optional
 `./scripts/check.sh --codex /absolute/path/to/codex` run includes this check.
 
 ## Checks

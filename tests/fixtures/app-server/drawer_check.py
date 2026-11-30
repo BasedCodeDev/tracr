@@ -109,7 +109,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-drawer-') as directory:
         assert 'Alt+`' not in t.text()
         t.wait(lambda: size()['columns'] == 179)
         t.send(b'\x1b~')
-        t.expect('No other sessions waiting or ready for review')
+        t.expect('No reachable sessions need attention')
         assert t.drawer_focused()
         t.send(toggle)
         t.wait(lambda: size()['columns'] == 240)

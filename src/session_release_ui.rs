@@ -9,6 +9,7 @@ use crate::{
         codex_release::{ActiveTurn, LiveWork, ReleaseOutcome},
         codex_terminals::{Blocker, Terminal},
     },
+    terminal_host::StopConfirmation,
     tui::Action,
     worktree_discard::SessionTarget,
 };
@@ -189,6 +190,50 @@ impl Modal {
             closing: None,
             task: None,
         }
+    }
+
+    pub(crate) fn pending_target(&self) -> Option<&SessionTarget> {
+        (!self.folder
+            && self.targets.len() == 1
+            && matches!(self.page, Page::Review(_))
+            && self.task.is_none())
+        .then(|| &self.targets[0])
+    }
+
+    pub(crate) fn stop_confirmation(&self, key: &SessionKey) -> Option<StopConfirmation> {
+        let target = self
+            .pending_target()
+            .filter(|target| &target.session.key == key)?;
+        let mut session = target.session.clone();
+        let cwd = session.cwd.take().as_deref().map(Into::into);
+        Some(StopConfirmation {
+            state: self.state.as_path().into(),
+            binary: target.source.binary.as_path().into(),
+            home: target.source.home.as_path().into(),
+            source_id: target.source.id.clone(),
+            session,
+            cwd,
+            focus: self.focus,
+            scroll: self.scroll,
+        })
+    }
+
+    pub(crate) fn from_confirmation(stop: StopConfirmation) -> Self {
+        let mut session = stop.session;
+        session.cwd = stop.cwd.map(|path| path.path());
+        let source = crate::folder_move::Source {
+            id: stop.source_id,
+            binary: stop.binary.path(),
+            home: stop.home.path(),
+        };
+        let mut modal = Self::new(
+            stop.state.path(),
+            vec![SessionTarget { source, session }],
+            false,
+        );
+        modal.focus = stop.focus.min(REVIEW_BUTTONS.len() - 1);
+        modal.scroll = stop.scroll;
+        modal
     }
 
     pub(crate) fn mouse_scroll(&mut self, top: u16) {

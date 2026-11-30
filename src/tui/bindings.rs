@@ -124,7 +124,7 @@ fn catalog() -> Vec<Binding> {
     add("Global", ALL, "attention.next", "Next attention", "Alt+~");
     add(
         "Global",
-        BROWSE | CODING | ATTENTION_REVISION | OPEN,
+        BROWSE | CODING | ATTENTION | OPEN,
         SESSIONS_TOGGLE,
         "Toggle Open sessions picker",
         "Alt+g",

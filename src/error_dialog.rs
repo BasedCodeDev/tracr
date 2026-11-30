@@ -217,12 +217,7 @@ impl ErrorDialog {
         if (actions_width - 2..actions_width).contains(&usize::from(regions.actions.width)) {
             buttons[0].label = crate::modal::COPY_ICON;
         }
-        crate::modal::buttons(
-            frame,
-            regions.actions,
-            &buttons,
-            Some(self.button_focus),
-        );
+        crate::modal::buttons(frame, regions.actions, &buttons, Some(self.button_focus));
         frame.render_widget(
             Paragraph::new(hint(if inner.width < 32 {
                 "Esc close · c Copy"

@@ -372,7 +372,9 @@ impl Dialog {
     }
 
     pub(crate) fn displayed_oid(&self) -> &str {
-        self.details.as_ref().map_or(&self.oid, |details| &details.oid)
+        self.details
+            .as_ref()
+            .map_or(&self.oid, |details| &details.oid)
     }
 
     fn can_copy_hash(&self) -> bool {

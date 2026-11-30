@@ -377,6 +377,9 @@ impl Router {
                     | Surface::Paths
                     | Surface::Source
             ) && !hits.regions.iter().any(|(_, id, _)| id == surface)
+                && !matches!(surface, Surface::OpenSessions if view.open_sessions.is_some())
+                && !matches!(surface, Surface::Search if view.editing)
+                && !matches!(surface, Surface::Worktrees if view.worktree_picker.is_some())
             {
                 view.mouse_scroll.remove(*surface);
             }
@@ -483,7 +486,6 @@ impl Router {
                                     .iter()
                                     .any(|session| session.key == key)
                             {
-                                view.editing = false;
                                 return Some(super::open_conversation(browser, view, key));
                             }
                             return Some(Action::Continue);
@@ -702,12 +704,14 @@ fn dialog_control(target: &Target, browser: &mut Browser, view: &mut View) -> Op
     let button = matches!(control, Button(..));
     let mut key = crossterm::event::KeyCode::Enter;
     match owner {
+        SessionJumpFailure => view.session_jump_failure.as_mut()?.focus = i,
         OpenSessions | Worktrees => {
             key = match control {
                 Button(_, "Close") => crossterm::event::KeyCode::Esc,
                 Button(_, "Info") => crossterm::event::KeyCode::Char('i'),
                 Button(_, "Stop") => crossterm::event::KeyCode::Delete,
                 Button(_, "Open") => crossterm::event::KeyCode::Enter,
+                Button(_, "Actions") => crossterm::event::KeyCode::Char('?'),
                 _ => return None,
             };
         }
@@ -818,6 +822,7 @@ impl Target {
                 | Self::Child(..)
                 | Self::Session(_)
                 | Self::TerminalRow(_)
+                | Self::OpenSession(_)
                 | Self::Git(..)
         )
     }
@@ -1783,5 +1788,51 @@ mod tests {
         pointer.publish(render(&mut display, &browser, &view), &mut view);
         assert!(!view.terminals.get_mut().mouse_pressed(id));
         assert!(!pointer.dispatch(release, &mut browser, &mut view).is_some());
+    }
+    #[test]
+    fn session_navigation_search_mouse_and_keyboard_preserve_source_on_failed_jump() {
+        super::super::session_navigation::tests::paired_session(
+            |browser, view, first, _, id, key| {
+                view.editing = true;
+                view.search_query = "Session".into();
+                view.search_selected = Some(key.clone());
+                let original = browser.selected.clone();
+                let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+                let mut router = Router::default();
+                router.publish(render(&mut terminal, browser, view), view);
+                let area = router
+                    .hits
+                    .targets
+                    .iter()
+                    .find(|(_, target)| *target == Target::Search(key.clone()))
+                    .unwrap()
+                    .0;
+                for kind in [Kind::Down(MouseButton::Left), Kind::Up(MouseButton::Left)] {
+                    router.dispatch(event(kind, area.x, area.y), browser, view);
+                }
+                assert!(view.session_jump_failure.is_some());
+                assert!(view.editing);
+                assert_eq!(browser.selected, original);
+                assert_eq!(
+                    first.destination(id).unwrap(),
+                    crate::terminal_host::DestinationLookup::Here
+                );
+                super::super::handle_mapped_key(
+                    browser,
+                    view,
+                    crossterm::event::KeyCode::Esc.into(),
+                );
+
+                super::super::handle_mapped_key(
+                    browser,
+                    view,
+                    crossterm::event::KeyCode::Enter.into(),
+                );
+                assert!(view.session_jump_failure.is_some());
+                assert!(view.editing);
+                assert_eq!(view.search_selected, Some(key));
+                assert_eq!(browser.selected, original);
+            },
+        );
     }
 }
