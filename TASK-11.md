@@ -3,7 +3,7 @@
 - Feature `switch-window-focus`
 - Criteria AC-15, AC-16, AC-17, AC-19, AC-20
 - Dependencies `[3, 8, 10]`
-- Status in progress
+- Status done
 
 ## Outcome
 
@@ -21,7 +21,7 @@ Use multiple host command connections with three registered live views. Exercise
 
 ## Progress and attempts
 
-- Attempt 1 assigned to `based-task/switch-window-focus/task-11` at `/home/seb/Work/Based.Tracr/.worktrees/switch-window-focus-task-11`. Verify the starting tip from the coordinator record. Checks and landing pending.
+- Attempt 1 assigned to `based-task/switch-window-focus/task-11` at `/home/seb/Work/Based.Tracr/.worktrees/switch-window-focus-task-11`. Started at f0864ec6ba3427993c1d2f65e20f3bfe7cdb63ae. Landed 1009157659d45280acd79f374cd784d8100a0508 after all four attention host tests passed again on the verified tip.
 
 ### Attempt 1 implementation handoff
 

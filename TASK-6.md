@@ -2,7 +2,7 @@
 
 - Feature `switch-window-focus`
 - Criteria AC-15, AC-16, AC-17, AC-18, AC-19, AC-20
-- Dependencies `[3, 5, 8, 10, 11]`
+- Dependencies `[3, 4, 8, 10, 11]`
 - Status blocked
 
 ## Outcome
@@ -13,7 +13,7 @@ Q11 remains deferred.
 
 ## Shared edit areas
 
-Attention controller and TUI routing, shared host records.
+Attention controller and TUI routing, shared host records. Coordinate with task 5 on the view's focused review and exact completed-turn state. Task 7 verifies these parallel changes together.
 
 ## Acceptance checks
 
