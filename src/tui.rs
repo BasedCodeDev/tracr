@@ -691,6 +691,8 @@ pub struct View {
     #[doc(hidden)]
     pub session_release: Option<crate::session_release_ui::Modal>,
     #[doc(hidden)]
+    pub swapped_session_release: Option<crate::session_release_ui::Modal>,
+    #[doc(hidden)]
     pub discard_recovery_root: Option<std::path::PathBuf>,
     pub recovery_index: usize,
     pub recovery_available: bool,
@@ -780,6 +782,7 @@ impl Default for View {
             worktree_create: Default::default(),
             discard: None,
             session_release: None,
+            swapped_session_release: None,
             discard_recovery_root: None,
             recovery_index: Default::default(),
             recovery_available: Default::default(),
@@ -3708,6 +3711,7 @@ enum Command {
     ToggleDrawer,
     NextAttention,
     MoveToSession(u64),
+    SwapSession(u64, crate::terminal_host::SwapSource),
     SpectateSession(u64),
     OpenSessions,
     OpenFolderSession,
@@ -3791,6 +3795,7 @@ fn available_when_folders_hidden(command: Command) -> bool {
             | Command::OpenSessions
             | Command::NextAttention
             | Command::MoveToSession(_)
+            | Command::SwapSession(..)
             | Command::SpectateSession(_)
             | Command::BackgroundTerminal
             | Command::Help
@@ -7779,6 +7784,18 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
     match command {
         Command::ToggleDrawer => view.toggle_drawer(),
         Command::NextAttention => attention::next(browser, view),
+        Command::SwapSession(_, source) => {
+            if let Some(destination) = view.help_entries.as_ref().and_then(|entries| {
+                entries
+                    .iter()
+                    .find(|entry| entry.command == command)?
+                    .destination
+                    .clone()
+            }) {
+                session_navigation::swap(view, source, destination);
+            }
+            return Action::Continue;
+        }
         Command::MoveToSession(id) | Command::SpectateSession(id) => {
             let key = view.help_entries.as_ref().and_then(|entries| {
                 entries
@@ -8326,7 +8343,7 @@ pub async fn run_with_browser_settings(
         })?;
         if !registered_view.get() {
             view.terminals
-                .borrow()
+                .borrow_mut()
                 .register_view(platform.clone())
                 .map_err(|error| error.to_string())?;
             registered_view.set(true);
@@ -8341,7 +8358,6 @@ pub async fn run_with_browser_settings(
     {
         view.message = Some(error);
     }
-    let mut published_display = None;
     if let Some(path) = browser.state_path.as_deref() {
         match crate::state::drawer_shortcut_learned(path) {
             Ok(true) => {
@@ -8452,6 +8468,21 @@ pub async fn run_with_browser_settings(
             }
             if tick_session_preview(&browser, &view) { idle.wake(); }
             let (terminal_changed, terminal_exits) = view.terminals.borrow_mut().poll();
+            if let Some(swap) = view.terminals.get_mut().take_swap() {
+                session_navigation::apply_swap(&mut browser, &mut view, *swap);
+                pointer.invalidate(&mut view);
+                // Input queued for the outgoing screen must not reach the new
+                // terminal or confirm its transferred dialog.
+                while input_reader.poll(Duration::ZERO)? {
+                    match input_reader.read()?.event {
+                        Event::FocusGained => outer_focused = true,
+                        Event::FocusLost => outer_focused = false,
+                        _ => {}
+                    }
+                }
+                idle.wake();
+            }
+            session_navigation::show_swapped_stop(&mut view);
             candidates_dirty |= view.sync_terminal_folders(&mut browser);
             let unexpected_terminal_failure = terminal_exits.iter().find(|notice| {
                 notice.failed && notice.was_active
@@ -9025,10 +9056,9 @@ pub async fn run_with_browser_settings(
                 animation_deadline = view.activity_animation.finish(frame, std::time::Instant::now());
             })?;
             let displayed = session_navigation::manager_display(&view);
-            if registered_view.get() && displayed != published_display
-                && view.terminals.borrow().publish_display(displayed).is_ok()
-            {
-                published_display = displayed;
+            if registered_view.get() {
+                let stop = session_navigation::displayed_stop(&view, displayed);
+                let _ = view.terminals.get_mut().publish_view(displayed, stop);
             }
             pointer.publish(hits, &mut view);
             frame_timing.finish("ok", None);
@@ -9147,7 +9177,7 @@ pub async fn run_with_browser_settings(
                     if !forward_released_key && (attention::exit_shortcut(&incoming, &mut view) || !view.modal_open() && attention::focus_input(&incoming, &mut view)) {
                         continue;
                     }
-                    if view.checkout_preview.has_dialog() && view.session_jump_failure.is_none() && !view.preparing {
+                    if view.checkout_preview.has_dialog() && view.session_release.is_none() && view.session_jump_failure.is_none() && !view.preparing {
                         view.checkout_preview.input(incoming, |owner| preview_runtime(&browser, owner));
                         continue;
                     }
@@ -9269,7 +9299,9 @@ pub async fn run_with_browser_settings(
                                 if let Some(modal) = view.session_release.as_mut() {
                                     modal.wait_for_operation();
                                 }
-                            } else if let Some(modal) = view.session_release.as_mut() {
+                            } else if session_navigation::consume_stop_confirmation(&mut view)
+                                && let Some(modal) = view.session_release.as_mut()
+                            {
                                 modal.start(&view.terminals.borrow());
                             }
                         }
@@ -9292,7 +9324,11 @@ pub async fn run_with_browser_settings(
                                 }
                             }
                         }
-                        Action::CloseSessionRelease => view.session_release = None,
+                        Action::CloseSessionRelease => {
+                            if session_navigation::consume_stop_confirmation(&mut view) {
+                                view.session_release = None;
+                            }
+                        }
                         Action::ArchiveSession => {
                             let target = if pending.iter().any(Option::is_some) {
                                 Err("Wait for resume preparation to finish, then try archiving again.".into())

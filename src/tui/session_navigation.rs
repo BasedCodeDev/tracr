@@ -9,7 +9,10 @@ use crate::{
     inline_terminal::Manager,
     modal,
     session_focus::{self, FocusError, REGISTRATION_VERSION},
-    terminal_host::{Destination, DestinationLookup, PlatformRegistration},
+    terminal_host::{
+        Destination, DestinationLookup, PlatformRegistration, StopConfirmation, SwapSource,
+        SwappedView,
+    },
 };
 
 pub(super) fn discover_platform() -> Option<PlatformRegistration> {
@@ -77,11 +80,14 @@ pub(super) fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
         1 => "Sessions",
         _ => "Git",
     };
+    let source = terminals.swap_source(manager_display_with(&terminals, view));
     [
-        (Command::MoveToSession(id), "Move to"),
-        (Command::SpectateSession(id), "Spectate here"),
+        Some((Command::MoveToSession(id), "Move to")),
+        source.map(|source| (Command::SwapSession(id, source), "Swap Here")),
+        Some((Command::SpectateSession(id), "Spectate here")),
     ]
     .into_iter()
+    .flatten()
     .map(|(command, label)| MenuEntry {
         command,
         section,
@@ -215,7 +221,10 @@ pub(super) fn launch(
 }
 
 pub(super) fn manager_display(view: &View) -> Option<u64> {
-    let terminals = view.terminals.borrow();
+    manager_display_with(&view.terminals.borrow(), view)
+}
+
+fn manager_display_with(terminals: &Manager, view: &View) -> Option<u64> {
     // The owned manager is also used for Git previews and remembers folder views
     // even when its panel is hidden. A focused Attention review can replace the
     // terminal cells while the view continues to display the same session.
@@ -223,6 +232,94 @@ pub(super) fn manager_display(view: &View) -> Option<u64> {
         terminals.active
     } else {
         attention::displayed_review(view).filter(|id| terminals.active == Some(*id))
+    }
+}
+
+pub(super) fn swap(view: &mut View, source: SwapSource, destination: Destination) {
+    if view.terminals.borrow().swap_source(manager_display(view)) != Some(source) {
+        view.message = Some("The displayed sessions changed. Reopen Actions and try again.".into());
+        return;
+    }
+    if let Err(error) = view.terminals.get_mut().swap(source, destination) {
+        view.message = Some(format!("Could not swap sessions: {error}"));
+    }
+}
+
+pub(super) fn apply_swap(browser: &mut Browser, view: &mut View, swap: SwappedView) {
+    // Session-bound UI state is restored here after the hosted terminals have
+    // changed owners. Attention review transfer can use the same boundary.
+    if view.attention.reviewing() {
+        attention::exit(view);
+    }
+    let follows_outgoing = |modal: &crate::session_release_ui::Modal| {
+        modal
+            .pending_target()
+            .is_some_and(|target| Some(&target.session.key) == swap.outgoing_key.as_ref())
+    };
+    if view.session_release.as_ref().is_some_and(follows_outgoing) {
+        view.session_release = None;
+    }
+    if view
+        .swapped_session_release
+        .as_ref()
+        .is_some_and(follows_outgoing)
+    {
+        view.swapped_session_release = None;
+    }
+
+    view.select_dialog_area(view.drawer_open);
+    view.help = false;
+    let active = view.terminals.get_mut().active;
+    if let Some(id) = active {
+        open_local(browser, view, id, swap.outgoing);
+    } else {
+        view.open_sessions = None;
+        view.worktree_picker = None;
+        view.editing = false;
+        super::show_terminal(view);
+    }
+    // Opening the incoming terminal can switch from drawer to main dialogs.
+    view.help = false;
+    view.open_sessions = None;
+    if let Some(stop) = swap.stop {
+        view.swapped_session_release =
+            Some(crate::session_release_ui::Modal::from_confirmation(stop));
+    }
+    show_swapped_stop(view);
+}
+
+pub(super) fn show_swapped_stop(view: &mut View) {
+    if view.session_release.is_none() {
+        view.session_release = view.swapped_session_release.take();
+    }
+}
+
+pub(super) fn displayed_stop(view: &View, id: Option<u64>) -> Option<StopConfirmation> {
+    let terminals = view.terminals.borrow();
+    let terminal = terminals
+        .open_terminals()
+        .find(|terminal| Some(terminal.id) == id)?;
+    let key = terminals.conversation_key(terminal)?;
+    [&view.session_release, &view.swapped_session_release]
+        .into_iter()
+        .flatten()
+        .find_map(|modal| modal.stop_confirmation(key))
+}
+
+pub(super) fn consume_stop_confirmation(view: &mut View) -> bool {
+    let Some(target) = view
+        .session_release
+        .as_ref()
+        .and_then(|modal| modal.pending_target())
+    else {
+        return true;
+    };
+    match view.terminals.get_mut().begin_stop(&target.session.key) {
+        Ok(valid) => valid,
+        Err(error) => {
+            view.message = Some(format!("Could not update the Stop confirmation: {error}"));
+            false
+        }
     }
 }
 
@@ -365,6 +462,7 @@ pub(super) mod tests {
             let id = first.active.unwrap();
             first.publish_display(Some(id)).unwrap();
             second.register_view(None).unwrap();
+            second.publish_display(None).unwrap();
             second.poll();
             let mut view = View::default();
             browser.set_hosted_sessions(second.hosted_sessions(&browser));
@@ -438,7 +536,7 @@ pub(super) mod tests {
                     .iter()
                     .map(|row| row.label)
                     .collect::<Vec<_>>(),
-                ["Move to", "Spectate here"]
+                ["Move to", "Swap Here", "Spectate here"]
             );
             view.open_sessions = Some(OpenSessionPicker {
                 selected: Some(key.clone()),
@@ -500,6 +598,266 @@ pub(super) mod tests {
                     .unwrap()
                     .writable()
             );
+        });
+    }
+
+    #[test]
+    fn swap_here_receives_into_an_empty_view_and_returns_the_other_to_history() {
+        paired_session(|browser, view, first, _, id, key| {
+            view.open_sessions = Some(OpenSessionPicker {
+                selected: Some(key),
+                ..Default::default()
+            });
+            super::super::open_help(browser, view);
+            view.help_query = "swap here".into();
+            super::super::handle_mapped_key(browser, view, KeyCode::Enter.into());
+            assert!(!view.help);
+            view.terminals.get_mut().poll();
+            let swap = view.terminals.get_mut().take_swap().unwrap();
+            apply_swap(browser, view, *swap);
+            assert!(view.open_sessions.is_none());
+            assert_eq!(view.terminals.get_mut().active, Some(id));
+            assert!(
+                view.terminals
+                    .get_mut()
+                    .publish_view(Some(id), None)
+                    .unwrap()
+            );
+
+            first.wake_display_poll();
+            first.poll();
+            let swap = first.take_swap().unwrap();
+            assert_eq!(first.active, None);
+            assert_eq!(swap.outgoing, Some(id));
+            first.sync_folder(Some(std::path::Path::new("/tmp")));
+            assert_eq!(first.active, None);
+            first.publish_display(None).unwrap();
+            assert!(matches!(
+                first.destination(id).unwrap(),
+                DestinationLookup::Elsewhere(_)
+            ));
+        });
+    }
+
+    #[test]
+    fn swap_here_exchanges_pty_output_and_routes_only_the_reviewed_stop() {
+        use std::{
+            os::unix::ffi::OsStringExt,
+            path::PathBuf,
+            time::{Duration, Instant},
+        };
+
+        with_test_views(|mut first, mut second, first_worker| {
+            let mut browser = super::super::cleanup_tests::entry_fixture(2, 1);
+            let sessions = browser.visible();
+            let launch = |manager: &mut Manager,
+                          label: &str,
+                          session: &crate::domain::SessionSummary| {
+                manager
+                    .register_view(Some(PlatformRegistration {
+                        version: REGISTRATION_VERSION,
+                        payload: "{}".into(),
+                    }))
+                    .unwrap();
+                manager.area = Rect::new(0, 0, 80, 10);
+                manager.launch(
+                    &LaunchCommand {
+                        executable: "/bin/sh".into(),
+                        args: vec!["-c".into(),
+                            r#"for i in $(seq 1 25); do printf '%s-history-%s\n' "$0" "$i"; done; echo "$0-live"; while IFS= read -r line; do echo "$0:$line"; done"#.into(),
+                            label.into()],
+                        cwd: session.cwd.clone().unwrap(),
+                        env: Vec::new(),
+                    },
+                    Some(session.key.clone()),
+                    session.title.clone(),
+                ).unwrap();
+                manager.active.unwrap()
+            };
+            let a = launch(&mut first, "alpha", &sessions[0]);
+            let b = launch(&mut second, "beta", &sessions[1]);
+            let target = crate::worktree_discard::SessionTarget {
+                source: crate::folder_move::Source {
+                    binary: "/fixture/exact-codex".into(),
+                    home: PathBuf::from(std::ffi::OsString::from_vec(
+                        b"/fixture/home-\xff".to_vec(),
+                    )),
+                    id: sessions[1].key.source_id.clone(),
+                },
+                session: sessions[1].clone(),
+            };
+            let stop_key = target.session.key.clone();
+            let home = target.source.home.clone();
+            let mut stop =
+                crate::session_release_ui::Modal::new("/fixture/state".into(), vec![target], false);
+            stop.focus_button(1);
+            first.publish_display(Some(a)).unwrap();
+            second
+                .publish_view(Some(b), stop.stop_confirmation(&stop_key))
+                .unwrap();
+            first.wake_display_poll();
+            first.poll();
+            browser.set_hosted_sessions(first.hosted_sessions(&browser));
+            // A previously cached spectator must gain input after the swap.
+            first.spectate(b, Some(&stop_key)).unwrap();
+            assert!(first.open_existing(a, false, None).unwrap().is_none());
+
+            let mut requester = View::default();
+            *requester.terminals.get_mut() = first;
+            let mut receiver = View {
+                session_release: Some(stop),
+                ..Default::default()
+            };
+            *receiver.terminals.get_mut() = second;
+            requester.open_sessions = Some(OpenSessionPicker {
+                selected: Some(stop_key.clone()),
+                ..Default::default()
+            });
+            let mut display =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 20)).unwrap();
+            display
+                .draw(|frame| super::super::draw(frame, &browser, &requester))
+                .unwrap();
+            assert_eq!(manager_display(&requester), Some(a));
+            display
+                .draw(|frame| super::super::draw(frame, &browser, &receiver))
+                .unwrap();
+            assert_eq!(manager_display(&receiver), Some(b));
+            assert_eq!(
+                displayed_stop(&receiver, Some(b)).unwrap().session.key,
+                stop_key
+            );
+            super::super::open_help(&browser, &mut requester);
+            requester.help_query = "swap here".into();
+            assert_eq!(
+                super::super::handle_mapped_key(
+                    &mut browser,
+                    &mut requester,
+                    KeyCode::Enter.into()
+                ),
+                Action::Continue
+            );
+            assert!(!consume_stop_confirmation(&mut receiver));
+
+            let mut receiver_browser = super::super::cleanup_tests::entry_fixture(2, 1);
+            for (view, browser, id) in [
+                (&mut requester, &mut browser, b),
+                (&mut receiver, &mut receiver_browser, a),
+            ] {
+                view.terminals.get_mut().wake_display_poll();
+                view.terminals.get_mut().poll();
+                let swap = view.terminals.get_mut().take_swap().unwrap();
+                apply_swap(browser, view, *swap);
+                assert_eq!(view.terminals.get_mut().active, Some(id));
+                let stop = displayed_stop(view, Some(id));
+                assert!(
+                    view.terminals
+                        .get_mut()
+                        .publish_view(Some(id), stop)
+                        .unwrap()
+                );
+            }
+            assert!(requester.open_sessions.is_none());
+            assert!(receiver.session_release.is_none());
+            let chosen = requester
+                .session_release
+                .as_ref()
+                .unwrap()
+                .pending_target()
+                .unwrap();
+            assert_eq!(chosen.session.key, stop_key);
+            assert_eq!(chosen.source.home, home);
+
+            // Drive both original PTYs after the exchange and check rendered output.
+            fn output(
+                view: &mut View,
+                display: &mut ratatui::Terminal<ratatui::backend::TestBackend>,
+            ) -> String {
+                view.terminals.get_mut().wake_display_poll();
+                view.terminals.get_mut().poll();
+                display
+                    .draw(|frame| {
+                        view.terminals
+                            .get_mut()
+                            .draw(frame, frame.area(), true, false);
+                    })
+                    .unwrap();
+                display
+                    .backend()
+                    .buffer()
+                    .content()
+                    .iter()
+                    .map(|cell| cell.symbol())
+                    .collect()
+            }
+            for (view, label) in [(&mut requester, "beta"), (&mut receiver, "alpha")] {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while !output(view, &mut display).contains(&format!("{label}-live")) {
+                    assert!(Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                for _ in 0..10 {
+                    view.terminals
+                        .get_mut()
+                        .mouse(crossterm::event::MouseEvent {
+                            kind: crossterm::event::MouseEventKind::ScrollUp,
+                            column: 3,
+                            row: 4,
+                            modifiers: crossterm::event::KeyModifiers::NONE,
+                        })
+                        .unwrap();
+                }
+                assert!(output(view, &mut display).contains(&format!("{label}-history-1 ")));
+                for key in [KeyCode::Char('x'), KeyCode::Enter] {
+                    view.terminals
+                        .get_mut()
+                        .input(&Event::Key(key.into()))
+                        .unwrap();
+                }
+                while !output(view, &mut display).contains(&format!("{label}:x")) {
+                    assert!(Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+
+            assert_eq!(
+                super::super::handle_mapped_key(
+                    &mut browser,
+                    &mut requester,
+                    KeyCode::Enter.into()
+                ),
+                Action::ApplySessionRelease
+            );
+            assert!(consume_stop_confirmation(&mut requester));
+            let manager = requester.terminals.get_mut();
+            let mut reviewed = manager.session_terminals(&stop_key);
+            assert_eq!(reviewed[0].id, b);
+            reviewed[0].id = a;
+            assert!(
+                manager
+                    .close_session_terminals(&stop_key, &reviewed)
+                    .is_err()
+            );
+            let reviewed = manager.session_terminals(&stop_key);
+            assert!(
+                manager
+                    .close_session_terminals(&stop_key, &reviewed)
+                    .is_ok()
+            );
+            manager.wake_display_poll();
+            manager.poll();
+            assert!(
+                manager
+                    .open_terminals()
+                    .any(|terminal| terminal.id == a && !terminal.is_closing())
+            );
+            assert!(
+                !manager
+                    .open_terminals()
+                    .any(|terminal| terminal.id == b && !terminal.is_closing())
+            );
+            drop(requester);
+            first_worker.join().unwrap();
         });
     }
 

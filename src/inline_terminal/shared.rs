@@ -165,18 +165,127 @@ impl Manager {
     }
 
     pub(crate) fn register_view(
-        &self,
+        &mut self,
         platform: Option<host::PlatformRegistration>,
     ) -> io::Result<u64> {
-        self.command_connection()?
+        let (view, generation) = self
+            .command_connection()?
             .borrow_mut()
-            .register_view(platform)
+            .register_view(platform)?;
+        if let Some((_, published_generation)) = self.published_view.as_mut() {
+            *published_generation = generation;
+        }
+        Ok(view)
     }
 
-    pub(crate) fn publish_display(&self, terminal: Option<u64>) -> io::Result<()> {
-        self.command_connection()?
+    #[cfg(test)]
+    pub(crate) fn publish_display(&mut self, terminal: Option<u64>) -> io::Result<()> {
+        if self.publish_view(terminal, None)? {
+            Ok(())
+        } else {
+            Err(io::Error::other("A swap has changed this view"))
+        }
+    }
+
+    /// Publish only a frame rendered under the current host assignment.
+    pub(crate) fn publish_view(
+        &mut self,
+        terminal: Option<u64>,
+        stop: Option<host::StopConfirmation>,
+    ) -> io::Result<bool> {
+        let display = host::ViewDisplay {
+            swap_epoch: self.swap_epoch,
+            terminal,
+            stop,
+        };
+        if self
+            .published_view
+            .as_ref()
+            .is_some_and(|(previous, _)| previous == &display)
+        {
+            return Ok(true);
+        }
+        let reply = self
+            .command_connection()?
             .borrow_mut()
-            .ok(Request::PublishDisplay(terminal))
+            .call(Request::PublishDisplay(Box::new(display.clone())))?;
+        match reply {
+            Reply::Published(generation) => {
+                self.published_view = Some((display, generation));
+                Ok(true)
+            }
+            Reply::Validated(false) => {
+                self.wake_display_poll();
+                Ok(false)
+            }
+            _ => Err(io::Error::other("Unexpected terminal display reply")),
+        }
+    }
+
+    pub(crate) fn begin_stop(&mut self, key: &SessionKey) -> io::Result<bool> {
+        if !self.published_view.as_ref().is_some_and(|(display, _)| {
+            display
+                .stop
+                .as_ref()
+                .is_some_and(|stop| &stop.session.key == key)
+        }) {
+            return Ok(true);
+        }
+        let reply = self
+            .command_connection()?
+            .borrow_mut()
+            .call(Request::BeginStop(self.swap_epoch, key.clone()))?;
+        match reply {
+            Reply::Validated(valid) => {
+                if valid {
+                    self.published_view = None;
+                } else {
+                    self.wake_display_poll();
+                }
+                Ok(valid)
+            }
+            _ => Err(io::Error::other(
+                "Unexpected terminal stop confirmation reply",
+            )),
+        }
+    }
+
+    pub(crate) fn swap_source(&self, id: Option<u64>) -> Option<host::SwapSource> {
+        let (published, generation) = self.published_view.as_ref()?;
+        if published.terminal != id || published.swap_epoch != self.swap_epoch {
+            return None;
+        }
+        let session = if let Some(id) = id {
+            let terminal = self
+                .sessions
+                .iter()
+                .find(|session| session.id == id && !session.is_closing())?;
+            Some((id, terminal.remote.as_ref()?.control?))
+        } else {
+            None
+        };
+        Some(host::SwapSource {
+            generation: *generation,
+            session,
+        })
+    }
+
+    pub(crate) fn swap(
+        &mut self,
+        source: host::SwapSource,
+        destination: host::Destination,
+    ) -> io::Result<()> {
+        let reply = self.command_connection()?.borrow_mut().ok(Request::Swap {
+            source,
+            epoch: self.swap_epoch,
+            destination,
+        });
+        self.wake_display_poll();
+        reply
+    }
+
+    pub(crate) fn take_swap(&mut self) -> Option<Box<host::SwappedView>> {
+        self.incoming_swap.take()
     }
 
     pub(crate) fn destination(&self, id: u64) -> io::Result<host::DestinationLookup> {
@@ -536,16 +645,18 @@ impl Manager {
                 .map(|s| s.parser.screen().row_revisions().collect())
                 .unwrap_or_default(),
             exits: self.exit_cursor,
+            swap_epoch: self.swap_epoch,
         };
         let client = client.clone();
         let reply = client.borrow_mut().call(request);
-        let (terminals, display, exits, exit_cursor) = match reply {
+        let (terminals, display, exits, exit_cursor, swap) = match reply {
             Ok(Reply::Poll {
                 terminals,
                 display,
                 exits,
                 exit_cursor,
-            }) => (terminals, display, exits, exit_cursor),
+                swap,
+            }) => (terminals, display, exits, exit_cursor, swap),
             Err(error) => {
                 self.input_error = Some(error.to_string());
                 self.clear_remote();
@@ -556,6 +667,16 @@ impl Manager {
                 return (true, Vec::new());
             }
         };
+        if let Some(swap) = swap {
+            self.swap_epoch = swap.epoch;
+            self.folder_views.retain(|_, id| Some(*id) != swap.outgoing);
+            self.active = None;
+            if let Some(terminal) = swap.incoming.clone() {
+                self.adopt_remote(client.clone(), terminal, false);
+            }
+            self.incoming_swap = Some(swap);
+            changed = true;
+        }
         let active = self.active;
         let mut previous: std::collections::BTreeMap<_, _> =
             self.sessions.drain(..).map(|s| (s.id, s)).collect();
