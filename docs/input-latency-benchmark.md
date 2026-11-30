@@ -222,6 +222,9 @@ The final host protocol is v4. The version handshake and notification
 subscription are mandatory at startup. If the side channel subsequently closes,
 the window reports degraded updates and polls for the existing terminal until
 the window reconnects.
+If negotiation fails at startup, opening or creating a session retries it.
+A window blocked by an older host retains the upgrade message and can open a
+session as soon as the older host exits and a matched host starts.
 
 ### PTY results
 

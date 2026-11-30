@@ -67,10 +67,11 @@ display to be verified.
    handshake and notification subscription both succeed.
 5. When an older host is still running, show an actionable upgrade message
    in the browser. Tell the user to finish the live terminals in their
-   original windows and reopen the updated window once the host has
-   exited. Use the existing idle host shutdown and startup path. Host
-   replacement must preserve other windows and active sessions until
-   they close normally.
+   original windows, close those windows, and retry the session once the
+   old host has exited. Resume and Create retry the handshake in the updated
+   window and show the specific reason if the host still rejects it. Use
+   the existing idle host shutdown and startup path. Host replacement must
+   preserve other windows and active sessions until they close normally.
 6. Distinguish an incompatible version from failure to establish the
    notification connection with a current host. In the second case, show
    a retryable connection error. If an established notification channel

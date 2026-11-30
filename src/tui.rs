@@ -8187,16 +8187,15 @@ pub async fn run_with_browser_settings(
     }
     let host_protocol = Some(usize::from(crate::terminal_host::VERSION));
     let terminal_host_trace = trace.clone();
-    let host = match crate::terminal_host::Client::connect() {
-        Ok(host) => {
-            trace.mark("terminal_host_notifications", host_protocol);
-            host
-        }
-        Err(error) => {
-            trace.mark(error.trace_stage(), host_protocol);
-            view.message = Some(error.to_string());
-            crate::terminal_host::Client::unavailable()
-        }
+    let client = crate::terminal_host::Client::connect(|stage| trace.mark(stage, host_protocol));
+    if let Some(reason) = client.unavailable_reason() {
+        view.message = Some(reason.into());
+    }
+    let host = std::rc::Rc::new(std::cell::RefCell::new(client));
+    let retry_terminal_host = || {
+        host.borrow_mut().retry_startup(|stage| {
+            terminal_host_trace.terminal_host(stage, crate::terminal_host::VERSION);
+        })
     };
     *view.terminals.get_mut() = crate::inline_terminal::Manager::connected(host.clone(), false);
     view.session_preview.get_mut().terminals =
@@ -9424,6 +9423,11 @@ pub async fn run_with_browser_settings(
                                 view.message = Some("Folder sessions changed. Press Enter to select an existing session.".into());
                                 continue;
                             }
+                            if let Err(reason) = retry_terminal_host() {
+                                view.message = Some(reason);
+                                continue;
+                            }
+                            view.message = None;
                             let spec = &browser.specs[index];
                             let command = match spec.prepare_interactive_new(&path).await {
                                 Ok(command) => command,
@@ -9472,6 +9476,10 @@ pub async fn run_with_browser_settings(
                                 }
                                 match browser.resume_provider(&session.key) {
                                     Ok(provider) => {
+                                        if let Err(reason) = retry_terminal_host() {
+                                            view.message = Some(reason);
+                                            continue;
+                                        }
                                         let observed_cwd = browser
                                             .details
                                             .get(&session.key)

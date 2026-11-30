@@ -20,9 +20,9 @@ serving the windows already connected to it.
   messages.
 - Use the existing idle shutdown and spawn paths for replacement. The
   upgrade message directs the user to finish live terminals through their
-  original windows, close those windows, and reopen the updated window
-  after the old host exits. Report startup connection status and protocol
-  version through opt-in diagnostics.
+  original windows, close those windows, and retry the session after the
+  old host exits. Report connection status and protocol version through
+  opt-in diagnostics.
 - Use isolated IPC fixtures. Keep a compatible host's catalog and
   command connection available to other windows while exercising a failed
   connection attempt from a new window.
@@ -31,8 +31,9 @@ serving the windows already connected to it.
 
 - An isolated old host rejects the new connection and remains available to
   its existing client and live terminal. The new browser shows the upgrade
-  message. After the old client and terminal close normally, the updated
-  window starts a matched host through the standard runtime path.
+  message on the failed resume. After the old client and terminal close
+  normally, retrying the same session in the updated window starts a
+  matched host through the standard runtime path.
 - A current host with an unavailable notification subscription shows a
   retryable connection error and leaves an existing terminal available to
   its owning window. Reopening after subscription succeeds enables the
@@ -48,11 +49,11 @@ terminal-host test fixtures. Task 3 follows this task in the same areas.
 
 ## Progress and verification
 
-- Protocol v3 requires the display notification subscription before opening
+- Protocol v4 requires the display notification subscription before opening
   terminals. The startup trace records the success or failure stage and
   the protocol version.
 - The isolated `terminal_transport_check.py` passed with the archived v2
-  build and the v3 release build. The older host kept its live terminal,
-  exited normally, and was replaced on reopen. The current host kept the
-  existing terminal during a rejected subscription and the reopened window
-  reattached to the same child PID and exchanged visible updates.
+  build and the v4 debug build. The older host kept its live terminal,
+  exited normally, and was replaced when the updated window retried resume.
+  The current host kept the existing terminal during a rejected
+  subscription and another window reattached to the same child PID.

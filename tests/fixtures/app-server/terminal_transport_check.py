@@ -16,6 +16,8 @@ from pty_support import Terminal, terminal_runtime
 
 
 PROTOCOL = 4
+UPGRADE_MESSAGE = 'Tracr host version mismatch. Finish sessions, close old windows, then retry.'
+NOTIFICATION_ERROR = 'Terminal notifications are unavailable. Try opening the session again.'
 
 
 def wait_for(predicate, timeout=8):
@@ -166,10 +168,14 @@ class Fixture:
         terminal.wait(lambda: self.trace_events(terminal, stage, event))
         assert [record.get('count') for record in self.trace_events(terminal, stage, event)] == [count]
 
-    def start_composer(self, terminal):
+    def focus_sessions(self, terminal):
         terminal.wait(terminal.drawer_focused)
         terminal.send(b'\x1b[C')
+        terminal.expect_focus('Sessions')
         terminal.expect('Task first')
+
+    def start_composer(self, terminal):
+        self.focus_sessions(terminal)
         terminal.send(b'n')
         terminal.expect('COMPOSER')
         return json.loads((self.root / 'launch.json').read_text())['pid']
@@ -189,20 +195,32 @@ class Fixture:
 
 def legacy_replacement(binary, legacy, fixture):
     old = fixture.open(legacy)
-    fixture.start_composer(old)
+    old_pid = fixture.start_composer(old)
     rejected = fixture.open(binary)
-    rejected.expect('Tracr host version mismatch. Finish sessions, close old windows, reopen Tracr.')
+    rejected.expect(UPGRADE_MESSAGE)
     fixture.expect_trace(rejected, 'terminal_host_incompatible')
+    fixture.focus_sessions(rejected)
+    rejected.send(b'\r')
+    fixture.expect_trace(rejected, 'terminal_host_incompatible', 'host')
+    rejected.expect(UPGRADE_MESSAGE)
+    assert 'Terminal host disconnected' not in rejected.text()
+    assert len(list(fixture.root.glob('launch-*.json'))) == 1
+
     old.send(b'b')
     old.expect('SHARED-UPDATE-1')
     old.send(b'x')
     old.wait(lambda: 'COMPOSER' not in old.text())
     old.finish()
-    rejected.finish()
     wait_for(lambda: not (Path(terminal_runtime()) / 'tracr' / 'terminals.sock').exists())
-    reopened = fixture.open(binary)
-    fixture.expect_trace(reopened, 'terminal_host_notifications')
-    reopened.finish()
+
+    # Retry the same saved session in the same window after the old host exits.
+    rejected.send(b'\r')
+    fixture.expect_trace(rejected, 'terminal_host_notifications', 'host')
+    rejected.expect('COMPOSER')
+    assert json.loads((fixture.root / 'launch.json').read_text())['pid'] != old_pid
+    rejected.send(b'x')
+    rejected.wait(lambda: 'COMPOSER' not in rejected.text())
+    rejected.finish()
     wait_for(lambda: not (Path(terminal_runtime()) / 'tracr' / 'terminals.sock').exists())
 
 
@@ -212,8 +230,14 @@ def current_host(binary, fixture, proxy):
     pid = fixture.start_composer(owner)
     proxy.reject.set()
     rejected = fixture.open(binary)
-    rejected.expect('Terminal notifications are unavailable. Reopen Tracr to retry.')
+    rejected.expect(NOTIFICATION_ERROR)
     fixture.expect_trace(rejected, 'terminal_host_notification_failed')
+    fixture.focus_sessions(rejected)
+    proxy.reject.set()
+    rejected.send(b'n')
+    fixture.expect_trace(rejected, 'terminal_host_notification_failed', 'host')
+    rejected.expect(NOTIFICATION_ERROR)
+    assert 'Terminal host disconnected' not in rejected.text()
     owner.send(b'b')
     owner.expect('SHARED-UPDATE-1')
     rejected.finish()

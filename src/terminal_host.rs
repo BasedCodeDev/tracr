@@ -33,7 +33,8 @@ use std::{
 
 pub(crate) const VERSION: u16 = 4;
 const UPGRADE_MESSAGE: &str =
-    "Tracr host version mismatch. Finish sessions, close old windows, reopen Tracr.";
+    "Tracr host version mismatch. Finish sessions, close old windows, then retry.";
+const DISCONNECTED: &str = "Terminal host disconnected. Reopen Tracr to reconnect.";
 const SOCKET: &str = "terminals.sock";
 const MAX_REQUEST: usize = 32 * 1024 * 1024;
 const MAX_REPLY: usize = 128 * 1024 * 1024;
@@ -215,9 +216,9 @@ pub(crate) enum Reply {
 pub(crate) enum ConnectError {
     #[error("{UPGRADE_MESSAGE}")]
     Incompatible,
-    #[error("Terminal notifications are unavailable. Reopen Tracr to retry. {0}")]
+    #[error("Terminal notifications are unavailable. Try opening the session again. {0}")]
     Notifications(io::Error),
-    #[error(transparent)]
+    #[error("Could not connect to the Tracr terminal host. Try opening the session again. {0}")]
     Transport(#[from] io::Error),
 }
 
@@ -234,6 +235,7 @@ impl ConnectError {
 pub(crate) struct Client {
     stream: Option<UnixStream>,
     notifications: Option<UnixStream>,
+    startup_error: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -244,7 +246,24 @@ pub(crate) enum DisplayNotice {
 }
 
 impl Client {
-    pub fn connect() -> Result<Shared, ConnectError> {
+    pub(crate) fn connect(observe: impl FnOnce(&'static str)) -> Self {
+        match Self::open() {
+            Ok(client) => {
+                observe("terminal_host_notifications");
+                client
+            }
+            Err(error) => {
+                observe(error.trace_stage());
+                Self {
+                    stream: None,
+                    notifications: None,
+                    startup_error: Some(error.to_string()),
+                }
+            }
+        }
+    }
+
+    fn open() -> Result<Self, ConnectError> {
         let runtime = Runtime::open()?;
         let socket = runtime.socket();
         let start = Instant::now();
@@ -263,12 +282,13 @@ impl Client {
                             let mut client = Self {
                                 stream: Some(stream),
                                 notifications: None,
+                                startup_error: None,
                             };
                             client.notifications = Some(
                                 open_notifications(&socket, &mut client)
                                     .map_err(ConnectError::Notifications)?,
                             );
-                            return Ok(Rc::new(RefCell::new(client)));
+                            return Ok(client);
                         }
                         Ok(Reply::Error(_)) => return Err(ConnectError::Incompatible),
                         Ok(_) => {
@@ -301,11 +321,23 @@ impl Client {
         }
     }
 
-    pub fn unavailable() -> Shared {
-        Rc::new(RefCell::new(Self {
-            stream: None,
-            notifications: None,
-        }))
+    pub(crate) fn retry_startup(
+        &mut self,
+        observe: impl FnOnce(&'static str),
+    ) -> Result<(), String> {
+        // Retry only when this window never acquired a connection. After a
+        // live disconnect the window can still hold IDs from the old host.
+        if self.startup_error.is_some() {
+            *self = Self::connect(observe);
+        }
+        match self.unavailable_reason() {
+            Some(reason) => Err(reason.into()),
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) fn unavailable_reason(&self) -> Option<&str> {
+        (!self.online()).then(|| self.startup_error.as_deref().unwrap_or(DISCONNECTED))
     }
 
     pub fn online(&self) -> bool {
@@ -340,7 +372,12 @@ impl Client {
 
     pub fn call(&mut self, request: Request) -> io::Result<Reply> {
         let stream = self.stream.as_mut().ok_or_else(|| {
-            io::Error::other("Terminal host disconnected. Reopen Tracr to reconnect.")
+            io::Error::other(
+                self.startup_error
+                    .as_deref()
+                    .unwrap_or(DISCONNECTED)
+                    .to_owned(),
+            )
         })?;
         match send(stream, &request, MAX_REQUEST).and_then(|()| receive(stream, MAX_REPLY)) {
             Ok(Reply::Error(error)) => Err(io::Error::other(error)),
@@ -1021,6 +1058,7 @@ mod tests {
         let mut client = Client {
             stream: Some(command),
             notifications: Some(notification),
+            startup_error: None,
         };
 
         assert!(client.take_display_notification() == DisplayNotice::Idle);
