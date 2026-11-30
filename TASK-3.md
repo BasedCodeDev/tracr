@@ -3,7 +3,7 @@
 - Feature `switch-window-focus`
 - Criteria AC-01, AC-02, AC-03, AC-04, AC-05, AC-07, AC-10
 - Dependencies `[1, 2]`
-- Status in progress
+- Status done
 
 ## Outcome
 
@@ -32,6 +32,7 @@ Exercise keyboard and mouse routes from folders, sessions, worktrees, search and
 - Attempt 2 captures the platform after the first frame. If the compositor has yet to report the exact mapped window, Tracr retries once when it draws the first hosted session, before publishing that display. The host keeps the same view and controller while updating the platform registration.
 - `env -u TRACR_DEV_CONTROL CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 cargo test --locked --offline --target-dir .tmp/task-3-target --lib --test browsing --test search -- --test-threads=4 --quiet` passed 359 library tests, 44 browsing tests and 3 search tests, with 5 ignored. The new checks exercise an absent and then unmapped exact title marker, a successful retry at the first hosted session, and unsupported environments that skip the retry. Rustfmt on the changed Rust files and `git diff --check` passed.
 - Five unmodified Foot fixture runs and one fault-injected run passed. The fault-injected fixture shim suppressed only the first exact Hyprland title marker, and the session registered successfully when drawn. Each run focused the existing session and sent keyboard input on the same workspace, in fullscreen on another workspace, and on another monitor. A separate Foot run verified that Swap Here transfers the pending Stop session dialog. The Herdr fixture reached the exact workspace, tab and pane and sent input to the existing session. The fixtures restored the previously focused window and removed their disposable windows and hosts.
+- Attempt 2 landed 44d3d99bc70bd0ea4d5f1ff960d5ddf126dd1658 after the coordinator reran the two focused registration tests on the verified tip.
 
 ## Handoff
 
