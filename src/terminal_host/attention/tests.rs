@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     domain::{LaunchCommand, ProviderId, SourceId},
-    terminal_host::{PlatformRegistration, tests::with_test_connections},
+    terminal_host::{PlatformRegistration, ViewDisplay, tests::with_test_connections},
 };
 
 fn platform() -> PlatformRegistration {
@@ -72,7 +72,7 @@ fn visit(manager: &Manager, selection: &AttentionDestination) {
 #[test]
 fn command_connections_share_priority_cycle_and_failed_focus_exclusions() {
     with_test_connections(|[(mut a, _), (mut b, _), (mut c, _)]| {
-        for view in [&a, &b, &c] {
+        for view in [&mut a, &mut b, &mut c] {
             view.register_view(Some(platform())).unwrap();
         }
         let (ka, kb, kc) = (key("a"), key("b"), key("c"));
@@ -291,7 +291,14 @@ os.read(0, 1)
         )
         .unwrap();
     let (id, token) = (terminal.id, terminal.control.unwrap());
-    host.request(1, Request::PublishDisplay(Some(id))).unwrap();
+    host.request(
+        1,
+        Request::PublishDisplay(Box::new(ViewDisplay {
+            terminal: Some(id),
+            ..ViewDisplay::default()
+        })),
+    )
+    .unwrap();
 
     let publish = |host: &mut Host, sequence| {
         host.publish_attention(

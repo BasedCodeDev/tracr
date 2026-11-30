@@ -234,7 +234,7 @@ impl Host {
         self.clients
             .values()
             .filter_map(|state| {
-                let destination = self.destination(state.view.as_ref()?.terminal?)?;
+                let destination = self.destination(state.view.as_ref()?.display.terminal?)?;
                 let platform = destination.platform.as_ref()?;
                 if !session_focus::supports_registration(platform.version, &platform.payload)
                     || !self.attention.applies_to(&self.manager, &destination)
