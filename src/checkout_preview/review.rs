@@ -1,5 +1,5 @@
 //! The overlay owns input and history for one running preview.
-use super::markdown::Markdown;
+use super::{markdown::Markdown, transfer::ReviewNotes};
 use crate::{
     browser::{Browser, SourceSpec},
     domain::SessionKey,
@@ -29,7 +29,7 @@ enum Summary {
     #[default]
     Pending,
     Loading(JoinHandle<Option<String>>),
-    Ready(Option<Markdown>),
+    Ready(Option<(String, Markdown)>),
 }
 
 #[derive(Default)]
@@ -38,16 +38,43 @@ pub(super) struct Review {
     stop_area: Cell<Rect>,
     summary_area: Cell<Rect>,
     pub(super) scroll: u16,
+    pub(super) output: String,
     scroll_limit: Cell<u16>,
 }
 
 impl Review {
+    pub(super) fn notes(&self) -> ReviewNotes {
+        match &self.summary {
+            Summary::Pending | Summary::Loading(_) => ReviewNotes::Loading,
+            Summary::Ready(notes) => {
+                ReviewNotes::Ready(notes.as_ref().map(|(source, _)| source.clone()))
+            }
+        }
+    }
+
+    pub(super) fn restore(scroll: u16, notes: ReviewNotes) -> Self {
+        let mut review = Self::default();
+        review.scroll = scroll;
+        review.summary = match notes {
+            ReviewNotes::Loading => Summary::Pending,
+            ReviewNotes::Ready(notes) => Self::loaded(notes),
+        };
+        review
+    }
+
+    fn loaded(notes: Option<String>) -> Summary {
+        Summary::Ready(notes.map(|source| {
+            let markdown = Markdown::parse(&source);
+            (source, markdown)
+        }))
+    }
+
     pub(super) fn append_notes(&self, lines: &mut Vec<Line<'static>>, width: u16) {
         match &self.summary {
             Summary::Pending | Summary::Loading(_) => {
                 lines.push(Line::raw("Loading review notes…"))
             }
-            Summary::Ready(Some(reply)) => reply.append_lines(lines, width),
+            Summary::Ready(Some((_, reply))) => reply.append_lines(lines, width),
             Summary::Ready(None) => lines.push(Line::raw("No review notes available")),
         }
     }
@@ -55,6 +82,14 @@ impl Review {
     fn paragraph(&self, width: u16) -> Paragraph<'static> {
         let mut lines = Vec::new();
         self.append_notes(&mut lines, width);
+        if !self.output.is_empty() {
+            lines.push(Line::default());
+            lines.push(Line::styled(
+                "Preview output",
+                Style::default().fg(Color::Gray),
+            ));
+            lines.extend(self.output.lines().map(|line| Line::raw(line.to_owned())));
+        }
         modal::wrap_text(Text::from(lines))
     }
 
@@ -83,8 +118,7 @@ impl Review {
                 let Summary::Loading(task) = std::mem::take(&mut self.summary) else {
                     unreachable!("finished history lookup owns its task");
                 };
-                self.summary =
-                    Summary::Ready(task.await.ok().flatten().as_deref().map(Markdown::parse));
+                self.summary = Self::loaded(task.await.ok().flatten());
                 true
             }
             _ => false,
@@ -228,7 +262,7 @@ impl Review {
         } else {
             reply
         };
-        if matches!(self.summary, Summary::Ready(Some(_))) {
+        if matches!(self.summary, Summary::Ready(Some(_))) || !self.output.is_empty() {
             self.summary_area.set(reply);
             self.scroll_limit
                 .set(crate::scrollbar::responsive_paragraph(
@@ -340,10 +374,10 @@ mod tests {
         for (width, height) in [(120, 40), (80, 24), (60, 20), (40, 16)] {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             let mut review = Review::default();
-            review.summary = Summary::Ready(Some(Markdown::parse(&format!(
+            review.summary = Review::loaded(Some(format!(
                 "# First review line\n\n{}Last review line",
                 "Detail\n".repeat(30)
-            ))));
+            )));
             draw(&mut terminal, &review, Some([32, 35, 38]));
             let buffer = terminal.backend().buffer();
             let lines = rows(buffer);
@@ -419,7 +453,7 @@ mod tests {
         };
 
         let mut review = Review::default();
-        review.summary = Summary::Ready(Some(Markdown::parse("# Ready\n\n**Bold** and `code`")));
+        review.summary = Review::loaded(Some("# Ready\n\n**Bold** and `code`".into()));
         let temp = tempfile::tempdir().unwrap();
         let recipe = test_checkout(temp.path()).recipe(Scope::Local, vec!["**preview**".into()]);
         let dialog = Dialog::Confirm(Confirmation::new(recipe));
@@ -469,9 +503,9 @@ mod tests {
         }
 
         let mut dialog = dialog;
-        review.summary = Summary::Ready(Some(Markdown::parse(
-            &("First review item.\n\n".to_owned() + &"More context.\n\n".repeat(30)),
-        )));
+        review.summary = Review::loaded(Some(
+            "First review item.\n\n".to_owned() + &"More context.\n\n".repeat(30),
+        ));
         let mut terminal = Terminal::new(TestBackend::new(40, 16)).unwrap();
         let render = |terminal: &mut Terminal<TestBackend>, dialog: &Dialog| {
             terminal
@@ -513,7 +547,7 @@ mod tests {
                 (Summary::Pending, "Loading review notes"),
                 (Summary::Ready(None), "No review notes available"),
                 (
-                    Summary::Ready(Some(Markdown::parse("Check the Save button."))),
+                    Review::loaded(Some("Check the Save button.".into())),
                     "Check the Save button.",
                 ),
             ] {
@@ -536,9 +570,9 @@ mod tests {
                 assert_eq!(review.scroll_limit.get(), 0);
             }
 
-            review.summary = Summary::Ready(Some(Markdown::parse(
-                "Check the Save button at the bottom of the preview. FINISH",
-            )));
+            review.summary = Review::loaded(Some(
+                "Check the Save button at the bottom of the preview. FINISH".into(),
+            ));
             draw(&mut terminal, &review, None);
             assert_eq!(
                 review.summary_area.get().height,

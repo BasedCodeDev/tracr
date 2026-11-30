@@ -1,5 +1,5 @@
 use super::{
-    Approval, Recipe,
+    Approval, EditorDraft, Position, Recipe, ReviewStep,
     review::Review,
     settings::{Change, Scope, Settings, validate},
 };
@@ -31,6 +31,18 @@ pub(super) enum Dialog {
 }
 
 impl Dialog {
+    pub(super) fn review_step(&self) -> ReviewStep {
+        match self {
+            Self::Confirm(dialog) => {
+                ReviewStep::Confirm(dialog.recipe.clone(), dialog.scroll.position())
+            }
+            Self::Edit(editor) => ReviewStep::Edit(editor.draft()),
+            Self::Failure(dialog) => {
+                ReviewStep::Failure(dialog.error.clone(), dialog.scroll.position())
+            }
+        }
+    }
+
     pub fn draw(&self, frame: &mut Frame<'_>, keys: &dyn Fn(&str) -> String) {
         match self {
             Self::Confirm(dialog) => dialog.draw(frame, keys),
@@ -138,6 +150,8 @@ impl Dialog {
 
 pub(super) struct Editor {
     pub settings: Arc<Settings>,
+    settings_version: u64,
+    draft_version: u64,
     command: String,
     caret: usize,
     scope: Scope,
@@ -171,8 +185,11 @@ impl Editor {
             _ => (Scope::Shared, String::new()),
         };
         let feedback = effective.err().map(|error| (error, true));
+        let settings_version = settings.version();
         Self {
             settings: Arc::new(settings),
+            settings_version,
+            draft_version: settings_version,
             caret: command.len(),
             command,
             scope,
@@ -185,7 +202,38 @@ impl Editor {
         }
     }
 
+    pub(super) fn draft(&self) -> EditorDraft {
+        EditorDraft {
+            command: self.command.clone(),
+            caret: self.caret,
+            scope: self.scope,
+            focus: self.focus,
+            clear: self.clear,
+            settings_version: self.draft_version,
+        }
+    }
+
+    pub(super) fn resume(&mut self, draft: EditorDraft) {
+        self.command = draft.command;
+        self.caret = draft.caret.min(self.command.len());
+        while !self.command.is_char_boundary(self.caret) {
+            self.caret -= 1;
+        }
+        self.scope = draft.scope;
+        self.focus = draft.focus;
+        self.clear = draft.clear;
+        self.draft_version = draft.settings_version;
+        if self.needs_reload() {
+            self.error(
+                "Settings changed since the review was opened. Reload the settings and try again."
+                    .into(),
+            );
+        }
+    }
+
     pub fn refresh(&mut self, settings: Settings, cleared: bool) {
+        self.settings_version = settings.version();
+        self.draft_version = self.settings_version;
         self.settings = Arc::new(settings);
         self.clear = false;
         self.focus = 0;
@@ -231,7 +279,14 @@ impl Editor {
         true
     }
 
+    fn needs_reload(&self) -> bool {
+        self.settings_version != self.draft_version
+    }
+
     fn arguments(&self) -> Result<Vec<String>, String> {
+        if self.needs_reload() {
+            return Err("Reload the settings before saving.".into());
+        }
         let command = shell_words::split(&self.command)
             .map_err(|_| "Close the quote or finish the escaped character.".to_owned())?;
         validate(&command)?;
@@ -249,7 +304,12 @@ impl Editor {
     }
 
     fn copy_button(&self, busy: bool) -> Button<()> {
-        button((), modal::COPY_LABEL, !busy && self.copy_task.is_none(), false)
+        button(
+            (),
+            modal::COPY_LABEL,
+            !busy && self.copy_task.is_none(),
+            false,
+        )
     }
 
     fn paste(&mut self, text: &str) {
@@ -297,7 +357,10 @@ impl Editor {
             if key.code == KeyCode::Char('r') {
                 return Some(Action::Reload);
             }
-            if key.code == KeyCode::Char('d') && self.settings.has_override() {
+            if key.code == KeyCode::Char('d')
+                && !self.needs_reload()
+                && self.settings.has_override()
+            {
                 self.clear = true;
                 self.focus = 0;
                 return None;
@@ -334,7 +397,7 @@ impl Editor {
                 KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') | KeyCode::Enter
             ) && key.kind == KeyEventKind::Press
             {
-                if self.settings.has_override() {
+                if !self.needs_reload() && self.settings.has_override() {
                     self.clear = true;
                     self.focus = 0;
                     return None;
@@ -581,6 +644,18 @@ enum PreviewDialog<'a> {
 }
 
 impl Scroll {
+    fn position(&self) -> Position {
+        Position {
+            focus: self.focus,
+            scroll: self.value,
+        }
+    }
+
+    fn restore(&mut self, position: Position, count: usize) {
+        self.focus = position.focus.min(count - 1);
+        self.value = position.scroll;
+    }
+
     fn key<const N: usize>(
         &mut self,
         key: KeyEvent,
@@ -713,6 +788,10 @@ impl Confirmation {
         }
     }
 
+    pub(super) fn restore(&mut self, position: Position) {
+        self.scroll.restore(position, Self::BUTTONS.len());
+    }
+
     fn key(&mut self, key: KeyEvent) -> Option<Action> {
         self.scroll.key(key, &Self::BUTTONS)
     }
@@ -791,6 +870,10 @@ impl Failure {
         }
     }
 
+    pub(super) fn restore(&mut self, position: Position) {
+        self.scroll.restore(position, Self::BUTTONS.len());
+    }
+
     fn key(&mut self, key: KeyEvent) -> Option<Action> {
         self.scroll.key(key, &Self::BUTTONS)
     }
@@ -849,6 +932,32 @@ mod tests {
                 .collect::<String>();
             assert_eq!(branch_label.trim(), shown);
         }
+    }
+
+    #[test]
+    fn transferred_draft_requires_reload_after_settings_change_across_repeated_swaps() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("checkout");
+        let checkout = test_checkout(&root);
+        let mut origin = Editor::new(Settings::read(checkout.clone(), None));
+        origin.command = "demo '雪'".into();
+        origin.caret = origin.command.len();
+        origin.focus = Editor::LAUNCH_FOCUS;
+        assert!(origin.arguments().is_ok());
+
+        std::fs::write(root.join(".tracr-preview.toml"), "command = [\"other\"]").unwrap();
+        let mut first = Editor::new(Settings::read(checkout.clone(), None));
+        first.resume(origin.draft());
+        assert!(first.arguments().is_err());
+
+        let mut second = Editor::new(Settings::read(checkout.clone(), None));
+        second.resume(first.draft());
+        assert!(second.arguments().is_err());
+        assert_eq!(second.command, origin.command);
+        assert_eq!(second.caret, origin.caret);
+        assert_eq!(second.focus, origin.focus);
+        second.refresh(Settings::read(checkout, None), false);
+        assert_eq!(second.arguments().unwrap(), ["demo", "雪"]);
     }
 
     #[test]

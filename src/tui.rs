@@ -7008,9 +7008,10 @@ fn open_sessions_shortcut(view: &View, key: KeyEvent) -> bool {
         && key.modifiers == KeyModifiers::ALT
         && (matches!(view.workflow_modal(), Some(Modal::OpenSessions(_)))
             || !view.modal_open()
-                && !view.checkout_preview.has_dialog()
-                && !view.review_captures_input()
-                && (!view.attention.enabled || attention::revision_prompt(view)))
+                && (view.attention.reviewing()
+                    || !view.attention.enabled
+                        && !view.checkout_preview.has_dialog()
+                        && !view.review_captures_input()))
 }
 
 fn toggle_open_sessions(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Action {
@@ -8551,7 +8552,7 @@ pub async fn run_with_browser_settings(
                 let review_captures_input = view.review_captures_input();
                 let owner = view.checkout_preview_owner(&browser);
                 let interactive = view.terminal_focused()
-                    || view.help && view.attention.reviewing() && !view.drawer_open && view.context() == 1;
+                    || attention::displayed_review(&view).is_some_and(|id| owner.as_ref().is_some_and(|owner| owner.id == id));
                 if view.checkout_preview.update(
                     owner.as_ref(),
                     interactive,
@@ -9064,7 +9065,8 @@ pub async fn run_with_browser_settings(
                     idle.wake();
                 }
                 let stop = session_navigation::displayed_stop(&view, displayed);
-                if view.terminals.get_mut().publish_view(displayed, stop).unwrap_or(false) {
+                let review = attention::transfer_review(&view, displayed);
+                if view.terminals.get_mut().publish_view(displayed, stop, review).unwrap_or(false) {
                     view.attention.publish(&browser, view.terminals.get_mut(), displayed);
                 }
             }
@@ -9167,10 +9169,16 @@ pub async fn run_with_browser_settings(
                         handle_mapped_key(&mut browser, &mut view, key);
                         continue;
                     }
+                    if !forward_released_key && let Event::Key(key) = &incoming
+                        && open_sessions_shortcut(&view, *key)
+                    {
+                        toggle_open_sessions(&mut browser, &mut view, *key);
+                        continue;
+                    }
                     if !forward_released_key && (attention::exit_shortcut(&incoming, &mut view) || !view.modal_open() && attention::focus_input(&incoming, &browser, &mut view)) {
                         continue;
                     }
-                    if view.checkout_preview.has_dialog() && !view.help && view.session_release.is_none() && view.session_jump_failure.is_none() && !view.preparing {
+                    if view.checkout_preview.has_dialog() && !view.modal_open() {
                         view.checkout_preview.input(incoming, |owner| preview_runtime(&browser, owner));
                         continue;
                     }
@@ -9192,10 +9200,6 @@ pub async fn run_with_browser_settings(
                         continue;
                     }
                     if !forward_released_key && let Event::Key(key) = &incoming {
-                        if open_sessions_shortcut(&view, *key) {
-                            toggle_open_sessions(&mut browser, &mut view, *key);
-                            continue;
-                        }
                         if drawer_shortcut(*key) {
                             let learned = view.drawer_reminder.get().learned;
                             handle_mapped_key(&mut browser, &mut view, *key);

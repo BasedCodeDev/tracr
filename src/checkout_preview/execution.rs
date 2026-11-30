@@ -2,6 +2,7 @@ use super::settings;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
+    ffi::OsString,
     io::{self, Read},
     os::unix::{fs::MetadataExt, net::UnixStream, process::CommandExt},
     path::{Path, PathBuf},
@@ -15,11 +16,13 @@ use std::{
 };
 use tokio::sync::watch;
 
+pub(crate) type Environment = Vec<(OsString, OsString)>;
+
 const OUTPUT_LIMIT: usize = 64 * 1024;
 const STOP_GRACE: Duration = Duration::from_secs(1);
 const CHECK_INTERVAL: Duration = Duration::from_millis(25);
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Hash, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Location {
     #[serde(with = "unix_path")]
     pub(super) path: PathBuf,
@@ -61,7 +64,7 @@ mod unix_path {
 }
 
 /// A checked-out directory and the exact arguments approved by the view.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ExecutionRecipe {
     pub(super) locations: [Location; 3],
     pub(super) command: Vec<String>,
@@ -103,12 +106,12 @@ pub(crate) enum ExecutionStatus {
 }
 
 impl ExecutionStatus {
-    fn is_finished(&self) -> bool {
+    pub(super) fn is_finished(&self) -> bool {
         matches!(self, Self::Completed | Self::Stopped | Self::Failed(_))
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ExecutionSnapshot {
     pub(crate) status: ExecutionStatus,
     pub(crate) output: String,
@@ -124,6 +127,13 @@ pub(crate) struct Execution {
 
 impl Execution {
     pub(crate) fn start(recipe: ExecutionRecipe) -> Self {
+        Self::start_in_environment(recipe, None)
+    }
+
+    pub(crate) fn start_in_environment(
+        recipe: ExecutionRecipe,
+        environment: Option<Environment>,
+    ) -> Self {
         let (stop, stopped) = mpsc::channel();
         let (publish, status) = watch::channel(ExecutionStatus::Running);
         let output = Arc::new(Mutex::new(VecDeque::with_capacity(OUTPUT_LIMIT)));
@@ -133,7 +143,7 @@ impl Execution {
         if let Err(error) = thread::Builder::new()
             .name("checkout-preview".into())
             .spawn(move || {
-                let status = run(recipe, stopped, &worker_status, &worker_output)
+                let status = run(recipe, environment, stopped, &worker_status, &worker_output)
                     .unwrap_or_else(|error| ExecutionStatus::Failed(safe_output(error.as_bytes())));
                 worker_status.send_replace(status);
             })
@@ -159,7 +169,7 @@ impl Execution {
         }
     }
 
-    pub(super) fn can_stop(&self) -> bool {
+    pub(crate) fn can_stop(&self) -> bool {
         self.stop.is_some()
     }
 
@@ -274,6 +284,7 @@ fn drain(reader: &mut UnixStream, output: &mut VecDeque<u8>) -> io::Result<()> {
 
 fn run(
     recipe: ExecutionRecipe,
+    environment: Option<Environment>,
     stop: Receiver<()>,
     status: &watch::Sender<ExecutionStatus>,
     output: &Mutex<VecDeque<u8>>,
@@ -294,7 +305,11 @@ fn run(
         .set_nonblocking(true)
         .map_err(|error| error.to_string())?;
     let stderr = writer.try_clone().map_err(|error| error.to_string())?;
-    let child = Command::new(program)
+    let mut command = Command::new(program);
+    if let Some(environment) = environment {
+        command.env_clear().envs(environment);
+    }
+    let child = command
         .args(&recipe.command[1..])
         .current_dir(root)
         .process_group(0)

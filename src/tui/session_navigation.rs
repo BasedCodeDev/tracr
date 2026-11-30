@@ -287,10 +287,8 @@ pub(super) fn swap(view: &mut View, source: SwapSource, destination: Destination
 }
 
 pub(super) fn apply_swap(browser: &mut Browser, view: &mut View, swap: SwappedView) {
-    // Session-bound UI state is restored here after the hosted terminals have
-    // changed owners. Attention review transfer can use the same boundary.
     if view.attention.reviewing() {
-        attention::exit(view);
+        attention::detach_review(view);
     }
     let follows_outgoing = |modal: &crate::session_release_ui::Modal| {
         modal
@@ -318,6 +316,9 @@ pub(super) fn apply_swap(browser: &mut Browser, view: &mut View, swap: SwappedVi
         view.worktree_picker = None;
         view.editing = false;
         super::show_terminal(view);
+    }
+    if let Some(review) = swap.review {
+        attention::restore_review(browser, view, review);
     }
     // Opening the incoming terminal can switch from drawer to main dialogs.
     view.help = false;
@@ -477,7 +478,7 @@ pub(super) fn handle_jump_failure(browser: &mut Browser, view: &mut View, key: K
 pub(super) mod tests {
     use super::*;
     use crate::{domain::LaunchCommand, terminal_host::tests::with_test_views};
-    use crossterm::event::Event;
+    use crossterm::event::{Event, KeyModifiers};
 
     pub(in crate::tui) fn paired_session(
         test: impl FnOnce(&mut Browser, &mut View, &mut Manager, &LaunchCommand, u64, SessionKey),
@@ -706,7 +707,7 @@ pub(super) mod tests {
             assert!(
                 view.terminals
                     .get_mut()
-                    .publish_view(Some(id), None)
+                    .publish_view(Some(id), None, None)
                     .unwrap()
             );
 
@@ -722,6 +723,259 @@ pub(super) mod tests {
                 first.destination(id).unwrap(),
                 DestinationLookup::Elsewhere(_)
             ));
+        });
+    }
+
+    #[test]
+    fn swap_here_moves_pending_review_and_same_running_preview() {
+        use crate::{
+            checkout_preview::ReviewStep, domain::RuntimeStatus,
+            terminal_host::checkout_preview::Command as PreviewCommand,
+        };
+        use std::{
+            fs,
+            path::Path,
+            time::{Duration, Instant},
+        };
+
+        with_test_views(|first, second, first_worker| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let temp = tempfile::tempdir().unwrap();
+                let mut browser = super::super::cleanup_tests::entry_fixture(2, 1);
+                let mut other_browser = super::super::cleanup_tests::entry_fixture(2, 1);
+                let sessions = browser.visible();
+                let mut left = View::default();
+                let mut right = View::default();
+                *left.terminals.get_mut() = first;
+                *right.terminals.get_mut() = second;
+                let mut ids = Vec::new();
+                let mut folders = Vec::new();
+                for (index, (view, session)) in [&mut left, &mut right]
+                    .into_iter()
+                    .zip(&sessions)
+                    .enumerate()
+                {
+                    let folder = temp.path().join(format!("checkout-{index}"));
+                    fs::create_dir(&folder).unwrap();
+                    let git = std::process::Command::new("git")
+                        .args(["init", "--quiet"])
+                        .current_dir(&folder)
+                        .output()
+                        .unwrap();
+                    assert!(git.status.success(), "{:?}", git.stderr);
+                    fs::write(
+                        folder.join(".tracr-preview.toml"),
+                        "command = [\"/bin/sh\", \"preview.sh\"]",
+                    )
+                    .unwrap();
+                    fs::write(
+                        folder.join("preview.sh"),
+                        r#"
+                        echo "$$" >> child-pids
+                        echo preview-ready
+                        while test ! -e continue-preview; do sleep 0.02; done
+                        echo preview-continued
+                        while :; do sleep 0.02; done
+                    "#,
+                    )
+                    .unwrap();
+                    let manager = view.terminals.get_mut();
+                    manager
+                        .register_view(Some(PlatformRegistration {
+                            version: REGISTRATION_VERSION,
+                            payload: "{}".into(),
+                        }))
+                        .unwrap();
+                    manager.area = Rect::new(0, 0, 80, 20);
+                    manager
+                        .launch(
+                            &LaunchCommand {
+                                executable: "/bin/sleep".into(),
+                                args: vec!["60".into()],
+                                cwd: folder.clone(),
+                                env: Vec::new(),
+                            },
+                            Some(session.key.clone()),
+                            session.title.clone(),
+                        )
+                        .unwrap();
+                    let id = manager.active.unwrap();
+                    manager.publish_display(Some(id)).unwrap();
+                    ids.push(id);
+                    folders.push(folder);
+                }
+
+                left.terminals.get_mut().wake_display_poll();
+                left.terminals.get_mut().poll();
+                browser.set_hosted_sessions(left.terminals.get_mut().hosted_sessions(&browser));
+
+                let mut display =
+                    ratatui::Terminal::new(ratatui::backend::TestBackend::new(88, 28)).unwrap();
+                fn draw_contents(
+                    view: &View,
+                    browser: &Browser,
+                    display: &mut ratatui::Terminal<ratatui::backend::TestBackend>,
+                ) -> String {
+                    display
+                        .draw(|frame| super::super::draw(frame, browser, view))
+                        .unwrap();
+                    display
+                        .backend()
+                        .buffer()
+                        .content()
+                        .iter()
+                        .map(|cell| cell.symbol())
+                        .collect()
+                }
+
+                async fn tick(view: &mut View, browser: &Browser) {
+                    let owner = view.checkout_preview_owner(browser);
+                    view.checkout_preview
+                        .update(
+                            owner.as_ref(),
+                            true,
+                            true,
+                            |_| RuntimeStatus::Idle,
+                            |_, _| None,
+                        )
+                        .await;
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+
+                fn publish(view: &mut View, id: u64, turn: &str) {
+                    let mut review = attention::transfer_review(view, Some(id)).unwrap();
+                    review.turn = Some(turn.into());
+                    assert!(
+                        view.terminals
+                            .get_mut()
+                            .publish_view(Some(id), None, Some(review))
+                            .unwrap()
+                    );
+                }
+
+                for ((view, browser), (&id, turn)) in
+                    [(&mut left, &browser), (&mut right, &other_browser)]
+                        .into_iter()
+                        .zip(ids.iter().zip(["alpha-turn", "beta-turn"]))
+                {
+                    let owner = view.checkout_preview_owner(browser).unwrap();
+                    attention::open_preview(view, owner);
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    while !view.checkout_preview.has_dialog() {
+                        assert!(Instant::now() < deadline);
+                        tick(view, browser).await;
+                    }
+                    assert!(draw_contents(view, browser, &mut display).contains("What to review"));
+                    assert!(matches!(
+                        attention::transfer_review(view, Some(id)).unwrap().step,
+                        ReviewStep::Confirm(..)
+                    ));
+                    publish(view, id, turn);
+                }
+
+                right.checkout_preview.scroll_to(3);
+                let pending_step = attention::transfer_review(&right, Some(ids[1]))
+                    .unwrap()
+                    .step;
+                publish(&mut right, ids[1], "beta-turn");
+
+                // Bring the first preview up through the normal approval control.
+                let owner = left.checkout_preview_owner(&browser).unwrap();
+                let stale_channel = left
+                    .terminals
+                    .get_mut()
+                    .checkout_preview_channel(&owner)
+                    .unwrap();
+                draw_contents(&left, &browser, &mut display);
+                left.checkout_preview
+                    .input(Event::Key(KeyCode::Enter.into()), |_| RuntimeStatus::Idle);
+                let deadline = Instant::now() + Duration::from_secs(4);
+                while !draw_contents(&left, &browser, &mut display).contains("preview-ready") {
+                    assert!(Instant::now() < deadline);
+                    tick(&mut left, &browser).await;
+                }
+                let pids = |folder: &Path| fs::read_to_string(folder.join("child-pids")).unwrap();
+                let original = pids(&folders[0]);
+                let pid: libc::pid_t = original.trim().parse().unwrap();
+                publish(&mut left, ids[0], "alpha-turn");
+
+                // Open the picker despite the running preview, then use the same Actions entry
+                // a user would select. The other session is still awaiting preview approval.
+                let shortcut = KeyEvent::new(KeyCode::Char('g'), KeyModifiers::ALT);
+                super::super::handle_key(&mut browser, &mut left, shortcut);
+                left.open_sessions.as_mut().unwrap().selected = Some(sessions[1].key.clone());
+                super::super::handle_mapped_key(&mut browser, &mut left, KeyCode::Char('?').into());
+                left.help_query = "swap here".into();
+                super::super::handle_mapped_key(&mut browser, &mut left, KeyCode::Enter.into());
+                assert!(stale_channel.call(PreviewCommand::Stop).is_err());
+                drop(stale_channel);
+                left.checkout_preview.shutdown().await;
+
+                for (view, browser, id, turn) in [
+                    (&mut left, &mut browser, ids[1], "beta-turn"),
+                    (&mut right, &mut other_browser, ids[0], "alpha-turn"),
+                ] {
+                    view.terminals.get_mut().wake_display_poll();
+                    view.terminals.get_mut().poll();
+                    let swapped = view.terminals.get_mut().take_swap().unwrap();
+                    apply_swap(browser, view, *swapped);
+                    assert_eq!(view.terminals.get_mut().active, Some(id));
+                    let review = attention::transfer_review(view, Some(id)).unwrap();
+                    assert_eq!(review.turn.as_deref(), Some(turn));
+                    assert!(
+                        view.terminals
+                            .get_mut()
+                            .publish_view(Some(id), None, Some(review))
+                            .unwrap()
+                    );
+                }
+                assert_eq!(
+                    attention::transfer_review(&left, Some(ids[1]))
+                        .unwrap()
+                        .step,
+                    pending_step
+                );
+                assert!(left.checkout_preview.has_dialog());
+                assert!(
+                    draw_contents(&left, &browser, &mut display)
+                        .contains("Launch checkout preview?")
+                );
+                assert!(!folders[1].join("child-pids").exists());
+                assert!(right.checkout_preview.shows_review(Some(ids[0])));
+                assert!(
+                    draw_contents(&right, &other_browser, &mut display).contains("preview-ready")
+                );
+
+                // Closing the window that launched the preview leaves the receiving owner
+                // in charge of the same child. Ask it to emit another line after that exit.
+                drop(left);
+                first_worker.join().unwrap();
+                fs::write(folders[0].join("continue-preview"), "").unwrap();
+                let deadline = Instant::now() + Duration::from_secs(4);
+                while !draw_contents(&right, &other_browser, &mut display)
+                    .contains("preview-continued")
+                {
+                    assert!(Instant::now() < deadline);
+                    tick(&mut right, &other_browser).await;
+                }
+                assert_eq!(pids(&folders[0]), original);
+                right
+                    .checkout_preview
+                    .review_input(Event::Key(KeyCode::F(5).into()));
+                let deadline = Instant::now() + Duration::from_secs(4);
+                while right.checkout_preview.owns_review(Some(ids[0])) {
+                    assert!(Instant::now() < deadline);
+                    tick(&mut right, &other_browser).await;
+                }
+                // SAFETY: signal zero checks that the reported, reaped child PID is gone.
+                assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+                assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+                assert_eq!(pids(&folders[0]), original);
+            });
         });
     }
 
@@ -779,7 +1033,7 @@ pub(super) mod tests {
             stop.focus_button(1);
             first.publish_display(Some(a)).unwrap();
             second
-                .publish_view(Some(b), stop.stop_confirmation(&stop_key))
+                .publish_view(Some(b), stop.stop_confirmation(&stop_key), None)
                 .unwrap();
             first.wake_display_poll();
             first.poll();
@@ -839,7 +1093,7 @@ pub(super) mod tests {
                 assert!(
                     view.terminals
                         .get_mut()
-                        .publish_view(Some(id), stop)
+                        .publish_view(Some(id), stop, None)
                         .unwrap()
                 );
             }

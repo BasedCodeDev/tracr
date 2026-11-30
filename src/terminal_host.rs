@@ -32,6 +32,7 @@ use std::{
 };
 
 pub(crate) mod attention;
+pub(crate) mod checkout_preview;
 pub(crate) use attention::{AttentionDestination, AttentionObservation, MAX_ATTENTION_EXCLUSIONS};
 
 pub(crate) const VERSION: u16 = 5;
@@ -221,6 +222,7 @@ pub(crate) struct ViewDisplay {
     pub swap_epoch: u64,
     pub terminal: Option<u64>,
     pub stop: Option<StopConfirmation>,
+    pub review: Option<crate::checkout_preview::ReviewTransfer>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -236,6 +238,7 @@ pub(crate) struct SwappedView {
     pub outgoing_key: Option<SessionKey>,
     pub incoming: Option<Terminal>,
     pub stop: Option<StopConfirmation>,
+    pub review: Option<crate::checkout_preview::ReviewTransfer>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -289,6 +292,7 @@ pub(crate) enum Request {
     Reserve(Target),
     Release,
     Attention(Box<attention::Command>),
+    CheckoutPreview(Box<checkout_preview::Command>),
 }
 
 #[derive(Deserialize, Serialize)]
@@ -318,6 +322,7 @@ pub(crate) enum Reply {
         terminals: Vec<DiscardTerminal>,
     },
     AttentionSelection(Option<Box<AttentionDestination>>),
+    CheckoutPreview(Option<Box<checkout_preview::Observation>>),
 }
 
 impl Reply {
@@ -826,6 +831,7 @@ async fn serve(listener: UnixListener) -> io::Result<()> {
             idle = Instant::now();
         }
     }
+    host.shutdown_checkout_previews().await;
     host.manager.shutdown().await;
     Ok(())
 }
@@ -875,6 +881,7 @@ struct Host {
     exit_cursor: u64,
     exits: std::collections::VecDeque<(u64, ExitNotice)>,
     attention: attention::HostAttention,
+    checkout_previews: BTreeMap<u64, checkout_preview::HostedExecution>,
 }
 
 fn notify(stream: &UnixStream) -> io::Result<()> {
@@ -903,6 +910,7 @@ fn notify(stream: &UnixStream) -> io::Result<()> {
 impl Host {
     fn tick(&mut self) {
         let (changed, exits) = self.manager.poll();
+        self.reconcile_checkout_previews();
         if changed || !exits.is_empty() {
             self.attention.prune(&self.manager);
         }
@@ -987,6 +995,7 @@ impl Host {
                     true
                 });
                 self.manager.host_disconnect(id);
+                self.reconcile_checkout_previews();
             }
         }
     }
@@ -1073,6 +1082,13 @@ impl Host {
             .filter(|stop| Some(&stop.session.key) == destination.key.as_ref())
             .cloned();
 
+        let source_review = source
+            .session
+            .and_then(|(id, _)| requester.display.review_for(id, source_key.as_ref()));
+        let destination_review = remote
+            .display
+            .review_for(destination.terminal, destination.key.as_ref());
+
         // The host handles requests serially. Both PTYs and both display
         // registrations have been checked before changing either controller.
         self.manager
@@ -1083,13 +1099,14 @@ impl Host {
                 .host_attach(destination.view, id)
                 .expect("validated hosted terminal");
         }
-        for (view, terminal, key, incoming, stop) in [
+        for (view, terminal, key, incoming, stop, review) in [
             (
                 client,
                 source.session.map(|(id, _)| id),
                 source_key,
                 Some(destination.terminal),
                 destination_stop,
+                destination_review,
             ),
             (
                 destination.view,
@@ -1097,6 +1114,7 @@ impl Host {
                 destination.key.clone(),
                 source.session.map(|(id, _)| id),
                 source_stop,
+                source_review,
             ),
         ] {
             let state = self.registered_view(view).expect("validated view");
@@ -1104,6 +1122,7 @@ impl Host {
             state.display.swap_epoch += 1;
             state.display.terminal = incoming;
             state.display.stop = stop;
+            state.display.review = review;
             state.pending_swap = Some(OutgoingView { terminal, key });
         }
         Ok(Reply::Ok)
@@ -1158,6 +1177,14 @@ impl Host {
                             .host_check_conversation(id, &stop.session.key)
                             .is_ok()
                     })
+                });
+                display.review = display.review.filter(|review| {
+                    terminal == Some(review.terminal)
+                        && manager
+                            .host_session_controller(review.terminal)
+                            .is_some_and(|(owner, _, key)| {
+                                owner == client && key == Some(&review.key)
+                            })
                 });
                 let view = self.registered_view(client)?;
                 if display.swap_epoch != view.display.swap_epoch {
@@ -1259,6 +1286,7 @@ impl Host {
                             outgoing: outgoing.terminal,
                             outgoing_key: outgoing.key.clone(),
                             stop: incoming.as_ref().and(view.display.stop.clone()),
+                            review: incoming.as_ref().and(view.display.review.clone()),
                             incoming,
                         })
                     });
@@ -1420,6 +1448,7 @@ impl Host {
                 Ok(Reply::Ok)
             }
             Request::Attention(command) => self.attention_request(client, *command),
+            Request::CheckoutPreview(command) => self.checkout_preview_request(client, *command),
         }
     }
 }

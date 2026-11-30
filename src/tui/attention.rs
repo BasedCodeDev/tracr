@@ -2,7 +2,7 @@ use super::{View, session_navigation};
 use crate::{
     attention_queue::AttentionItem,
     browser::Browser,
-    checkout_preview::Owner,
+    checkout_preview::{Owner, ReviewTransfer},
     domain::{RuntimeStatus, SessionKey},
     inline_terminal::{Manager, Session, monotonic_ns},
     providers::codex::{LatestTurn, TurnState, latest_turn},
@@ -408,6 +408,44 @@ pub(super) fn displayed_review(view: &View) -> Option<u64> {
     (view.attention.enabled && item.review).then_some(item.owner.id)
 }
 
+pub(super) fn transfer_review(view: &View, terminal: Option<u64>) -> Option<ReviewTransfer> {
+    let item = view.attention.focus.as_ref()?;
+    if displayed_review(view) != terminal || terminal != Some(item.owner.id) {
+        return None;
+    }
+    view.checkout_preview
+        .transfer(&item.owner, item.turn.clone())
+}
+
+pub(super) fn detach_review(view: &mut View) {
+    if let Some(item) = view.attention.focus.take() {
+        view.checkout_preview.detach_review(&item.owner);
+    }
+    view.attention.enabled = false;
+    view.attention.notice = None;
+}
+
+pub(super) fn restore_review(browser: &Browser, view: &mut View, transfer: ReviewTransfer) {
+    let Some(owner) = view
+        .checkout_preview_owner(browser)
+        .filter(|owner| owner.id == transfer.terminal && owner.key.as_ref() == Some(&transfer.key))
+    else {
+        return;
+    };
+    let Some(channel) = view.terminals.borrow().checkout_preview_channel(&owner) else {
+        return;
+    };
+    view.attention.enabled = true;
+    view.attention.focus = Some(FocusedItem {
+        owner: owner.clone(),
+        review: true,
+        turn: transfer.turn.clone(),
+    });
+    let status = super::preview_runtime(browser, &owner);
+    view.checkout_preview
+        .restore_review(owner, transfer, channel, status);
+}
+
 pub(super) fn draw_focus(
     frame: &mut Frame<'_>,
     browser: &Browser,
@@ -593,6 +631,13 @@ pub(super) fn open_preview(view: &mut View, owner: Owner) {
         review: true,
         turn,
     });
+    prepare_checkout_review(view, owner);
+}
+
+fn prepare_checkout_review(view: &mut View, owner: Owner) {
+    let channel = view.terminals.borrow().checkout_preview_channel(&owner);
+    view.checkout_preview
+        .bind_review_channel(owner.clone(), channel);
     view.checkout_preview.prepare_review(owner);
 }
 

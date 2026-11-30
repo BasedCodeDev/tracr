@@ -1,7 +1,9 @@
 use super::{Approval, Location, Recipe};
 use crate::config::{PreviewOverrides, absolute_path, preview_overrides};
 use std::{
-    fs, io,
+    fs,
+    hash::{DefaultHasher, Hash, Hasher},
+    io,
     io::Write,
     os::fd::AsRawFd,
     path::{Path, PathBuf},
@@ -51,7 +53,7 @@ impl Checkout {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub(super) enum Scope {
     Shared,
     Local,
@@ -63,7 +65,7 @@ pub(super) enum Change {
     ClearOverride,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Hash, PartialEq, Eq)]
 pub(crate) struct Snapshot {
     filename: PathBuf,
     target: PathBuf,
@@ -166,6 +168,14 @@ pub(super) struct Settings {
 }
 
 impl Settings {
+    pub(super) fn version(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        self.checkout.locations.hash(&mut hasher);
+        self.shared.hash(&mut hasher);
+        self.local.hash(&mut hasher);
+        hasher.finish()
+    }
+
     pub fn read(checkout: Checkout, config: Option<&Path>) -> Self {
         let snapshot = |path: PathBuf| {
             Snapshot::read(path.clone())

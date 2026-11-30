@@ -4,6 +4,11 @@ pub(crate) mod execution;
 mod markdown;
 mod review;
 pub(crate) mod settings;
+mod transfer;
+
+use crate::terminal_host::checkout_preview::{Channel, Command, Observation};
+use transfer::{EditorDraft, Position, ReviewNotes};
+pub(crate) use transfer::{ReviewStep, ReviewTransfer};
 
 use self::{
     dialogs::{Action, Confirmation, Dialog, Editor, Failure},
@@ -43,13 +48,20 @@ pub(crate) struct Owner {
     pub folder: PathBuf,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Deserialize, serde::Serialize)]
 enum Approval {
-    Shared(PathBuf, Vec<String>),
-    Override(PathBuf, Vec<String>),
+    Shared(
+        #[serde(with = "crate::terminal_host::path_codec")] PathBuf,
+        Vec<String>,
+    ),
+    Override(
+        #[serde(with = "crate::terminal_host::path_codec")] PathBuf,
+        Vec<String>,
+    ),
 }
 
-struct Recipe {
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub(crate) struct Recipe {
     locations: [Location; 3],
     command: Vec<String>,
     approval: Approval,
@@ -58,6 +70,10 @@ struct Recipe {
 impl Recipe {
     fn root(&self) -> &Path {
         &self.locations[0].path
+    }
+
+    pub(crate) fn matches_execution(&self, recipe: &ExecutionRecipe) -> bool {
+        self.locations == recipe.locations && self.command == recipe.command
     }
 
     fn into_execution(self) -> ExecutionRecipe {
@@ -77,6 +93,8 @@ pub struct Controller {
     next: Option<(Owner, Start)>,
     completion: Option<Completion>,
     pending_review: Option<(Owner, Review)>,
+    review_channel: Option<(Owner, Channel)>,
+    restored_draft: Option<(Owner, EditorDraft)>,
 }
 
 struct Completion {
@@ -103,11 +121,114 @@ enum State {
     Running {
         owner: Owner,
         root: PathBuf,
-        execution: Execution,
+        execution: PreviewRun,
         status: RuntimeStatus,
         catalog_in_checkout: bool,
         review: Review,
     },
+}
+
+enum PreviewRun {
+    Local(Execution),
+    Hosted {
+        channel: Channel,
+        observation: Observation,
+    },
+}
+
+impl PreviewRun {
+    fn can_stop(&self) -> bool {
+        match self {
+            Self::Local(execution) => execution.can_stop(),
+            Self::Hosted { observation, .. } => observation.can_stop,
+        }
+    }
+
+    fn is_finished(&self) -> bool {
+        match self {
+            Self::Local(execution) => execution.is_finished(),
+            Self::Hosted { observation, .. } => observation.snapshot.status.is_finished(),
+        }
+    }
+
+    fn stop(&mut self) {
+        match self {
+            Self::Local(execution) => execution.stop(),
+            Self::Hosted {
+                channel,
+                observation,
+            } => {
+                if let Ok(Some(updated)) = channel.call(Command::Stop) {
+                    *observation = updated;
+                } else {
+                    observation.can_stop = false;
+                    observation.snapshot.status = ExecutionStatus::Stopped;
+                }
+            }
+        }
+    }
+
+    fn refresh(&mut self, review: &mut Review) -> bool {
+        let Self::Hosted {
+            channel,
+            observation,
+        } = self
+        else {
+            return false;
+        };
+        if let Ok(Some(updated)) = channel.call(Command::Observe) {
+            let changed = observation.snapshot != updated.snapshot
+                || observation.can_stop != updated.can_stop;
+            if observation.snapshot.output != updated.snapshot.output {
+                review.output.clone_from(&updated.snapshot.output);
+            }
+            *observation = updated;
+            changed
+        } else {
+            observation.can_stop = false;
+            observation.snapshot.status = ExecutionStatus::Stopped;
+            true
+        }
+    }
+
+    async fn shutdown(mut self) {
+        self.stop();
+        match self {
+            Self::Local(execution) => {
+                execution.wait().await;
+            }
+            Self::Hosted {
+                channel,
+                observation,
+            } if !observation.snapshot.status.is_finished() => {
+                // The worker remains in the host. Wait for its normal process-group
+                // cleanup before exiting a view that still owns it.
+                let _ = tokio::time::timeout(Duration::from_secs(3), async {
+                    while let Ok(Some(observation)) = channel.call(Command::Observe) {
+                        if observation.snapshot.status.is_finished() {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                })
+                .await;
+            }
+            Self::Hosted { .. } => {}
+        }
+    }
+
+    async fn finish(&self) -> execution::ExecutionSnapshot {
+        match self {
+            Self::Local(execution) => {
+                execution.wait().await;
+                execution.snapshot()
+            }
+            Self::Hosted { observation, .. } => execution::ExecutionSnapshot {
+                status: observation.snapshot.status.clone(),
+                output: observation.snapshot.output.clone(),
+            },
+        }
+    }
 }
 
 impl Controller {
@@ -125,6 +246,127 @@ impl Controller {
         self.request(owner, Start::Review);
     }
 
+    pub(crate) fn bind_review_channel(&mut self, owner: Owner, channel: Option<Channel>) {
+        self.review_channel = channel.map(|channel| (owner, channel));
+    }
+
+    pub(crate) fn transfer(&self, owner: &Owner, turn: Option<String>) -> Option<ReviewTransfer> {
+        let key = owner.key.clone()?;
+        let mut review = self
+            .pending_review
+            .as_ref()
+            .filter(|(target, _)| target == owner)
+            .map(|(_, review)| review);
+        let mut runtime = None;
+        let step = match &self.state {
+            Some(State::Resolving(target, _, _)) if target == owner => self
+                .restored_draft
+                .as_ref()
+                .filter(|(target, _)| target == owner)
+                .map_or(ReviewStep::Preparing, |(_, draft)| {
+                    ReviewStep::Edit(draft.clone())
+                }),
+            Some(State::Dialog(target, dialog)) if target == owner => dialog.review_step(),
+            Some(State::Saving(target, Some(editor), ..)) if target == owner => {
+                ReviewStep::Edit(editor.draft())
+            }
+            Some(State::Running {
+                owner: target,
+                review: running_review,
+                status,
+                catalog_in_checkout,
+                ..
+            }) if target == owner => {
+                review = Some(running_review);
+                runtime = Some((*status, *catalog_in_checkout));
+                ReviewStep::Running
+            }
+            _ => ReviewStep::Revision,
+        };
+        Some(ReviewTransfer {
+            terminal: owner.id,
+            key,
+            turn,
+            step,
+            scroll: review.map_or(0, |review| review.scroll),
+            notes: review.map_or(ReviewNotes::Loading, Review::notes),
+            runtime,
+        })
+    }
+
+    pub(crate) fn detach_review(&mut self, owner: &Owner) {
+        match &self.state {
+            Some(
+                State::Resolving(target, ..)
+                | State::Dialog(target, ..)
+                | State::Saving(target, ..)
+                | State::Running { owner: target, .. },
+            ) if target == owner => {
+                // Dropping a hosted handle only releases this view's access.
+                // A settings save already in progress can finish its write.
+                if let Some(State::Resolving(_, _, task)) = self.state.take() {
+                    task.abort();
+                }
+            }
+            _ => {}
+        }
+        self.clear_pending_review();
+        self.restored_draft = None;
+        self.review_channel = None;
+        self.next = None;
+        self.completion = None;
+        self.errors.remove(&owner.id);
+    }
+
+    pub(crate) fn restore_review(
+        &mut self,
+        owner: Owner,
+        transfer: ReviewTransfer,
+        channel: Channel,
+        status: RuntimeStatus,
+    ) {
+        let mut review = Review::restore(transfer.scroll, transfer.notes);
+        self.bind_review_channel(owner.clone(), Some(channel.clone()));
+        if matches!(transfer.step, ReviewStep::Running) {
+            if let Ok(Some(observation)) = channel.call(Command::Observe) {
+                review.output.clone_from(&observation.snapshot.output);
+                let root = observation.root.clone();
+                let (status, catalog_in_checkout) = transfer.runtime.unwrap_or((status, false));
+                self.state = Some(State::Running {
+                    owner,
+                    root,
+                    execution: PreviewRun::Hosted {
+                        channel,
+                        observation,
+                    },
+                    status,
+                    catalog_in_checkout,
+                    review,
+                });
+            }
+            return;
+        }
+        self.pending_review = Some((owner.clone(), review));
+        match transfer.step {
+            ReviewStep::Revision | ReviewStep::Running => {}
+            ReviewStep::Preparing => self.resolve(owner, Start::Review),
+            ReviewStep::Confirm(recipe, position) => {
+                let mut dialog = Confirmation::new(recipe);
+                dialog.restore(position);
+                self.state = Some(State::Dialog(owner, Dialog::Confirm(dialog)));
+            }
+            ReviewStep::Edit(draft) => {
+                self.restored_draft = Some((owner.clone(), draft));
+                self.resolve(owner, Start::Edit);
+            }
+            ReviewStep::Failure(error, position) => {
+                let mut dialog = Failure::new(error);
+                dialog.restore(position);
+                self.state = Some(State::Dialog(owner, Dialog::Failure(dialog)));
+            }
+        }
+    }
+
     pub(crate) fn clear_pending_review(&mut self) {
         if let Some((_, mut review)) = self.pending_review.take() {
             review.stop_loading();
@@ -132,6 +374,7 @@ impl Controller {
     }
 
     pub(crate) fn leave_review(&mut self) {
+        self.restored_draft = None;
         if matches!(self.next, Some((_, Start::Review))) {
             self.next = None;
         }
@@ -157,10 +400,12 @@ impl Controller {
             review.stop_loading();
         }
         self.clear_pending_review();
+        self.review_channel = None;
     }
 
     pub(crate) fn preparing_review(&self) -> bool {
         matches!(&self.state, Some(State::Resolving(_, Start::Review, _)))
+            || self.restored_draft.is_some()
     }
 
     fn request(&mut self, owner: Owner, start: Start) {
@@ -345,7 +590,6 @@ impl Controller {
         match (action, dialog) {
             (Action::Launch, Dialog::Confirm(confirmation)) => {
                 let runtime = status(&owner);
-                self.approved.insert(confirmation.recipe.approval.clone());
                 self.launch(owner, confirmation.recipe, runtime);
             }
             (Action::Retry, _) => {
@@ -378,16 +622,41 @@ impl Controller {
     }
 
     fn configure(&mut self, owner: Owner, settings: Settings) {
-        self.state = Some(State::Dialog(
-            owner,
-            Dialog::Edit(Box::new(Editor::new(settings))),
-        ));
+        let mut editor = Editor::new(settings);
+        if let Some((target, draft)) = self.restored_draft.take()
+            && target == owner
+        {
+            editor.resume(draft);
+        }
+        self.state = Some(State::Dialog(owner, Dialog::Edit(Box::new(editor))));
     }
 
     fn launch(&mut self, owner: Owner, recipe: Recipe, status: RuntimeStatus) {
+        let approval = recipe.approval.clone();
         let recipe = recipe.into_execution();
         let root = recipe.root().to_owned();
-        let execution = Execution::start(recipe);
+        let execution = match &self.review_channel {
+            Some((target, channel)) if target == &owner => {
+                match channel
+                    .call(|access| Command::Start(access, recipe, std::env::vars_os().collect()))
+                {
+                    Ok(Some(observation)) => PreviewRun::Hosted {
+                        channel: channel.clone(),
+                        observation,
+                    },
+                    Ok(None) => {
+                        self.record(owner, "Checkout preview failed to start.".into());
+                        return;
+                    }
+                    Err(error) => {
+                        self.record(owner, error.to_string());
+                        return;
+                    }
+                }
+            }
+            _ => PreviewRun::Local(Execution::start(recipe)),
+        };
+        self.approved.insert(approval);
         let review = match self.pending_review.take() {
             Some((target, review)) if target == owner => review,
             Some((_, mut review)) => {
@@ -416,10 +685,17 @@ impl Controller {
     ) -> bool {
         let visible = interactive && focused;
         let now = Instant::now();
-        let completion_changed = self.update_completion(active, visible, now);
+        let mut completion_changed = self.update_completion(active, visible, now);
+        if let Some(State::Running {
+            execution, review, ..
+        }) = &mut self.state
+        {
+            completion_changed |= execution.refresh(review);
+        }
         match &mut self.state {
             Some(State::Resolving(owner, _, task)) if active != Some(owner) || !interactive => {
                 task.abort();
+                self.restored_draft = None;
                 self.state = None;
             }
             Some(State::Resolving(_, _, task)) if task.is_finished() => {
@@ -445,8 +721,14 @@ impl Controller {
                             self.configure(owner, settings);
                         }
                     }
-                    Ok(Err(error)) => self.record(owner, error),
-                    Err(error) => self.record(owner, format!("Preview setup failed: {error}")),
+                    Ok(Err(error)) => {
+                        self.restored_draft = None;
+                        self.record(owner, error);
+                    }
+                    Err(error) => {
+                        self.restored_draft = None;
+                        self.record(owner, format!("Preview setup failed: {error}"));
+                    }
                 }
             }
             Some(State::Dialog(owner, _)) if active != Some(owner) || !interactive => {
@@ -474,7 +756,6 @@ impl Controller {
                                 .is_ok_and(|effective| effective == Some((scope, command.clone())))
                             {
                                 let recipe = settings.checkout.recipe(scope, command);
-                                self.approved.insert(recipe.approval.clone());
                                 let status = status_for(&owner);
                                 self.launch(owner, recipe, status);
                             } else {
@@ -504,7 +785,8 @@ impl Controller {
                 else {
                     unreachable!("finished command must own the task");
                 };
-                match execution.wait().await {
+                let snapshot = execution.finish().await;
+                match snapshot.status {
                     ExecutionStatus::Completed
                         if execution.can_stop() && active == Some(&owner) =>
                     {
@@ -514,7 +796,6 @@ impl Controller {
                         });
                     }
                     ExecutionStatus::Failed(error) => {
-                        let snapshot = execution.snapshot();
                         let error = if snapshot.output.is_empty() {
                             error
                         } else {
@@ -543,14 +824,16 @@ impl Controller {
                 let next = status_for(owner);
                 let resumed = next == RuntimeStatus::Running
                     && matches!(*status, RuntimeStatus::Idle | RuntimeStatus::Waiting { .. });
+                let status_changed = *status != next;
                 *status = next;
                 // Inventory can disagree with the resolved terminal directory
                 // before launch. Only react to a change away from this checkout.
                 let catalog_match = catalog_in_checkout(owner, root);
                 let relocated = *previous_catalog_match && catalog_match == Some(false);
-                *previous_catalog_match |= catalog_match == Some(true);
+                let matched_checkout = !*previous_catalog_match && catalog_match == Some(true);
+                *previous_catalog_match |= matched_checkout;
                 if active == Some(owner) && !resumed && !relocated {
-                    return completion_changed;
+                    return completion_changed || status_changed || matched_checkout;
                 }
                 execution.stop();
                 review.stop_loading();
@@ -597,10 +880,7 @@ impl Controller {
             Some(State::Saving(_, _, _, task)) => {
                 let _ = task.await;
             }
-            Some(State::Running { mut execution, .. }) => {
-                execution.stop();
-                let _ = execution.wait().await;
-            }
+            Some(State::Running { execution, .. }) => execution.shutdown().await,
             _ => {}
         }
     }

@@ -180,7 +180,7 @@ impl Manager {
 
     #[cfg(test)]
     pub(crate) fn publish_display(&mut self, terminal: Option<u64>) -> io::Result<()> {
-        if self.publish_view(terminal, None)? {
+        if self.publish_view(terminal, None, None)? {
             Ok(())
         } else {
             Err(io::Error::other("A swap has changed this view"))
@@ -192,11 +192,13 @@ impl Manager {
         &mut self,
         terminal: Option<u64>,
         stop: Option<host::StopConfirmation>,
+        review: Option<crate::checkout_preview::ReviewTransfer>,
     ) -> io::Result<bool> {
         let display = host::ViewDisplay {
             swap_epoch: self.swap_epoch,
             terminal,
             stop,
+            review,
         };
         if self
             .published_view
@@ -220,6 +222,29 @@ impl Manager {
             }
             _ => Err(io::Error::other("Unexpected terminal display reply")),
         }
+    }
+
+    pub(crate) fn checkout_preview_channel(
+        &self,
+        owner: &crate::checkout_preview::Owner,
+    ) -> Option<host::checkout_preview::Channel> {
+        let key = owner.key.as_ref()?;
+        let active = self
+            .sessions
+            .iter()
+            .find(|session| session.id == owner.id)?;
+        if self.active != Some(owner.id) || self.conversation_key(active) != Some(key) {
+            return None;
+        }
+        Some(host::checkout_preview::Channel {
+            connection: self.command_connection().ok()?.clone(),
+            access: host::checkout_preview::Access {
+                terminal: owner.id,
+                key: key.clone(),
+                epoch: self.swap_epoch,
+                control: active.remote.as_ref()?.control?,
+            },
+        })
     }
 
     pub(crate) fn begin_stop(&mut self, key: &SessionKey) -> io::Result<bool> {
