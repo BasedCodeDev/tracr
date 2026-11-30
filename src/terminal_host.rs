@@ -12,7 +12,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     os::{
-        fd::AsRawFd,
+        fd::{AsRawFd, RawFd},
         unix::{
             ffi::{OsStrExt, OsStringExt},
             fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt},
@@ -23,11 +23,18 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     rc::Rc,
-    sync::{atomic::AtomicBool, mpsc},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 
-const VERSION: u16 = 2;
+pub(crate) const VERSION: u16 = 4;
+const UPGRADE_MESSAGE: &str =
+    "Tracr host version mismatch. Finish sessions, close old windows, then retry.";
+const DISCONNECTED: &str = "Terminal host disconnected. Reopen Tracr to reconnect.";
 const SOCKET: &str = "terminals.sock";
 const MAX_REQUEST: usize = 32 * 1024 * 1024;
 const MAX_REPLY: usize = 128 * 1024 * 1024;
@@ -158,10 +165,13 @@ pub(crate) struct Display {
 #[derive(Deserialize, Serialize)]
 pub(crate) enum Request {
     Hello(u16),
+    NotificationChannel,
+    WatchDisplays(u64),
     Poll {
         preview: bool,
         active: Option<u64>,
         cursor: Option<ViewCursor>,
+        rows: Vec<u64>,
         exits: u64,
     },
     Launch {
@@ -186,6 +196,7 @@ pub(crate) enum Request {
 #[derive(Deserialize, Serialize)]
 pub(crate) enum Reply {
     Ok,
+    NotificationChannel(u64),
     Error(String),
     Poll {
         terminals: Vec<Terminal>,
@@ -201,12 +212,58 @@ pub(crate) enum Reply {
     },
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ConnectError {
+    #[error("{UPGRADE_MESSAGE}")]
+    Incompatible,
+    #[error("Terminal notifications are unavailable. Try opening the session again. {0}")]
+    Notifications(io::Error),
+    #[error("Could not connect to the Tracr terminal host. Try opening the session again. {0}")]
+    Transport(#[from] io::Error),
+}
+
+impl ConnectError {
+    pub(crate) fn trace_stage(&self) -> &'static str {
+        match self {
+            Self::Incompatible => "terminal_host_incompatible",
+            Self::Notifications(_) => "terminal_host_notification_failed",
+            Self::Transport(_) => "terminal_host_connection_failed",
+        }
+    }
+}
+
 pub(crate) struct Client {
     stream: Option<UnixStream>,
+    notifications: Option<UnixStream>,
+    startup_error: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DisplayNotice {
+    Idle,
+    Ready,
+    Lost,
 }
 
 impl Client {
-    pub fn connect() -> io::Result<Shared> {
+    pub(crate) fn connect(observe: impl FnOnce(&'static str)) -> Self {
+        match Self::open() {
+            Ok(client) => {
+                observe("terminal_host_notifications");
+                client
+            }
+            Err(error) => {
+                observe(error.trace_stage());
+                Self {
+                    stream: None,
+                    notifications: None,
+                    startup_error: Some(error.to_string()),
+                }
+            }
+        }
+    }
+
+    fn open() -> Result<Self, ConnectError> {
         let runtime = Runtime::open()?;
         let socket = runtime.socket();
         let start = Instant::now();
@@ -217,12 +274,28 @@ impl Client {
                     verify_peer(&stream)?;
                     stream.set_read_timeout(Some(DEADLINE))?;
                     stream.set_write_timeout(Some(DEADLINE))?;
-                    let mut client = Self {
-                        stream: Some(stream),
-                    };
-                    match client.ok(Request::Hello(VERSION)) {
-                        Ok(()) => return Ok(Rc::new(RefCell::new(client))),
-                        Err(error) if client.online() => return Err(error),
+                    let mut stream = stream;
+                    match send(&mut stream, &Request::Hello(VERSION), MAX_REQUEST)
+                        .and_then(|()| receive(&mut stream, MAX_REPLY))
+                    {
+                        Ok(Reply::Ok) => {
+                            let mut client = Self {
+                                stream: Some(stream),
+                                notifications: None,
+                                startup_error: None,
+                            };
+                            client.notifications = Some(
+                                open_notifications(&socket, &mut client)
+                                    .map_err(ConnectError::Notifications)?,
+                            );
+                            return Ok(client);
+                        }
+                        Ok(Reply::Error(_)) => return Err(ConnectError::Incompatible),
+                        Ok(_) => {
+                            return Err(
+                                io::Error::other("Unexpected terminal host handshake").into()
+                            );
+                        }
                         Err(error) => error,
                     }
                 }
@@ -239,32 +312,79 @@ impl Client {
                     }
                     error
                 }
-                Err(error) => return Err(error),
+                Err(error) => return Err(error.into()),
             };
             if start.elapsed() >= DEADLINE {
-                return Err(error);
+                return Err(error.into());
             }
             std::thread::sleep(Duration::from_millis(15));
         }
     }
 
-    pub fn unavailable() -> Shared {
-        Rc::new(RefCell::new(Self { stream: None }))
+    pub(crate) fn retry_startup(
+        &mut self,
+        observe: impl FnOnce(&'static str),
+    ) -> Result<(), String> {
+        // Retry only when this window never acquired a connection. After a
+        // live disconnect the window can still hold IDs from the old host.
+        if self.startup_error.is_some() {
+            *self = Self::connect(observe);
+        }
+        match self.unavailable_reason() {
+            Some(reason) => Err(reason.into()),
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) fn unavailable_reason(&self) -> Option<&str> {
+        (!self.online()).then(|| self.startup_error.as_deref().unwrap_or(DISCONNECTED))
     }
 
     pub fn online(&self) -> bool {
         self.stream.is_some()
     }
 
+    pub(crate) fn notification_fd(&self) -> Option<RawFd> {
+        self.notifications.as_ref().map(AsRawFd::as_raw_fd)
+    }
+
+    pub(crate) fn take_display_notification(&mut self) -> DisplayNotice {
+        let mut buffer = [0; 32];
+        let Some(stream) = &mut self.notifications else {
+            return DisplayNotice::Idle;
+        };
+        match stream.read(&mut buffer) {
+            Ok(n) if n != 0 => DisplayNotice::Ready,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                DisplayNotice::Idle
+            }
+            _ => {
+                self.notifications = None;
+                DisplayNotice::Lost
+            }
+        }
+    }
+
     pub fn call(&mut self, request: Request) -> io::Result<Reply> {
         let stream = self.stream.as_mut().ok_or_else(|| {
-            io::Error::other("Terminal host disconnected. Reopen Tracr to reconnect.")
+            io::Error::other(
+                self.startup_error
+                    .as_deref()
+                    .unwrap_or(DISCONNECTED)
+                    .to_owned(),
+            )
         })?;
         match send(stream, &request, MAX_REQUEST).and_then(|()| receive(stream, MAX_REPLY)) {
             Ok(Reply::Error(error)) => Err(io::Error::other(error)),
             Ok(reply) => Ok(reply),
             Err(error) => {
                 self.stream = None;
+                self.notifications = None;
                 Err(io::Error::other(format!(
                     "Terminal host disconnected: {error}"
                 )))
@@ -278,6 +398,25 @@ impl Client {
             _ => Err(io::Error::other("Unexpected terminal host reply")),
         }
     }
+}
+
+fn open_notifications(socket: &Path, client: &mut Client) -> io::Result<UnixStream> {
+    // Keep readiness messages separate from framed command replies.
+    let mut stream = UnixStream::connect(socket)?;
+    verify_peer(&stream)?;
+    stream.set_read_timeout(Some(DEADLINE))?;
+    stream.set_write_timeout(Some(DEADLINE))?;
+    send(&mut stream, &Request::Hello(VERSION), MAX_REQUEST)?;
+    if !matches!(receive(&mut stream, MAX_REPLY)?, Reply::Ok) {
+        return Err(io::Error::other("Terminal notification handshake failed"));
+    }
+    send(&mut stream, &Request::NotificationChannel, MAX_REQUEST)?;
+    let Reply::NotificationChannel(id) = receive(&mut stream, MAX_REPLY)? else {
+        return Err(io::Error::other("Terminal notifications unavailable"));
+    };
+    stream.set_nonblocking(true)?;
+    client.ok(Request::WatchDisplays(id))?;
+    Ok(stream)
 }
 
 fn send(stream: &mut UnixStream, value: &impl Serialize, limit: usize) -> io::Result<()> {
@@ -411,8 +550,25 @@ fn spawn() -> io::Result<()> {
     Ok(())
 }
 
+#[derive(Clone)]
+pub(crate) struct OutputWake {
+    pending: Arc<AtomicBool>,
+    sender: mpsc::SyncSender<Event>,
+}
+
+impl OutputWake {
+    pub(crate) fn signal(&self) {
+        if !self.pending.swap(true, Ordering::AcqRel) {
+            // A full queue already guarantees another host iteration.
+            let _ = self.sender.try_send(Event::OutputReady);
+        }
+    }
+}
+
 enum Event {
+    OutputReady,
     Request(u64, Request, mpsc::Sender<Reply>),
+    NotificationChannel(u64, UnixStream, mpsc::Sender<Reply>),
     Disconnected(u64),
 }
 
@@ -420,6 +576,7 @@ fn serve_stream(id: u64, mut stream: UnixStream, events: mpsc::SyncSender<Event>
     let _ = stream.set_write_timeout(Some(DEADLINE));
     let _ = stream.set_read_timeout(Some(DEADLINE));
     let mut ready = false;
+    let mut notification_channel = false;
     while let Ok(request) = receive(&mut stream, MAX_REQUEST) {
         let reply = if !ready {
             ready = matches!(request, Request::Hello(VERSION));
@@ -427,11 +584,22 @@ fn serve_stream(id: u64, mut stream: UnixStream, events: mpsc::SyncSender<Event>
                 let _ = stream.set_read_timeout(None);
                 Reply::Ok
             } else {
-                Reply::Error("Incompatible Tracr terminal host. Close its terminals with the original Tracr version before upgrading.".into())
+                Reply::Error(UPGRADE_MESSAGE.into())
             }
         } else {
             let (respond, received) = mpsc::channel();
-            if events.send(Event::Request(id, request, respond)).is_err() {
+            let event = match request {
+                Request::NotificationChannel if !notification_channel => {
+                    let Ok(writer) = stream.try_clone() else {
+                        break;
+                    };
+                    notification_channel = true;
+                    Event::NotificationChannel(id, writer, respond)
+                }
+                _ if notification_channel => break,
+                _ => Event::Request(id, request, respond),
+            };
+            if events.send(event).is_err() {
                 break;
             }
             let Ok(reply) = received.recv() else { break };
@@ -487,7 +655,12 @@ async fn serve(listener: UnixListener) -> io::Result<()> {
         signal_hook::flag::register(signal, stop.clone())?;
     }
     let (tx, rx) = mpsc::sync_channel(MAX_CLIENTS);
+    let output_wake = OutputWake {
+        pending: Arc::new(AtomicBool::new(false)),
+        sender: tx.clone(),
+    };
     let mut host = Host::default();
+    host.manager.output_wake = Some(output_wake.clone());
     let mut next_client = 0;
     let mut idle = Instant::now();
     while !stop.load(std::sync::atomic::Ordering::Relaxed) {
@@ -508,7 +681,10 @@ async fn serve(listener: UnixListener) -> io::Result<()> {
                 Err(error) => return Err(error),
             }
         }
+        // Clear first so output racing with a bounded drain schedules another pass.
+        output_wake.pending.store(false, Ordering::Release);
         host.tick();
+        host.notify_displays();
         if let Ok(event) = rx.recv_timeout(Duration::from_millis(10)) {
             host.event(event);
             for event in rx.try_iter().take(MAX_CLIENTS - 1) {
@@ -528,9 +704,26 @@ async fn serve(listener: UnixListener) -> io::Result<()> {
 }
 
 #[derive(Default)]
+struct DisplayWatch {
+    panels: [Option<WatchedDisplay>; 2],
+}
+
+struct WatchedDisplay {
+    id: u64,
+    revision: Option<(u64, u64)>,
+    notified: bool,
+}
+
+struct NotificationChannel {
+    stream: UnixStream,
+    window: Option<(u64, DisplayWatch)>,
+}
+
+#[derive(Default)]
 struct Host {
     manager: Manager,
     clients: BTreeMap<u64, Option<Target>>,
+    notifications: BTreeMap<u64, NotificationChannel>,
     exit_cursor: u64,
     exits: std::collections::VecDeque<(u64, ExitNotice)>,
 }
@@ -546,8 +739,57 @@ impl Host {
         }
     }
 
+    fn notify_displays(&mut self) {
+        self.notifications.retain(|_, channel| {
+            let Some((client, watch)) = &mut channel.window else {
+                return true;
+            };
+            for (index, panel) in watch.panels.iter_mut().enumerate() {
+                let Some(panel) = panel.as_mut() else {
+                    continue;
+                };
+                if panel.notified
+                    || panel.revision == self.manager.host_revision(*client, index == 1, panel.id)
+                {
+                    continue;
+                }
+                let byte = 1u8;
+                // SAFETY: this writes a single byte without blocking the host
+                // or allowing a closed notification socket to raise SIGPIPE.
+                let result = unsafe {
+                    libc::send(
+                        channel.stream.as_raw_fd(),
+                        (&byte as *const u8).cast(),
+                        1,
+                        libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+                    )
+                };
+                if result != 1 {
+                    match io::Error::last_os_error().kind() {
+                        io::ErrorKind::Interrupted => continue,
+                        io::ErrorKind::WouldBlock => (),
+                        _ => return false,
+                    }
+                }
+                panel.notified = true;
+            }
+            true
+        });
+    }
+
     fn event(&mut self, event: Event) {
         match event {
+            Event::OutputReady => (),
+            Event::NotificationChannel(id, stream, respond) => {
+                self.notifications.insert(
+                    id,
+                    NotificationChannel {
+                        stream,
+                        window: None,
+                    },
+                );
+                let _ = respond.send(Reply::NotificationChannel(id));
+            }
             Event::Request(id, request, respond) => {
                 let reply = self
                     .request(id, request)
@@ -556,6 +798,20 @@ impl Host {
             }
             Event::Disconnected(id) => {
                 self.clients.remove(&id);
+                self.notifications.retain(|channel_id, channel| {
+                    if *channel_id == id {
+                        return false;
+                    }
+                    if channel
+                        .window
+                        .as_ref()
+                        .is_some_and(|(client, _)| *client == id)
+                    {
+                        let _ = channel.stream.shutdown(std::net::Shutdown::Both);
+                        return false;
+                    }
+                    true
+                });
                 self.manager.host_disconnect(id);
             }
         }
@@ -564,32 +820,57 @@ impl Host {
     fn request(&mut self, client: u64, request: Request) -> io::Result<Reply> {
         let manager = &mut self.manager;
         match request {
-            Request::Hello(_) => Err(io::Error::other("Duplicate terminal host handshake")),
+            Request::Hello(_) | Request::NotificationChannel => {
+                Err(io::Error::other("Unexpected terminal host handshake"))
+            }
+            Request::WatchDisplays(id) => {
+                let channel = self
+                    .notifications
+                    .get_mut(&id)
+                    .filter(|channel| channel.window.is_none())
+                    .ok_or_else(|| io::Error::other("Terminal notification channel unavailable"))?;
+                channel.window = Some((client, DisplayWatch::default()));
+                Ok(Reply::Ok)
+            }
             Request::Poll {
                 preview,
                 active,
                 cursor,
+                rows,
                 exits,
-            } => Ok(Reply::Poll {
-                terminals: manager.host_catalog(client, preview),
-                display: active
-                    .and_then(|id| manager.host_display(client, preview, id, cursor))
-                    .map(Box::new),
-                exits: self
-                    .exits
-                    .iter()
-                    .filter(|(sequence, exit)| {
-                        *sequence > exits
-                            && if preview {
-                                exit.preview_owner == Some(client)
-                            } else {
-                                exit.preview_owner.is_none()
-                            }
-                    })
-                    .map(|(_, exit)| exit.clone())
-                    .collect(),
-                exit_cursor: self.exit_cursor,
-            }),
+            } => {
+                for channel in self.notifications.values_mut() {
+                    if let Some((window, watch)) = &mut channel.window
+                        && *window == client
+                    {
+                        watch.panels[usize::from(preview)] = active.map(|id| WatchedDisplay {
+                            id,
+                            revision: manager.host_revision(client, preview, id),
+                            notified: false,
+                        });
+                    }
+                }
+                Ok(Reply::Poll {
+                    terminals: manager.host_catalog(client, preview),
+                    display: active
+                        .and_then(|id| manager.host_display(client, preview, id, cursor, &rows))
+                        .map(Box::new),
+                    exits: self
+                        .exits
+                        .iter()
+                        .filter(|(sequence, exit)| {
+                            *sequence > exits
+                                && if preview {
+                                    exit.preview_owner == Some(client)
+                                } else {
+                                    exit.preview_owner.is_none()
+                                }
+                        })
+                        .map(|(_, exit)| exit.clone())
+                        .collect(),
+                    exit_cursor: self.exit_cursor,
+                })
+            }
             Request::Launch {
                 command,
                 key,
@@ -744,10 +1025,89 @@ mod tests {
     }
 
     fn size(host: &Host, client: u64, id: u64) -> (u16, u16) {
-        let display = host.manager.host_display(client, false, id, None).unwrap();
+        let display = host
+            .manager
+            .host_display(client, false, id, None, &[])
+            .unwrap();
         let mut parser = vt100::Parser::default();
         parser.apply_view(display.screen);
         parser.screen().size()
+    }
+
+    #[test]
+    fn output_wake_coalesces_and_rearms_before_drain() {
+        let (sender, events) = mpsc::sync_channel(1);
+        let wake = OutputWake {
+            pending: Arc::new(AtomicBool::new(false)),
+            sender,
+        };
+        wake.signal();
+        wake.signal();
+        assert!(matches!(events.try_recv(), Ok(Event::OutputReady)));
+        assert!(events.try_recv().is_err());
+        wake.pending.store(false, Ordering::Release);
+        wake.signal();
+        assert!(matches!(events.try_recv(), Ok(Event::OutputReady)));
+    }
+
+    #[test]
+    fn lost_notification_is_reported_once_and_leaves_command_socket_online() {
+        let (command, _command_peer) = UnixStream::pair().unwrap();
+        let (notification, mut publisher) = UnixStream::pair().unwrap();
+        notification.set_nonblocking(true).unwrap();
+        let mut client = Client {
+            stream: Some(command),
+            notifications: Some(notification),
+            startup_error: None,
+        };
+
+        assert!(client.take_display_notification() == DisplayNotice::Idle);
+        publisher.write_all(&[1]).unwrap();
+        assert!(client.take_display_notification() == DisplayNotice::Ready);
+        drop(publisher);
+        assert!(client.take_display_notification() == DisplayNotice::Lost);
+        assert!(client.notification_fd().is_none());
+        assert!(client.take_display_notification() == DisplayNotice::Idle);
+        assert!(client.online());
+    }
+
+    #[tokio::test]
+    async fn watched_display_notifies_once_per_poll_and_on_exit() {
+        let mut host = host_with_clients();
+        let terminal = launch(&mut host, 1, false).unwrap();
+        let (writer, mut reader) = UnixStream::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        let (reply, received) = mpsc::channel();
+        host.event(Event::NotificationChannel(3, writer, reply));
+        assert!(matches!(
+            received.recv().unwrap(),
+            Reply::NotificationChannel(3)
+        ));
+        host.request(1, Request::WatchDisplays(3)).unwrap();
+        let poll = || Request::Poll {
+            preview: false,
+            active: Some(terminal.id),
+            cursor: None,
+            rows: Vec::new(),
+            exits: 0,
+        };
+        host.request(1, poll()).unwrap();
+        host.notify_displays();
+        let mut bytes = [0; 4];
+        assert_eq!(
+            reader.read(&mut bytes).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let resize = |rows| Request::Resize(terminal.id, terminal.control.unwrap(), (rows, 80));
+        host.request(1, resize(21)).unwrap();
+        host.notify_displays();
+        host.request(1, resize(22)).unwrap();
+        host.notify_displays();
+        assert_eq!(reader.read(&mut bytes).unwrap(), 1);
+        host.request(1, poll()).unwrap();
+        host.manager.shutdown().await;
+        host.notify_displays();
+        assert_eq!(reader.read(&mut bytes).unwrap(), 1);
     }
 
     #[test]

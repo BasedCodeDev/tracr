@@ -401,6 +401,8 @@ pub struct Manager {
     known: std::collections::BTreeSet<u64>,
     preview: bool,
     last_poll: Option<Instant>,
+    last_polled_active: Option<u64>,
+    pub(crate) output_wake: Option<host::OutputWake>,
     exit_cursor: u64,
     titles: titles::Controller,
 }
@@ -887,6 +889,7 @@ impl Manager {
         let (tx, output) = mpsc::sync_channel(32);
         let read_stop = io_stop.clone();
         let read_ready = readiness.clone();
+        let output_wake = self.output_wake.clone();
         std::thread::spawn(move || {
             let mut buffer = [0; 8192];
             while !read_stop.load(std::sync::atomic::Ordering::Relaxed) {
@@ -907,8 +910,15 @@ impl Manager {
                         if tx.send((monotonic_ns(), buffer[..n].to_vec())).is_err() {
                             break;
                         }
+                        if let Some(wake) = &output_wake {
+                            wake.signal();
+                        }
                     }
                 }
+            }
+            drop(tx);
+            if let Some(wake) = &output_wake {
+                wake.signal();
             }
         });
         let (input, rx) = mpsc::sync_channel::<Vec<u8>>(64);
@@ -1014,6 +1024,10 @@ impl Manager {
         }
         self.launch(command, None, title)
     }
+    pub(crate) fn wake_display_poll(&mut self) {
+        self.last_poll = None;
+    }
+
     pub fn poll(&mut self) -> (bool, Vec<ExitNotice>) {
         if self.remote.is_some() {
             return self.poll_remote();
@@ -1040,7 +1054,7 @@ impl Manager {
                 pty.delivery_failed = true;
             }
             let mut received_output = false;
-            for _ in 0..32 {
+            for chunk in 0..32 {
                 let (received_at, bytes) = match pty.output.try_recv() {
                     Ok(bytes) => bytes,
                     Err(mpsc::TryRecvError::Disconnected) => {
@@ -1051,6 +1065,11 @@ impl Manager {
                 };
                 changed = true;
                 received_output = true;
+                if chunk == 31
+                    && let Some(wake) = &self.output_wake
+                {
+                    wake.signal();
+                }
                 for byte in bytes {
                     s.parser.process(&[byte]);
                     if matches!(byte, 0x07 | 0x1b)
@@ -1560,40 +1579,58 @@ impl Manager {
             .selection
             .as_ref()
             .map(|selection| selection.bounds(screen));
-        for y in 0..inner.height {
+        let height = if reader_view.is_some() {
+            inner.height
+        } else {
+            inner.height.min(screen.size().0)
+        };
+        let buffer = frame.buffer_mut();
+        for y in 0..height {
             let line = top_row + u64::from(y);
-            for x in 0..inner.width {
-                let cell = if reader_view.is_some() {
-                    screen.history_cell(line, x)
+            let Some(cells) = screen.history_row_cells(line) else {
+                continue;
+            };
+            for (x, cell) in cells.iter().take(usize::from(inner.width)).enumerate() {
+                if cell.is_wide_continuation() {
+                    continue;
+                }
+                let x = x as u16;
+                let point = crate::terminal_selection::Point(line, x);
+                let selected =
+                    selected_bounds.is_some_and(|(start, end)| point >= start && point < end);
+                // Ratatui starts each frame with a cleared buffer. Keep its
+                // default empty cells, including after an erase in the PTY.
+                if cell.is_blank() && !selected {
+                    continue;
+                }
+                let mut style = Style::default()
+                    .fg(color(cell.fgcolor()))
+                    .bg(color(cell.bgcolor()));
+                for (enabled, modifier) in [
+                    (cell.bold(), Modifier::BOLD),
+                    (cell.italic(), Modifier::ITALIC),
+                    (cell.underline(), Modifier::UNDERLINED),
+                    (cell.inverse(), Modifier::REVERSED),
+                ] {
+                    if enabled {
+                        style = style.add_modifier(modifier);
+                    }
+                }
+                if selected {
+                    style = style.bg(Color::Blue).fg(Color::White);
+                }
+                let position = (inner.x + x, inner.y + y);
+                if !cell.has_contents() {
+                    buffer[position].set_symbol(" ").set_style(style);
+                } else if let Some(ch) = cell.ascii() {
+                    buffer[position]
+                        .set_symbol(ch.encode_utf8(&mut [0; 4]))
+                        .set_style(style);
                 } else {
-                    screen.cell(y, x)
-                };
-                if let Some(cell) = cell {
-                    if cell.is_wide_continuation() {
-                        continue;
-                    }
-                    let text = cell.contents();
-                    let mut style = Style::default()
-                        .fg(color(cell.fgcolor()))
-                        .bg(color(cell.bgcolor()));
-                    for (enabled, modifier) in [
-                        (cell.bold(), Modifier::BOLD),
-                        (cell.italic(), Modifier::ITALIC),
-                        (cell.underline(), Modifier::UNDERLINED),
-                        (cell.inverse(), Modifier::REVERSED),
-                    ] {
-                        if enabled {
-                            style = style.add_modifier(modifier);
-                        }
-                    }
-                    let point = crate::terminal_selection::Point(line, x);
-                    if selected_bounds.is_some_and(|(start, end)| point >= start && point < end) {
-                        style = style.bg(Color::Blue).fg(Color::White);
-                    }
-                    frame.buffer_mut().set_stringn(
-                        inner.x + x,
-                        inner.y + y,
-                        if text.is_empty() { " " } else { &text },
+                    buffer.set_stringn(
+                        position.0,
+                        position.1,
+                        cell.contents(),
                         usize::from(inner.width - x),
                         style,
                     );

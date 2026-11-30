@@ -105,7 +105,10 @@ class Terminal:
         # Reconstruct cursor-addressed updates; stripping ANSI loses unchanged
         # characters when Ratatui redraws only differences.
         cells = {}; row = col = 0
-        for token in re.findall(r'\x1b\[[0-?]*[ -/]*[@-~]|[^\x1b]', self.output.decode(errors='replace')):
+        pattern = r'\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|[^\x1b]'
+        for token in re.findall(pattern, self.output.decode(errors='replace')):
+            if token.startswith('\x1b]'):
+                continue
             if token.startswith('\x1b['):
                 final = token[-1]
                 numbers = [int(n) if n else 0 for n in token[2:-1].lstrip('?').split(';') if n.isdigit() or not n]

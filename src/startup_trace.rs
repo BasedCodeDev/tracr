@@ -20,8 +20,13 @@ pub struct Trace {
 
 struct State {
     launched: Instant,
-    file: Mutex<Option<File>>,
+    output: Mutex<Output>,
     next_span: AtomicU64,
+}
+
+struct Output {
+    file: Option<File>,
+    startup_finished: bool,
 }
 
 #[derive(Serialize)]
@@ -57,7 +62,10 @@ impl Trace {
         Ok(Self {
             state: Some(Arc::new(State {
                 launched,
-                file: Mutex::new(Some(file)),
+                output: Mutex::new(Output {
+                    file: Some(file),
+                    startup_finished: false,
+                }),
                 next_span: AtomicU64::new(0),
             })),
             source: None,
@@ -82,9 +90,16 @@ impl Trace {
     pub(crate) fn finish(&self) {
         self.mark("startup_settled", None);
         if let Some(state) = &self.state {
-            let mut file = state.file.lock().unwrap_or_else(|error| error.into_inner());
-            *file = None;
+            let mut output = state
+                .output
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            output.startup_finished = true;
         }
+    }
+
+    pub(crate) fn terminal_host(&self, stage: &'static str, protocol: u16) {
+        self.record(stage, "host", None, None, Some(usize::from(protocol)));
     }
 
     pub(crate) fn span(&self, stage: &'static str) -> Span {
@@ -105,8 +120,16 @@ impl Trace {
         count: Option<usize>,
     ) {
         let Some(state) = &self.state else { return };
-        let mut file = state.file.lock().unwrap_or_else(|error| error.into_inner());
-        let Some(output) = file.as_mut() else { return };
+        let mut trace = state
+            .output
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if trace.startup_finished && event != "host" {
+            return;
+        }
+        let Some(file) = trace.file.as_mut() else {
+            return;
+        };
         let record = Event {
             stage,
             event,
@@ -120,8 +143,8 @@ impl Trace {
         line.push(b'\n');
         // An unbuffered line is visible even if the next stage stalls. Stop
         // tracing on I/O failure without affecting the browser.
-        if output.write_all(&line).is_err() {
-            *file = None;
+        if file.write_all(&line).is_err() {
+            trace.file = None;
         }
     }
 }

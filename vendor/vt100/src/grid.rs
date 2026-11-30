@@ -16,12 +16,12 @@ pub struct Grid {
     scrolled: u64,
 }
 
-/// A display update with only the scrollback rows the viewer is missing.
+/// A display update with changed live rows and missing scrollback rows.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct GridView {
     size: Size,
     pos: Pos,
-    rows: Vec<crate::row::Row>,
+    rows: Vec<Option<crate::row::Row>>,
     history_start: u64,
     history_from: u64,
     history: Vec<crate::row::Row>,
@@ -186,13 +186,20 @@ impl Grid {
             .and_then(|r| r.get_mut(pos.col))
     }
 
-    pub fn view(&self, known_history: Option<u64>) -> GridView {
+    pub fn view(&self, known_history: Option<u64>, known_rows: &[u64]) -> GridView {
         let start = self.history_start();
         let from = known_history.unwrap_or(start).clamp(start, self.scrolled);
         GridView {
             size: self.size,
             pos: self.pos,
-            rows: self.rows.clone(),
+            rows: self
+                .rows
+                .iter()
+                .enumerate()
+                .map(|(index, row)| {
+                    (known_rows.get(index) != Some(&row.revision())).then(|| row.clone())
+                })
+                .collect(),
             history_start: start,
             history_from: from,
             history: self
@@ -227,7 +234,13 @@ impl Grid {
                 .min(self.scrollback.len());
         }
         self.scrolled = scrolled;
-        self.rows = view.rows;
+        self.rows
+            .resize_with(view.rows.len(), || crate::row::Row::new(view.size.cols));
+        for (current, update) in self.rows.iter_mut().zip(view.rows) {
+            if let Some(row) = update {
+                *current = row;
+            }
+        }
         self.size = view.size;
         self.pos = view.pos;
     }

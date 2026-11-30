@@ -127,8 +127,18 @@ impl Screen {
 
     /// Snapshot the current display and any missing primary-screen history.
     pub fn view(&self, known_history: Option<u64>) -> ScreenView {
+        self.view_delta(known_history, &[])
+    }
+
+    /// Identifiers for the live rows in this display, in screen order.
+    pub fn row_revisions(&self) -> impl Iterator<Item = u64> + '_ {
+        self.grid().drawing_rows().map(crate::row::Row::revision)
+    }
+
+    /// Snapshot the changed live rows and any missing primary-screen history.
+    pub fn view_delta(&self, known_history: Option<u64>, known_rows: &[u64]) -> ScreenView {
         ScreenView {
-            grid: self.grid().view(known_history),
+            grid: self.grid().view(known_history, known_rows),
             modes: self.modes,
             mouse_mode: self.mouse_protocol_mode,
             mouse_encoding: self.mouse_protocol_encoding,
@@ -187,6 +197,14 @@ impl Screen {
     pub fn viewport_start(&self) -> u64 {
         self.grid().viewport_start()
     }
+
+    /// Cells in a retained or live row, addressed from the start of history.
+    pub fn history_row_cells(&self, line: u64) -> Option<&[crate::Cell]> {
+        self.grid()
+            .history_row(line)
+            .map(crate::row::Row::cells_slice)
+    }
+
     /// Read a cell in retained history without changing the viewport.
     pub fn history_cell(&self, line: u64, col: u16) -> Option<&crate::cell::Cell> {
         self.grid().history_row(line)?.get(col)

@@ -1,40 +1,43 @@
 use crate::term::BufWrite as _;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static ROW_REVISION: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug)]
 pub struct Row {
     cells: Vec<crate::cell::Cell>,
     wrapped: bool,
+    revision: u64,
 }
 
 // Most rows are sparse. Keep empty cells out of the IPC payload, including
 // trailing blanks, while retaining the original width and soft-wrap flag.
 impl serde::Serialize for Row {
-    fn serialize<S: serde::Serializer>(
-        &self,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        let blank = crate::cell::Cell::default();
-        let cells: Vec<_> = self.cells.iter().enumerate()
-            .filter(|(_, cell)| **cell != blank)
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let cells: Vec<_> = self
+            .cells
+            .iter()
+            .enumerate()
+            .filter(|(_, cell)| !cell.is_blank())
             .map(|(index, cell)| (index as u16, cell))
             .collect();
-        (self.cols(), self.wrapped, cells).serialize(serializer)
+        (self.cols(), self.wrapped, self.revision, cells).serialize(serializer)
     }
 }
 
 impl<'de> serde::Deserialize<'de> for Row {
-    fn deserialize<D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Self, D::Error> {
-        let (cols, wrapped, cells) =
-            <(u16, bool, Vec<(u16, crate::cell::Cell)>)>::deserialize(deserializer)?;
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let (cols, wrapped, revision, cells) =
+            <(u16, bool, u64, Vec<(u16, crate::cell::Cell)>)>::deserialize(deserializer)?;
         let mut row = Self::new(cols);
         row.wrapped = wrapped;
         for (col, cell) in cells {
-            *row.get_mut(col).ok_or_else(|| serde::de::Error::custom(
-                "terminal cell is outside the row",
-            ))? = cell;
+            *row.cells
+                .get_mut(usize::from(col))
+                .ok_or_else(|| serde::de::Error::custom("terminal cell is outside the row"))? =
+                cell;
         }
+        row.revision = revision;
         Ok(row)
     }
 }
@@ -44,7 +47,18 @@ impl Row {
         Self {
             cells: vec![crate::cell::Cell::default(); usize::from(cols)],
             wrapped: false,
+            revision: ROW_REVISION.fetch_add(1, Ordering::Relaxed),
         }
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn touch(&mut self) {
+        // Globally unique within this host. A row that moves to another
+        // position, including during screen switching, keeps its identity.
+        self.revision = ROW_REVISION.fetch_add(1, Ordering::Relaxed);
     }
 
     fn cols(&self) -> u16 {
@@ -56,6 +70,7 @@ impl Row {
     }
 
     pub fn clear(&mut self, attrs: crate::attrs::Attrs) {
+        self.touch();
         for cell in &mut self.cells {
             cell.clear(attrs);
         }
@@ -66,26 +81,34 @@ impl Row {
         self.cells.iter()
     }
 
+    pub fn cells_slice(&self) -> &[crate::cell::Cell] {
+        &self.cells
+    }
+
     pub fn get(&self, col: u16) -> Option<&crate::cell::Cell> {
         self.cells.get(usize::from(col))
     }
 
     pub fn get_mut(&mut self, col: u16) -> Option<&mut crate::cell::Cell> {
+        self.touch();
         self.cells.get_mut(usize::from(col))
     }
 
     pub fn insert(&mut self, i: u16, cell: crate::cell::Cell) {
+        self.touch();
         self.cells.insert(usize::from(i), cell);
         self.wrapped = false;
     }
 
     pub fn remove(&mut self, i: u16) {
+        self.touch();
         self.clear_wide(i);
         self.cells.remove(usize::from(i));
         self.wrapped = false;
     }
 
     pub fn erase(&mut self, i: u16, attrs: crate::attrs::Attrs) {
+        self.touch();
         let wide = self.cells[usize::from(i)].is_wide();
         self.clear_wide(i);
         self.cells[usize::from(i)].clear(attrs);
@@ -95,6 +118,7 @@ impl Row {
     }
 
     pub fn truncate(&mut self, len: u16) {
+        self.touch();
         self.cells.truncate(usize::from(len));
         self.wrapped = false;
         let last_cell = &mut self.cells[usize::from(len) - 1];
@@ -104,11 +128,13 @@ impl Row {
     }
 
     pub fn resize(&mut self, len: u16, cell: crate::cell::Cell) {
+        self.touch();
         self.cells.resize(usize::from(len), cell);
         self.wrapped = false;
     }
 
     pub fn wrap(&mut self, wrap: bool) {
+        self.touch();
         self.wrapped = wrap;
     }
 
@@ -126,6 +152,7 @@ impl Row {
             return;
         };
         other.clear(*other.attrs());
+        self.touch();
     }
 
     pub fn write_contents(
