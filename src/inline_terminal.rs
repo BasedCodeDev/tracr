@@ -155,6 +155,8 @@ pub(crate) struct Session {
     pub(crate) key: Option<SessionKey>,
     pub(crate) codex_activity: Option<RuntimeStatus>,
     pub(crate) codex_started_at: Option<u64>,
+    codex_waiting: Option<host::HostedWaiting>,
+    waiting_sequence: u64,
     pub(crate) title: String,
     title_thread: Option<titles::Thread>,
     tracks_title: bool,
@@ -438,7 +440,7 @@ pub struct Submission {
 }
 
 // CLOCK_MONOTONIC is shared by the UI and the terminal host.
-fn monotonic_ns() -> Option<u64> {
+pub(crate) fn monotonic_ns() -> Option<u64> {
     let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
     // SAFETY: clock_gettime initializes the timespec on success.
     if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, time.as_mut_ptr()) } != 0 {
@@ -973,6 +975,8 @@ impl Manager {
             key,
             codex_activity: None,
             codex_started_at: None,
+            codex_waiting: None,
+            waiting_sequence: 0,
             title,
             title_thread: None,
             tracks_title: title_source.is_some(),
@@ -1092,6 +1096,7 @@ impl Manager {
                                 // Activity emitted before the identity changed belongs to the old thread.
                                 s.codex_activity = None;
                                 s.codex_started_at = None;
+                                s.codex_waiting = None;
                             }
                             // After an in-terminal switch, attach through the terminal ID.
                             s.switched_conversation |= leaves_launch;
@@ -1113,6 +1118,21 @@ impl Manager {
                         s.codex_activity = queries.codex_activity;
                         if s.codex_activity == Some(RuntimeStatus::Running) {
                             s.codex_started_at = received_at;
+                        }
+                        match s.codex_activity {
+                            Some(RuntimeStatus::Waiting { .. }) => {
+                                if s.codex_waiting.is_none() {
+                                    s.waiting_sequence += 1;
+                                    s.codex_waiting = Some(host::HostedWaiting {
+                                        sequence: s.waiting_sequence,
+                                        first_observed_ns: received_at,
+                                    });
+                                }
+                            }
+                            Some(_) => s.codex_waiting = None,
+                            // A terminal reset or OSC clear does not prove a
+                            // lifecycle transition. Keep the occurrence for a redraw.
+                            None => {}
                         }
                     }
                     if queries.reset {
@@ -1882,6 +1902,92 @@ impl vte::Perform for Queries {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn hosted_waiting_occurrences_survive_a_burst_and_controller_change() {
+        let home = tempfile::tempdir().unwrap();
+        let provider = crate::domain::ProviderId("codex".into());
+        let original = SessionKey {
+            source_id: crate::config::source_id(&provider, home.path()),
+            provider,
+            native_id: "01a20206-cc1c-7902-b7de-aaaaa1234567".into(),
+        };
+        let switched = SessionKey {
+            native_id: "01a20206-cc1c-7902-b7de-bbbbb1234567".into(),
+            ..original.clone()
+        };
+        let script = format!(
+            r#"import os, tty
+tty.setraw(0)
+waiting = b'\x1b]7501;state=blocked:app=codex:kind=permission\x07'
+working = b'\x1b]7501;state=working:app=codex\x07'
+os.write(1, b'\x1b]0;{}\x07' + waiting + working + waiting + b'BURST')
+os.read(0, 1)
+os.write(1, b'\x1b]7501;state=clear\x07' + waiting + waiting + b'REDRAW')
+os.read(0, 1)
+os.write(1, b'\x1b]0;{}\x07' + b'SWITCHED')
+os.read(0, 1)
+"#,
+            original.native_id, switched.native_id,
+        );
+        let mut launch = command(&script);
+        launch.args.extend([
+            "-c".into(),
+            crate::providers::codex::SESSION_ID_TITLE.into(),
+        ]);
+        launch
+            .env
+            .push(("CODEX_HOME".into(), home.path().as_os_str().into()));
+        let mut manager = Manager::default();
+        let terminal = manager
+            .host_launch(
+                1,
+                &launch,
+                Some(original.clone()),
+                "Test".into(),
+                (24, 80),
+                false,
+            )
+            .unwrap();
+        let wait_for = |manager: &mut Manager, text: &str| {
+            wait(manager, |m| {
+                m.sessions[0].parser.screen().contents().contains(text)
+            });
+        };
+        let respond = |manager: &Manager| {
+            manager.sessions[0]
+                .pty
+                .as_ref()
+                .unwrap()
+                .write(vec![b'\r'])
+                .unwrap();
+        };
+
+        wait_for(&mut manager, "BURST");
+        let event = manager.host_catalog(1, false)[0].codex_waiting.unwrap();
+        assert_eq!(event.sequence, 2);
+        assert!(event.first_observed_ns.is_some());
+        assert_eq!(
+            manager.host_session_controller(terminal.id).unwrap().2,
+            Some(&original)
+        );
+        manager.host_attach(2, terminal.id).unwrap();
+        assert_eq!(manager.host_catalog(1, false)[0].codex_waiting, Some(event));
+        assert_eq!(manager.host_catalog(2, false)[0].codex_waiting, Some(event));
+
+        respond(&manager);
+        wait_for(&mut manager, "REDRAW");
+        assert_eq!(manager.host_catalog(2, false)[0].codex_waiting, Some(event));
+
+        respond(&manager);
+        wait_for(&mut manager, "SWITCHED");
+        assert_eq!(
+            manager.host_session_controller(terminal.id).unwrap().2,
+            Some(&switched)
+        );
+        assert_eq!(manager.host_catalog(2, false)[0].codex_waiting, None);
+        manager.shutdown().await;
+    }
 
     #[tokio::test]
     async fn terminal_title_and_activity_share_the_reported_identity() {

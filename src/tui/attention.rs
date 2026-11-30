@@ -279,6 +279,7 @@ impl Attention {
                 source,
                 poll_started,
                 threads,
+                ..
             } => (
                 *generation,
                 *source,
@@ -934,6 +935,7 @@ mod tests {
             source: 3,
             poll_started,
             threads: BTreeMap::from([(key, (status, None))]),
+            waiting: BTreeMap::new(),
         };
         let running = Some(RuntimeStatus::Running);
         let fresh = submitted + Duration::from_millis(1);

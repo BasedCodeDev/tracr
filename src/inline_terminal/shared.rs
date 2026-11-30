@@ -15,6 +15,8 @@ impl Session {
             key: terminal.key,
             codex_activity: terminal.codex_activity,
             codex_started_at: terminal.codex_started_at,
+            codex_waiting: terminal.codex_waiting,
+            waiting_sequence: 0,
             title: terminal.title,
             title_thread: terminal.title_thread,
             tracks_title: terminal.tracks_title,
@@ -70,6 +72,9 @@ impl Session {
             backlogged: self.pty.as_ref().is_some_and(Pty::backlogged),
             codex_activity: self.codex_activity,
             codex_started_at: self.codex_started_at,
+            codex_waiting: self
+                .codex_waiting
+                .filter(|_| matches!(self.codex_activity, Some(RuntimeStatus::Waiting { .. }))),
         }
     }
 
@@ -79,6 +84,7 @@ impl Session {
             || self.stopping.is_some() != terminal.closing
             || self.codex_activity != terminal.codex_activity
             || self.codex_started_at != terminal.codex_started_at
+            || self.codex_waiting != terminal.codex_waiting
             || self.title_thread != terminal.title_thread
             || self.tracks_title != terminal.tracks_title
             || self.switched_conversation != terminal.switched_conversation;
@@ -100,6 +106,7 @@ impl Session {
         self.stopping = terminal.closing.then(Instant::now);
         self.codex_activity = terminal.codex_activity;
         self.codex_started_at = terminal.codex_started_at;
+        self.codex_waiting = terminal.codex_waiting;
         changed
     }
 

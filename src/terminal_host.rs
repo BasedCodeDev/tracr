@@ -145,6 +145,17 @@ pub(crate) struct Terminal {
     pub codex_activity: Option<RuntimeStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_started_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_waiting: Option<HostedWaiting>,
+}
+
+/// A lifecycle occurrence on one hosted terminal. Match the terminal's current
+/// exact conversation before using it, and pair the sequence with the terminal ID.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct HostedWaiting {
+    pub sequence: u64,
+    /// CLOCK_MONOTONIC nanoseconds when the host first received the report.
+    pub first_observed_ns: Option<u64>,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
