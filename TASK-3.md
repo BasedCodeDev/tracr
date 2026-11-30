@@ -3,7 +3,7 @@
 - Feature `switch-window-focus`
 - Criteria AC-01, AC-02, AC-03, AC-04, AC-05, AC-07, AC-10
 - Dependencies `[1, 2]`
-- Status in progress
+- Status done
 
 ## Outcome
 
@@ -48,6 +48,8 @@ Exercise keyboard and mouse routes from folders, sessions, worktrees, search and
 - Attempt 4 keeps the unique terminal marker active through recoverable Hyprland query failures and through an exact match temporarily reported as hidden or unmapped. The adapter still rejects ambiguous matches, scratchpads, and windows without a valid stable identifier. Each probe retains the 300 ms polling deadline and restores the terminal title.
 - Discovery starts when a hosted session is drawn. Up to four probes are scheduled per view, with 150 ms between attempts and an idle redraw to retry even when no new input or output arrives. Browser-only frames do not probe. Hiding the hosted session pauses retry scheduling, and unsupported or ambiguous results stop it.
 - The offline binary build, eight session-focus tests, twelve session-navigation tests, strict all-target Clippy, `cargo fmt --check`, and `git diff --check` passed. Rust checks used `--locked --offline --target-dir .tmp/target`, isolated `TMPDIR` and `GIT_CEILING_DIRECTORIES`, and cleared desktop-specific and development-control variables. Tests exercise incomplete IPC replies, late mapping and visibility, exact marker/title restoration, idle recovery with the same controller, and bounded retries. The coordinator verified seven disposable live scenarios using this build, including recovery from 420 ms of failed Hyprland client queries followed by a transient hidden exact match. The prior binary left the destination unregistered under that injection.
+
+- Attempt 4 landed `4ff52af0af0af20c9b86ad2f3dea3f6a66e7ae2b`. Verification used the exact rebased source and all seven live scenarios passed. The simulated compositor outage and temporarily hidden exact marker left the previous build permanently unregistered. The repaired build recovered before selecting the session and moved focus across the same workspace, into fullscreen on another workspace, and to another monitor.
 
 ## Handoff
 

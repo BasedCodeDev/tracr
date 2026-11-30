@@ -695,9 +695,8 @@ choose how to proceed.
   confirmation also moves with its session. The session keeps running until
   you confirm **Stop** in the receiving view.
 - **Spectate here** opens a read-only view for watching, scrolling, and
-  copying. Enter leaves input with the controlling view. To take control,
-  return to the session list, select the session, and choose **Swap Here**
-  from Actions.
+  copying. Enter leaves input with the controlling view. **Swap Here** can
+  take control from an empty view or exchange another controlled session.
 
 If a jump fails, choose **View here** to watch while the other view still
 controls the session. If it has switched away or closed, **View here** opens
