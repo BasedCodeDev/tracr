@@ -370,7 +370,9 @@ mod linux {
             terminal.flush().map_err(self::platform)?;
             let deadline = Instant::now() + TITLE_REPLY_TIMEOUT;
             loop {
-                if let Some(window) = window_by_title(platform, title)? {
+                if let Some(window) = window_by_title(platform, title)?
+                    && window.mapped
+                {
                     if !window.eligible() {
                         return Err(FocusError::Unsupported);
                     }
@@ -384,7 +386,7 @@ mod linux {
                     });
                 }
                 if Instant::now() >= deadline {
-                    return Err(FocusError::Unsupported);
+                    return Err(FocusError::Stale);
                 }
                 thread::sleep(Duration::from_millis(15));
             }
@@ -725,11 +727,13 @@ mod linux {
         #[test]
         fn discovery_requires_exact_unique_marker_and_restores_title() {
             const RESPONSE: &str = r#"[{"stableId":"18000001","title":"marker-extra","pid":12,"mapped":true,"hidden":false,"workspace":{"name":"2"}},{"stableId":"180000ab","title":"marker","pid":12,"mapped":true,"hidden":false,"workspace":{"name":"8"}}]"#;
+            const UNMAPPED: &str = r#"[{"stableId":"180000ab","title":"marker","mapped":false,"hidden":true,"workspace":{"name":""}}]"#;
             let platform = Fixture::default();
-            platform
-                .commands
-                .borrow_mut()
-                .push_back((vec!["-j", "clients"], RESPONSE));
+            platform.commands.borrow_mut().extend([
+                (vec!["-j", "clients"], "[]"),
+                (vec!["-j", "clients"], UNMAPPED),
+                (vec!["-j", "clients"], RESPONSE),
+            ]);
             let mut tty = Vec::new();
             let destination =
                 discover_window_with_title(&platform, "hypr-instance".into(), &mut tty, "marker")

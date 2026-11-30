@@ -15,11 +15,52 @@ use crate::{
     },
 };
 
-pub(super) fn discover_platform() -> Option<PlatformRegistration> {
-    Some(PlatformRegistration {
-        version: REGISTRATION_VERSION,
-        payload: session_focus::discover_current().ok()?,
-    })
+#[derive(Default)]
+pub(super) enum PlatformDiscovery {
+    #[default]
+    FirstFrame,
+    FirstSession,
+    Complete,
+}
+
+impl PlatformDiscovery {
+    pub(super) fn register_after_draw(
+        &mut self,
+        terminals: &mut Manager,
+        displayed: Option<u64>,
+    ) -> io::Result<()> {
+        self.register_with(terminals, displayed, session_focus::discover_current)
+    }
+
+    fn register_with(
+        &mut self,
+        terminals: &mut Manager,
+        displayed: Option<u64>,
+        discover: impl FnOnce() -> Result<String, FocusError>,
+    ) -> io::Result<()> {
+        match self {
+            Self::Complete => return Ok(()),
+            Self::FirstSession if displayed.is_none() => return Ok(()),
+            _ => {}
+        }
+        match discover() {
+            Ok(payload) => {
+                terminals.register_view(Some(PlatformRegistration {
+                    version: REGISTRATION_VERSION,
+                    payload,
+                }))?;
+            }
+            Err(FocusError::Stale) if matches!(self, Self::FirstFrame) => {
+                // The title marker can arrive before the compositor maps the
+                // window. Try once more when a hosted session is first drawn.
+                *self = Self::FirstSession;
+                return Ok(());
+            }
+            Err(_) => {}
+        }
+        *self = Self::Complete;
+        Ok(())
+    }
 }
 
 fn focus_payload(destination: &Destination) -> Option<&str> {
@@ -478,6 +519,51 @@ pub(super) mod tests {
             );
             drop(first);
             first_worker.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn platform_registration_retries_once_when_a_session_is_drawn() {
+        paired_session(|_, view, owner, _, id, _| {
+            owner.register_view(None).unwrap();
+            let other = view.terminals.get_mut();
+            let lookup = |manager: &Manager| match manager.destination(id).unwrap() {
+                DestinationLookup::Elsewhere(destination) => destination,
+                result => panic!("expected the existing controller, got {result:?}"),
+            };
+            let previous = lookup(other);
+            assert!(previous.platform.is_none());
+
+            let mut discovery = PlatformDiscovery::default();
+            discovery
+                .register_with(owner, None, || Err(FocusError::Stale))
+                .unwrap();
+            discovery
+                .register_with(owner, None, || unreachable!())
+                .unwrap();
+            discovery
+                .register_with(owner, Some(id), || Ok("{}".into()))
+                .unwrap();
+            discovery
+                .register_with(owner, Some(id), || unreachable!())
+                .unwrap();
+
+            let registered = lookup(other);
+            assert_eq!(focus_payload(&registered), Some("{}"));
+            assert_eq!(registered.view, previous.view);
+            assert_eq!(registered.terminal, previous.terminal);
+            assert_eq!(registered.key, previous.key);
+            assert_eq!(owner.destination(id).unwrap(), DestinationLookup::Here);
+            assert!(other.revalidate_destination(registered).unwrap());
+            assert!(!other.revalidate_destination(previous).unwrap());
+
+            let mut unsupported = PlatformDiscovery::default();
+            unsupported
+                .register_with(owner, None, || Err(FocusError::Unsupported))
+                .unwrap();
+            unsupported
+                .register_with(owner, Some(id), || unreachable!())
+                .unwrap();
         });
     }
 

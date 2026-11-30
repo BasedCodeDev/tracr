@@ -8291,7 +8291,6 @@ pub async fn run_with_browser_settings(
     let mut guard = TerminalGuard { active: false };
     let terminal_setup = trace.span("ui_terminal_setup");
     guard.activate()?;
-    let platform = session_navigation::discover_platform();
     let mut input_reader = crate::terminal_input::Reader::default();
     let mut outer_focused = true;
     let mut terminal_copy: Option<tokio::task::JoinHandle<std::result::Result<(), String>>> = None;
@@ -8336,28 +8335,15 @@ pub async fn run_with_browser_settings(
         view.message = Some(reason.into());
     }
     let host = std::rc::Rc::new(std::cell::RefCell::new(client));
-    let registered_view = std::cell::Cell::new(false);
-    let retry_terminal_host = |view: &View| {
+    let retry_terminal_host = || {
         host.borrow_mut().retry_startup(|stage| {
             terminal_host_trace.terminal_host(stage, crate::terminal_host::VERSION);
-        })?;
-        if !registered_view.get() {
-            view.terminals
-                .borrow_mut()
-                .register_view(platform.clone())
-                .map_err(|error| error.to_string())?;
-            registered_view.set(true);
-        }
-        Ok::<(), String>(())
+        })
     };
+    let mut platform_discovery = session_navigation::PlatformDiscovery::default();
     *view.terminals.get_mut() = crate::inline_terminal::Manager::connected(host.clone(), false);
     view.session_preview.get_mut().terminals =
         crate::inline_terminal::Manager::connected(host.clone(), true);
-    if host.borrow().online()
-        && let Err(error) = retry_terminal_host(&view)
-    {
-        view.message = Some(error);
-    }
     if let Some(path) = browser.state_path.as_deref() {
         match crate::state::drawer_shortcut_learned(path) {
             Ok(true) => {
@@ -9056,7 +9042,11 @@ pub async fn run_with_browser_settings(
                 animation_deadline = view.activity_animation.finish(frame, std::time::Instant::now());
             })?;
             let displayed = session_navigation::manager_display(&view);
-            if registered_view.get() {
+            if host.borrow().online() {
+                if let Err(error) = platform_discovery.register_after_draw(view.terminals.get_mut(), displayed) {
+                    view.message = Some(error.to_string());
+                    idle.wake();
+                }
                 let stop = session_navigation::displayed_stop(&view, displayed);
                 let _ = view.terminals.get_mut().publish_view(displayed, stop);
             }
@@ -9630,7 +9620,7 @@ pub async fn run_with_browser_settings(
                                     continue;
                                 }
                             }
-                            if let Err(reason) = retry_terminal_host(&view) {
+                            if let Err(reason) = retry_terminal_host() {
                                 view.message = Some(reason);
                                 continue;
                             }
@@ -9689,7 +9679,7 @@ pub async fn run_with_browser_settings(
                                 }
                                 match browser.resume_provider(&session.key) {
                                     Ok(provider) => {
-                                        if let Err(reason) = retry_terminal_host(&view) {
+                                        if let Err(reason) = retry_terminal_host() {
                                             view.message = Some(reason);
                                             continue;
                                         }
