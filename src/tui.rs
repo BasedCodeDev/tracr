@@ -8091,7 +8091,7 @@ pub async fn run_with_browser_settings(
     };
     *view.terminals.get_mut() = crate::inline_terminal::Manager::connected(host.clone(), false);
     view.session_preview.get_mut().terminals =
-        crate::inline_terminal::Manager::connected(host, true);
+        crate::inline_terminal::Manager::connected(host.clone(), true);
     if let Some(path) = browser.state_path.as_deref() {
         match crate::state::drawer_shortcut_learned(path) {
             Ok(true) => {
@@ -8185,6 +8185,10 @@ pub async fn run_with_browser_settings(
             }
             if terminal_copy.is_none() {
                 if let Some(text)=view.terminals.borrow_mut().copy_request.take() {terminal_copy=Some(tokio::spawn(crate::clipboard::copy(text)));}
+            }
+            if host.borrow_mut().take_display_notification() {
+                view.terminals.get_mut().wake_display_poll();
+                view.session_preview.get_mut().terminals.wake_display_poll();
             }
             if tick_session_preview(&browser, &view) { idle.wake(); }
             let (terminal_changed, terminal_exits) = view.terminals.borrow_mut().poll();
@@ -8799,8 +8803,10 @@ pub async fn run_with_browser_settings(
                 idle.wake();
                 continue;
             }
-            if !review_captures_input && view.terminals.borrow().input_backlogged() {tokio::time::sleep(wait).await;}
-            else if input_reader.poll(wait)? {
+            let backlogged = !review_captures_input && view.terminals.borrow().input_backlogged();
+            let notification_fd = host.borrow().notification_fd();
+            if backlogged && notification_fd.is_none() {tokio::time::sleep(wait).await;}
+            else if input_reader.poll_with_display(wait, notification_fd, !backlogged)? {
                 let packet=if view.coalesce_navigation() { input_reader.read_navigation()? } else { input_reader.read()? };
                 let mut incoming = packet.event;
                 let mutation_running = relink_task.iter().any(Option::is_some) || folder_task.iter().any(Option::is_some)

@@ -278,13 +278,16 @@ impl Manager {
             )
         });
         let displaying = self.active.is_some();
-        let period = Duration::from_millis(if displaying { 30 } else { 180 });
+        let notifiable = client.borrow().notification_fd().is_some() && !self.input_backlogged();
+        let period = Duration::from_millis(if displaying && !notifiable { 30 } else { 180 });
         if (self.preview && self.sessions.is_empty())
-            || self.last_poll.is_some_and(|last| last.elapsed() < period)
+            || (self.last_polled_active == self.active
+                && self.last_poll.is_some_and(|last| last.elapsed() < period))
         {
             return (changed, Vec::new());
         }
         self.last_poll = Some(Instant::now());
+        self.last_polled_active = self.active;
         let previous = self.sessions.iter().find(|s| Some(s.id) == self.active);
         let request = Request::Poll {
             preview: self.preview,
@@ -461,6 +464,13 @@ impl Manager {
             })
             .map(|s| s.catalog_entry(client))
             .collect()
+    }
+
+    pub(crate) fn host_revision(&self, client: u64, preview: bool, id: u64) -> Option<(u64, u64)> {
+        self.sessions
+            .iter()
+            .find(|s| s.id == id && s.preview_owner == preview.then_some(client))
+            .map(|s| (s.revision, s.reset))
     }
 
     pub(crate) fn host_display(

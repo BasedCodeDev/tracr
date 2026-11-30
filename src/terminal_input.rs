@@ -680,42 +680,65 @@ impl Reader {
     }
 
     pub fn poll(&mut self, timeout: Duration) -> io::Result<bool> {
+        self.poll_with_display(timeout, None, true)
+    }
+
+    pub(crate) fn poll_with_display(
+        &mut self,
+        timeout: Duration,
+        display: Option<std::os::fd::RawFd>,
+        read_input: bool,
+    ) -> io::Result<bool> {
         let deadline = Instant::now() + timeout;
         let palette = self.activity_palette();
         loop {
-            if self
-                .decoder
-                .since
-                .is_some_and(|t| t.elapsed() >= Duration::from_millis(25))
+            if read_input
+                && self
+                    .decoder
+                    .since
+                    .is_some_and(|t| t.elapsed() >= Duration::from_millis(25))
             {
                 self.decoder.decode(true);
             }
-            if !self.decoder.ready.is_empty() {
+            if read_input && !self.decoder.ready.is_empty() {
                 return Ok(true);
             }
             let mut wait = deadline.saturating_duration_since(Instant::now());
-            if let Some(t) = self
-                .decoder
-                .since
-                .filter(|t| t.elapsed() < Duration::from_millis(25))
+            if read_input
+                && let Some(t) = self
+                    .decoder
+                    .since
+                    .filter(|t| t.elapsed() < Duration::from_millis(25))
             {
                 wait = wait.min(Duration::from_millis(25).saturating_sub(t.elapsed()));
             }
-            let mut fd = libc::pollfd {
-                fd: 0,
-                events: libc::POLLIN,
-                revents: 0,
+            let mut fds = [
+                libc::pollfd {
+                    fd: if read_input { 0 } else { -1 },
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: display.unwrap_or(-1),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            // SAFETY: fds is live and stdin is read only by this reader.
+            let result = unsafe {
+                libc::poll(
+                    fds.as_mut_ptr(),
+                    fds.len() as _,
+                    wait.as_millis().min(i32::MAX as u128) as i32,
+                )
             };
-            // SAFETY: fd points to a live pollfd; stdin is read only by this reader.
-            let result =
-                unsafe { libc::poll(&mut fd, 1, wait.as_millis().min(i32::MAX as u128) as i32) };
             if result < 0 {
                 let e = io::Error::last_os_error();
                 if e.kind() != io::ErrorKind::Interrupted {
                     return Err(e);
                 }
             }
-            if fd.revents & (libc::POLLIN | libc::POLLHUP) != 0 {
+            if fds[0].revents & (libc::POLLIN | libc::POLLHUP) != 0 {
                 let mut bytes = [0; 8192];
                 let n = io::stdin().read(&mut bytes)?;
                 if n == 0 {
@@ -726,8 +749,11 @@ impl Reader {
                 }
                 self.decoder.feed(&bytes[..n]);
             }
-            if Instant::now() >= deadline || self.activity_palette() != palette {
-                return Ok(!self.decoder.ready.is_empty());
+            if fds[1].revents != 0
+                || Instant::now() >= deadline
+                || self.activity_palette() != palette
+            {
+                return Ok(read_input && !self.decoder.ready.is_empty());
             }
         }
     }

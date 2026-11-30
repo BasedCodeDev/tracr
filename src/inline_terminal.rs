@@ -401,6 +401,8 @@ pub struct Manager {
     known: std::collections::BTreeSet<u64>,
     preview: bool,
     last_poll: Option<Instant>,
+    last_polled_active: Option<u64>,
+    pub(crate) output_wake: Option<host::OutputWake>,
     exit_cursor: u64,
     titles: titles::Controller,
 }
@@ -887,6 +889,7 @@ impl Manager {
         let (tx, output) = mpsc::sync_channel(32);
         let read_stop = io_stop.clone();
         let read_ready = readiness.clone();
+        let output_wake = self.output_wake.clone();
         std::thread::spawn(move || {
             let mut buffer = [0; 8192];
             while !read_stop.load(std::sync::atomic::Ordering::Relaxed) {
@@ -907,8 +910,15 @@ impl Manager {
                         if tx.send((monotonic_ns(), buffer[..n].to_vec())).is_err() {
                             break;
                         }
+                        if let Some(wake) = &output_wake {
+                            wake.signal();
+                        }
                     }
                 }
+            }
+            drop(tx);
+            if let Some(wake) = &output_wake {
+                wake.signal();
             }
         });
         let (input, rx) = mpsc::sync_channel::<Vec<u8>>(64);
@@ -1014,6 +1024,10 @@ impl Manager {
         }
         self.launch(command, None, title)
     }
+    pub(crate) fn wake_display_poll(&mut self) {
+        self.last_poll = None;
+    }
+
     pub fn poll(&mut self) -> (bool, Vec<ExitNotice>) {
         if self.remote.is_some() {
             return self.poll_remote();
@@ -1040,7 +1054,7 @@ impl Manager {
                 pty.delivery_failed = true;
             }
             let mut received_output = false;
-            for _ in 0..32 {
+            for chunk in 0..32 {
                 let (received_at, bytes) = match pty.output.try_recv() {
                     Ok(bytes) => bytes,
                     Err(mpsc::TryRecvError::Disconnected) => {
@@ -1051,6 +1065,11 @@ impl Manager {
                 };
                 changed = true;
                 received_output = true;
+                if chunk == 31
+                    && let Some(wake) = &self.output_wake
+                {
+                    wake.signal();
+                }
                 for byte in bytes {
                     s.parser.process(&[byte]);
                     if matches!(byte, 0x07 | 0x1b)
