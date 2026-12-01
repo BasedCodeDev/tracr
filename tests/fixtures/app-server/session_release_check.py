@@ -92,8 +92,13 @@ def repo(root):
     project = root / 'project'
     project.mkdir()
     git(project, 'init', '-qb', 'main')
+    # Keep the deferred project setup dialog out of the release key sequences.
+    project_dir = project / '.aiproj'
+    project_dir.mkdir()
+    (project_dir / 'project').write_text('version = 1\n')
+    git(project, 'add', '.aiproj/project')
     git(project, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
-        'commit', '--allow-empty', '-qm', 'Idle release fixture')
+        'commit', '-qm', 'Idle release fixture')
     return project
 
 

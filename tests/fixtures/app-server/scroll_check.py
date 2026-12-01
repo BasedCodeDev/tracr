@@ -57,7 +57,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-scroll-') as directory:
         t.send(b'x')
         t.expect_focus('Sessions')
         t.finish()
-        assert b'\x1b[?1006l' in t.output
+        t.wait(lambda: b'\x1b[?1006l' in t.output)
     finally:
         t.close()
 print('wheel scrollback, input isolation, modal blocking and resize: passed')
