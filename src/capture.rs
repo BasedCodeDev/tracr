@@ -66,6 +66,29 @@ impl Store {
         Ok(format!("{hash:032x}"))
     }
 
+    fn enrolled(&self) -> Vec<(SessionKey, Enrollment)> {
+        let Ok(files) = fs::read_dir(&self.directory) else {
+            return Vec::new();
+        };
+        files
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let path = entry.path();
+                if path.extension().and_then(|value| value.to_str()) != Some("json") {
+                    return None;
+                }
+                let text = read_file(&path).ok().flatten()?;
+                let record: Record = serde_json::from_str(&text).ok()?;
+                if path.file_stem()?.to_str()? != Self::stem(&record.key).ok()? {
+                    return None;
+                }
+                let enrollment = record.enrollment?;
+                validate(&enrollment).ok()?;
+                Some((record.key, enrollment))
+            })
+            .collect()
+    }
+
     pub(crate) fn inspect(&self, key: &SessionKey) -> Result<Option<Enrollment>, String> {
         Ok(read_record(
             &self.directory.join(format!("{}.json", Self::stem(key)?)),
@@ -435,6 +458,7 @@ pub(crate) struct Capture {
     recent: BTreeMap<SessionKey, Target>,
     errors: BTreeMap<SessionKey, String>,
     next: Instant,
+    next_catch_up: Instant,
     running: Option<tokio::task::JoinHandle<Vec<Outcome>>>,
 }
 
@@ -447,6 +471,7 @@ impl Capture {
             recent: BTreeMap::new(),
             errors: BTreeMap::new(),
             next: Instant::now(),
+            next_catch_up: Instant::now(),
             running: None,
         }
     }
@@ -539,11 +564,15 @@ impl Capture {
                 .is_some_and(|record| record.archived)
         });
         self.errors.retain(|key, _| targets.contains_key(key));
-        if !targets.is_empty() {
+        let catch_up = Instant::now() >= self.next_catch_up;
+        if catch_up {
+            self.next_catch_up = Instant::now() + Duration::from_secs(30);
+        }
+        if catch_up || !targets.is_empty() {
             let specs = browser.specs.clone();
             let store = self.store.clone();
             self.running = Some(tokio::spawn(async move {
-                run_batch(store, specs, targets).await
+                run_batch(store, specs, targets, catch_up).await
             }));
         }
         notice
@@ -562,13 +591,32 @@ async fn run_batch(
     store: Store,
     specs: Vec<SourceSpec>,
     targets: BTreeMap<SessionKey, Target>,
+    catch_up: bool,
 ) -> Vec<Outcome> {
+    let enrolled = if catch_up {
+        store.enrolled()
+    } else {
+        Vec::new()
+    };
+    let backlog: Vec<_> = enrolled
+        .into_iter()
+        .filter(|(key, _)| !targets.contains_key(key))
+        .map(|(key, enrollment)| (key, None, Some(enrollment)))
+        .collect();
+    let active = targets
+        .into_iter()
+        .map(|(key, target)| (key, Some(target), None));
     let mut providers = BTreeMap::new();
-    let mut outcomes = Vec::with_capacity(targets.len());
-    for (key, target) in targets {
+    let mut outcomes = Vec::new();
+    for (key, target, replay) in active.chain(backlog) {
         let result = async {
-            let Some(prepared) = prepare(&store, &key, &target).await? else {
-                return Ok(true);
+            let prepared = if let Some(target) = &target {
+                match prepare(&store, &key, target).await? {
+                    Some(prepared) => Some(prepared),
+                    None => return Ok(true),
+                }
+            } else {
+                None
             };
             if let std::collections::btree_map::Entry::Vacant(slot) =
                 providers.entry(key.source_id.clone())
@@ -581,15 +629,16 @@ async fn run_batch(
                 };
                 slot.insert(spec.open().await?);
             }
-            capture(
-                &store,
-                &key,
-                &target,
-                prepared,
-                &providers[&key.source_id],
-                false,
-            )
-            .await
+            let provider = &providers[&key.source_id];
+            match (target, prepared, replay) {
+                (Some(target), Some(prepared), _) => {
+                    capture(&store, &key, &target, prepared, provider, false).await
+                }
+                (_, _, Some(enrollment)) => {
+                    replay_enrollment(&store, &key, &enrollment, provider).await
+                }
+                _ => Ok(false),
+            }
         }
         .await;
         outcomes.push((key, result));
@@ -598,6 +647,33 @@ async fn run_batch(
         provider.close().await;
     }
     outcomes
+}
+
+async fn replay_enrollment(
+    store: &Store,
+    key: &SessionKey,
+    enrollment: &Enrollment,
+    provider: &Provider,
+) -> Result<bool, String> {
+    let Some(native) = provider.read(key).await? else {
+        return Ok(false);
+    };
+    let Some(observed) = native.cwd else {
+        return Ok(false);
+    };
+    let target = Target {
+        observed,
+        fresh: false,
+        parent: None,
+    };
+    let Some(prepared) = prepare(store, key, &target).await? else {
+        return Ok(false);
+    };
+    // A cleared or changed enrollment belongs to the relocation flow.
+    if prepared.record.enrollment.as_ref() != Some(enrollment) {
+        return Ok(false);
+    }
+    capture(store, key, &target, prepared, provider, false).await
 }
 
 #[cfg(test)]
@@ -692,6 +768,7 @@ mod tests {
                 self.store.clone(),
                 vec![self.spec.clone()],
                 [(self.key.clone(), self.target(fresh))].into(),
+                false,
             )
             .await;
             outcomes.into_iter().next().unwrap().1.unwrap()
@@ -762,6 +839,36 @@ mod tests {
                 .git(&["status", "--porcelain", "--untracked-files=all"])
                 .contains(".aiproj/transcripts/")
         );
+    }
+
+    #[tokio::test]
+    async fn catch_up_recovers_enrolled_turns_without_an_open_session() {
+        let fixture = Fixture::new().await;
+        fixture.checkout.create().unwrap();
+        let earlier = turn("earlier", "completed", "Before enrollment");
+        fixture.history(vec![earlier.clone()], &fixture.cwd);
+        fixture.poll(false).await;
+        let enrollment = fixture.enrollment().unwrap();
+        assert!(!enrollment.path().exists());
+
+        fixture.history(
+            vec![earlier, turn("later", "completed", "After enrollment")],
+            &fixture.cwd,
+        );
+        for _ in 0..2 {
+            let results = run_batch(
+                fixture.store.clone(),
+                vec![fixture.spec.clone()],
+                BTreeMap::new(),
+                true,
+            )
+            .await;
+            assert!(matches!(results.as_slice(), [(_, Ok(true))]));
+        }
+        let transcript =
+            Transcript::parse(&fs::read_to_string(enrollment.path()).unwrap()).unwrap();
+        assert_eq!(transcript.entries.len(), 1);
+        assert_eq!(transcript.entries[0].text, "After enrollment");
     }
 
     #[tokio::test]
