@@ -3384,8 +3384,13 @@ fn draw_relink(
     );
     if let Some(preview) = &modal.preview {
         text.push_str(&format!(
-            "Permissions: {}\nOther session settings are preserved.\nOnly this session changes folders.\nDetached idle sessions are released automatically after confirmation.\nIdle describes agent activity; background commands may still block moving.\n\n",
-            preview.profile.label()
+            "Permissions: {}\nOther session settings are preserved.\nOnly this session changes folders.{}\nDetached idle sessions are released automatically after confirmation.\nIdle describes agent activity; background commands may still block moving.\n\n",
+            preview.profile.label(),
+            if preview.transcript.is_none() {
+                " Project files stay where they are."
+            } else {
+                ""
+            }
         ));
         if let Some(transcript) = &preview.transcript {
             text.push_str(&safe_text(&transcript.description()));
