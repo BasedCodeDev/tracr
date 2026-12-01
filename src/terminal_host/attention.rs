@@ -253,7 +253,7 @@ impl Host {
             .filter_map(|state| {
                 let destination = self.destination(state.view.as_ref()?.display.terminal?)?;
                 let platform = destination.platform.as_ref()?;
-                if !session_focus::supports_registration(platform.version, &platform.payload)
+                if !session_focus::supports_registration(platform)
                     || !self.attention.applies_to(&self.manager, &destination)
                 {
                     return None;

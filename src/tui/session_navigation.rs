@@ -11,7 +11,7 @@ use crate::{
     domain::SessionKey,
     inline_terminal::Manager,
     modal,
-    session_focus::{self, FocusError, REGISTRATION_VERSION},
+    session_focus::{self, FocusError},
     terminal_host::{
         Destination, DestinationLookup, NavigationTarget, PlatformRegistration, StopConfirmation,
         SwapSource, SwappedView,
@@ -58,7 +58,7 @@ impl PlatformDiscovery {
         terminals: &mut Manager,
         displayed: Option<u64>,
         clock: impl Fn() -> Instant,
-        discover: impl FnOnce() -> Result<String, FocusError>,
+        discover: impl FnOnce() -> Result<PlatformRegistration, FocusError>,
     ) -> io::Result<()> {
         if displayed.is_none() {
             self.retry_at = None;
@@ -70,12 +70,9 @@ impl PlatformDiscovery {
         self.attempts_left -= 1;
         self.retry_at = None;
         match discover() {
-            Ok(payload) => {
+            Ok(registration) => {
                 self.attempts_left = 0;
-                terminals.register_view(Some(PlatformRegistration {
-                    version: REGISTRATION_VERSION,
-                    payload,
-                }))?;
+                terminals.register_view(Some(registration))?;
             }
             Err(FocusError::Platform | FocusError::Stale) if self.attempts_left > 0 => {
                 self.retry_at = Some(clock() + PLATFORM_DISCOVERY_RETRY_DELAY);
@@ -86,11 +83,6 @@ impl PlatformDiscovery {
     }
 }
 
-fn focus_payload(destination: &Destination) -> Option<&str> {
-    let platform = destination.platform.as_ref()?;
-    (platform.version == REGISTRATION_VERSION).then_some(&platform.payload)
-}
-
 /// Shared by manual and Attention navigation. The caller may supply an additional
 /// check for the specific attention item it is acting on.
 pub(super) fn focus_session_destination(
@@ -98,8 +90,11 @@ pub(super) fn focus_session_destination(
     destination: &Destination,
     mut still_eligible: impl FnMut() -> bool,
 ) -> Result<(), FocusError> {
-    let payload = focus_payload(destination).ok_or(FocusError::Unsupported)?;
-    session_focus::focus_if(payload, || {
+    let registration = destination
+        .platform
+        .as_ref()
+        .ok_or(FocusError::Unsupported)?;
+    session_focus::focus_if(registration, || {
         still_eligible()
             && terminals
                 .revalidate_destination(destination.clone())
@@ -135,7 +130,11 @@ pub(super) fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
     let Ok(DestinationLookup::Elsewhere(destination)) = terminals.destination(id) else {
         return Vec::new();
     };
-    if focus_payload(&destination).is_none() {
+    if !destination
+        .platform
+        .as_ref()
+        .is_some_and(session_focus::recognizes_registration)
+    {
         return Vec::new();
     }
     let section = match view.context() {
@@ -523,10 +522,7 @@ pub(super) mod tests {
                 env: Vec::new(),
             };
             first
-                .register_view(Some(PlatformRegistration {
-                    version: REGISTRATION_VERSION,
-                    payload: "{}".into(),
-                }))
+                .register_view(Some(PlatformRegistration::test_raw(1, "{}")))
                 .unwrap();
             first
                 .launch(&command, Some(session.key.clone()), session.title)
@@ -584,7 +580,12 @@ pub(super) mod tests {
             let next_retry_at = discovery.retry_deadline().unwrap();
             assert!(next_retry_at > retry_at);
             discovery
-                .register_with(owner, Some(id), || next_retry_at, || Ok("{}".into()))
+                .register_with(
+                    owner,
+                    Some(id),
+                    || next_retry_at,
+                    || Ok(PlatformRegistration::test_raw(1, "{}")),
+                )
                 .unwrap();
             assert_eq!(discovery.retry_deadline(), None);
             discovery
@@ -592,7 +593,10 @@ pub(super) mod tests {
                 .unwrap();
 
             let registered = lookup(other);
-            assert_eq!(focus_payload(&registered), Some("{}"));
+            assert_eq!(
+                registered.platform,
+                Some(PlatformRegistration::test_raw(1, "{}"))
+            );
             assert_eq!(registered.view, previous.view);
             assert_eq!(registered.terminal, previous.terminal);
             assert_eq!(registered.key, previous.key);
@@ -643,6 +647,103 @@ pub(super) mod tests {
             discovery
                 .register_with(&mut manager, Some(1), || now, || unreachable!())
                 .unwrap();
+        }
+    }
+
+    #[test]
+    fn manual_and_next_attention_use_the_same_alternate_focus_adapter() {
+        use std::{cell::RefCell, rc::Rc};
+
+        use crate::{
+            attention_queue::AttentionItem, session_focus::test_adapter,
+            terminal_host::AttentionObservation,
+        };
+
+        for error in [None, Some(FocusError::Stale), Some(FocusError::Platform)] {
+            paired_session(|browser, view, owner, _, id, key| {
+                let owner = Rc::new(RefCell::new(std::mem::take(owner)));
+                assert!(
+                    owner
+                        .borrow()
+                        .publish_attention(
+                            id,
+                            &key,
+                            Some(AttentionObservation {
+                                item: AttentionItem::Completed("review".into()),
+                                first_observed_ns: None,
+                                hosted_waiting_sequence: None,
+                            })
+                        )
+                        .unwrap()
+                );
+
+                let route = |switch: &mut dyn FnMut()| {
+                    let registration = if error == Some(FocusError::Platform) {
+                        test_adapter::failing_registration()
+                    } else {
+                        test_adapter::ready_registration()
+                    };
+                    owner
+                        .borrow_mut()
+                        .register_view(Some(registration))
+                        .unwrap();
+                    let owner = Rc::clone(&owner);
+                    test_adapter::with_before_focus(
+                        move || {
+                            if error == Some(FocusError::Stale) {
+                                // Change the registered view after selection, while the
+                                // same owner still controls the same terminal.
+                                owner
+                                    .borrow_mut()
+                                    .register_view(Some(test_adapter::failing_registration()))
+                                    .unwrap();
+                            }
+                        },
+                        switch,
+                    );
+                };
+
+                route(&mut || {
+                    let result = open_key(browser, view, id, Some(&key));
+                    assert!(
+                        result
+                            == if error.is_some() {
+                                OpenOutcome::Failed
+                            } else {
+                                OpenOutcome::Jumped
+                            }
+                    );
+                });
+                assert_eq!(
+                    view.session_jump_failure
+                        .as_ref()
+                        .map(|failure| failure.error),
+                    error
+                );
+                assert_eq!(view.terminals.borrow().active, None);
+                assert!(owner.borrow().attention_control(id, &key).is_some());
+
+                route(&mut || attention::next(browser, view));
+                assert_eq!(
+                    view.attention.notice(),
+                    error.map(|_| "No reachable sessions need attention")
+                );
+                assert_eq!(view.terminals.borrow().active, None);
+                assert!(owner.borrow().attention_control(id, &key).is_some());
+
+                if error.is_some() {
+                    handle_jump_failure(browser, view, KeyCode::Tab.into());
+                    handle_jump_failure(browser, view, KeyCode::Enter.into());
+                    assert_eq!(view.terminals.borrow().active, Some(id));
+                    assert!(
+                        view.terminals
+                            .borrow()
+                            .attention_control(id, &key)
+                            .is_none()
+                    );
+                    assert!(owner.borrow().attention_control(id, &key).is_some());
+                }
+            });
         }
     }
 
@@ -868,10 +969,7 @@ pub(super) mod tests {
                     .unwrap();
                     let manager = view.terminals.get_mut();
                     manager
-                        .register_view(Some(PlatformRegistration {
-                            version: REGISTRATION_VERSION,
-                            payload: "{}".into(),
-                        }))
+                        .register_view(Some(PlatformRegistration::test_raw(1, "{}")))
                         .unwrap();
                     manager.area = Rect::new(0, 0, 80, 20);
                     manager
@@ -1077,10 +1175,7 @@ pub(super) mod tests {
                           label: &str,
                           session: &crate::domain::SessionSummary| {
                 manager
-                    .register_view(Some(PlatformRegistration {
-                        version: REGISTRATION_VERSION,
-                        payload: "{}".into(),
-                    }))
+                    .register_view(Some(PlatformRegistration::test_raw(1, "{}")))
                     .unwrap();
                 manager.area = Rect::new(0, 0, 80, 10);
                 manager.launch(

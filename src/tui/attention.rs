@@ -734,7 +734,6 @@ mod tests {
             browser::{NativeWaiting, SourceSpec, Update},
             config::SourceConfig,
             domain::{LaunchCommand, ProviderId, SourceId},
-            session_focus::REGISTRATION_VERSION,
             terminal_host::{
                 DestinationLookup, PlatformRegistration, tests::with_test_connections,
             },
@@ -788,10 +787,10 @@ os.read(0, 1)
             });
         };
         let open = |mut manager: Manager, key: &SessionKey, command, args: Vec<String>| {
-            manager.register_view(Some(PlatformRegistration {
-                version: REGISTRATION_VERSION,
-                payload: r#"{"version":1,"window":{"instance":"fixture","stable_id":"abc"},"pane":null}"#.into(),
-            })).unwrap();
+            manager.register_view(Some(PlatformRegistration::test_raw(
+                1,
+                r#"{"version":1,"window":{"instance":"fixture","stable_id":"abc"},"pane":null}"#,
+            ))).unwrap();
             manager
                 .launch(
                     &LaunchCommand {

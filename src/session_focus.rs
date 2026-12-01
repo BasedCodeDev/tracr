@@ -1,7 +1,30 @@
 //! Resolve and activate the local terminal displaying a Tracr view.
 
-pub const REGISTRATION_VERSION: u16 = 1;
-pub const MAX_DESTINATION_BYTES: usize = 1024;
+use serde::{Deserialize, Serialize};
+
+const MAX_WIRE_PAYLOAD: usize = 4096;
+
+/// Serialized by the terminal host. Only the focus layer interprets its contents.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct PlatformRegistration {
+    version: u16,
+    payload: String,
+}
+
+impl PlatformRegistration {
+    /// Apply the existing IPC envelope bounds without probing any platform.
+    pub(crate) fn fits_host_wire(&self) -> bool {
+        self.version != 0 && self.payload.len() <= MAX_WIRE_PAYLOAD
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_raw(version: u16, payload: impl Into<String>) -> Self {
+        Self {
+            version,
+            payload: payload.into(),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum FocusError {
@@ -15,41 +38,72 @@ pub enum FocusError {
     Platform,
 }
 
-/// Capture an opaque destination from this TUI's terminal. Call with a live tty.
-pub fn discover_current() -> Result<String, FocusError> {
-    #[cfg(target_os = "linux")]
-    {
-        linux::discover_current()
+trait FocusAdapter {
+    fn registration_version(&self) -> u16;
+    fn discover(&self) -> Result<String, FocusError>;
+    fn supports_payload(&self, payload: &str) -> bool;
+    fn focus(
+        &self,
+        payload: &str,
+        revalidate: &mut dyn FnMut() -> Result<(), FocusError>,
+    ) -> Result<(), FocusError>;
+}
+
+#[cfg(target_os = "linux")]
+fn native_adapter() -> Option<&'static dyn FocusAdapter> {
+    Some(&linux::Adapter)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn native_adapter() -> Option<&'static dyn FocusAdapter> {
+    None
+}
+
+fn adapter_for(registration: &PlatformRegistration) -> Option<&'static dyn FocusAdapter> {
+    #[cfg(test)]
+    if registration.version == test_adapter::Adapter.registration_version() {
+        return Some(&test_adapter::Adapter);
     }
-    #[cfg(not(target_os = "linux"))]
-    Err(FocusError::Unsupported)
+    native_adapter().filter(|adapter| registration.version == adapter.registration_version())
+}
+
+/// Capture an opaque destination from this TUI's terminal. Call with a live tty.
+pub(crate) fn discover_current() -> Result<PlatformRegistration, FocusError> {
+    let adapter = native_adapter().ok_or(FocusError::Unsupported)?;
+    Ok(PlatformRegistration {
+        version: adapter.registration_version(),
+        payload: adapter.discover()?,
+    })
+}
+
+/// Check the envelope for Actions. Activation checks the payload when selected.
+pub(crate) fn recognizes_registration(registration: &PlatformRegistration) -> bool {
+    adapter_for(registration).is_some()
 }
 
 /// Check the adapter's schema without contacting the compositor or multiplexer.
-pub(crate) fn supports_registration(version: u16, destination: &str) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        version == REGISTRATION_VERSION && linux::decode(destination).is_ok()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (version, destination);
-        false
-    }
+pub(crate) fn supports_registration(registration: &PlatformRegistration) -> bool {
+    adapter_for(registration).is_some_and(|adapter| adapter.supports_payload(&registration.payload))
 }
 
 /// Revalidate the hosted view immediately before each focus dispatch.
-pub fn focus_if(destination: &str, revalidate: impl FnMut() -> bool) -> Result<(), FocusError> {
-    #[cfg(target_os = "linux")]
-    {
-        linux::focus(destination, revalidate)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (destination, revalidate);
-        Err(FocusError::Unsupported)
-    }
+pub(crate) fn focus_if(
+    registration: &PlatformRegistration,
+    mut revalidate: impl FnMut() -> bool,
+) -> Result<(), FocusError> {
+    adapter_for(registration)
+        .ok_or(FocusError::Unsupported)?
+        .focus(&registration.payload, &mut || {
+            if revalidate() {
+                Ok(())
+            } else {
+                Err(FocusError::Stale)
+            }
+        })
 }
+
+#[cfg(test)]
+pub(crate) mod test_adapter;
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -66,7 +120,10 @@ mod linux {
     use serde::{Deserialize, Serialize, de::DeserializeOwned};
     use serde_json::{Value, json};
 
-    use super::{FocusError, MAX_DESTINATION_BYTES, REGISTRATION_VERSION};
+    use super::{FocusAdapter, FocusError};
+
+    const REGISTRATION_VERSION: u16 = 1;
+    const MAX_DESTINATION_BYTES: usize = 1024;
 
     const IPC_TIMEOUT: Duration = Duration::from_millis(500);
     const MAX_REPLY_BYTES: u64 = 4 * 1024 * 1024;
@@ -74,7 +131,7 @@ mod linux {
 
     #[derive(Debug, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
-    pub(super) struct Destination {
+    struct Destination {
         version: u16,
         window: Option<Window>,
         pane: Option<Pane>,
@@ -418,7 +475,7 @@ mod linux {
         parse(result["pane"].take())
     }
 
-    pub(super) fn discover_current() -> Result<String, FocusError> {
+    fn discover_current() -> Result<String, FocusError> {
         let tty = io::stdout();
         if !tty.is_terminal() || environment("TMUX").is_some() || environment("STY").is_some() {
             return Err(FocusError::Unsupported);
@@ -486,7 +543,7 @@ mod linux {
         Ok(encoded)
     }
 
-    pub(super) fn decode(encoded: &str) -> Result<Destination, FocusError> {
+    fn decode(encoded: &str) -> Result<Destination, FocusError> {
         if encoded.len() > MAX_DESTINATION_BYTES {
             return Err(FocusError::Unsupported);
         }
@@ -524,14 +581,14 @@ mod linux {
     fn focus_window(
         platform: &impl Platform,
         window: &Window,
-        revalidate: &mut impl FnMut() -> bool,
+        revalidate: &mut dyn FnMut() -> Result<(), FocusError>,
     ) -> Result<(), FocusError> {
         let selector = format!("stableid:{}", window.stable_id);
         let lua = format!("hl.dsp.focus({{ window = \"{selector}\" }})");
-        verify_registration(revalidate)?;
+        revalidate()?;
         let mut reply = platform.hyprctl(&["dispatch", &lua])?;
         if reply.trim() == "Invalid dispatcher" {
-            verify_registration(revalidate)?;
+            revalidate()?;
             reply = platform.hyprctl(&["dispatch", "focuswindow", &selector])?;
         }
         if reply.trim() == "ok" {
@@ -566,10 +623,10 @@ mod linux {
     fn focus_pane(
         platform: &impl Platform,
         pane: &Pane,
-        revalidate: &mut impl FnMut() -> bool,
+        revalidate: &mut dyn FnMut() -> Result<(), FocusError>,
     ) -> Result<(), FocusError> {
         verify_herdr_pane(platform, pane)?;
-        verify_registration(revalidate)?;
+        revalidate()?;
         let selected = pane_info(platform, &pane.socket, "pane.focus", &pane.pane_id)?;
         if selected.pane_id != pane.pane_id || selected.terminal_id != pane.terminal_id {
             return Err(FocusError::Stale);
@@ -586,20 +643,12 @@ mod linux {
         Err(FocusError::Platform)
     }
 
-    fn verify_registration(revalidate: &mut impl FnMut() -> bool) -> Result<(), FocusError> {
-        if revalidate() {
-            Ok(())
-        } else {
-            Err(FocusError::Stale)
-        }
-    }
-
     fn activate(
         platform: &impl Platform,
         destination: Destination,
         instance: Option<&str>,
         caller_socket: Option<&str>,
-        revalidate: &mut impl FnMut() -> bool,
+        revalidate: &mut dyn FnMut() -> Result<(), FocusError>,
     ) -> Result<(), FocusError> {
         if let Some(window) = &destination.window {
             if instance != Some(window.instance.as_str()) {
@@ -624,21 +673,38 @@ mod linux {
         Ok(())
     }
 
-    pub(super) fn focus(
-        encoded: &str,
-        mut revalidate: impl FnMut() -> bool,
-    ) -> Result<(), FocusError> {
-        let instance = environment("HYPRLAND_INSTANCE_SIGNATURE");
-        let caller_socket = (environment("HERDR_ENV").as_deref() == Some("1"))
-            .then(|| environment("HERDR_SOCKET_PATH"))
-            .flatten();
-        activate(
-            &Local,
-            decode(encoded)?,
-            instance.as_deref(),
-            caller_socket.as_deref(),
-            &mut revalidate,
-        )
+    pub(super) struct Adapter;
+
+    impl FocusAdapter for Adapter {
+        fn registration_version(&self) -> u16 {
+            REGISTRATION_VERSION
+        }
+
+        fn discover(&self) -> Result<String, FocusError> {
+            discover_current()
+        }
+
+        fn supports_payload(&self, payload: &str) -> bool {
+            decode(payload).is_ok()
+        }
+
+        fn focus(
+            &self,
+            payload: &str,
+            revalidate: &mut dyn FnMut() -> Result<(), FocusError>,
+        ) -> Result<(), FocusError> {
+            let instance = environment("HYPRLAND_INSTANCE_SIGNATURE");
+            let caller_socket = (environment("HERDR_ENV").as_deref() == Some("1"))
+                .then(|| environment("HERDR_SOCKET_PATH"))
+                .flatten();
+            activate(
+                &Local,
+                decode(payload)?,
+                instance.as_deref(),
+                caller_socket.as_deref(),
+                revalidate,
+            )
+        }
     }
 
     #[cfg(test)]
@@ -821,7 +887,7 @@ mod linux {
                         destination(),
                         Some("hypr-instance"),
                         None,
-                        &mut || true
+                        &mut || Ok(())
                     ),
                     Ok(())
                 );
@@ -838,7 +904,7 @@ mod linux {
                     destination(),
                     Some("different"),
                     None,
-                    &mut || true
+                    &mut || Ok(())
                 ),
                 Err(FocusError::Stale)
             );
@@ -852,7 +918,7 @@ mod linux {
                     destination(),
                     Some("hypr-instance"),
                     None,
-                    &mut || true
+                    &mut || Ok(())
                 ),
                 Err(FocusError::Stale)
             );
@@ -868,7 +934,7 @@ mod linux {
                     destination(),
                     Some("hypr-instance"),
                     None,
-                    &mut || true
+                    &mut || Ok(())
                 ),
                 Err(FocusError::Platform)
             );
@@ -888,7 +954,7 @@ mod linux {
                     destination(),
                     Some("hypr-instance"),
                     None,
-                    &mut || false
+                    &mut || Err(FocusError::Stale)
                 ),
                 Err(FocusError::Stale),
             );
@@ -898,7 +964,7 @@ mod linux {
                 (vec!["-j", "clients"], CLIENTS),
                 (vec!["dispatch", DISPATCH], "Invalid dispatcher"),
             ]);
-            let mut decisions = [true, false].into_iter();
+            let mut decisions = [Ok(()), Err(FocusError::Stale)].into_iter();
             assert_eq!(
                 activate(
                     &platform,
@@ -967,7 +1033,7 @@ mod linux {
                         herdr_destination(),
                         Some("hypr-instance"),
                         None,
-                        &mut || true
+                        &mut || Ok(())
                     ),
                     expected
                 );
@@ -986,11 +1052,44 @@ mod linux {
                     destination,
                     None,
                     Some("/tmp/herdr.sock"),
-                    &mut || true
+                    &mut || Ok(())
                 ),
                 Err(FocusError::Stale)
             );
             platform.assert_finished();
+        }
+
+        #[test]
+        fn linux_registration_keeps_the_existing_wire_format() {
+            use super::super::{
+                PlatformRegistration, recognizes_registration, supports_registration,
+            };
+
+            const PAYLOAD: &str = r#"{"version":1,"window":{"instance":"hypr-instance","stable_id":"180000ab"},"pane":{"socket":"/tmp/herdr.sock","server":{"device":8,"inode":9},"client":{"socket_inode":10,"pid":11},"pane_id":"w8:p2","terminal_id":"t42"}}"#;
+            let registration =
+                PlatformRegistration::test_raw(1, encode(herdr_destination()).unwrap());
+            assert_eq!(registration.payload, PAYLOAD);
+            let serialized = serde_json::to_string(&registration).unwrap();
+            assert_eq!(
+                serialized,
+                format!(
+                    r#"{{"version":1,"payload":{}}}"#,
+                    serde_json::to_string(PAYLOAD).unwrap()
+                )
+            );
+            let received = serde_json::from_str::<PlatformRegistration>(&serialized).unwrap();
+            assert!(received.fits_host_wire());
+            assert!(recognizes_registration(&received));
+            assert!(supports_registration(&received));
+            assert!(recognizes_registration(&PlatformRegistration::test_raw(
+                1, "{}"
+            )));
+            assert!(!supports_registration(&PlatformRegistration::test_raw(
+                1, "{}"
+            )));
+            assert!(!recognizes_registration(&PlatformRegistration::test_raw(
+                2, PAYLOAD
+            )));
         }
 
         #[test]

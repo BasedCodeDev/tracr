@@ -33,6 +33,7 @@ use std::{
 
 pub(crate) mod attention;
 pub(crate) mod checkout_preview;
+pub(crate) use crate::session_focus::PlatformRegistration;
 pub(crate) use attention::{AttentionDestination, AttentionObservation, MAX_ATTENTION_EXCLUSIONS};
 
 pub(crate) const VERSION: u16 = 5;
@@ -44,7 +45,6 @@ const MAX_REQUEST: usize = 32 * 1024 * 1024;
 const MAX_REPLY: usize = 128 * 1024 * 1024;
 const DEADLINE: Duration = Duration::from_secs(2);
 const MAX_CLIENTS: usize = 64;
-const MAX_PLATFORM_PAYLOAD: usize = 4096;
 
 pub(crate) type Shared = Rc<RefCell<Client>>;
 
@@ -176,13 +176,6 @@ pub(crate) struct Display {
     pub screen: vt100::ScreenView,
     pub modes: Modes,
     pub alternate_scroll: bool,
-}
-
-/// The platform adapter owns the schema and interpretation of this payload.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-pub(crate) struct PlatformRegistration {
-    pub version: u16,
-    pub payload: String,
 }
 
 /// A snapshot of an exact display and controller. Revalidate before platform activation.
@@ -1172,9 +1165,10 @@ impl Host {
                 Ok(Reply::Ok)
             }
             Request::RegisterView(platform) => {
-                if platform.as_ref().is_some_and(|platform| {
-                    platform.version == 0 || platform.payload.len() > MAX_PLATFORM_PAYLOAD
-                }) {
+                if platform
+                    .as_ref()
+                    .is_some_and(|platform| !platform.fits_host_wire())
+                {
                     return Err(io::Error::other(
                         "Invalid terminal view platform registration",
                     ));
@@ -1544,10 +1538,7 @@ pub(crate) mod tests {
     }
 
     fn register(host: &mut Host, client: u64, payload: &str) -> u64 {
-        let request = Request::RegisterView(Some(PlatformRegistration {
-            version: 1,
-            payload: payload.into(),
-        }));
+        let request = Request::RegisterView(Some(PlatformRegistration::test_raw(1, payload)));
         let Reply::Registered { view: id, .. } = host.request(client, request).unwrap() else {
             panic!("view did not register");
         };
@@ -1738,10 +1729,7 @@ pub(crate) mod tests {
     fn registry_lifetime_follows_the_command_connections() {
         with_test_views(|mut first, mut second, first_worker| {
             let first_view = first
-                .register_view(Some(PlatformRegistration {
-                    version: 1,
-                    payload: "{}".into(),
-                }))
+                .register_view(Some(PlatformRegistration::test_raw(1, "{}")))
                 .unwrap();
             assert_ne!(first_view, second.register_view(None).unwrap());
 
@@ -1908,10 +1896,7 @@ pub(crate) mod tests {
             .is_err()
         );
         assert_ne!(register(&mut host, 1, "{}"), register(&mut host, 2, "{}"));
-        let oversized = PlatformRegistration {
-            version: 1,
-            payload: "é".repeat(MAX_PLATFORM_PAYLOAD / 2 + 1),
-        };
+        let oversized = PlatformRegistration::test_raw(1, "é".repeat(2049));
         assert!(
             host.request(1, Request::RegisterView(Some(oversized)))
                 .is_err()
@@ -1927,7 +1912,10 @@ pub(crate) mod tests {
         assert_eq!(selected.view, 1);
         assert_eq!(selected.terminal, first.id);
         assert_eq!(selected.key, Some(key));
-        assert_eq!(selected.platform.as_ref().unwrap().payload, "{}");
+        assert_eq!(
+            selected.platform,
+            Some(PlatformRegistration::test_raw(1, "{}"))
+        );
         assert!(valid(&mut host, 2, &selected));
         assert_eq!(
             host.manager
