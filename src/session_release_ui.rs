@@ -267,7 +267,7 @@ impl Modal {
                 }
                 Event::Close => Action::CloseSessionRelease,
                 Event::FollowUp => Action::ReviewReleaseFollowUp,
-                Event::None => Action::Continue,
+                Event::None | Event::DismissProjectPrompt => Action::Continue,
             };
         }
         let limit = self.scroll_limit.get();

@@ -4,6 +4,7 @@ use std::{
     collections::BTreeMap,
     fs,
     io::{self, Write},
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
 };
 
@@ -115,6 +116,67 @@ pub fn mark_drawer_shortcut_learned(browser_state: &Path) -> io::Result<()> {
         Ok(file) => file.sync_all(),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
         Err(error) => Err(error),
+    }
+}
+
+fn project_prompt_preference(
+    browser_state: &Path,
+    common_dir: &Path,
+) -> io::Result<(PathBuf, PathBuf)> {
+    let identity = fs::canonicalize(common_dir)?;
+    let hash = identity
+        .as_os_str()
+        .as_bytes()
+        .iter()
+        .fold(0x6c62272e07bb014262b821756295c58du128, |hash, byte| {
+            (hash ^ u128::from(*byte)).wrapping_mul(0x0000000001000000000000000000013b)
+        });
+    let path = browser_state
+        .with_file_name("project-prompt-dismissals")
+        .join(format!("{hash:032x}"));
+    Ok((path, identity))
+}
+
+fn read_project_prompt_preference(path: &Path, identity: &Path) -> io::Result<bool> {
+    match fs::read(path) {
+        Ok(contents) if contents == identity.as_os_str().as_bytes() => Ok(true),
+        Ok(_) => Err(io::Error::other(
+            "Project prompt preference has a different repository identity",
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn project_prompt_dismissed(
+    browser_state: &Path,
+    common_dir: &Path,
+) -> io::Result<bool> {
+    let (path, identity) = project_prompt_preference(browser_state, common_dir)?;
+    read_project_prompt_preference(&path, &identity)
+}
+
+pub(crate) fn dismiss_project_prompt(browser_state: &Path, common_dir: &Path) -> io::Result<()> {
+    let (path, identity) = project_prompt_preference(browser_state, common_dir)?;
+    if read_project_prompt_preference(&path, &identity)? {
+        return Ok(());
+    }
+    let directory = path
+        .parent()
+        .ok_or_else(|| io::Error::other("Preference path has no parent"))?;
+    fs::create_dir_all(directory)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+    temporary.write_all(identity.as_os_str().as_bytes())?;
+    temporary.as_file().sync_all()?;
+    match temporary.persist_noclobber(&path) {
+        Ok(_) => Ok(()),
+        Err(error)
+            if error.error.kind() == io::ErrorKind::AlreadyExists
+                && read_project_prompt_preference(&path, &identity)? =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error.error),
     }
 }
 

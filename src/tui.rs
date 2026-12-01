@@ -6420,6 +6420,7 @@ pub enum Action {
     CopyErrorReport,
     ImportProjectLauncher,
     ConfirmStartupProject,
+    DismissStartupProject,
     CopyInformation,
     CloseInformation,
     Continue,
@@ -7170,16 +7171,54 @@ async fn startup_project_prompt(
     if checkout.initialized()? {
         return Ok(None);
     }
+    let preference_error = match browser.state_path.as_deref() {
+        Some(state) => match crate::state::project_prompt_dismissed(state, &checkout.common_dir) {
+            Ok(true) => return Ok(None),
+            Ok(false) => None,
+            Err(error) => Some(format!("Could not read the prompt preference: {error}")),
+        },
+        None => None,
+    };
     let mut dialog = crate::error_dialog::ErrorDialog::information(
         "Create agent project?",
-        format!(
-            "Create an agent project in {}? Tracr will save new conversation turns there as transcript files.",
-            safe_text(&checkout.root.display().to_string()),
-        ),
+        startup_project_body(&checkout, preference_error.as_deref()),
     );
-    dialog.set_follow_up("Create project");
+    dialog.button_focus = 0;
     dialog.project_startup = Some(checkout);
     Ok(Some(dialog))
+}
+
+fn startup_project_body(checkout: &crate::project::Checkout, warning: Option<&str>) -> String {
+    let mut body = format!(
+        "Create an agent project in {}? Tracr will save new conversation turns as transcript files.\n\nYou can create an agent project later from Folders → ? (Actions) → Create project. Don’t ask again applies to this repository and its linked worktrees.",
+        safe_text(&checkout.root.display().to_string()),
+    );
+    if let Some(warning) = warning {
+        body.push_str("\n\n");
+        body.push_str(&safe_text(warning));
+    }
+    body
+}
+
+fn dismiss_startup_project(browser: &Browser, view: &mut View) {
+    let Some(dialog) = view.error_dialog.as_mut() else {
+        return;
+    };
+    let Some(checkout) = dialog.project_startup.as_ref() else {
+        return;
+    };
+    let result = browser
+        .state_path
+        .as_deref()
+        .ok_or_else(|| std::io::Error::other("Local Tracr state is unavailable"))
+        .and_then(|state| crate::state::dismiss_project_prompt(state, &checkout.common_dir));
+    match result {
+        Ok(()) => view.error_dialog = None,
+        Err(error) => dialog.set_body(startup_project_body(
+            checkout,
+            Some(&format!("Could not save the prompt preference: {error}")),
+        )),
+    }
 }
 
 async fn confirm_startup_project(view: &mut View) {
@@ -7708,6 +7747,9 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
     if let Some(dialog) = view.error_dialog.as_mut() {
         match dialog.key(key) {
             crate::error_dialog::Event::Copy => return Action::CopyErrorReport,
+            crate::error_dialog::Event::DismissProjectPrompt => {
+                return Action::DismissStartupProject;
+            }
             crate::error_dialog::Event::Close => view.error_dialog = None,
             crate::error_dialog::Event::FollowUp if dialog.project_startup.is_some() => {
                 return Action::ConfirmStartupProject;
@@ -7790,7 +7832,9 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
         match info.key(key) {
             crate::error_dialog::Event::Copy => info.copy_report(),
             crate::error_dialog::Event::Close => view.commit_info = None,
-            crate::error_dialog::Event::None | crate::error_dialog::Event::FollowUp => {}
+            crate::error_dialog::Event::None
+            | crate::error_dialog::Event::FollowUp
+            | crate::error_dialog::Event::DismissProjectPrompt => {}
         }
         return Action::Continue;
     }
@@ -7816,7 +7860,9 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
                 view.info = None;
                 return Action::CloseInformation;
             }
-            crate::error_dialog::Event::None | crate::error_dialog::Event::FollowUp => {
+            crate::error_dialog::Event::None
+            | crate::error_dialog::Event::FollowUp
+            | crate::error_dialog::Event::DismissProjectPrompt => {
                 return Action::Continue;
             }
         }
@@ -10265,6 +10311,7 @@ pub async fn run_with_browser_settings(
                         }
                         Action::ImportProjectLauncher => import_project_launcher(&mut view).await,
                         Action::ConfirmStartupProject => confirm_startup_project(&mut view).await,
+                        Action::DismissStartupProject => dismiss_startup_project(&browser, &mut view),
                         Action::CreateProject | Action::NewProjectSession => {
                             handle_project_action(action, &mut browser, &mut view).await;
                         }
@@ -12982,6 +13029,51 @@ mod cleanup_tests {
                 .any(|entry| entry.command == Command::NewProjectSession)
         );
         view.git_focus = false;
+
+        browser.launch_folder = Some(folder.join("nested"));
+        let state = temp.path().join("state/browser-state.json");
+        let blocked = temp.path().join("blocked");
+        std::fs::write(&blocked, "").unwrap();
+        browser.state_path = Some(blocked.join("browser-state.json"));
+        view.error_dialog = startup_project_prompt(&browser).await.unwrap();
+        assert!(
+            view.error_dialog
+                .as_ref()
+                .unwrap()
+                .report()
+                .contains("from Folders")
+        );
+        let startup_key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        handle_area_key(&mut browser, &mut view, startup_key(KeyCode::BackTab));
+        assert_eq!(
+            handle_area_key(&mut browser, &mut view, startup_key(KeyCode::Enter)),
+            Action::DismissStartupProject
+        );
+        dismiss_startup_project(&browser, &mut view);
+        assert!(
+            view.error_dialog
+                .as_ref()
+                .unwrap()
+                .report()
+                .contains("Could not save")
+        );
+
+        browser.state_path = Some(state.clone());
+        dismiss_startup_project(&browser, &mut view);
+        assert!(view.error_dialog.is_none());
+        assert!(!folder.join(".aiproj").exists());
+        assert!(!linked.join(".aiproj").exists());
+        let mut restarted = entry_fixture(0, 1);
+        restarted.state_path = Some(state);
+        for launch in [folder.clone(), linked.clone()] {
+            restarted.launch_folder = Some(launch);
+            assert!(startup_project_prompt(&restarted).await.unwrap().is_none());
+        }
+        let other = temp.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        git_fixture(&other, &["init"]);
+        restarted.launch_folder = Some(other);
+        assert!(startup_project_prompt(&restarted).await.unwrap().is_some());
 
         let legacy = folder.join(".tracr-preview.toml");
         let launcher = folder.join(".aiproj/launcher");
