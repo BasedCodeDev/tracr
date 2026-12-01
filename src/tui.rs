@@ -7798,7 +7798,9 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
             match changes.dialog.key(key) {
                 crate::error_dialog::Event::Copy => changes.dialog.start_copy(),
                 crate::error_dialog::Event::Close => view.working_changes_dialog = None,
-                crate::error_dialog::Event::None | crate::error_dialog::Event::FollowUp => {}
+                crate::error_dialog::Event::None
+                | crate::error_dialog::Event::FollowUp
+                | crate::error_dialog::Event::DismissProjectPrompt => {}
             }
         }
         return Action::Continue;
