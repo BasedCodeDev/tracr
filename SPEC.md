@@ -1,6 +1,6 @@
 # Working changes in Git history
 
-- Status: Implemented. Feature acceptance passed. Baseline verifier repair in progress.
+- Status: Verified and ready for closeout.
 - Approval: The user approved this design and its acceptance criteria in the delivery conversation.
 - Worktree: `.worktrees/working-changes`
 - Feature branch: `working-changes`
@@ -51,8 +51,13 @@ Reviewed feature tip `79e75df78143823545abdab7c7267de9426b7a0c` against local `m
 - **Full verifier.** Eight stages failed on both the feature and the exact local main snapshot in this environment: Git lifecycle, inline terminal, terminal sharing, release, session release, worktree creation, worktree overlay and worktree discard. The feature had no additional failing stage. Git lifecycle and worktree overlay were independently reproduced on the baseline and timed out waiting for a fake worktree daemon. Fixing the wider terminal test suite is outside the approved feature.
 - **Evidence.** The comparative runs used `./scripts/check.sh --offline` with local socket access. Logs and the delayed-diff check are in checkout-local `.tmp/based-code/`. Using the fixture temp directory as `GIT_CEILING_DIRECTORIES` prevented Git discovery from finding the enclosing repository in unrelated fixtures.
 
-The full-verifier failures leave the based:test verdict incomplete and the local merge pending.
-
 ## Baseline repair
 
 The user approved repairing the pre-existing checks before merge. The Working changes behavior and acceptance criteria are unchanged. Repair tasks retain the behavioral coverage of the failing fixtures and must pass locally before the full verifier is rerun.
+
+## Final verification
+
+Verified feature tip `49f628f` against local `main` at `ed7ac79`. The index was clean. The only unstaged change was an unrelated deletion of `todo.txt`, outside the verified changes. All six tasks landed and their task branches and worktrees were removed.
+
+- `./scripts/check.sh --offline` passed all 43 stages, including the eight formerly failing fixtures and the dedicated Working changes acceptance test. The fixture repairs use disposable daemon readiness, current terminal dimensions, consistent mock titles and exact modal or graph assertions rather than relying on startup timing and unwrapped paths.
+- `git diff --check` passed. The approved AC1–AC8 evidence above still applies because the repair commits changed only test fixtures and workflow documentation.
