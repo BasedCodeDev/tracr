@@ -32,6 +32,7 @@ mod attention;
 pub(crate) mod bindings;
 pub(crate) mod mouse;
 mod session_navigation;
+mod working_changes;
 
 pub struct RelinkModal {
     pub session: crate::domain::SessionSummary,
@@ -638,6 +639,7 @@ pub struct View {
     pub git_hidden: bool,
     pub git_zoomed: bool,
     pub git_details: Option<crate::commit_info::Dialog>,
+    pub working_changes: Option<working_changes::Pane>,
     pub git_details_key: Option<(std::path::PathBuf, String)>,
     pub git_details_focused: bool,
     pub git_details_tab: usize,
@@ -734,6 +736,7 @@ impl Default for View {
             git_hidden: Default::default(),
             git_zoomed: false,
             git_details: None,
+            working_changes: None,
             git_details_key: None,
             git_details_focused: false,
             git_details_tab: 0,
@@ -1068,6 +1071,7 @@ impl View {
         }
         if !self.git_zoomed {
             self.git_details = None;
+            self.working_changes = None;
             self.git_details_key = None;
             self.git_details_focused = false;
             self.git_details_tab = 0;
@@ -2394,10 +2398,17 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
         } else {
             Padding::horizontal(1)
         };
-        let block = pane_block("Commit information", view.git_details_focused).padding(padding);
+        let title = if view.working_changes.is_some() {
+            "Working changes"
+        } else {
+            "Commit information"
+        };
+        let block = pane_block(title, view.git_details_focused).padding(padding);
         let inner = block.inner(area);
         frame.render_widget(block, area);
-        if let Some(info) = &view.git_details {
+        if let Some(pane) = &view.working_changes {
+            pane.draw(frame, inner, view.git_details_focused, hits);
+        } else if let Some(info) = &view.git_details {
             let controls = crate::modal::collect_controls(|| {
                 info.draw_panel_with_hints(
                     frame,
@@ -4052,7 +4063,11 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
                 } else if view.git_details_focused {
                     "Focus Git history"
                 } else if view.git_zoomed {
-                    "Focus commit details"
+                    if view.working_changes.is_some() {
+                        "Focus working changes"
+                    } else {
+                        "Focus commit details"
+                    }
                 } else {
                     "Commit information"
                 },
@@ -4132,19 +4147,41 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
                 GitUp | GitDown | GitLeft | GitRight | GitPageUp | GitPageDown | GitHome | GitEnd
             )
         });
-        for (code, shortcut, label) in [
-            (KeyCode::Left, "←", "Previous details tab"),
-            (KeyCode::Right, "→", "Next details tab"),
-            (KeyCode::Up, "↑ / k", "Scroll details up"),
-            (KeyCode::Down, "↓ / j", "Scroll details down"),
-            (KeyCode::PageUp, "PageUp", "Scroll details page up"),
-            (KeyCode::PageDown, "PageDown", "Scroll details page down"),
-            (KeyCode::Home, "Home", "Start of details"),
-            (KeyCode::End, "End", "End of details"),
-            (KeyCode::Char('c'), "c", "Copy commit details"),
-            (KeyCode::Char('y'), "y", "Copy commit hash"),
-        ] {
-            entries.push((CommitDetailsKey(code), "Commit details", shortcut, label));
+        let actions: &[(KeyCode, &str, &str)] = if let Some(pane) = &view.working_changes {
+            if pane.showing_diff() {
+                &[
+                    (KeyCode::Esc, "Esc", "Return to changed files"),
+                    (KeyCode::Up, "↑ / k", "Scroll diff up"),
+                    (KeyCode::Down, "↓ / j", "Scroll diff down"),
+                ]
+            } else {
+                &[
+                    (KeyCode::Enter, "Enter", "Open file diff"),
+                    (KeyCode::Up, "↑ / k", "Previous file"),
+                    (KeyCode::Down, "↓ / j", "Next file"),
+                ]
+            }
+        } else {
+            &[
+                (KeyCode::Left, "←", "Previous details tab"),
+                (KeyCode::Right, "→", "Next details tab"),
+                (KeyCode::Up, "↑ / k", "Scroll details up"),
+                (KeyCode::Down, "↓ / j", "Scroll details down"),
+                (KeyCode::PageUp, "PageUp", "Scroll details page up"),
+                (KeyCode::PageDown, "PageDown", "Scroll details page down"),
+                (KeyCode::Home, "Home", "Start of details"),
+                (KeyCode::End, "End", "End of details"),
+                (KeyCode::Char('c'), "c", "Copy commit details"),
+                (KeyCode::Char('y'), "y", "Copy commit hash"),
+            ]
+        };
+        let section = if view.working_changes.is_some() {
+            "Working changes"
+        } else {
+            "Commit details"
+        };
+        for &(code, shortcut, label) in actions {
+            entries.push((CommitDetailsKey(code), section, shortcut, label));
         }
     }
     entries.push((ToggleDrawer, "Navigation", "Alt+`", "Toggle Tracr drawer"));
@@ -4220,9 +4257,21 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
         });
         for entry in &mut entries {
             match entry.0 {
-                CyclePane | CyclePaneBack => entry.3 = "Switch Git / commit details",
+                CyclePane | CyclePaneBack => {
+                    entry.3 = if view.working_changes.is_some() {
+                        "Switch Git / working changes"
+                    } else {
+                        "Switch Git / commit details"
+                    }
+                }
                 PaneUp => entry.3 = "Focus Git Worktrees",
-                PaneDown => entry.3 = "Focus commit details",
+                PaneDown => {
+                    entry.3 = if view.working_changes.is_some() {
+                        "Focus working changes"
+                    } else {
+                        "Focus commit details"
+                    }
+                }
                 _ => {}
             }
         }
@@ -4329,7 +4378,25 @@ fn sync_git_details(browser: &Browser, view: &mut View) {
     if let Some(info) = &view.git_details {
         view.git_details_tab = info.selected_tab();
     }
-    // Keep the matching details while the graph itself retains its old preview.
+    // A pending checkout navigation cannot reuse the previous checkout’s changes.
+    let changes = view
+        .git_zoomed
+        .then(|| selected_working_changes(browser, view))
+        .flatten();
+    if view
+        .working_changes
+        .as_ref()
+        .map(working_changes::Pane::root)
+        != changes.as_deref()
+    {
+        view.working_changes = changes.map(|root| working_changes::Pane::new(root, browser));
+    }
+    if view.working_changes.is_some() {
+        view.git_details = None;
+        view.git_details_key = None;
+        return;
+    }
+    // The commit pane can retain details while the matching graph preview is visible.
     if view.git_zoomed && git_preview_pending(browser, view) {
         return;
     }
@@ -4466,7 +4533,10 @@ fn unavailable(command: Command, browser: &Browser, view: &View) -> Option<Strin
             Some("Select a concrete folder first.".into())
         }
         Command::CreateWorktree => worktree_unavailable(browser, view),
-        Command::CommitInfo if selected_commit(browser, view).is_none() => {
+        Command::CommitInfo
+            if selected_commit(browser, view).is_none()
+                && !(view.git_zoomed && selected_working_changes(browser, view).is_some()) =>
+        {
             Some("Select a visible Git commit first.".into())
         }
         Command::GitSelectWorktree if selected_working_changes(browser, view).is_some() => {
@@ -7579,6 +7649,13 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
         return Action::Continue;
     }
     if view.git_zoomed && view.git_details_focused && key.modifiers == KeyModifiers::NONE {
+        if view
+            .working_changes
+            .as_mut()
+            .is_some_and(|pane| pane.key(key))
+        {
+            return Action::Continue;
+        }
         if matches!(
             key.code,
             KeyCode::Esc | KeyCode::Backspace | KeyCode::Char('i')
@@ -8005,7 +8082,9 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
             open_help(browser, view);
         }
         Command::CommitDetailsKey(code) => {
-            if let Some(info) = view.git_details.as_mut() {
+            if let Some(pane) = &mut view.working_changes {
+                pane.key(KeyEvent::new(code, KeyModifiers::NONE));
+            } else if let Some(info) = view.git_details.as_mut() {
                 if matches!(
                     info.key(KeyEvent::new(code, KeyModifiers::NONE)),
                     crate::error_dialog::Event::Copy
@@ -8015,7 +8094,10 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
             }
         }
         Command::CommitInfo => {
-            if let Some((repository, oid)) = selected_commit(browser, view) {
+            if view.git_zoomed && selected_working_changes(browser, view).is_some() {
+                sync_git_details(browser, view);
+                view.git_details_focused = !view.git_details_focused;
+            } else if let Some((repository, oid)) = selected_commit(browser, view) {
                 if view.git_zoomed {
                     sync_git_details(browser, view);
                     view.git_details_focused = !view.git_details_focused;
@@ -8684,7 +8766,7 @@ pub async fn run_with_browser_settings(
                 || view.hidden_dialogs.info.as_ref().is_some_and(|i| i.dialog.copy_task.is_some());
             let hidden_tick = hidden_busy && now >= modal_deadline;
             if hidden_tick { modal_deadline = now + Duration::from_millis(100); }
-            let activity = view.session_release.as_ref().is_some_and(|modal| modal.ready()) || view.discard.as_ref().is_some_and(|modal| modal.ready()) || view.folder_navigation.ready(now, input_waiting) || hidden_tick || view.commit_info.as_ref().is_some_and(|info| info.ready()) || view.git_details.as_ref().is_some_and(|info| info.ready()) || reload_requested || view.worktree_create.as_ref().is_some_and(|modal| modal.ready()) || resized || (!defer_git && (candidates_dirty || git_discovery.needs_poll() || view.history.needs_poll())) || copy_ready || picker_ready || modal_timer
+            let activity = view.session_release.as_ref().is_some_and(|modal| modal.ready()) || view.discard.as_ref().is_some_and(|modal| modal.ready()) || view.folder_navigation.ready(now, input_waiting) || hidden_tick || view.commit_info.as_ref().is_some_and(|info| info.ready()) || view.git_details.as_ref().is_some_and(|info| info.ready()) || view.working_changes.as_ref().is_some_and(|pane| pane.ready(&browser)) || reload_requested || view.worktree_create.as_ref().is_some_and(|modal| modal.ready()) || resized || (!defer_git && (candidates_dirty || git_discovery.needs_poll() || view.history.needs_poll())) || copy_ready || picker_ready || modal_timer
                 || pending[usize::from(view.dialog_area)].as_ref().is_some_and(|p| p.task.is_finished())
                 || relink_task[usize::from(view.dialog_area)].as_ref().is_some_and(|task| task.is_finished()) || folder_task[usize::from(view.dialog_area)].as_ref().is_some_and(|task| task.is_finished())
                 || !relink_rx[usize::from(view.dialog_area)].is_empty() || !folder_rx[usize::from(view.dialog_area)].is_empty()
@@ -9081,6 +9163,7 @@ pub async fn run_with_browser_settings(
             sync_terminal_view(&browser, &view);
             sync_git_details(&browser, &mut view);
             if let Some(info) = view.git_details.as_mut() { info.tick().await; }
+            if let Some(pane) = view.working_changes.as_mut() { pane.tick(&browser).await; }
             let frame_timing = trace.span("ui_draw_frame");
             let size = terminal.size()?;
             let folder_rows = view.folder_rows(&browser);

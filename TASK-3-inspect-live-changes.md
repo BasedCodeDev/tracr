@@ -15,3 +15,8 @@ Run focused TUI and backend tests. Use a terminal acceptance fixture for the nor
 
 - Branch: `based-task/working-changes/task-3`
 - Worktree: `/home/seb/Work/Based.Tracr/.worktrees/working-changes-task-3`
+
+- Added a checkout-keyed pane with cancellable status and diff reads, file grouping, list and patch scrolling, and split keyboard and mouse focus. Returning to a commit restores the selected commit tab.
+- `cargo fmt --all -- --check` and `cargo clippy --offline --locked --all-targets -- -D warnings` passed.
+- `cargo test --offline --locked --lib git_` passed 80 tests with one manual test ignored. `cargo test --offline --locked --lib working_changes` passed all three tests. `cargo test --offline --locked --test git_render` passed ten tests with one manual case ignored.
+- The new Working changes PTY fixture passed both staged and unstaged patches, twice-refreshed contents with unchanged counts, stage and commit to clean transitions, and detached-checkout isolation with click-to-open. The Git sessions and stash-history PTY regressions passed.

@@ -269,7 +269,7 @@ fn reference_and_session_rows_preserve_topology_across_every_fixture_and_prefix(
                     .flat_map(|c| std::iter::repeat_n(c.oid.as_str(), count))
                     .collect();
                 let reference_count = usize::from(count > 0) * 2;
-                let presented = compose_rows(&rows, &tails, &session_oids, |_, sessions| {
+                let presented = compose_rows(&rows, &tails, &session_oids, None, |_, sessions| {
                     let heading = || ratatui::text::Line::from("[branch]");
                     match sessions {
                         [] => vec![],
@@ -304,6 +304,7 @@ fn reference_and_session_rows_preserve_topology_across_every_fixture_and_prefix(
                 graph.boundary = None;
                 for row in presented {
                     let (spans, oid) = match row {
+                        Row::WorkingChanges { .. } => unreachable!("fixture has no checkout"),
                         Row::Graph(i) => {
                             let row = &rows[i];
                             if let Some(oid) = &row.oid {

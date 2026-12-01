@@ -357,6 +357,11 @@ With fewer than 12 content rows, only the focused drawer panel is shown.
   to the originating area.
 - Page Up / Page Down move by one visible page in lists, search results, and pickers.
   Home / End select the first / last item.
+- Select **Working changes** above the selected checkout’s HEAD and press `z`
+  to see its staged, unstaged, and untracked files. Press `Tab` to focus the
+  right pane, then select a file and press `Enter` to view its diff. You can
+  also click a file. `Esc` returns from the diff to the file list. The pane
+  updates as files change and stays available when the checkout is clean.
 - Git Worktrees anchors the default branch's first-parent history in the leftmost
   graph lane and colors that lane and its branch label cyan. Other graph lanes use
   the remaining colors. Detection prefers local `main`, then `master`, then
@@ -373,7 +378,7 @@ With fewer than 12 content rows, only the focused drawer panel is shown.
   The top-right `↑` border marker indicates rows above the preview; the
   bottom-right `↓` indicates rows below it or more history available to load.
 - With Git focused, `z` opens Git history on the left and a compact commit
-  information panel on the right. Details follow the selected commit automatically,
+  information panel on the right when a commit is selected. Commit details follow the selection,
   including the related commit for branch labels and session rows, and keeps your
   chosen Overview, Files or Details tab as you browse. Each new commit
   starts at the top of that tab. While a new commit loads, the previous details

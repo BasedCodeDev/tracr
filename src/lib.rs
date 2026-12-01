@@ -62,8 +62,8 @@ pub mod dev_reload;
 
 pub mod terminal_recovery;
 
-pub mod worktree_status;
 pub(crate) mod working_changes;
+pub mod worktree_status;
 
 pub mod inline_terminal;
 
