@@ -1,6 +1,6 @@
 # Working changes in Git history
 
-- Status: Implemented. Feature acceptance passed. Full verifier failed on existing baseline failures in this environment.
+- Status: Implemented. Feature acceptance passed. Baseline verifier repair in progress.
 - Approval: The user approved this design and its acceptance criteria in the delivery conversation.
 - Worktree: `.worktrees/working-changes`
 - Feature branch: `working-changes`
@@ -52,3 +52,7 @@ Reviewed feature tip `79e75df78143823545abdab7c7267de9426b7a0c` against local `m
 - **Evidence.** The comparative runs used `./scripts/check.sh --offline` with local socket access. Logs and the delayed-diff check are in checkout-local `.tmp/based-code/`. Using the fixture temp directory as `GIT_CEILING_DIRECTORIES` prevented Git discovery from finding the enclosing repository in unrelated fixtures.
 
 The full-verifier failures leave the based:test verdict incomplete and the local merge pending.
+
+## Baseline repair
+
+The user approved repairing the pre-existing checks before merge. The Working changes behavior and acceptance criteria are unchanged. Repair tasks retain the behavioral coverage of the failing fixtures and must pass locally before the full verifier is rerun.
