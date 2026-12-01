@@ -45,6 +45,19 @@ with tempfile.TemporaryDirectory(prefix='tracr-git-sessions-') as tmp:
         start = t.line(0, 0, cols).find('Commit information')
         return start >= 0 and subject in t.line(2, start, cols)
 
+    def select_session_anchor():
+        # The cached graph can show focus while navigation is still blocked.
+        # Wait for Home's actual selection before opening the action menu.
+        deadline = time.monotonic() + 15
+        while True:
+            t.send(b'\x1b[H')
+            try:
+                t.expect_selected_commit('Session anchor', timeout=.5)
+                return
+            except AssertionError:
+                if time.monotonic() >= deadline:
+                    raise
+
     try:
         t.expect('Sessions')
         t.resize(40, 119)
@@ -155,14 +168,14 @@ with tempfile.TemporaryDirectory(prefix='tracr-git-sessions-') as tmp:
         t.inspect('ID: first')
         t.send(b'\x1b`')
         t.expect_focus('Git Worktrees')
-        t.send(b'\x1b[H')
+        select_session_anchor()
         t.expect_action('Select worktree folder')
         t.send(b'\x1b[B')
         t.expect_action('Open session')
         settings({'type': 'notLoaded'})
         # This fixture has one annotated session; wait for its connector regardless of status.
         t.wait(lambda: '└─ ' not in t.text())
-        t.send(b'\x1b[H')  # Select the commit after the live session disappears.
+        select_session_anchor()
         t.expect_action('Select worktree folder')
         settings({'type': 'idle'})
         t.expect('Idle · Task first')

@@ -21,6 +21,7 @@ Verify a dirty sibling at an older commit while browsing main, dirty worktrees s
 - `cargo test --locked --offline --lib git_` passed 81 tests with one manual case ignored. `cargo test --locked --offline --lib worktree_status` passed two tests. `cargo test --locked --offline --test git_render` passed 11 tests with one manual case ignored.
 - `cargo fmt --all -- --check`, `cargo clippy --locked --offline --all-targets -- -D warnings`, `cargo build --locked --offline`, and `git diff --check` passed.
 - `working_changes_check.py`, `git_lifecycle_check.py`, and `git_sessions_check.py` passed with a task-built binary, local PTY and socket access, and checkout-local fixtures. The Working changes fixture selects checkout labels explicitly at a shared HEAD and verifies that committing removes the main node and selects the new commit.
+- Reproduced the coordinator's Git sessions timing failure against the same binary in three of four runs. After reopening the drawer, the fixture now waits for the rendered selected commit before testing Actions and retries Home while the graph is settling. It still verifies the different commit and session action routes. All four reruns passed, and an instrumented fifth run observed an initial Home that did not move selection before the retry succeeded.
 
 ## Original attempt
 
