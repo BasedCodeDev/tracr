@@ -3,7 +3,7 @@
 - Feature: working-changes
 - Criteria: AC2, AC3, AC4, AC6, AC7, AC8
 - Dependencies: 1, 2
-- Status: in progress
+- Status: done
 
 Show the working-changes details in the zoomed Git right pane while the checkout-keyed row is selected. Integrate keyboard and mouse focus, group file entries, and open a scrollable file diff in place. Escape restores the list selection. Provide loading, clean and error states. Read on opening and on invalidation, refresh an open diff, return to the list when its entry disappears, and discard superseded results. Restore the usual commit tabs when returning to a commit selection. Keep graph navigation responsive.
 
@@ -15,6 +15,8 @@ Run focused TUI and backend tests. Use a terminal acceptance fixture for the nor
 
 - Branch: `based-task/working-changes/task-3`
 - Worktree: `/home/seb/Work/Based.Tracr/.worktrees/working-changes-task-3`
+
+Coordinator verified and landed `4e19d4671891ad38bbfe0b80e3b85503f141b454` after rebase. Format, focused Rust tests, build, Working changes PTY, and Git sessions PTY passed on the rebased tip.
 
 - Added a checkout-keyed pane with cancellable status and diff reads, file grouping, list and patch scrolling, and split keyboard and mouse focus. Returning to a commit restores the selected commit tab.
 - `cargo fmt --all -- --check` and `cargo clippy --offline --locked --all-targets -- -D warnings` passed.
