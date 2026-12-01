@@ -56,15 +56,27 @@ impl Store {
         }
     }
 
-    pub fn lock(&self, key: &SessionKey) -> Result<SessionLock, String> {
+    fn stem(key: &SessionKey) -> Result<String, String> {
         let identity = serde_json::to_vec(key).map_err(|error| error.to_string())?;
         let hash = identity
             .into_iter()
             .fold(0x6c62272e07bb014262b821756295c58du128, |hash, byte| {
                 (hash ^ u128::from(byte)).wrapping_mul(0x0000000001000000000000000000013b)
             });
+        Ok(format!("{hash:032x}"))
+    }
+
+    pub(crate) fn inspect(&self, key: &SessionKey) -> Result<Option<Enrollment>, String> {
+        Ok(read_record(
+            &self.directory.join(format!("{}.json", Self::stem(key)?)),
+            key,
+        )?
+        .enrollment)
+    }
+
+    pub fn lock(&self, key: &SessionKey) -> Result<SessionLock, String> {
+        let stem = Self::stem(key)?;
         fs::create_dir_all(&self.directory).map_err(|error| error.to_string())?;
-        let stem = format!("{hash:032x}");
         let guard = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -93,23 +105,7 @@ pub struct SessionLock {
 
 impl SessionLock {
     fn snapshot(&self) -> Result<Record, String> {
-        let record = match read_file(&self.path)? {
-            Some(text) => {
-                serde_json::from_str::<Record>(&text).map_err(|error| error.to_string())?
-            }
-            None => Record {
-                key: self.key.clone(),
-                revision: 0,
-                enrollment: None,
-            },
-        };
-        if record.key != self.key {
-            return Err("Transcript enrollment does not match the session".into());
-        }
-        if let Some(enrollment) = &record.enrollment {
-            validate(enrollment)?;
-        }
-        Ok(record)
+        read_record(&self.path, &self.key)
     }
 
     pub fn read(&self) -> Result<Option<Enrollment>, String> {
@@ -119,6 +115,10 @@ impl SessionLock {
     pub fn save(&self, value: &Enrollment) -> Result<(), String> {
         validate(value)?;
         self.write(Some(value.clone()))
+    }
+
+    pub(crate) fn invalidate(&self) -> Result<(), String> {
+        self.write(self.read()?)
     }
 
     /// Keep a generation after clearing so an already running capture cannot restore this record.
@@ -135,6 +135,24 @@ impl SessionLock {
         record.enrollment = enrollment;
         crate::relocation::persist(&self.path, &record)
     }
+}
+
+fn read_record(path: &Path, key: &SessionKey) -> Result<Record, String> {
+    let record = match read_file(path)? {
+        Some(text) => serde_json::from_str::<Record>(&text).map_err(|error| error.to_string())?,
+        None => Record {
+            key: key.clone(),
+            revision: 0,
+            enrollment: None,
+        },
+    };
+    if record.key != *key {
+        return Err("Transcript enrollment does not match the session".into());
+    }
+    if let Some(enrollment) = &record.enrollment {
+        validate(enrollment)?;
+    }
+    Ok(record)
 }
 
 fn validate(enrollment: &Enrollment) -> Result<(), String> {
@@ -191,7 +209,7 @@ pub fn read_file(path: &Path) -> Result<Option<String>, String> {
     read().map_err(|error| format!("{}: {error}", path.display()))
 }
 
-fn directory_exists(path: &Path) -> Result<bool, String> {
+pub(crate) fn directory_exists(path: &Path) -> Result<bool, String> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_dir() => Ok(true),
         Ok(_) => Err(format!("{} is not a directory", path.display())),

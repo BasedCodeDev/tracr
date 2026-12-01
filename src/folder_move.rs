@@ -335,6 +335,7 @@ pub async fn preview(
                         version: version.clone(),
                         fingerprint: r::fingerprint(thread),
                         profile,
+                        transcript: None,
                     },
                     title: thread["name"].as_str().unwrap_or(&key.native_id).into(),
                     directory,

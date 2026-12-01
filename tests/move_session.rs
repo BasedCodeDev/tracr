@@ -368,3 +368,92 @@ fn live_faults_distinguish_preflight_rejection_from_uncertain_writes() {
         }
     }
 }
+
+#[tokio::test]
+async fn live_transcript_removal_waits_for_confirmed_native_destination() {
+    use tracr::{
+        capture,
+        config::source_id,
+        domain::{ProviderId, SessionKey},
+        project::Checkout,
+        transcript::Transcript,
+    };
+    let temp = setup();
+    let root = temp.path();
+    let old = root.join("old");
+    let home = home(root, "codex", json!({"scenario":"lost-ack"}));
+    let provider = ProviderId("codex".into());
+    let key = SessionKey {
+        source_id: source_id(&provider, &home),
+        provider,
+        native_id: "session".into(),
+    };
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(&old)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", output);
+        output.stdout
+    };
+    git(&["init", "--quiet"]);
+    Checkout::resolve(&old)
+        .await
+        .unwrap()
+        .unwrap()
+        .create()
+        .unwrap();
+    let id = "b".repeat(32);
+    let enrollment: capture::Enrollment = serde_json::from_value(json!({
+        "root": old, "id": id, "source_commit": null,
+        "working_directory": ".", "parent_id": null, "baseline": [],
+    }))
+    .unwrap();
+    let store = capture::Store::new(&root.join("state/tracr"));
+    store.lock(&key).unwrap().save(&enrollment).unwrap();
+    let file = enrollment.path();
+    let contents = Transcript {
+        id,
+        source_commit: None,
+        working_directory: ".".into(),
+        parent_id: None,
+        entries: vec![],
+    }
+    .render()
+    .unwrap();
+    capture::ensure_transcript_dir(&old).unwrap();
+    std::fs::write(&file, &contents).unwrap();
+    git(&["add", "--", file.to_str().unwrap()]);
+    let original_index = git(&["ls-files", "--stage"]);
+    let flags = ["--live", "--from", old.to_str().unwrap()];
+
+    let (code, preview) = run_binary(
+        root,
+        &[&home],
+        "session",
+        &["--live", "--from", old.to_str().unwrap(), "--dry-run"],
+        "live_move_fake.py",
+    );
+    assert_eq!(code, 0, "{preview}");
+    assert!(
+        preview["transcript_change"]
+            .as_str()
+            .unwrap()
+            .contains("Remove the working-tree transcript")
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), contents);
+
+    let (code, applied) = run_binary(root, &[&home], "session", &flags, "live_move_fake.py");
+    assert_eq!(code, 1, "{applied}");
+    assert_eq!(applied["status"], "unresolved");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), contents);
+    assert!(store.lock(&key).unwrap().read().unwrap().is_some());
+
+    let (code, retry) = run(root, &[&home], "session", &flags);
+    assert_eq!(code, 0, "{retry}");
+    assert_eq!(retry["status"], "already_at_destination");
+    assert!(!file.exists());
+    assert!(store.lock(&key).unwrap().read().unwrap().is_none());
+    assert_eq!(git(&["ls-files", "--stage"]), original_index);
+}

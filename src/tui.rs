@@ -3352,9 +3352,13 @@ fn draw_relink(
     );
     if let Some(preview) = &modal.preview {
         text.push_str(&format!(
-            "Permissions: {}\nOther session settings are preserved.\nOnly this session changes folders. Project files stay where they are.\nDetached idle sessions are released automatically after confirmation.\nIdle describes agent activity; background commands may still block moving.\n\n",
+            "Permissions: {}\nOther session settings are preserved.\nOnly this session changes folders.\nDetached idle sessions are released automatically after confirmation.\nIdle describes agent activity; background commands may still block moving.\n\n",
             preview.profile.label()
         ));
+        if let Some(transcript) = &preview.transcript {
+            text.push_str(&safe_text(&transcript.description()));
+            text.push_str("\n\n");
+        }
     }
     if modal.fork {
         text.push_str(
@@ -9897,6 +9901,7 @@ pub async fn run_with_browser_settings(
                                 let worktree=modal.picker.as_ref().and_then(|p|p.worktree_validation(&input));
                                 let branches_only = modal.picker.as_ref().is_some_and(|p| p.branches_only);
                                 if branches_only && worktree.is_none() { continue; }
+                                let Some(state)=relocation_state.clone() else{continue};
                                 let session=modal.session.clone();modal.busy=true;modal.error=None;
                                 relink_task[usize::from(view.dialog_area)]=Some(tokio::spawn(async move {
                                     if let Some((origin, target)) = worktree {
@@ -9909,7 +9914,7 @@ pub async fn run_with_browser_settings(
                                     }
                                     let destination=tokio::task::spawn_blocking(move||crate::relocation::destination(&input,&launch)).await;
                                     let result=match destination {
-                                        Ok(Ok(target))=>crate::relocation::preview(&binary,&source,&session,target).await,
+                                        Ok(Ok(target))=>crate::relocation::preview_with_transcript(&binary,&source,&state,&session,target).await,
                                         Ok(Err(error))=>Err(error.into()),Err(error)=>Err(error.to_string().into()),
                                     };
                                     RelinkResult::Preview(result)
