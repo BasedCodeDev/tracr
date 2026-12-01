@@ -6,7 +6,11 @@ use ratatui::{
     text::{Line, Span},
 };
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::{cell::Cell, path::PathBuf, sync::Arc};
+use std::{
+    cell::Cell,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use tokio::task::JoinHandle;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -314,6 +318,12 @@ impl History {
     pub fn is_head(&self, row: &GraphRow) -> bool {
         row.oid.is_some()
             && row.oid.as_ref() == self.head.as_ref().and_then(|head| head.oid.as_ref())
+    }
+    pub(crate) fn working_changes_target(&self) -> Option<(&Path, &str)> {
+        Some((
+            self.checkout.as_deref()?,
+            self.head.as_ref()?.oid.as_deref()?,
+        ))
     }
     pub fn needs_poll(&self) -> bool {
         self.build

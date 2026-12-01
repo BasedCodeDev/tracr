@@ -2478,6 +2478,9 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
                 .rows
                 .iter()
                 .filter_map(|row| match row {
+                    Row::WorkingChanges { .. } => {
+                        Some("Working changes".len().saturating_sub(width))
+                    }
                     Row::References { line, .. } => Some(
                         view.history
                             .reference_line_width(line)
@@ -2521,6 +2524,10 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
                 .map(|(index, row)| {
                     let spans = match row {
                         Row::Graph(i) => view.history.row_spans(&view.history.rows[*i]),
+                        Row::WorkingChanges { .. } => vec![Span::styled(
+                            "Working changes",
+                            Style::default().fg(Color::Cyan),
+                        )],
                         Row::References { anchor, line } => {
                             let mut spans = view.history.continuation_spans(*anchor);
                             spans.extend(line.spans.iter().cloned());
@@ -2547,7 +2554,7 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
                         Row::Session { annotation, .. } => view
                             .activity_animation
                             .supports(presentation.annotations[*annotation].status),
-                        Row::Graph(_) => false,
+                        Row::Graph(_) | Row::WorkingChanges { .. } => false,
                     };
                     if animated {
                         activity.push((index, Line::from(spans.clone())));
@@ -4348,11 +4355,30 @@ fn sync_git_details(browser: &Browser, view: &mut View) {
     }
 }
 
+pub(crate) fn selected_working_changes(
+    browser: &Browser,
+    view: &View,
+) -> Option<std::path::PathBuf> {
+    if git_preview_blocked(browser, view)
+        || !view.git_focus
+        || view.git_hidden
+        || view.git_size_limited
+    {
+        return None;
+    }
+    let mut presentation = view.git_sessions.borrow_mut();
+    presentation.sync(browser, &view.history);
+    presentation
+        .working_changes()
+        .map(std::path::Path::to_path_buf)
+}
+
 fn selected_commit(browser: &Browser, view: &View) -> Option<(std::path::PathBuf, String)> {
     if git_preview_blocked(browser, view)
         || !view.git_focus
         || view.git_hidden
         || view.git_size_limited
+        || selected_working_changes(browser, view).is_some()
         || (!view.git_zoomed && selected_git_session(browser, view).is_some())
     {
         return None;
@@ -4383,7 +4409,10 @@ fn worktree_unavailable(browser: &Browser, view: &View) -> Option<String> {
     {
         return Some("Select a commit rather than a stash to create a worktree.".into());
     }
-    if view.git_focus && selected_git_session(browser, view).is_some() {
+    if view.git_focus
+        && (selected_git_session(browser, view).is_some()
+            || selected_working_changes(browser, view).is_some())
+    {
         return Some("Select a commit to create a worktree.".into());
     }
     if creation_sources(browser).is_empty() {
@@ -4439,6 +4468,9 @@ fn unavailable(command: Command, browser: &Browser, view: &View) -> Option<Strin
         Command::CreateWorktree => worktree_unavailable(browser, view),
         Command::CommitInfo if selected_commit(browser, view).is_none() => {
             Some("Select a visible Git commit first.".into())
+        }
+        Command::GitSelectWorktree if selected_working_changes(browser, view).is_some() => {
+            Some("Select a commit to open its worktree.".into())
         }
         Command::FolderLeft | Command::FolderRight
             if !matches!(browser.folder, FolderFilter::Path(_)) =>
@@ -7834,7 +7866,10 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
         }
         Command::BackgroundTerminal => view.terminals.borrow_mut().background(),
         Command::GitSelectWorktree => {
-            if view.git_hidden || view.git_size_limited {
+            if view.git_hidden
+                || view.git_size_limited
+                || selected_working_changes(browser, view).is_some()
+            {
                 return Action::Continue;
             }
             if let Some(annotation) = selected_git_session(browser, view) {
@@ -10132,6 +10167,125 @@ mod cleanup_tests {
             press(&mut browser, &mut view, code);
             assert_eq!(view.search_selected.as_ref(), Some(&only));
         }
+    }
+
+    #[tokio::test]
+    async fn git_working_changes_row_follows_checkout_and_survives_zoom() {
+        use crate::git::{Directory, Head};
+        use crate::git_discovery::Outcome;
+        use crate::git_sessions::tests::fixture;
+        use std::path::Path;
+
+        fn select_checkout(browser: &mut Browser, folder: &str, checkout: &str) {
+            browser.folder = FolderFilter::Path(folder.into());
+            browser.apply_ownership(
+                browser.git_generation,
+                folder.into(),
+                Outcome::Repository {
+                    repository: Directory {
+                        common_dir: "/repo/.git".into(),
+                        git_dir: "/repo/.git".into(),
+                    },
+                    root: Some(checkout.into()),
+                },
+            );
+        }
+
+        let (mut browser, mut history) = fixture().await;
+        select_checkout(&mut browser, "/repo/subfolder", "/repo");
+        history.checkout(Some("/repo".into()), false).await;
+        history.head = Some(Head {
+            oid: Some("head".into()),
+            branch: Some("main".into()),
+        });
+        let mut view = View {
+            history,
+            git_focus: true,
+            drawer_open: true,
+            drawer_git: true,
+            dialog_area: true,
+            ..View::default()
+        };
+        assert_eq!(selected_commit(&browser, &view).unwrap().1, "head");
+
+        press(&mut browser, &mut view, KeyCode::Up);
+        assert_eq!(
+            selected_working_changes(&browser, &view).as_deref(),
+            Some(Path::new("/repo"))
+        );
+        assert!(selected_commit(&browser, &view).is_none());
+        assert!(worktree_unavailable(&browser, &view).is_some());
+        press(&mut browser, &mut view, KeyCode::Enter);
+        assert!(view.worktree_picker.is_none());
+
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 32)).unwrap();
+        for zoomed in [false, true] {
+            if view.git_zoomed != zoomed {
+                press(&mut browser, &mut view, KeyCode::Char('z'));
+            }
+            assert_eq!(view.git_zoomed, zoomed);
+            assert!(selected_working_changes(&browser, &view).is_some());
+            press(&mut browser, &mut view, KeyCode::Down);
+            assert_eq!(selected_commit(&browser, &view).unwrap().1, "head");
+
+            let mut hits = mouse::HitMap::default();
+            terminal
+                .draw(|frame| draw_frame(frame, &browser, &view, &mut hits))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let rendered: Vec<String> = buffer
+                .content
+                .chunks(usize::from(buffer.area.width))
+                .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+                .collect();
+            let row = rendered
+                .iter()
+                .position(|line| line.contains("Working changes"))
+                .unwrap();
+            assert!(rendered[row + 1].contains("head"));
+            let prefix = rendered[row].split_once("Working changes").unwrap().0;
+            let col = unicode_width::UnicodeWidthStr::width(prefix) as u16;
+            let mut pointer = mouse::Router::default();
+            pointer.publish(hits, &mut view);
+            pointer.dispatch(
+                event::MouseEvent {
+                    kind: event::MouseEventKind::Down(event::MouseButton::Left),
+                    column: col,
+                    row: row as u16,
+                    modifiers: KeyModifiers::NONE,
+                },
+                &mut browser,
+                &mut view,
+            );
+            assert!(selected_working_changes(&browser, &view).is_some());
+        }
+        press(&mut browser, &mut view, KeyCode::Char('f'));
+        assert_eq!(selected_commit(&browser, &view).unwrap().1, "head");
+        press(&mut browser, &mut view, KeyCode::Up);
+
+        select_checkout(&mut browser, "/worktree", "/worktree");
+        view.history.checkout(Some("/worktree".into()), true).await;
+        view.history.head = Some(Head {
+            oid: Some("head".into()),
+            branch: None,
+        });
+        assert!(selected_working_changes(&browser, &view).is_none());
+        press(&mut browser, &mut view, KeyCode::Up);
+        assert_eq!(
+            selected_working_changes(&browser, &view).as_deref(),
+            Some(Path::new("/worktree"))
+        );
+
+        view.history.head.as_mut().unwrap().oid = None;
+        assert!(selected_working_changes(&browser, &view).is_none());
+        assert!(
+            !view
+                .git_sessions
+                .borrow()
+                .rows
+                .iter()
+                .any(|row| matches!(row, crate::git_sessions::Row::WorkingChanges { .. }))
+        );
     }
 
     #[tokio::test]

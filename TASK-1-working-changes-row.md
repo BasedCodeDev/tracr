@@ -15,3 +15,7 @@ Verify keyboard and mouse paths, zoom persistence, checkout switching, unborn ch
 
 - Branch: `based-task/working-changes/task-1`
 - Worktree: `/home/seb/Work/Based.Tracr/.worktrees/working-changes-task-1`
+- `cargo test --offline --lib git_sessions::tests` passed all 7 tests.
+- `cargo test --offline --lib tui::cleanup_tests::git_` passed all 19 tests, including keyboard and mouse selection in both layouts, zoom persistence, detached checkout selection, and unborn checkout omission.
+- `cargo test --offline --lib git_` passed 80 tests with one manual performance test ignored. The checkout-local `TMPDIR` was also set as `GIT_CEILING_DIRECTORIES` so Git discovery fixtures with no repository remained outside the enclosing checkout's repository scope.
+- `cargo fmt --all -- --check` and `git diff --check` passed.

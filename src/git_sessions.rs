@@ -16,6 +16,7 @@ use std::{
 pub enum Selection {
     Commit(String),
     Session(SessionKey),
+    WorkingChanges(PathBuf),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -145,6 +146,9 @@ pub fn annotations(browser: &Browser, history: &History) -> Vec<Annotation> {
 #[derive(Clone, Debug)]
 pub enum Row {
     Graph(usize),
+    WorkingChanges {
+        anchor: usize,
+    },
     References {
         anchor: usize,
         line: Line<'static>,
@@ -173,6 +177,7 @@ pub fn compose_rows(
     rows: &[GraphRow],
     tails: &BTreeMap<usize, std::ops::Range<usize>>,
     session_oids: &[&str],
+    working_changes_head: Option<&str>,
     sections: impl Fn(&str, &[usize]) -> Vec<CommitSection>,
 ) -> Vec<Row> {
     let mut attached: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
@@ -182,6 +187,12 @@ pub fn compose_rows(
     let mut result = Vec::new();
     let mut i = 0;
     while i < rows.len() {
+        if working_changes_head.is_some()
+            && rows[i].oid.as_deref() == working_changes_head
+            && rows[i].stash.is_none()
+        {
+            result.push(Row::WorkingChanges { anchor: i });
+        }
         result.push(Row::Graph(i));
         if let Some(oid) = rows[i].oid.as_deref() {
             let indices = attached.get(oid).map_or(&[][..], Vec::as_slice);
@@ -373,6 +384,7 @@ pub struct Presentation {
     reference_offset: usize,
     height: usize,
     detached_roots: BTreeMap<String, Vec<PathBuf>>,
+    working_changes_target: Option<(PathBuf, String)>,
 }
 impl Presentation {
     pub fn sync(&mut self, browser: &Browser, history: &History) {
@@ -409,9 +421,17 @@ impl Presentation {
         let old_selection = self.selection.clone();
         let old_anchor = self.anchor_oid.clone();
         let repository_changed = self.repository != repository;
+        let working_changes_target = history
+            .working_changes_target()
+            .map(|(checkout, head)| (checkout.to_path_buf(), head.to_owned()));
+        let keep_working_changes = matches!(&self.selection, Some(Selection::WorkingChanges(checkout))
+            if working_changes_target.as_ref().is_some_and(|(root, _)| root == checkout));
         if repository_changed
             || history.following
+            || (matches!(self.selection, Some(Selection::WorkingChanges(_)))
+                && !keep_working_changes)
             || (self.history_oid != history_oid
+                && !keep_working_changes
                 && !matches!(self.selection, Some(Selection::Session(_))))
         {
             self.selection = history_oid.clone().map(Selection::Commit);
@@ -421,10 +441,12 @@ impl Presentation {
             || self.geometry != geometry
             || self.annotations != annotations
             || self.detached_roots != detached_roots
+            || self.working_changes_target != working_changes_target
             || self.reference_layout != reference_layout;
         if rebuild {
             self.annotations = annotations;
             self.detached_roots = detached_roots;
+            self.working_changes_target = working_changes_target;
             let oids: Vec<_> = self.annotations.iter().map(|a| a.oid.as_str()).collect();
             let mut branch_colors = BTreeMap::new();
             for annotation in &self.annotations {
@@ -439,17 +461,25 @@ impl Presentation {
                     }
                 }
             }
-            self.rows = compose_rows(&history.rows, &history.tails, &oids, |oid, indices| {
-                commit_sections(
-                    history,
-                    oid,
-                    self.width.unwrap_or(usize::MAX),
-                    indices,
-                    &self.annotations,
-                    &branch_colors,
-                    self.detached_roots.get(oid).map_or(&[], Vec::as_slice),
-                )
-            });
+            self.rows = compose_rows(
+                &history.rows,
+                &history.tails,
+                &oids,
+                self.working_changes_target
+                    .as_ref()
+                    .map(|(_, head)| head.as_str()),
+                |oid, indices| {
+                    commit_sections(
+                        history,
+                        oid,
+                        self.width.unwrap_or(usize::MAX),
+                        indices,
+                        &self.annotations,
+                        &branch_colors,
+                        self.detached_roots.get(oid).map_or(&[], Vec::as_slice),
+                    )
+                },
+            );
             self.tree_prefixes = session_tree_prefixes(&self.rows, &self.annotations);
             self.positions = self
                 .rows
@@ -505,10 +535,14 @@ impl Presentation {
                     .and_then(|oid| locate(&Selection::Commit(oid.clone())))
             })
             .unwrap_or(0);
-        self.selection = self
-            .rows
-            .get(self.selected)
-            .and_then(|row| self.key(row, history));
+        // HEAD can update before its new commit arrives in the loaded graph.
+        // Keep the checkout selection while waiting for that row to reappear.
+        if !matches!(self.selection, Some(Selection::WorkingChanges(_))) {
+            self.selection = self
+                .rows
+                .get(self.selected)
+                .and_then(|row| self.key(row, history));
+        }
         if rebuild || self.selection != old_selection {
             self.reference_offset = if self.selection == old_selection {
                 self.reference_offset
@@ -530,6 +564,9 @@ impl Presentation {
     pub(crate) fn key(&self, row: &Row, history: &History) -> Option<Selection> {
         match row {
             Row::Graph(i) => history.rows.get(*i)?.oid.clone().map(Selection::Commit),
+            Row::WorkingChanges { .. } => Some(Selection::WorkingChanges(
+                self.working_changes_target.as_ref()?.0.clone(),
+            )),
             Row::References { .. } => None,
             Row::Session { annotation, .. } => Some(Selection::Session(
                 self.annotations[*annotation].session.key.clone(),
@@ -546,7 +583,14 @@ impl Presentation {
         match self.rows.get(self.selected)? {
             Row::Graph(i) => Some(*i),
             Row::References { anchor, .. } | Row::Session { anchor, .. } => Some(*anchor),
+            Row::WorkingChanges { .. } => None,
         }
+    }
+    pub(crate) fn working_changes(&self) -> Option<&Path> {
+        let Some(Selection::WorkingChanges(checkout)) = &self.selection else {
+            return None;
+        };
+        Some(checkout)
     }
     pub fn cursor(&self) -> usize {
         self.selected + self.reference_offset
@@ -659,7 +703,11 @@ impl Presentation {
     fn select_position(&mut self, target: usize, history: &mut History) {
         self.selected = target;
         self.selection = self.key(&self.rows[target], history);
-        if let Some(anchor) = self.anchor() {
+        let anchor = match self.rows[target] {
+            Row::WorkingChanges { anchor } => Some(anchor),
+            _ => self.anchor(),
+        };
+        if let Some(anchor) = anchor {
             history.select_row(anchor);
         }
         self.history_oid = history
