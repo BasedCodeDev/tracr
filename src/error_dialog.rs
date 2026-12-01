@@ -21,6 +21,7 @@ pub struct ErrorDialog {
     body: String,
     information: bool,
     follow_up: Option<&'static str>,
+    pub(crate) project_startup: Option<crate::project::Checkout>,
     pub(crate) project_launcher_import: Option<crate::checkout_preview::settings::LauncherImport>,
     pub(crate) shared_transcript: Option<crate::project_transcripts::Record>,
     content: Option<crate::info_content::Information>,
@@ -42,6 +43,7 @@ impl ErrorDialog {
             body: body.into(),
             information: false,
             follow_up: None,
+            project_startup: None,
             project_launcher_import: None,
             shared_transcript: None,
             content: None,
@@ -75,7 +77,11 @@ impl ErrorDialog {
             },
             Button {
                 action: Event::Close,
-                label: "Close",
+                label: if self.project_startup.is_some() {
+                    "Not now"
+                } else {
+                    "Close"
+                },
                 enabled: true,
                 primary: self.follow_up.is_none(),
             },

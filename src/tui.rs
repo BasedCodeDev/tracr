@@ -6419,6 +6419,7 @@ impl InfoModal {
 pub enum Action {
     CopyErrorReport,
     ImportProjectLauncher,
+    ConfirmStartupProject,
     CopyInformation,
     CloseInformation,
     Continue,
@@ -7154,6 +7155,59 @@ fn create_session(browser: &mut Browser, view: &mut View) -> Action {
     choose_new_session(browser, view, folder.clone(), false)
 }
 
+async fn startup_project_prompt(
+    browser: &Browser,
+) -> Result<Option<crate::error_dialog::ErrorDialog>, String> {
+    let Some(folder) = browser.launch_folder.as_deref() else {
+        return Ok(None);
+    };
+    if creation_sources(browser).is_empty() {
+        return Ok(None);
+    }
+    let Some(checkout) = crate::project::Checkout::resolve(folder).await? else {
+        return Ok(None);
+    };
+    if checkout.initialized()? {
+        return Ok(None);
+    }
+    let mut dialog = crate::error_dialog::ErrorDialog::information(
+        "Create agent project?",
+        format!(
+            "Create an agent project in {}? Tracr will save new conversation turns there as transcript files.",
+            safe_text(&checkout.root.display().to_string()),
+        ),
+    );
+    dialog.set_follow_up("Create project");
+    dialog.project_startup = Some(checkout);
+    Ok(Some(dialog))
+}
+
+async fn confirm_startup_project(view: &mut View) {
+    let Some(expected) = view
+        .error_dialog
+        .as_mut()
+        .and_then(|dialog| dialog.project_startup.take())
+    else {
+        return;
+    };
+    view.error_dialog = None;
+    let result = async {
+        let checkout = crate::project::Checkout::resolve(&expected.root)
+            .await?
+            .filter(|checkout| checkout == &expected)
+            .ok_or("The project location changed. Choose the folder again.")?;
+        create_project(&checkout, view)
+    }
+    .await;
+    if let Err(error) = result {
+        view.error_dialog = Some(crate::error_dialog::ErrorDialog::new(
+            "Could not create project",
+            "Choose Create project from Folders to try again.",
+            error,
+        ));
+    }
+}
+
 fn create_project(checkout: &crate::project::Checkout, view: &mut View) -> Result<(), String> {
     let initialized = checkout.initialized()?;
     checkout.create()?;
@@ -7655,6 +7709,9 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
         match dialog.key(key) {
             crate::error_dialog::Event::Copy => return Action::CopyErrorReport,
             crate::error_dialog::Event::Close => view.error_dialog = None,
+            crate::error_dialog::Event::FollowUp if dialog.project_startup.is_some() => {
+                return Action::ConfirmStartupProject;
+            }
             crate::error_dialog::Event::FollowUp if dialog.project_launcher_import.is_some() => {
                 return Action::ImportProjectLauncher;
             }
@@ -8926,6 +8983,14 @@ pub async fn run_with_browser_settings(
             .map_err(|e| format!("{}: {e}", path.display()))?;
         view.checkout_preview.set_config(config);
     }
+    let mut project_prompt = match startup_project_prompt(&browser).await {
+        Ok(dialog) => dialog,
+        Err(error) => {
+            view.message
+                .get_or_insert_with(|| format!("Project setup: {error}"));
+            None
+        }
+    };
     let host_protocol = Some(usize::from(crate::terminal_host::VERSION));
     let terminal_host_trace = trace.clone();
     let client = crate::terminal_host::Client::connect(|stage| trace.mark(stage, host_protocol));
@@ -9096,6 +9161,10 @@ pub async fn run_with_browser_settings(
                 discovery.refresh(&mut browser);
             }
             view.select_dialog_area(view.drawer_open);
+            if view.drawer_open && view.dialog_owner().is_none() && project_prompt.is_some() {
+                view.error_dialog = project_prompt.take();
+                idle.wake();
+            }
             let mut session_metadata_changed = false;
             for _ in 0..100 {
                 match discovery.rx.try_recv() {
@@ -10195,6 +10264,7 @@ pub async fn run_with_browser_settings(
                             browser.invalidate_git(); discovery.refresh(&mut browser);
                         }
                         Action::ImportProjectLauncher => import_project_launcher(&mut view).await,
+                        Action::ConfirmStartupProject => confirm_startup_project(&mut view).await,
                         Action::CreateProject | Action::NewProjectSession => {
                             handle_project_action(action, &mut browser, &mut view).await;
                         }
@@ -12813,6 +12883,40 @@ mod cleanup_tests {
             Action::Continue
         );
         assert_eq!(view.focus, 0);
+    }
+
+    #[tokio::test]
+    async fn startup_project_requires_confirmation_and_skips_initialized_checkouts() {
+        let temp = tempfile::tempdir().unwrap();
+        let checkout = temp.path().join("project");
+        let nested = checkout.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        crate::project::tests::git_fixture(&checkout, &["init"]);
+        let marker = checkout.join(".aiproj/project");
+        let mut browser = entry_fixture(0, 1);
+        browser.launch_folder = Some(nested);
+        let mut view = folder_view();
+        view.error_dialog = startup_project_prompt(&browser).await.unwrap();
+        assert!(view.error_dialog.is_some());
+        assert!(!marker.exists());
+
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        assert_eq!(
+            handle_area_key(&mut browser, &mut view, key(KeyCode::Enter)),
+            Action::Continue
+        );
+        assert!(view.error_dialog.is_none());
+        assert!(!marker.exists());
+
+        view.error_dialog = startup_project_prompt(&browser).await.unwrap();
+        handle_area_key(&mut browser, &mut view, key(KeyCode::Tab));
+        assert_eq!(
+            handle_area_key(&mut browser, &mut view, key(KeyCode::Enter)),
+            Action::ConfirmStartupProject
+        );
+        confirm_startup_project(&mut view).await;
+        assert!(marker.is_file());
+        assert!(startup_project_prompt(&browser).await.unwrap().is_none());
     }
 
     #[tokio::test]
