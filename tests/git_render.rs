@@ -32,18 +32,16 @@ fn working_changes_spur_preserves_neighboring_lanes() {
         parents: Vec::new(),
         subject: String::new(),
     };
-    let anchor = row("│   ●   │");
-    let separate = row("│       │");
-    let continuing = row("│   │   │");
-    let joins = |previous, sibling_above| -> String {
-        working_changes_connection(&anchor, previous, sibling_above)
+    let mut anchor = row("│   ●   │");
+    let connection = |anchor: &GraphRow| -> String {
+        working_changes_connection(anchor)
             .into_iter()
             .map(|span| span.text)
             .collect()
     };
-    assert_eq!(joins(Some(&separate), false), "│   ╭─○ │");
-    assert_eq!(joins(Some(&continuing), false), "│   ├─○ │");
-    assert_eq!(joins(None, true), "│   ├─○ │");
+    assert_eq!(connection(&anchor), "│     ○ │");
+    anchor.parents.push("parent".into());
+    assert_eq!(connection(&anchor), "│   ├─○ │");
 }
 
 #[test]
@@ -300,28 +298,30 @@ fn reference_and_session_rows_preserve_topology_across_every_fixture_and_prefix(
                     .flat_map(|c| std::iter::repeat_n(c.oid.as_str(), count))
                     .collect();
                 let reference_count = usize::from(count > 0) * 2;
-                let nodes = Default::default();
-                let sections = |_: &str, sessions: &[usize]| {
+                let sections = |_: &GraphRow, sessions: &[usize]| {
                     let heading = || ratatui::text::Line::from("[branch]");
                     match sessions {
                         [] => vec![],
                         [only] => vec![CommitSection::Checkout {
+                            dirty_checkout: None,
                             heading: vec![heading(), heading()],
                             sessions: vec![*only],
                         }],
                         [first, rest @ ..] => vec![
                             CommitSection::Checkout {
+                                dirty_checkout: None,
                                 heading: vec![heading()],
                                 sessions: vec![*first],
                             },
                             CommitSection::Checkout {
+                                dirty_checkout: None,
                                 heading: vec![heading()],
                                 sessions: rest.to_vec(),
                             },
                         ],
                     }
                 };
-                let presented = compose_rows(&rows, &tails, &session_oids, &nodes, sections);
+                let presented = compose_rows(&rows, &tails, &session_oids, sections);
                 let final_group_len = count - usize::from(count > 1);
                 let shared: usize = tails
                     .values()
