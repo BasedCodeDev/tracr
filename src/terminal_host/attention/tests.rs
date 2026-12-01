@@ -5,11 +5,10 @@ use crate::{
 };
 
 fn platform() -> PlatformRegistration {
-    PlatformRegistration {
-        version: session_focus::REGISTRATION_VERSION,
-        payload: r#"{"version":1,"window":{"instance":"fixture","stable_id":"abc"},"pane":null}"#
-            .into(),
-    }
+    PlatformRegistration::test_raw(
+        1,
+        r#"{"version":1,"window":{"instance":"fixture","stable_id":"abc"},"pane":null}"#,
+    )
 }
 
 fn key(id: &str) -> SessionKey {
@@ -206,11 +205,8 @@ fn publication_and_review_follow_the_exact_hosted_session() {
         );
         let later = select(&c, &[], &kb, tb);
         assert_eq!(later.target.item, AttentionItem::Completed("later".into()));
-        a.register_view(Some(PlatformRegistration {
-            version: 1,
-            payload: "{}".into(),
-        }))
-        .unwrap();
+        a.register_view(Some(PlatformRegistration::test_raw(1, "{}")))
+            .unwrap();
         assert!(!c.revalidate_attention(&later).unwrap());
         assert!(c.select_attention(&[]).unwrap().is_none());
         assert_eq!(c.active, Some(tc));

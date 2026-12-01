@@ -1,7 +1,7 @@
 # Task 1 — Introduce the session focus adapter
 
 Feature: session-switch-platform
-Criteria: AC-1, AC-2, AC-3
+Criteria: AC-1, AC-2, AC-3, AC-4, AC-5
 Dependencies: none
 Status: in progress
 Branch: based-task/session-switch-platform/task-1
@@ -22,3 +22,7 @@ Run focused tests for session focus, session navigation, and Attention. Record t
 ## Progress
 
 - Attempt 1 assigned to the branch and checkout above. No prior attempt resources or implementation were present.
+
+- Started from `dea192bd2ccbc8864b01764a76e1c57b5813cbaf`. Adapter selection and registration parsing now live behind the shared focus interface. The host and UI use an opaque registration and preserve the distinction between Actions envelope recognition and Attention payload validation.
+- With `TRACR_DEV_CONTROL` unset and isolated `TMPDIR` and `GIT_CEILING_DIRECTORIES`, `cargo test --locked --offline --lib --target-dir .tmp/target` passed 365 tests with 4 ignored. The test sandbox initially prevented Unix socket creation. The confined run with socket and PTY access passed. The alternate adapter exercised real manual and Next attention routing for success, host staleness between selection and activation, and platform failure. The Linux fixture verified the exact Herdr and Hyprland payload, outer encoding, version recognition, and startup and activation behaviors.
+- `cargo clippy --locked --offline --all-targets --target-dir .tmp/target -- -D warnings`, `cargo build --locked --offline --bin tracr --target-dir .tmp/target`, `cargo fmt --check`, and `git diff --check` passed. The maintainer guide covers adding another adapter and running the relevant shared checks.
