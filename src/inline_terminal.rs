@@ -147,6 +147,7 @@ struct Remote {
     // A reader's absolute top row. None follows the live edge.
     viewport_top: Option<u64>,
     suppress_enter_tail: bool,
+    supports_prepared_draft: bool,
     spectating: bool,
 }
 
@@ -260,6 +261,23 @@ impl Session {
             return Ok(());
         }
         self.pty.as_ref().expect("local PTY").write(bytes)
+    }
+
+    fn paste_prepared_draft(&self, text: &str) -> io::Result<bool> {
+        if self.conversation_revision > 1 {
+            return Err(io::Error::other(
+                "This terminal now displays a different session",
+            ));
+        }
+        if self.is_closing()
+            || !self.parser.screen().bracketed_paste()
+            || text.trim().is_empty()
+            || text.chars().any(char::is_control)
+        {
+            return Ok(false);
+        }
+        self.write(encode_bracketed_paste(text))?;
+        Ok(true)
     }
 
     pub(crate) fn writable(&self) -> bool {
@@ -432,6 +450,10 @@ pub struct ExitNotice {
     pub failed: bool,
     pub was_active: bool,
 }
+fn encode_bracketed_paste(text: &str) -> Vec<u8> {
+    format!("\x1b[200~{text}\x1b[201~").into_bytes()
+}
+
 pub enum Input {
     Pass,
     Consumed,
@@ -1426,6 +1448,42 @@ impl Manager {
         }
         Ok(Input::Consumed)
     }
+    /// Paste a reviewed single-line draft into the intended terminal only after it has
+    /// negotiated bracketed paste. Never fall back to typing it as terminal input.
+    pub(crate) fn paste_prepared_draft(&mut self, id: u64, text: &str) -> io::Result<bool> {
+        if self.active != Some(id) {
+            return Ok(false);
+        }
+        let Some(session) = self.sessions.iter_mut().find(|session| session.id == id) else {
+            return Ok(false);
+        };
+        let pasted = if let Some(remote) = &session.remote {
+            if !remote.supports_prepared_draft {
+                return Err(io::Error::other(
+                    "The running Tracr terminal host does not support draft paste",
+                ));
+            }
+            let Some(control) = remote.control else {
+                return Ok(false);
+            };
+            match remote
+                .client
+                .borrow_mut()
+                .call(Request::PasteDraft(id, control, text.into()))?
+            {
+                Reply::Validated(pasted) => pasted,
+                _ => return Err(io::Error::other("Unexpected terminal host reply")),
+            }
+        } else {
+            session.paste_prepared_draft(text)?
+        };
+        if pasted {
+            session.parser.set_scrollback(0);
+            session.selection = None;
+        }
+        Ok(pasted)
+    }
+
     pub fn input(&mut self, event: &Event) -> io::Result<Input> {
         self.input_rich(event, None)
     }
@@ -1506,7 +1564,7 @@ impl Manager {
                 ),
                 Event::Paste(text) => {
                     if s.parser.screen().bracketed_paste() {
-                        format!("\x1b[200~{text}\x1b[201~").into_bytes()
+                        encode_bracketed_paste(text)
                     } else {
                         text.as_bytes().to_vec()
                     }

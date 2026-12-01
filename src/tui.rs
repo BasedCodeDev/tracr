@@ -727,6 +727,8 @@ pub struct View {
     pub automatic_creation: bool,
     pub worktree_picker: Option<WorktreePicker>,
     pub transcript_dialogs: TranscriptDialogs,
+    #[doc(hidden)]
+    pub transcript_drafts: project_transcripts::Drafts,
     pub relink: Option<RelinkModal>,
     pub folder_move: Option<crate::folder_move_ui::Modal>,
     pub worktree_create: Option<crate::worktree_create_ui::Modal>,
@@ -824,6 +826,7 @@ impl Default for View {
             automatic_creation: false,
             worktree_picker: Default::default(),
             transcript_dialogs: Default::default(),
+            transcript_drafts: Default::default(),
             relink: Default::default(),
             folder_move: Default::default(),
             worktree_create: Default::default(),
@@ -1150,6 +1153,28 @@ impl View {
         self.normalize_focus();
     }
 
+    fn active_transcript_draft(&self) -> Option<&project_transcripts::Draft> {
+        // Browser drawing can query focus while it already holds the terminal
+        // manager. The draft overlay belongs to the fullscreen terminal path.
+        let id = self.terminals.try_borrow().ok()?.active?;
+        self.transcript_drafts.for_terminal(id)
+    }
+
+    fn continuation_input(&mut self, event: &Event) -> bool {
+        if self.drawer_open || self.active_transcript_draft().is_none() {
+            return false;
+        }
+        match self.workflow_modal() {
+            Some(Modal::TranscriptDraft(_)) => {}
+            None if !self.attention.enabled
+                && !self.checkout_preview.has_dialog()
+                && !self.review_captures_input() => {}
+            _ => return false,
+        }
+        self.transcript_drafts
+            .input(self.terminals.get_mut(), event)
+    }
+
     fn modal_open(&self) -> bool {
         self.preparing || self.workflow_modal().is_some()
     }
@@ -1195,6 +1220,10 @@ impl View {
             Some(Modal::Harness(selected))
         } else if self.help {
             Some(Modal::Help)
+        } else if !self.drawer_open
+            && let Some(draft) = self.active_transcript_draft().filter(|draft| draft.visible)
+        {
+            Some(Modal::TranscriptDraft(draft))
         } else {
             self.worktree_picker
                 .as_ref()
@@ -2151,6 +2180,7 @@ enum Modal<'a> {
     Help,
     WorktreePicker(&'a WorktreePicker),
     ProjectTranscripts(&'a project_transcripts::Picker),
+    TranscriptDraft(&'a project_transcripts::Draft),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DialogOwner {
@@ -2179,7 +2209,7 @@ impl Modal<'_> {
             Self::OpenSessions(_) => DialogOwner::OpenSessions,
             Self::SessionJumpFailure(_) => DialogOwner::SessionJumpFailure,
             Self::WorktreePicker(_) => DialogOwner::Worktrees,
-            Self::ProjectTranscripts(_) => return None,
+            Self::ProjectTranscripts(_) | Self::TranscriptDraft(_) => return None,
             Self::CheckoutSetup => DialogOwner::Preview,
             Self::CheckoutReview => DialogOwner::Review,
             Self::Attention if view.checkout_preview.has_dialog() => DialogOwner::Preview,
@@ -2349,6 +2379,11 @@ fn draw_fullscreen_terminal(
         .chain(
             view.terminal_updates_degraded
                 .then_some((TERMINAL_UPDATE_WARNING, None)),
+        )
+        .chain(
+            view.active_transcript_draft()
+                .filter(|draft| !draft.visible)
+                .map(|_| ("F2 Transcript draft", None)),
         )
         .chain(preview.split(" · ").map(|part| {
             (
@@ -2949,6 +2984,7 @@ fn draw_modal(
             draw_worktree_picker(frame, picker, view.terminal_background, hits)
         }
         Modal::ProjectTranscripts(picker) => picker.draw(frame, view.terminal_background, hits),
+        Modal::TranscriptDraft(draft) => draft.draw(frame),
     }
 }
 
@@ -7588,6 +7624,9 @@ fn stop_session_key(key: KeyEvent) -> bool {
 }
 
 pub fn handle_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Action {
+    if view.continuation_input(&Event::Key(key)) {
+        return Action::Continue;
+    }
     if let Some(editor) = &mut view.binding_editor {
         if editor.input(&mut view.bindings, Event::Key(key)) {
             view.binding_editor = None;
@@ -9138,6 +9177,9 @@ pub async fn run_with_browser_settings(
             if terminal_changed { idle.wake(); }
             if let Some(error)=view.terminals.borrow_mut().input_error.take() {view.message=Some(error); idle.wake();}
             if !terminal_exits.is_empty() {
+                for notice in &terminal_exits {
+                    view.transcript_drafts.remove(notice.id);
+                }
                 view.select_dialog_area(false);
                 view.message = Some(terminal_exits.iter().map(|notice| notice.message.as_str()).collect::<Vec<_>>().join("; "));
                 if let Some(notice) = unexpected_terminal_failure {
@@ -9805,6 +9847,10 @@ pub async fn run_with_browser_settings(
             else if input_reader.poll_with_display(wait, notification_fd, !backlogged)? {
                 let packet=if view.coalesce_navigation() { input_reader.read_navigation()? } else { input_reader.read()? };
                 let mut incoming = packet.event;
+                if view.continuation_input(&incoming) {
+                    idle.wake();
+                    continue;
+                }
                 let mutation_running = relink_task.iter().any(Option::is_some) || folder_task.iter().any(Option::is_some)
                     || view.session_release.as_ref().is_some_and(|m| m.executing())
                     || view.discard.as_ref().is_some_and(|m| m.executing())
@@ -10318,25 +10364,22 @@ pub async fn run_with_browser_settings(
                             }
                             view.message = None;
                             let spec = &browser.specs[index];
-                            let context = if let Some(record) = &continuation {
-                                match record.prepare(&path).await {
-                                    Ok(context) => Some(context),
+                            let draft = if let Some(record) = &continuation {
+                                match record.prepare_draft(&path).await {
+                                    Ok(draft) => Some(draft),
                                     Err(error) => {
                                         view.message = Some(error);
                                         continue;
                                     }
                                 }
                             } else { None };
-                            let mut command = match spec.prepare_interactive_new(&path).await {
+                            let command = match spec.prepare_interactive_new(&path).await {
                                 Ok(command) => command,
                                 Err(error) => {
                                     view.message = Some(error);
                                     continue;
                                 }
                             };
-                            if let Some(context) = context {
-                                context.apply(&mut command);
-                            }
                             let capture_observation = crate::capture::Observation::now();
                             let previous_terminals: std::collections::BTreeSet<_> = view.terminals.borrow()
                                 .open_terminals().map(|terminal| terminal.id).collect();
@@ -10355,8 +10398,17 @@ pub async fn run_with_browser_settings(
                                     Err(error) => view.message = Some(format!("Could not start session: {error}")),
                                 }
                             } else {
-                                match view.terminals.borrow_mut().launch(&command, None, title) {
-                                    Ok(()) => view.session_create_folder = None,
+                                let launched = view.terminals.get_mut().launch(&command, None, title);
+                                match launched {
+                                    Ok(()) => {
+                                        view.session_create_folder = None;
+                                        if let Some(draft) = draft
+                                            && let Some(id) = view.terminals.get_mut().active
+                                        {
+                                            view.transcript_drafts.open(id, draft);
+                                            if view.drawer_open { view.toggle_drawer(); }
+                                        }
+                                    }
                                     Err(error) => view.message = Some(format!("Could not start session: {error}")),
                                 }
                                 view.focus = 1;
@@ -13123,20 +13175,10 @@ mod cleanup_tests {
         let destination = view.creation_folder.take().unwrap();
         let record = view.transcript_dialogs.continuation.take().unwrap();
         assert_eq!(record.id, "parent");
-        let mut command = browser.specs[0].prepare_new(&destination).unwrap();
-        record
-            .prepare(&destination)
-            .await
-            .unwrap()
-            .apply(&mut command);
-        assert!(
-            command
-                .args
-                .last()
-                .unwrap()
-                .to_string_lossy()
-                .contains(".aiproj/transcripts/parent.md")
-        );
+        let command = browser.specs[0].prepare_new(&destination).unwrap();
+        let draft = record.prepare_draft(&destination).await.unwrap();
+        assert!(draft.contains(".aiproj/transcripts/parent.md"));
+        assert!(command.args.iter().all(|arg| arg != draft.as_str()));
         assert_eq!(std::fs::read_to_string(shared).unwrap(), original);
     }
 
