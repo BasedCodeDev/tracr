@@ -1,6 +1,5 @@
 """Git-specific Linux PTY acceptance using isolated repositories and owned processes."""
 import json
-import re
 import os
 from pathlib import Path
 import shutil
@@ -9,8 +8,7 @@ import subprocess
 import sys
 import tempfile
 import termios
-import time
-from pty_support import Terminal
+from pty_support import Terminal, fixture_daemon
 
 binary = str(Path(sys.argv[1]).resolve())
 real_git = shutil.which('git')
@@ -57,6 +55,7 @@ def run_case(operation=None, action='walkthrough'):
         shutil.copyfile(fake, executable)
         executable.chmod(0o755)
         (home / 'fake.json').write_text(json.dumps({'read_cwd': str(linked)}))
+        fixture_daemon(home)
         wrapper_dir = home / 'bin'
         wrapper_dir.mkdir()
         wrapper = wrapper_dir / 'git'
@@ -69,12 +68,21 @@ operation = 'history' if 'log' in args else 'inventory' if 'worktree' in args el
 if operation == 'history' and (home / 'gate-refresh').exists():
     (home / 'refresh-started').touch()
     while not (home / 'allow-refresh').exists(): time.sleep(.01)
-if os.environ.get('GIT_TEST_GATE_EXPANSION') == '1' and '--max-count=256' in args:
+expansion = False
+if operation == 'history':
+    limit = next(int(arg.split('=', 1)[1]) for arg in args if arg.startswith('--max-count='))
+    initial = home / 'initial-history-limit'
+    if not initial.exists():
+        initial.write_text(str(limit))
+    expansion = limit > int(initial.read_text())
+if os.environ.get('GIT_TEST_GATE_EXPANSION') == '1' and expansion:
     (home / 'expansion-started').touch()
     while not (home / 'allow-expansion').exists(): time.sleep(.01)
-if operation == os.environ.get('GIT_TEST_BLOCK') or (os.environ.get('GIT_TEST_BLOCK') == 'expansion' and '--max-count=256' in args):
-    (home / ('pending-' + str(os.getpid()))).write_text(operation)
-    while True: signal.pause()
+blocked = os.environ.get('GIT_TEST_BLOCK')
+if operation == blocked or (blocked == 'expansion' and expansion):
+    if not (operation == 'directory' and (home / 'allow-resume-directory').exists()):
+        (home / ('pending-' + str(os.getpid()))).write_text(operation)
+        while True: signal.pause()
 os.execv(os.environ['GIT_TEST_REAL'], [os.environ['GIT_TEST_REAL'], *args])
 ''')
         wrapper.chmod(0o755)
@@ -122,21 +130,12 @@ os.execv(os.environ['GIT_TEST_REAL'], [os.environ['GIT_TEST_REAL'], *args])
                 terminal.expect_selected_commit('History 099')
                 terminal.send(b'\x1b[Z');terminal.expect_focus('Folders')
                 terminal.send(b'z')  # Reveal the main checkout outside the focused worktree.
-                for direction in [b'\x1b[A'] * 40 + [b'\x1b[B'] * 100:
-                    if any(re.search(r'> .*project(?:\s|$)', terminal.line(row)) for row in range(terminal.dimensions[0])):
-                        break
-                    terminal.send(direction)
-                    deadline = time.monotonic() + .15
-                    terminal.wait(lambda: time.monotonic() >= deadline)
-                terminal.expect('[HEAD] History 299'); terminal.expect(f'[{main_branch}]')
-                terminal.send(b'l')
-                for direction in [b'\x1b[A'] * 40 + [b'\x1b[B'] * 100:
-                    if any(re.search(r'> .* (?:listed|feature)(?:\s|$)', terminal.line(row)) for row in range(terminal.dimensions[0])):
-                        break
-                    terminal.send(direction)
-                    deadline = time.monotonic() + .15
-                    terminal.wait(lambda: time.monotonic() >= deadline)
-                terminal.expect('[HEAD] History 099'); terminal.expect('[◇ feature]')
+                terminal.send(b'\x1b[A')
+                terminal.expect('[HEAD] History 299')
+                terminal.expect(f'[{main_branch}]')
+                terminal.send(b'l\x1b[B')  # Expand the project and select its linked worktree.
+                terminal.expect('[HEAD] History 099')
+                terminal.expect('[◇ feature]')
                 terminal.finish()
                 return
             if action in ('progressive', 'expansion-quit'):
@@ -146,7 +145,10 @@ os.execv(os.environ['GIT_TEST_REAL'], [os.environ['GIT_TEST_REAL'], *args])
                 if action == 'expansion-quit':
                     terminal.wait(lambda: bool(list(home.glob('pending-*'))))
                 else:
-                    terminal.expect('History 172')
+                    # The initial limit depends on viewport size during startup.
+                    initial_limit = int((home / 'initial-history-limit').read_text())
+                    boundary = 300 - initial_limit
+                    terminal.expect_selected_commit(f'History {boundary:03}')
                     # Hold the expansion until its loading frame is observed;
                     # fast optimized builds may otherwise finish between frames.
                     terminal.wait(lambda: (home / 'expansion-started').exists())
@@ -154,9 +156,9 @@ os.execv(os.environ['GIT_TEST_REAL'], [os.environ['GIT_TEST_REAL'], *args])
                     (home / 'allow-expansion').touch()
                     terminal.wait(lambda: 'loading more' not in terminal.text())
                     terminal.send(b'\x1b[B')
-                    terminal.expect('History 171')
+                    terminal.expect_selected_commit(f'History {boundary - 1:03}')
                     # Wait for the refreshed frame, then check selection by oid.
-                    oid = subprocess.check_output([real_git, '-C', str(project), 'rev-parse', 'HEAD~128'], env=env).decode().strip()[:7]
+                    oid = subprocess.check_output([real_git, '-C', str(project), 'rev-parse', f'HEAD~{initial_limit}'], env=env).decode().strip()[:7]
                     (home / 'gate-refresh').touch()
                     terminal.send(b'r')
                     terminal.wait(lambda: (home / 'refresh-started').exists())
@@ -196,8 +198,14 @@ os.execv(os.environ['GIT_TEST_REAL'], [os.environ['GIT_TEST_REAL'], *args])
                 terminal.expect('Task first')
             pids = [int(p.name.split('-')[1]) for p in home.glob('pending-*')]
             if action in ('walkthrough', 'handoff'):
+                resume_directory = home / 'allow-resume-directory'
+                if operation == 'directory':
+                    # Resume independently resolves the checkout to choose its daemon.
+                    # Let that new probe finish while the original discovery is blocked.
+                    resume_directory.touch()
                 terminal.send(b'\x1b`\r' if operation else b'\r')
                 terminal.wait(lambda: (home / 'launch.json').exists())
+                resume_directory.unlink(missing_ok=True)
                 launch = json.loads((home / 'launch.json').read_text())
                 assert launch['cwd'] == str(linked), launch
                 assert launch['foreground'], launch
@@ -245,5 +253,8 @@ run_case(action='presentation')
 run_case(operation='expansion', action='expansion-quit')
 for operation in ('directory', 'inventory', 'history'):
     for action in ('q', 'ctrl-c', 'sigterm', 'handoff'):
-        run_case(operation, action)
+        try:
+            run_case(operation, action)
+        except AssertionError as error:
+            raise AssertionError(f'{operation} / {action}: {error}') from error
 print('Git lifecycle: navigation, return, removal, cancellation and terminal restoration passed')
