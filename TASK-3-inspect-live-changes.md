@@ -3,7 +3,7 @@
 - Feature: working-changes
 - Criteria: AC2, AC4, AC5 (checkout isolation), AC6, AC7 (live lists), AC8
 - Dependencies: 1, 2
-- Status: blocked
+- Status: in progress
 
 Reopened after review. In normal Git, route `i` on a working-changes node to a read-only file-list dialog. In zoomed Git, selecting the node retargets the existing right pane and `i` focuses it. Identify the checkout from the selected node even when the browsed folder belongs to another worktree. Group staged, unstaged, and untracked files, retaining both entries when one path is partially staged. Use the existing commit details when selection returns to a commit.
 
@@ -13,7 +13,8 @@ Update the Working changes PTY fixture to browse main and inspect dirty sibling 
 
 ## Revised attempt
 
-- Branch, worktree, checks, and landed commit to be recorded during implementation.
+- Branch: `based-task/working-changes/task-3-r2`
+- Worktree: `/home/seb/Work/Based.Tracr/.worktrees/working-changes-task-3-r2`
 
 ## Original attempt
 

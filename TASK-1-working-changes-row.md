@@ -3,7 +3,7 @@
 - Feature: working-changes
 - Criteria: AC1, AC2 (selection and layout), AC3, AC5 (graph and navigation), AC7 (node lifecycle and selection)
 - Dependencies: 2
-- Status: in progress
+- Status: done
 
 Reopened after review. Replace the former single row with one connected hollow node per dirty checkout in the displayed repository. Use the worktree inventory and status keyed by checkout path. Insert each node above its own loaded HEAD, including linked and detached checkouts whose HEAD is older than the browsed checkout's HEAD. Show distinct labeled nodes for dirty checkouts that share a HEAD. Clean, bare, and unborn checkouts have no node. Integrate each node with existing graph lanes and keep navigation and hit testing usable for surrounding commit and session rows.
 
@@ -17,6 +17,7 @@ Verify a dirty sibling at an older commit while browsing main, dirty worktrees s
 
 - Branch: `based-task/working-changes/task-1-r2`
 - Worktree: `/home/seb/Work/Based.Tracr/.worktrees/working-changes-task-1-r2`
+- Landed: `5ea87bbc139df03b70f68d0e9a3df0dd938f42f2`. Coordinator verified the rebased Rust Git, worktree status, and graph render groups, formatting, build, and the Working changes, Git lifecycle, and Git sessions PTY checks. The final fixture-only repair passed an independent rerun.
 - Added labeled hollow spurs connected to checkout HEAD in the displayed repository. Selection uses checkout path. The status monitor captures the current HEAD on a dirty-to-clean transition so it can select the new commit when the refreshed graph arrives.
 - `cargo test --locked --offline --lib git_` passed 81 tests with one manual case ignored. `cargo test --locked --offline --lib worktree_status` passed two tests. `cargo test --locked --offline --test git_render` passed 11 tests with one manual case ignored.
 - `cargo fmt --all -- --check`, `cargo clippy --locked --offline --all-targets -- -D warnings`, `cargo build --locked --offline`, and `git diff --check` passed.
