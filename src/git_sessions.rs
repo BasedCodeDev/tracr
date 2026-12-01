@@ -148,6 +148,9 @@ pub enum Row {
     Graph(usize),
     WorkingChanges {
         anchor: usize,
+        checkout: PathBuf,
+        label: String,
+        sibling_above: bool,
     },
     References {
         anchor: usize,
@@ -177,7 +180,7 @@ pub fn compose_rows(
     rows: &[GraphRow],
     tails: &BTreeMap<usize, std::ops::Range<usize>>,
     session_oids: &[&str],
-    working_changes_head: Option<&str>,
+    working_changes: &BTreeMap<String, Vec<PathBuf>>,
     sections: impl Fn(&str, &[usize]) -> Vec<CommitSection>,
 ) -> Vec<Row> {
     let mut attached: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
@@ -187,11 +190,31 @@ pub fn compose_rows(
     let mut result = Vec::new();
     let mut i = 0;
     while i < rows.len() {
-        if working_changes_head.is_some()
-            && rows[i].oid.as_deref() == working_changes_head
-            && rows[i].stash.is_none()
+        if rows[i].stash.is_none()
+            && let Some(checkouts) = rows[i]
+                .oid
+                .as_ref()
+                .and_then(|oid| working_changes.get(oid))
         {
-            result.push(Row::WorkingChanges { anchor: i });
+            for (index, checkout) in checkouts.iter().enumerate() {
+                let name = checkout.file_name();
+                let shared_name = checkouts
+                    .iter()
+                    .filter(|path| path.file_name() == name)
+                    .count()
+                    > 1;
+                let label = if shared_name {
+                    checkout.to_string_lossy()
+                } else {
+                    name.unwrap_or(checkout.as_os_str()).to_string_lossy()
+                };
+                result.push(Row::WorkingChanges {
+                    anchor: i,
+                    checkout: checkout.clone(),
+                    label: crate::browser::safe_text(&label),
+                    sibling_above: index > 0,
+                });
+            }
         }
         result.push(Row::Graph(i));
         if let Some(oid) = rows[i].oid.as_deref() {
@@ -384,7 +407,8 @@ pub struct Presentation {
     reference_offset: usize,
     height: usize,
     detached_roots: BTreeMap<String, Vec<PathBuf>>,
-    working_changes_target: Option<(PathBuf, String)>,
+    working_changes: BTreeMap<String, Vec<PathBuf>>,
+    pending_checkout_head: Option<String>,
 }
 impl Presentation {
     pub fn sync(&mut self, browser: &Browser, history: &History) {
@@ -399,40 +423,72 @@ impl Presentation {
             history.rows.len(),
         );
         let annotations = annotations(browser, history);
-        let mut detached_roots: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
-        if let Some(repo) = repository
+        let repo = repository
             .as_ref()
-            .and_then(|id| browser.repositories.get(id))
+            .and_then(|id| browser.repositories.get(id));
+        let mut detached_roots: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+        let mut working_changes: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+        for worktree in repo
+            .into_iter()
+            .flat_map(|repo| &repo.worktrees)
+            .filter(|w| !w.bare)
         {
-            for worktree in repo
-                .worktrees
-                .iter()
-                .filter(|w| !w.bare && w.branch.is_none())
-            {
-                if let Some(head) = &worktree.head {
-                    detached_roots
-                        .entry(head.clone())
-                        .or_default()
-                        .push(worktree.path.clone());
-                }
+            let Some(head) = &worktree.head else {
+                continue;
+            };
+            if worktree.branch.is_none() {
+                detached_roots
+                    .entry(head.clone())
+                    .or_default()
+                    .push(worktree.path.clone());
             }
+            if browser
+                .worktree_status
+                .get(&worktree.path)
+                .is_some_and(|status| {
+                    status
+                        .as_ref()
+                        .is_ok_and(crate::worktree_status::Counts::dirty)
+                })
+            {
+                working_changes
+                    .entry(head.clone())
+                    .or_default()
+                    .push(worktree.path.clone());
+            }
+        }
+        for checkouts in working_changes.values_mut() {
+            checkouts.sort();
         }
         let old_offset = self.cursor().saturating_sub(self.top);
         let old_selection = self.selection.clone();
         let old_anchor = self.anchor_oid.clone();
         let repository_changed = self.repository != repository;
-        let working_changes_target = history
-            .working_changes_target()
-            .map(|(checkout, head)| (checkout.to_path_buf(), head.to_owned()));
-        let keep_working_changes = matches!(&self.selection, Some(Selection::WorkingChanges(checkout))
-            if working_changes_target.as_ref().is_some_and(|(root, _)| root == checkout));
-        if repository_changed
-            || history.following
-            || (matches!(self.selection, Some(Selection::WorkingChanges(_)))
-                && !keep_working_changes)
-            || (self.history_oid != history_oid
-                && !keep_working_changes
-                && !matches!(self.selection, Some(Selection::Session(_))))
+        if repository_changed || history.following {
+            self.pending_checkout_head = None;
+            self.selection = history_oid.clone().map(Selection::Commit);
+        } else if let Some(Selection::WorkingChanges(checkout)) = &self.selection {
+            if !working_changes
+                .values()
+                .any(|checkouts| checkouts.contains(checkout))
+            {
+                self.pending_checkout_head = browser
+                    .clean_worktree_heads
+                    .get(checkout)
+                    .cloned()
+                    .or_else(|| {
+                        repo?
+                            .worktrees
+                            .iter()
+                            .find(|w| &w.path == checkout)?
+                            .head
+                            .clone()
+                    });
+                self.selection = None;
+            }
+        } else if self.pending_checkout_head.is_none()
+            && self.history_oid != history_oid
+            && !matches!(self.selection, Some(Selection::Session(_)))
         {
             self.selection = history_oid.clone().map(Selection::Commit);
         }
@@ -441,12 +497,12 @@ impl Presentation {
             || self.geometry != geometry
             || self.annotations != annotations
             || self.detached_roots != detached_roots
-            || self.working_changes_target != working_changes_target
+            || self.working_changes != working_changes
             || self.reference_layout != reference_layout;
         if rebuild {
             self.annotations = annotations;
             self.detached_roots = detached_roots;
-            self.working_changes_target = working_changes_target;
+            self.working_changes = working_changes;
             let oids: Vec<_> = self.annotations.iter().map(|a| a.oid.as_str()).collect();
             let mut branch_colors = BTreeMap::new();
             for annotation in &self.annotations {
@@ -465,9 +521,7 @@ impl Presentation {
                 &history.rows,
                 &history.tails,
                 &oids,
-                self.working_changes_target
-                    .as_ref()
-                    .map(|(_, head)| head.as_str()),
+                &self.working_changes,
                 |oid, indices| {
                     commit_sections(
                         history,
@@ -511,6 +565,13 @@ impl Presentation {
             self.repository = repository;
         }
         let locate = |key: &Selection| self.positions.get(key).copied();
+        // When the status update arrives before the refreshed graph, retain
+        // the new HEAD target while the previous anchor remains visible.
+        if let Some(oid) = &self.pending_checkout_head
+            && locate(&Selection::Commit(oid.clone())).is_some()
+        {
+            self.selection = self.pending_checkout_head.take().map(Selection::Commit);
+        }
         self.selected = self
             .selection
             .as_ref()
@@ -534,6 +595,7 @@ impl Presentation {
                     .as_ref()
                     .and_then(|oid| locate(&Selection::Commit(oid.clone())))
             })
+            .or_else(|| self.commit_positions.first().copied())
             .unwrap_or(0);
         // HEAD can update before its new commit arrives in the loaded graph.
         // Keep the checkout selection while waiting for that row to reappear.
@@ -553,7 +615,7 @@ impl Presentation {
             self.top = self.cursor().saturating_sub(old_offset);
         }
         self.anchor_oid = self
-            .anchor()
+            .graph_anchor()
             .and_then(|i| history.rows.get(i))
             .and_then(|r| r.oid.clone());
         self.history_oid = history_oid;
@@ -564,9 +626,9 @@ impl Presentation {
     pub(crate) fn key(&self, row: &Row, history: &History) -> Option<Selection> {
         match row {
             Row::Graph(i) => history.rows.get(*i)?.oid.clone().map(Selection::Commit),
-            Row::WorkingChanges { .. } => Some(Selection::WorkingChanges(
-                self.working_changes_target.as_ref()?.0.clone(),
-            )),
+            Row::WorkingChanges { checkout, .. } => {
+                Some(Selection::WorkingChanges(checkout.clone()))
+            }
             Row::References { .. } => None,
             Row::Session { annotation, .. } => Some(Selection::Session(
                 self.annotations[*annotation].session.key.clone(),
@@ -580,17 +642,38 @@ impl Presentation {
         }
     }
     pub fn anchor(&self) -> Option<usize> {
+        if matches!(
+            self.rows.get(self.selected),
+            Some(Row::WorkingChanges { .. })
+        ) {
+            None
+        } else {
+            self.graph_anchor()
+        }
+    }
+    fn graph_anchor(&self) -> Option<usize> {
         match self.rows.get(self.selected)? {
             Row::Graph(i) => Some(*i),
-            Row::References { anchor, .. } | Row::Session { anchor, .. } => Some(*anchor),
-            Row::WorkingChanges { .. } => None,
+            Row::References { anchor, .. }
+            | Row::Session { anchor, .. }
+            | Row::WorkingChanges { anchor, .. } => Some(*anchor),
+        }
+    }
+    pub(crate) fn sync_history_anchor(&mut self, history: &mut History) {
+        if let Some(anchor) = self.graph_anchor() {
+            history.selected = anchor;
+            self.history_oid = self.anchor_oid.clone();
         }
     }
     pub(crate) fn working_changes(&self) -> Option<&Path> {
-        let Some(Selection::WorkingChanges(checkout)) = &self.selection else {
-            return None;
-        };
-        Some(checkout)
+        match (self.selection.as_ref(), self.rows.get(self.selected)) {
+            (Some(Selection::WorkingChanges(path)), Some(Row::WorkingChanges { checkout, .. }))
+                if path == checkout =>
+            {
+                Some(path)
+            }
+            _ => None,
+        }
     }
     pub fn cursor(&self) -> usize {
         self.selected + self.reference_offset
@@ -703,11 +786,8 @@ impl Presentation {
     fn select_position(&mut self, target: usize, history: &mut History) {
         self.selected = target;
         self.selection = self.key(&self.rows[target], history);
-        let anchor = match self.rows[target] {
-            Row::WorkingChanges { anchor } => Some(anchor),
-            _ => self.anchor(),
-        };
-        if let Some(anchor) = anchor {
+        self.pending_checkout_head = None;
+        if let Some(anchor) = self.graph_anchor() {
             history.select_row(anchor);
         }
         self.history_oid = history
@@ -719,6 +799,7 @@ impl Presentation {
     pub fn follow(&mut self) {
         self.selection = None;
         self.history_oid = None;
+        self.pending_checkout_head = None;
         self.reference_offset = 0;
     }
 }
@@ -826,6 +907,93 @@ pub(crate) mod tests {
             .collect();
         history.exhausted = true;
         (browser, history)
+    }
+
+    #[tokio::test]
+    async fn clean_node_falls_back_to_current_head_across_staggered_refreshes() {
+        use crate::git::CommitRecord;
+        use crate::worktree_status::Counts;
+
+        let (mut browser, mut history) = fixture().await;
+        let root = PathBuf::from("/worktree");
+        let unborn = PathBuf::from("/unborn");
+        let repo = browser
+            .repositories
+            .get_mut(Path::new("/repo/.git"))
+            .unwrap();
+        repo.worktrees[1].head = Some("older".into());
+        let unborn_worktree = Worktree {
+            path: unborn.clone(),
+            head: None,
+            ..repo.worktrees[1].clone()
+        };
+        repo.worktrees.push(unborn_worktree);
+        let dirty = Ok(Counts {
+            staged: 1,
+            ..Counts::default()
+        });
+        browser.worktree_status.insert(root.clone(), dirty.clone());
+        browser
+            .worktree_status
+            .insert(unborn.clone(), dirty.clone());
+        let key = Selection::WorkingChanges(root.clone());
+        let mut presentation = Presentation::default();
+        presentation.sync(&browser, &history);
+        assert_eq!(presentation.working_changes.len(), 1);
+        assert!(!presentation.select_key(&Selection::WorkingChanges(unborn), &mut history));
+        assert!(presentation.select_key(&key, &mut history));
+
+        // Discarding changes leaves the old commit as HEAD.
+        browser
+            .worktree_status
+            .insert(root.clone(), Ok(Counts::default()));
+        presentation.sync(&browser, &history);
+        assert!(presentation.working_changes().is_none());
+        assert_eq!(presentation.anchor(), Some(1));
+
+        browser.worktree_status.insert(root.clone(), dirty);
+        presentation.sync(&browser, &history);
+        assert!(presentation.select_key(&key, &mut history));
+        // The monitor sees the new HEAD before the inventory or graph sees it.
+        browser
+            .worktree_status
+            .insert(root.clone(), Ok(Counts::default()));
+        browser
+            .clean_worktree_heads
+            .insert(root, "committed".into());
+        presentation.sync(&browser, &history);
+        assert!(presentation.working_changes().is_none());
+        presentation.sync_history_anchor(&mut history);
+        assert_eq!(history.rows[history.selected].oid.as_deref(), Some("older"));
+
+        history.replace_records_for_test(vec![
+            CommitRecord {
+                oid: "committed".into(),
+                parents: vec!["older".into()],
+                subject: "committed".into(),
+                stash: None,
+            },
+            CommitRecord {
+                oid: "head".into(),
+                parents: vec!["older".into()],
+                subject: "head".into(),
+                stash: None,
+            },
+            CommitRecord {
+                oid: "older".into(),
+                parents: Vec::new(),
+                subject: "older".into(),
+                stash: None,
+            },
+        ]);
+        presentation.sync(&browser, &history);
+        presentation.sync_history_anchor(&mut history);
+        assert_eq!(
+            history.rows[history.selected].oid.as_deref(),
+            Some("committed")
+        );
+        assert!(presentation.working_changes().is_none());
+        assert!(!presentation.select_key(&key, &mut history));
     }
 
     #[tokio::test]

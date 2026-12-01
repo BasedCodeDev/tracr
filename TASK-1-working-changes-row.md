@@ -17,6 +17,10 @@ Verify a dirty sibling at an older commit while browsing main, dirty worktrees s
 
 - Branch: `based-task/working-changes/task-1-r2`
 - Worktree: `/home/seb/Work/Based.Tracr/.worktrees/working-changes-task-1-r2`
+- Added labeled hollow spurs connected to checkout HEAD in the displayed repository. Selection uses checkout path. The status monitor captures the current HEAD on a dirty-to-clean transition so it can select the new commit when the refreshed graph arrives.
+- `cargo test --locked --offline --lib git_` passed 81 tests with one manual case ignored. `cargo test --locked --offline --lib worktree_status` passed two tests. `cargo test --locked --offline --test git_render` passed 11 tests with one manual case ignored.
+- `cargo fmt --all -- --check`, `cargo clippy --locked --offline --all-targets -- -D warnings`, `cargo build --locked --offline`, and `git diff --check` passed.
+- `working_changes_check.py`, `git_lifecycle_check.py`, and `git_sessions_check.py` passed with a task-built binary, local PTY and socket access, and checkout-local fixtures. The Working changes fixture selects checkout labels explicitly at a shared HEAD and verifies that committing removes the main node and selects the new commit.
 
 ## Original attempt
 

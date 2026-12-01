@@ -4,15 +4,46 @@ mod fixtures;
 mod oracle;
 use tracr::{
     git_layout::{Builder, layout},
-    git_render::{BRIDGE, render},
+    git_render::{BRIDGE, WORKING_CHANGES_NODE, render},
 };
 use unicode_width::UnicodeWidthChar;
 
 #[test]
 fn all_glyphs_are_single_terminal_cells() {
-    for c in "●│─╭╮╰╯├┤→←┊".chars().chain([BRIDGE]) {
+    for c in "●│─╭╮╰╯├┤→←┊".chars().chain([BRIDGE, WORKING_CHANGES_NODE]) {
         assert_eq!(c.width(), Some(1), "{c}");
     }
+}
+
+#[test]
+fn working_changes_spur_preserves_neighboring_lanes() {
+    use tracr::{
+        git::{GraphRow, GraphSpan},
+        git_render::working_changes_connection,
+    };
+    let row = |graph: &str| GraphRow {
+        graph: graph.into(),
+        graph_spans: vec![GraphSpan {
+            text: graph.into(),
+            color: Some(36),
+        }],
+        stash: None,
+        oid: Some("head".into()),
+        parents: Vec::new(),
+        subject: String::new(),
+    };
+    let anchor = row("│   ●   │");
+    let separate = row("│       │");
+    let continuing = row("│   │   │");
+    let joins = |previous, sibling_above| -> String {
+        working_changes_connection(&anchor, previous, sibling_above)
+            .into_iter()
+            .map(|span| span.text)
+            .collect()
+    };
+    assert_eq!(joins(Some(&separate), false), "│   ╭─○ │");
+    assert_eq!(joins(Some(&continuing), false), "│   ├─○ │");
+    assert_eq!(joins(None, true), "│   ├─○ │");
 }
 
 #[test]
@@ -269,7 +300,8 @@ fn reference_and_session_rows_preserve_topology_across_every_fixture_and_prefix(
                     .flat_map(|c| std::iter::repeat_n(c.oid.as_str(), count))
                     .collect();
                 let reference_count = usize::from(count > 0) * 2;
-                let presented = compose_rows(&rows, &tails, &session_oids, None, |_, sessions| {
+                let nodes = Default::default();
+                let sections = |_: &str, sessions: &[usize]| {
                     let heading = || ratatui::text::Line::from("[branch]");
                     match sessions {
                         [] => vec![],
@@ -288,7 +320,8 @@ fn reference_and_session_rows_preserve_topology_across_every_fixture_and_prefix(
                             },
                         ],
                     }
-                });
+                };
+                let presented = compose_rows(&rows, &tails, &session_oids, &nodes, sections);
                 let final_group_len = count - usize::from(count > 1);
                 let shared: usize = tails
                     .values()

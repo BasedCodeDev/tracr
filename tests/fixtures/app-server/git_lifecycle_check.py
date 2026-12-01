@@ -114,8 +114,6 @@ os.execv(os.environ['GIT_TEST_REAL'], [os.environ['GIT_TEST_REAL'], *args])
             if action == 'follow':
                 terminal.expect('[HEAD] History 099'); terminal.expect('[◇ feature]')
                 terminal.send(b'\t\x1b[A')
-                terminal.expect('> Working changes')
-                terminal.send(b'\x1b[A')
                 oid = subprocess.check_output([real_git, '-C', str(project), 'rev-parse', 'HEAD~199'], env=env).decode().strip()[:7]
                 terminal.expect_selected_commit(subprocess.check_output([real_git, '-C', str(project), 'show', '-s', '--format=%s', oid], env=env).decode().strip())
                 (home / 'gate-refresh').touch()

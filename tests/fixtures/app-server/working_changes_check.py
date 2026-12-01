@@ -40,13 +40,18 @@ with tempfile.TemporaryDirectory(prefix='tracr-changes-') as tmp:
     session.update(cwd=str(main), archived=False)
     fixture.write_text(json.dumps({'sessions': [session]}))
 
-    def open_changes(terminal):
+    def open_changes(terminal, checkout):
         terminal.resize(40, 119)
         terminal.send(b'\x1b`')
         terminal.expect('Base commit')
+        label = f'Working changes · {checkout}'
+        terminal.expect(label)
         terminal.send(b'\x1b[1;3C')
         terminal.expect_focus('Git Worktrees')
-        terminal.send(b'\x1b[Az')
+        rows, cols = terminal.dimensions
+        row, col = next((row, line.index(label)) for row in range(rows)
+                        if label in (line := terminal.line(row, 0, cols)))
+        terminal.send(f'\x1b[<0;{col + 1};{row + 1}M\x1b[<0;{col + 1};{row + 1}mz'.encode())
         terminal.wait(lambda: 'Working changes' in terminal.line(0))
 
     def details_text(terminal):
@@ -62,7 +67,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-changes-') as tmp:
 
     terminal = Terminal([binary, 'browse', '--fixture', str(fixture), str(main)], env)
     try:
-        open_changes(terminal)
+        open_changes(terminal, main.name)
         expect_details(terminal, 'Staged > mixed.txt Unstaged mixed.txt Untracked untracked.txt')
         terminal.send(b'\t\r')
         expect_details(terminal, '-base-version +staged-version')
@@ -81,19 +86,18 @@ with tempfile.TemporaryDirectory(prefix='tracr-changes-') as tmp:
         terminal.send(b'\r')
         expect_details(terminal, '-base-version +third-worktree-version')
         git('commit', '-qm', 'Clean commit')
-        terminal.expect('Clean — no uncommitted changes')
-        terminal.send(b'r')
-        terminal.expect('Clean — no uncommitted changes')
-        terminal.send(b'\t\x1b[B')
         terminal.expect('Commit information')
-        terminal.expect('Clean commit')
+        terminal.expect_selected_commit('Clean commit')
+        assert f'Working changes · {main.name}' not in terminal.text()
+        terminal.send(b'r')
+        terminal.expect_selected_commit('Clean commit')
         terminal.finish()
     finally:
         terminal.close()
 
     terminal = Terminal([binary, 'browse', '--fixture', str(fixture), str(linked)], env)
     try:
-        open_changes(terminal)
+        open_changes(terminal, linked.name)
         expect_details(terminal, 'Untracked > linked-only.txt')
         assert 'mixed.txt' not in terminal.text()
         terminal.text()

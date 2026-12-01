@@ -163,7 +163,7 @@ pub struct Monitor {
     roots: BTreeSet<PathBuf>,
     fallback: Option<Instant>,
     pending: BTreeMap<PathBuf, Instant>,
-    tasks: BTreeMap<PathBuf, JoinHandle<Status>>,
+    tasks: BTreeMap<PathBuf, JoinHandle<(Status, Option<String>)>>,
     generation: Option<u64>,
 }
 impl Monitor {
@@ -250,6 +250,9 @@ impl Monitor {
         browser
             .worktree_status_revisions
             .retain(|path, _| self.roots.contains(path));
+        browser
+            .clean_worktree_heads
+            .retain(|path, _| self.roots.contains(path));
     }
     pub async fn tick(&mut self, browser: &mut crate::browser::Browser) -> bool {
         let previous_count = browser.worktree_status.len();
@@ -293,13 +296,18 @@ impl Monitor {
             .collect();
         let mut changed = browser.worktree_status.len() != previous_count;
         for path in finished {
-            let result = self
+            let (result, clean_head) = self
                 .tasks
                 .remove(&path)
                 .unwrap()
                 .await
-                .unwrap_or_else(|e| Err(e.to_string()));
+                .unwrap_or_else(|e| (Err(e.to_string()), None));
             if !self.pending.contains_key(&path) {
+                if let Some(head) = clean_head {
+                    browser.clean_worktree_heads.insert(path.clone(), head);
+                } else if !result.as_ref().is_ok_and(|counts| !counts.dirty()) {
+                    browser.clean_worktree_heads.remove(&path);
+                }
                 let revision = browser
                     .worktree_status_revisions
                     .entry(path.clone())
@@ -321,8 +329,28 @@ impl Monitor {
         for path in due {
             self.pending.remove(&path);
             let target = path.clone();
-            self.tasks
-                .insert(path, tokio::spawn(async move { read(&target).await }));
+            let was_dirty = browser
+                .worktree_status
+                .get(&path)
+                .is_some_and(|status| status.as_ref().is_ok_and(Counts::dirty));
+            self.tasks.insert(
+                path,
+                tokio::spawn(async move {
+                    let status = read(&target).await;
+                    // A clean transition may be a commit. Read HEAD here so a
+                    // slower worktree inventory cannot select the previous commit.
+                    let clean_head =
+                        if was_dirty && status.as_ref().is_ok_and(|counts| !counts.dirty()) {
+                            crate::git::head(&target)
+                                .await
+                                .ok()
+                                .and_then(|head| head.oid)
+                        } else {
+                            None
+                        };
+                    (status, clean_head)
+                }),
+            );
         }
         changed
     }
@@ -498,6 +526,36 @@ mod tests {
         .await;
         git(&linked, &["reset", "--hard", "HEAD"]);
         expect(&mut monitor, &mut browser, &linked, Counts::default()).await;
+        let before = crate::git::head(&linked).await.unwrap().oid.unwrap();
+        assert_eq!(browser.clean_worktree_heads[&linked], before);
+        std::fs::write(linked.join("tracked"), "to commit").unwrap();
+        expect(
+            &mut monitor,
+            &mut browser,
+            &linked,
+            Counts {
+                modified: 1,
+                ..Counts::default()
+            },
+        )
+        .await;
+        assert!(!browser.clean_worktree_heads.contains_key(&linked));
+        git(
+            &linked,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=t@example.invalid",
+                "commit",
+                "-aqm",
+                "updated",
+            ],
+        );
+        expect(&mut monitor, &mut browser, &linked, Counts::default()).await;
+        let after = crate::git::head(&linked).await.unwrap().oid.unwrap();
+        assert_ne!(before, after);
+        assert_eq!(browser.clean_worktree_heads[&linked], after);
         std::fs::write(main.join("new\nfile"), "new").unwrap();
         expect(
             &mut monitor,
