@@ -9654,10 +9654,12 @@ pub async fn run_with_browser_settings(
                             use session_navigation::OpenOutcome;
                             let previous = view.terminals.borrow().active;
                             let key = &command.session.key;
+                            let mut capture_observation = None;
                             let result = match session_navigation::reuse(&mut browser, &mut view, key, ready.preview) {
                                 Some(outcome) => Ok(outcome),
                                 None => {
                                     save_folder(&mut browser, last_folder.as_deref(), &mut view);
+                                    capture_observation = Some(crate::capture::Observation::now());
                                     if ready.preview {
                                         view.terminals.borrow_mut().launch(&command.launch, Some(key.clone()), command.session.title.clone())
                                             .map(|()| OpenOutcome::Opened)
@@ -9671,6 +9673,9 @@ pub async fn run_with_browser_settings(
                             };
                             match result {
                                 Ok(OpenOutcome::Opened) => {
+                                    if let (Some(capture), Some(observation)) = (&mut transcript_capture, capture_observation) {
+                                        capture.observe(key.clone(), command.cwd.clone(), observation);
+                                    }
                                     if browser.folder == ready.origin {
                                         open_session_folder(&mut browser, &command.cwd);
                                     }
@@ -10316,6 +10321,7 @@ pub async fn run_with_browser_settings(
                             if let Some(context) = context {
                                 context.apply(&mut command);
                             }
+                            let capture_observation = crate::capture::Observation::now();
                             let previous_terminals: std::collections::BTreeSet<_> = view.terminals.borrow()
                                 .open_terminals().map(|terminal| terminal.id).collect();
                             let title = crate::inline_terminal::titles::untitled(&path);
@@ -10344,11 +10350,7 @@ pub async fn run_with_browser_settings(
                                 for terminal in view.terminals.borrow().open_terminals()
                                     .filter(|terminal| !previous_terminals.contains(&terminal.id))
                                 {
-                                    if let Some(record) = &continuation {
-                                        capture.set_parent(terminal.id, record.id.clone());
-                                    } else {
-                                        capture.mark_new(terminal.id);
-                                    }
+                                    capture.mark_new(terminal.id, capture_observation.clone(), continuation.as_ref().map(|record| record.id.clone()));
                                 }
                             }
                         }
@@ -10388,20 +10390,12 @@ pub async fn run_with_browser_settings(
                                             .unwrap_or_else(|| session.cwd.clone());
                                         view.preparing = true;
                                         view.message = None;
-                                        let capture = transcript_capture.as_ref().and_then(|capture| {
-                                            let source = browser.specs.iter().find(|spec| spec.creation_source_id() == Some(&session.key.source_id))?;
-                                            Some((capture.store.clone(), source.clone(), observed_cwd.clone()?))
-                                        });
                                         pending[usize::from(view.dialog_area)] = Some(PendingResume {
                                             origin: browser.folder.clone(),
                                             observed_cwd,
                                             preview,
                                             task: tokio::spawn(async move {
-                                                let command = provider.prepare_resume(&session).await?;
-                                                if let Some((capture, source, cwd)) = capture {
-                                                    capture.prime(&session.key, cwd, &source).await;
-                                                }
-                                                Ok(command)
+                                                provider.prepare_resume(&session).await
                                             }),
                                         });
                                     }

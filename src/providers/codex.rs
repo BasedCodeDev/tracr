@@ -615,6 +615,43 @@ impl CodexProvider {
         })
     }
 
+    async fn read_session(
+        &self,
+        key: &SessionKey,
+    ) -> Result<Option<(SessionSummary, Option<std::path::PathBuf>)>, ProviderError> {
+        if key.source_id != self.source.id || key.provider.0 != "codex" {
+            return Ok(None);
+        }
+        let thread = self
+            .rpc
+            .lock()
+            .await
+            .call(
+                "thread/read",
+                json!({"threadId":key.native_id,"includeTurns":false}),
+            )
+            .await?;
+        let thread = &thread["thread"];
+        if is_guardian(thread) {
+            return Ok(None);
+        }
+        let rollout = thread["path"].as_str().map(std::path::PathBuf::from);
+        let summary = Self::summary(&self.source, thread.clone(), false)?;
+        Ok(Some((summary, rollout)))
+    }
+
+    pub(crate) async fn capture_session(
+        &self,
+        key: &SessionKey,
+    ) -> Result<Option<(SessionSummary, Option<std::path::PathBuf>)>, ProviderError> {
+        Ok(self.read_session(key).await?.map(|(summary, path)| {
+            let rollout = path
+                .as_deref()
+                .and_then(|path| super::codex_standalone::capture_rollout(&self.source.home, path));
+            (summary, rollout)
+        }))
+    }
+
     pub(crate) async fn visible_history(
         &self,
         key: &SessionKey,
@@ -914,22 +951,7 @@ impl SessionProvider for CodexProvider {
         })
     }
     async fn read(&self, key: &SessionKey) -> Result<Option<SessionSummary>, ProviderError> {
-        if key.source_id != self.source.id || key.provider.0 != "codex" {
-            return Ok(None);
-        }
-        let response = self
-            .rpc
-            .lock()
-            .await
-            .call(
-                "thread/read",
-                json!({"threadId":key.native_id,"includeTurns":false}),
-            )
-            .await?;
-        if is_guardian(&response["thread"]) {
-            return Ok(None);
-        }
-        Self::summary(&self.source, response["thread"].clone(), false).map(Some)
+        Ok(self.read_session(key).await?.map(|(summary, _)| summary))
     }
 }
 

@@ -4,7 +4,8 @@ use crate::{
     browser::{Browser, Provider, SourceSpec},
     domain::SessionKey,
     inline_terminal::Manager,
-    project::{Checkout, PROJECT_DIR, TRANSCRIPTS},
+    project::{Checkout, MARKER, PROJECT_DIR, TRANSCRIPTS},
+    providers::codex_standalone::{RolloutCursor, capture_starts},
     transcript::{Transcript, VisibleHistoryTurn},
 };
 use serde::{Deserialize, Serialize};
@@ -12,9 +13,13 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
-    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{MetadataExt, OpenOptionsExt},
+    },
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -24,7 +29,8 @@ pub struct Enrollment {
     pub source_commit: Option<String>,
     pub working_directory: PathBuf,
     pub parent_id: Option<String>,
-    baseline: BTreeSet<String>,
+    #[serde(default)]
+    eligible_turns: BTreeSet<String>,
 }
 
 impl Enrollment {
@@ -84,7 +90,7 @@ impl Store {
                 }
                 let enrollment = record.enrollment?;
                 validate(&enrollment).ok()?;
-                Some((record.key, enrollment))
+                (!enrollment.eligible_turns.is_empty()).then_some((record.key, enrollment))
             })
             .collect()
     }
@@ -264,7 +270,7 @@ fn update_transcript(
 ) -> Result<(), String> {
     let mut entries = turns
         .into_iter()
-        .filter(|turn| !enrollment.baseline.contains(&turn.id))
+        .filter(|turn| enrollment.eligible_turns.contains(&turn.id))
         .take_while(|turn| turn.settled)
         .flat_map(|turn| turn.entries)
         .peekable();
@@ -316,9 +322,67 @@ fn update_transcript(
 }
 
 #[derive(Clone)]
+pub(crate) struct Observation {
+    began: Instant,
+    wall: SystemTime,
+    cursor: Arc<Mutex<Option<(u64, RolloutCursor)>>>,
+}
+
+impl Observation {
+    pub(crate) fn now() -> Self {
+        Self {
+            began: Instant::now(),
+            wall: SystemTime::now(),
+            cursor: Arc::default(),
+        }
+    }
+
+    fn span(&self) -> Option<(SystemTime, SystemTime)> {
+        let through = SystemTime::now();
+        let wall_elapsed = through.duration_since(self.wall).ok()?;
+        // Refuse a clock discontinuity rather than comparing event timestamps across it.
+        (wall_elapsed.abs_diff(self.began.elapsed()) < Duration::from_millis(10))
+            .then_some((self.wall, through))
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct MarkerStamp {
+    identity: [(u64, u64); 3],
+    changed: [SystemTime; 3],
+}
+
+fn marker_stamp(checkout: &Checkout) -> Result<Option<MarkerStamp>, String> {
+    let project = checkout.project_dir();
+    let paths = [&checkout.root, &project, &project.join(MARKER)];
+    let mut stamp = MarkerStamp {
+        identity: [(0, 0); 3],
+        changed: [UNIX_EPOCH; 3],
+    };
+    for (index, path) in paths.into_iter().enumerate() {
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(format!("{}: {error}", path.display())),
+        };
+        if (index < 2 && !metadata.is_dir()) || (index == 2 && !metadata.is_file()) {
+            return Err(format!("{} is not a regular project path", path.display()));
+        }
+        stamp.identity[index] = (metadata.dev(), metadata.ino());
+        if index != 0 {
+            let seconds = u64::try_from(metadata.ctime()).map_err(|error| error.to_string())?;
+            let nanos = u32::try_from(metadata.ctime_nsec()).map_err(|error| error.to_string())?;
+            stamp.changed[index] = UNIX_EPOCH + Duration::new(seconds, nanos);
+        }
+    }
+    Ok(Some(stamp))
+}
+
+#[derive(Clone)]
 struct Target {
     observed: PathBuf,
-    fresh: bool,
+    observation: Option<Observation>,
+    observed_through: SystemTime,
     parent: Option<String>,
 }
 
@@ -326,6 +390,7 @@ struct Prepared {
     checkout: Checkout,
     directory: PathBuf,
     record: Record,
+    marker: MarkerStamp,
 }
 
 async fn prepare(
@@ -340,7 +405,10 @@ async fn prepare(
     let Some(checkout) = Checkout::resolve(&directory).await? else {
         return Ok(None);
     };
-    if !checkout.initialized()? {
+    let Some(marker) = marker_stamp(&checkout)? else {
+        return Ok(None);
+    };
+    if !checkout.initialized()? || marker_stamp(&checkout)?.as_ref() != Some(&marker) {
         return Ok(None);
     }
     let record = store.lock(key)?.snapshot()?;
@@ -356,6 +424,7 @@ async fn prepare(
         checkout,
         directory,
         record,
+        marker,
     }))
 }
 
@@ -365,11 +434,15 @@ async fn capture(
     target: &Target,
     prepared: Prepared,
     provider: &Provider,
-    baseline_only: bool,
 ) -> Result<bool, String> {
     // Live terminal and catalog paths can lag a relink. Confirm the current native session
-    // before reading history, then recheck the capture revision under the publication lock.
-    let Some(native) = provider.read(key).await? else {
+    // before using evidence from the rollout, then recheck the revision under the lock.
+    let native = if target.observation.is_some() {
+        provider.capture_session(key).await?
+    } else {
+        provider.read(key).await?.map(|summary| (summary, None))
+    };
+    let Some((native, rollout)) = native else {
         return Ok(false);
     };
     if native.key != *key
@@ -382,78 +455,88 @@ async fn capture(
     {
         return Ok(false);
     }
-    if baseline_only && prepared.record.enrollment.is_some() {
-        return Ok(true);
-    }
-    let history = provider.visible_history(key).await?;
-    let new_enrollment = if prepared.record.enrollment.is_none() {
+
+    let evidence = target.observation.as_ref().and_then(|observation| {
+        let (mut after, through) = observation.span()?;
+        let through = through.min(target.observed_through);
+        // The checkout inode guards reads against replacement. Its ctime also changes
+        // for ordinary source-file creation, so only project paths bound eligibility.
+        after = after
+            .max(prepared.marker.changed[1])
+            .max(prepared.marker.changed[2]);
+        let cursor = match *observation.cursor.lock().expect("rollout cursor") {
+            Some((revision, cursor)) if revision == prepared.record.revision => Some(cursor),
+            Some(_) => return None,
+            None => None,
+        };
+        let (starts, next) =
+            capture_starts(rollout.as_deref()?, &key.native_id, after, through, cursor)?;
+        Some((starts, next))
+    });
+    let observation_intact = target.observation.is_none() || evidence.is_some();
+    let new = prepared.record.enrollment.is_none();
+    let mut enrollment = if let Some(existing) = &prepared.record.enrollment {
+        existing.clone()
+    } else {
         let cwd = prepared
             .directory
             .strip_prefix(&prepared.checkout.root)
             .map_err(|_| "Session working directory is outside its checkout")?;
-        Some(Enrollment {
+        Enrollment {
             root: prepared.checkout.root.clone(),
             id: random_id()?,
             source_commit: crate::git::head(&prepared.checkout.root).await?.oid,
             working_directory: cwd.to_owned(),
             parent_id: target.parent.clone(),
-            baseline: if target.fresh && prepared.record.revision == 0 {
-                BTreeSet::new()
-            } else {
-                history.iter().map(|turn| turn.id.clone()).collect()
-            },
-        })
-    } else {
-        None
+            eligible_turns: BTreeSet::new(),
+        }
     };
 
+    let revision = {
+        let lock = store.lock(key)?;
+        if lock.snapshot()? != prepared.record
+            || marker_stamp(&prepared.checkout)?.as_ref() != Some(&prepared.marker)
+        {
+            return Ok(false);
+        }
+        let count = enrollment.eligible_turns.len();
+        let cursor = evidence.map(|(starts, cursor)| {
+            enrollment.eligible_turns.extend(starts);
+            cursor
+        });
+        if new || enrollment.eligible_turns.len() != count {
+            lock.save(&enrollment)?;
+        }
+        let revision = lock.snapshot()?.revision;
+        if let (Some(observation), Some(cursor)) = (&target.observation, cursor) {
+            *observation.cursor.lock().expect("rollout cursor") = Some((revision, cursor));
+        }
+        revision
+    };
+    if enrollment.eligible_turns.is_empty() {
+        return Ok(observation_intact);
+    }
+
+    let history = provider.visible_history(key).await?;
     let lock = store.lock(key)?;
-    if lock.snapshot()? != prepared.record || !prepared.checkout.initialized()? {
+    if lock.snapshot()?.revision != revision
+        || !prepared.checkout.initialized()?
+        || !marker_stamp(&prepared.checkout)?
+            .is_some_and(|marker| marker.identity[0] == prepared.marker.identity[0])
+    {
         return Ok(false);
     }
-    let enrollment = if let Some(new) = &new_enrollment {
-        lock.save(new)?;
-        new
-    } else {
-        prepared
-            .record
-            .enrollment
-            .as_ref()
-            .expect("existing enrollment")
-    };
-    if !baseline_only {
-        update_transcript(enrollment, history)?;
-    }
-    Ok(true)
-}
-
-impl Store {
-    /// Establish an existing session's boundary before giving the user its resumed prompt.
-    pub(crate) async fn prime(&self, key: &SessionKey, observed: PathBuf, source: &SourceSpec) {
-        let target = Target {
-            observed,
-            fresh: false,
-            parent: None,
-        };
-        let Ok(Some(prepared)) = prepare(self, key, &target).await else {
-            return;
-        };
-        if prepared.record.enrollment.is_some() {
-            return;
-        }
-        if let Ok(provider) = source.open().await {
-            let _ = capture(self, key, &target, prepared, &provider, true).await;
-            provider.close().await;
-        }
-    }
+    update_transcript(&enrollment, history)?;
+    Ok(observation_intact)
 }
 
 type Outcome = (SessionKey, Result<bool, String>);
 
 /// Schedules provider and filesystem work independently of rendering and input.
 pub(crate) struct Capture {
-    pub(crate) store: Store,
-    pending: BTreeMap<u64, Option<String>>,
+    store: Store,
+    pending: BTreeMap<u64, (Observation, Option<String>)>,
+    observations: BTreeMap<SessionKey, (PathBuf, Observation)>,
     fresh: BTreeMap<SessionKey, Target>,
     recent: BTreeMap<SessionKey, Target>,
     errors: BTreeMap<SessionKey, String>,
@@ -467,6 +550,7 @@ impl Capture {
         Self {
             store: Store::new(state_dir),
             pending: BTreeMap::new(),
+            observations: BTreeMap::new(),
             fresh: BTreeMap::new(),
             recent: BTreeMap::new(),
             errors: BTreeMap::new(),
@@ -476,12 +560,17 @@ impl Capture {
         }
     }
 
-    pub(crate) fn mark_new(&mut self, terminal_id: u64) {
-        self.pending.entry(terminal_id).or_insert(None);
+    pub(crate) fn mark_new(
+        &mut self,
+        terminal_id: u64,
+        observation: Observation,
+        parent: Option<String>,
+    ) {
+        self.pending.insert(terminal_id, (observation, parent));
     }
 
-    pub(crate) fn set_parent(&mut self, terminal_id: u64, parent_id: String) {
-        self.pending.insert(terminal_id, Some(parent_id));
+    pub(crate) fn observe(&mut self, key: SessionKey, folder: PathBuf, observation: Observation) {
+        self.observations.insert(key, (folder, observation));
     }
 
     pub(crate) async fn tick(&mut self, browser: &Browser, terminals: &Manager) -> Option<String> {
@@ -494,12 +583,15 @@ impl Capture {
                     && key.provider.0 == "codex"
                     && terminals.hosted_session_id(key) == Some(terminal.id)
                 {
-                    let parent = self.pending.remove(&terminal.id).flatten();
+                    let (observation, parent) =
+                        self.pending.remove(&terminal.id).expect("pending terminal");
+                    self.observe(key.clone(), terminal.folder.clone(), observation.clone());
                     self.fresh.insert(
                         key.clone(),
                         Target {
                             observed: terminal.folder.clone(),
-                            fresh: true,
+                            observation: Some(observation),
+                            observed_through: SystemTime::now(),
                             parent,
                         },
                     );
@@ -521,8 +613,11 @@ impl Capture {
                         self.fresh.remove(&key);
                         self.errors.remove(&key);
                     }
-                    Ok(false) => {}
+                    Ok(false) => {
+                        self.observations.remove(&key);
+                    }
                     Err(error) => {
+                        self.observations.remove(&key);
                         if self.errors.get(&key) != Some(&error) {
                             notice = Some(format!("Transcript capture: {error}"));
                             self.errors.insert(key, error);
@@ -541,27 +636,63 @@ impl Capture {
             .filter(|(session, _)| !session.archived && session.key.provider.0 == "codex")
             .filter_map(|(session, _)| {
                 let observed = session.cwd?;
+                let (folder, observation) = self
+                    .observations
+                    .entry(session.key.clone())
+                    .or_insert_with(|| (observed.clone(), Observation::now()));
+                if *folder != observed {
+                    *folder = observed.clone();
+                    *observation = Observation::now();
+                }
                 Some((
                     session.key,
                     Target {
                         observed,
-                        fresh: false,
+                        observation: Some(observation.clone()),
+                        observed_through: SystemTime::now(),
                         parent: None,
                     },
                 ))
             })
             .collect();
+        self.observations.retain(|key, (_, observation)| {
+            active.contains_key(key)
+                || terminals.hosted_session_id(key).is_some()
+                || (!self.recent.contains_key(key)
+                    && observation.began.elapsed() < Duration::from_secs(5))
+        });
+        self.fresh.retain(|key, _| {
+            active.contains_key(key) || terminals.hosted_session_id(key).is_some()
+        });
         let mut targets = std::mem::replace(&mut self.recent, active.clone());
-        targets.extend(active);
-        targets.extend(
-            self.fresh
-                .iter()
-                .map(|(key, value)| (key.clone(), value.clone())),
-        );
+        // Closing a terminal ends observation. Its durable eligibility still supports replay.
+        for target in targets.values_mut() {
+            target.observation = None;
+        }
+        for (key, mut target) in active {
+            if let Some(fresh) = self.fresh.get(&key) {
+                target.parent = fresh.parent.clone();
+            }
+            targets.insert(key, target);
+        }
+        for (key, target) in &self.fresh {
+            targets.entry(key.clone()).or_insert_with(|| Target {
+                observed: target.observed.clone(),
+                parent: target.parent.clone(),
+                observation: self
+                    .observations
+                    .get(key)
+                    .map(|(_, observation)| observation.clone()),
+                observed_through: SystemTime::now(),
+            });
+        }
         targets.retain(|key, _| {
-            !browser
-                .session_record(key)
-                .is_some_and(|record| record.archived)
+            // An unsaved daemon thread has no rollout for the independent history reader.
+            // Keep its observation open until discovery sees the first persisted record.
+            !browser.is_unsaved_live_session(key)
+                && browser
+                    .session_record(key)
+                    .is_some_and(|record| !record.archived)
         });
         self.errors.retain(|key, _| targets.contains_key(key));
         let catch_up = Instant::now() >= self.next_catch_up;
@@ -613,7 +744,7 @@ async fn run_batch(
             let prepared = if let Some(target) = &target {
                 match prepare(&store, &key, target).await? {
                     Some(prepared) => Some(prepared),
-                    None => return Ok(true),
+                    None => return Ok(false),
                 }
             } else {
                 None
@@ -625,14 +756,14 @@ async fn run_batch(
                     .iter()
                     .find(|spec| spec.creation_source_id() == Some(&key.source_id))
                 else {
-                    return Ok(true);
+                    return Ok(false);
                 };
                 slot.insert(spec.open().await?);
             }
             let provider = &providers[&key.source_id];
             match (target, prepared, replay) {
                 (Some(target), Some(prepared), _) => {
-                    capture(&store, &key, &target, prepared, provider, false).await
+                    capture(&store, &key, &target, prepared, provider).await
                 }
                 (_, _, Some(enrollment)) => {
                     replay_enrollment(&store, &key, &enrollment, provider).await
@@ -663,7 +794,8 @@ async fn replay_enrollment(
     };
     let target = Target {
         observed,
-        fresh: false,
+        observation: None,
+        observed_through: SystemTime::now(),
         parent: None,
     };
     let Some(prepared) = prepare(store, key, &target).await? else {
@@ -673,7 +805,7 @@ async fn replay_enrollment(
     if prepared.record.enrollment.as_ref() != Some(enrollment) {
         return Ok(false);
     }
-    capture(store, key, &target, prepared, provider, false).await
+    capture(store, key, &target, prepared, provider).await
 }
 
 #[cfg(test)]
@@ -694,6 +826,8 @@ mod tests {
         store: Store,
         key: SessionKey,
         spec: SourceSpec,
+        rollout: PathBuf,
+        observation: Observation,
     }
 
     impl Fixture {
@@ -718,7 +852,7 @@ mod tests {
             );
             let checkout = Checkout::resolve(&cwd).await.unwrap().unwrap();
             let home = scratch.path().join("codex");
-            fs::create_dir(&home).unwrap();
+            fs::create_dir_all(home.join("sessions")).unwrap();
             let store = Store::new(&scratch.path().join("state"));
             let source = SourceConfig {
                 id: SourceId("capture-test".into()),
@@ -729,6 +863,19 @@ mod tests {
                 source_id: source.id.clone(),
                 native_id: "transcript-session".into(),
             };
+            let rollout = source
+                .home
+                .join("sessions/rollout-fixture-transcript-session.jsonl");
+            fs::write(
+                &rollout,
+                format!(
+                    "{}\n",
+                    json!({
+                        "type": "session_meta", "payload": {"id": key.native_id}
+                    })
+                ),
+            )
+            .unwrap();
             let spec = SourceSpec::Codex {
                 binary: Path::new(env!("CARGO_MANIFEST_DIR"))
                     .join("tests/fixtures/app-server/fake.py"),
@@ -741,7 +888,52 @@ mod tests {
                 store,
                 key,
                 spec,
+                rollout,
+                observation: Observation::now(),
             }
+        }
+
+        async fn start(&self, id: &str) {
+            // The fixture publishes a start after the full reported second is eligible.
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+            tokio::time::sleep(
+                Duration::from_secs(1) - now.subsec_nanos() * Duration::from_nanos(1),
+            )
+            .await;
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+            self.start_written_at(id, now.as_secs(), now);
+        }
+
+        fn start_written_at(&self, id: &str, started_at: u64, written_at: Duration) {
+            let seconds = written_at.as_secs().try_into().unwrap();
+            // SAFETY: gmtime_r writes to a valid tm and seconds points to an initialized time_t.
+            let utc = unsafe {
+                let mut utc: libc::tm = std::mem::zeroed();
+                assert!(!libc::gmtime_r(&seconds, &mut utc).is_null());
+                utc
+            };
+            let timestamp = format!(
+                "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+                utc.tm_year + 1900,
+                utc.tm_mon + 1,
+                utc.tm_mday,
+                utc.tm_hour,
+                utc.tm_min,
+                utc.tm_sec,
+                written_at.subsec_millis()
+            );
+            self.event(&json!({
+                "timestamp": timestamp, "type":"event_msg",
+                "payload":{"type":"task_started", "turn_id":id, "started_at":started_at}
+            }));
+        }
+
+        fn event(&self, event: &Value) {
+            writeln!(
+                OpenOptions::new().append(true).open(&self.rollout).unwrap(),
+                "{event}"
+            )
+            .unwrap();
         }
 
         fn history(&self, turns: Vec<Value>, native_cwd: &Path) {
@@ -750,7 +942,8 @@ mod tests {
             };
             fs::write(
                 source.home.join("fake.json"),
-                json!({"visible_turns": turns, "read_cwd": native_cwd}).to_string(),
+                json!({"visible_turns": turns, "read_cwd": native_cwd, "read_path": self.rollout})
+                    .to_string(),
             )
             .unwrap();
         }
@@ -758,7 +951,8 @@ mod tests {
         fn target(&self, fresh: bool) -> Target {
             Target {
                 observed: self.cwd.clone(),
-                fresh,
+                observation: Some(self.observation.clone()),
+                observed_through: SystemTime::now(),
                 parent: fresh.then(|| "parent-transcript".into()),
             }
         }
@@ -772,6 +966,17 @@ mod tests {
             )
             .await;
             outcomes.into_iter().next().unwrap().1.unwrap()
+        }
+
+        async fn replay(&self) {
+            let results = run_batch(
+                self.store.clone(),
+                vec![self.spec.clone()],
+                BTreeMap::new(),
+                true,
+            )
+            .await;
+            assert!(matches!(results.as_slice(), [(_, Ok(true))]));
         }
 
         fn enrollment(&self) -> Option<Enrollment> {
@@ -802,6 +1007,7 @@ mod tests {
     async fn capture_enrollment_starts_after_existing_history_and_retries_without_duplicates() {
         let fixture = Fixture::new().await;
         let old = turn("old", "completed", "Earlier turn");
+        fixture.start("old").await;
         fixture.history(vec![old.clone()], &fixture.cwd);
         fixture.poll(false).await;
         assert!(fixture.enrollment().is_none());
@@ -810,6 +1016,7 @@ mod tests {
         let started = fixture.enrollment().unwrap();
         assert!(!started.path().exists());
 
+        fixture.start("new").await;
         fixture.history(
             vec![old.clone(), turn("new", "inProgress", "Draft")],
             &fixture.cwd,
@@ -824,7 +1031,8 @@ mod tests {
         fixture.poll(false).await;
         fixture.poll(false).await;
         let saved = fixture.enrollment().unwrap();
-        assert_eq!(saved, started);
+        assert_eq!(saved.id, started.id);
+        assert_eq!(saved.eligible_turns, ["new".to_owned()].into());
         let transcript = Transcript::parse(&fs::read_to_string(saved.path()).unwrap()).unwrap();
         assert_eq!(transcript.entries.len(), 1);
         assert_eq!(transcript.entries[0].text, " Final body\n");
@@ -842,39 +1050,135 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn catch_up_recovers_enrolled_turns_without_an_open_session() {
-        let fixture = Fixture::new().await;
+    async fn catch_up_recovers_only_verified_starts_after_closure_and_restart() {
+        let mut fixture = Fixture::new().await;
+        fixture.start("earlier").await;
         fixture.checkout.create().unwrap();
         let earlier = turn("earlier", "completed", "Before enrollment");
         fixture.history(vec![earlier.clone()], &fixture.cwd);
         fixture.poll(false).await;
-        let enrollment = fixture.enrollment().unwrap();
-        assert!(!enrollment.path().exists());
-
+        fixture.start("verified").await;
         fixture.history(
-            vec![earlier, turn("later", "completed", "After enrollment")],
+            vec![earlier.clone(), turn("verified", "inProgress", "Draft")],
             &fixture.cwd,
         );
-        for _ in 0..2 {
-            let results = run_batch(
-                fixture.store.clone(),
-                vec![fixture.spec.clone()],
-                BTreeMap::new(),
-                true,
-            )
-            .await;
-            assert!(matches!(results.as_slice(), [(_, Ok(true))]));
-        }
+        fixture.poll(false).await;
+
+        let enrollment = fixture.enrollment().unwrap();
+        assert_eq!(enrollment.eligible_turns, ["verified".to_owned()].into());
+        assert!(!enrollment.path().exists());
+        let marker = fixture.checkout.project_dir().join(MARKER);
+        fs::remove_file(&marker).unwrap();
+        fixture.start("disabled").await;
+        let disabled = turn("disabled", "completed", "During the disabled interval");
+        let verified = turn("verified", "completed", "Verified before closure");
+        fixture.history(
+            vec![earlier.clone(), verified.clone(), disabled.clone()],
+            &fixture.cwd,
+        );
+        assert!(!fixture.poll(false).await);
+        assert!(!enrollment.path().exists());
+
+        fixture.checkout.create().unwrap();
+        fixture.start("gap").await;
+        let gap = turn("gap", "completed", "During an observation gap");
+        fixture.history(
+            vec![
+                earlier.clone(),
+                verified.clone(),
+                disabled.clone(),
+                gap.clone(),
+            ],
+            &fixture.cwd,
+        );
+        fixture.store = Store::new(&fixture._scratch.path().join("state"));
+        fixture.observation = Observation::now();
+        fixture.replay().await;
+        fixture.replay().await;
         let transcript =
             Transcript::parse(&fs::read_to_string(enrollment.path()).unwrap()).unwrap();
-        assert_eq!(transcript.entries.len(), 1);
-        assert_eq!(transcript.entries[0].text, "After enrollment");
+        assert_eq!(
+            transcript
+                .entries
+                .iter()
+                .map(|entry| entry.text.as_str())
+                .collect::<Vec<_>>(),
+            ["Verified before closure"]
+        );
+
+        fixture.start("later").await;
+        fixture.history(
+            vec![
+                earlier,
+                verified,
+                disabled,
+                gap,
+                turn("later", "completed", "After restart"),
+            ],
+            &fixture.cwd,
+        );
+        fixture.poll(false).await;
+        fixture.replay().await;
+        let transcript =
+            Transcript::parse(&fs::read_to_string(enrollment.path()).unwrap()).unwrap();
+        assert_eq!(
+            transcript
+                .entries
+                .iter()
+                .map(|entry| entry.text.as_str())
+                .collect::<Vec<_>>(),
+            ["Verified before closure", "After restart"]
+        );
+        assert!(fixture.git(&["diff", "--cached", "--name-only"]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn marker_replacement_between_polls_does_not_authorize_disabled_turns() {
+        let fixture = Fixture::new().await;
+        fixture.checkout.create().unwrap();
+        fixture.history(Vec::new(), &fixture.cwd);
+        assert!(fixture.poll(false).await);
+        let marker = fixture.checkout.project_dir().join(MARKER);
+        let saved_marker = marker.with_file_name("marker-disabled");
+        fs::rename(&marker, &saved_marker).unwrap();
+        fixture.start("disabled").await;
+        tokio::time::sleep(Duration::from_millis(3)).await;
+        fs::rename(saved_marker, &marker).unwrap();
+        let marker_second = u64::try_from(fs::metadata(&marker).unwrap().ctime()).unwrap();
+        fixture.start_written_at(
+            "delayed",
+            marker_second,
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap(),
+        );
+        fixture.start("enabled").await;
+        fs::write(fixture.checkout.root.join("new-code.txt"), "new code").unwrap();
+        fixture.history(
+            vec![
+                turn("disabled", "completed", "Never captured"),
+                turn(
+                    "delayed",
+                    "completed",
+                    "Start second overlaps marker restoration",
+                ),
+                turn("enabled", "completed", "Captured after restoration"),
+            ],
+            &fixture.cwd,
+        );
+        assert!(fixture.poll(false).await);
+        let saved = fixture.enrollment().unwrap();
+        assert_eq!(saved.eligible_turns, ["enabled".to_owned()].into());
+        let transcript = Transcript::parse(&fs::read_to_string(saved.path()).unwrap()).unwrap();
+        assert_eq!(transcript.entries[0].text, "Captured after restoration");
     }
 
     #[tokio::test]
     async fn freshly_launched_session_captures_first_turn_and_continuation_parent() {
         let fixture = Fixture::new().await;
         fixture.checkout.create().unwrap();
+        fixture.start("first").await;
+        fixture.event(
+            &json!({"type":"response_item", "payload":{"text":"x".repeat(2 * 1024 * 1024)}}),
+        );
         fixture.history(vec![turn("first", "completed", "First turn")], &fixture.cwd);
         assert!(fixture.poll(true).await);
         let saved = fixture.enrollment().unwrap();
@@ -884,9 +1188,92 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn foreign_and_replaced_rollouts_cannot_authorize_transcript_turns() {
+        let fixture = Fixture::new().await;
+        fixture.checkout.create().unwrap();
+        fixture.history(Vec::new(), &fixture.cwd);
+        assert!(fixture.poll(false).await);
+        fixture.start("unverified").await;
+        let foreign = fixture._scratch.path().join("rollout-foreign.jsonl");
+        fs::copy(&fixture.rollout, &foreign).unwrap();
+        let SourceSpec::Codex { source, .. } = &fixture.spec else {
+            unreachable!()
+        };
+        let mock = source.home.join("fake.json");
+        let mut settings: Value =
+            serde_json::from_str(&fs::read_to_string(&mock).unwrap()).unwrap();
+        settings["read_path"] = json!(foreign);
+        fs::write(&mock, settings.to_string()).unwrap();
+        let provider = fixture.spec.open().await.unwrap();
+        assert!(matches!(
+            provider.capture_session(&fixture.key).await,
+            Ok(Some((_, None)))
+        ));
+        provider.close().await;
+
+        fs::rename(foreign, &fixture.rollout).unwrap();
+        fixture.history(
+            vec![turn("unverified", "completed", "Unverified")],
+            &fixture.cwd,
+        );
+        assert!(!fixture.poll(false).await);
+        let enrollment = fixture.enrollment().unwrap();
+        assert!(enrollment.eligible_turns.is_empty());
+        assert!(!enrollment.path().exists());
+    }
+
+    #[tokio::test]
+    async fn in_flight_batch_cannot_authorize_a_start_after_its_active_snapshot() {
+        let fixture = Fixture::new().await;
+        fixture.checkout.create().unwrap();
+        fixture.history(Vec::new(), &fixture.cwd);
+        let target = fixture.target(false);
+        let prepared = prepare(&fixture.store, &fixture.key, &target)
+            .await
+            .unwrap()
+            .unwrap();
+        fixture.start("after").await;
+        fixture.history(
+            vec![turn("after", "completed", "After last active snapshot")],
+            &fixture.cwd,
+        );
+        let provider = fixture.spec.open().await.unwrap();
+        assert!(
+            capture(&fixture.store, &fixture.key, &target, prepared, &provider)
+                .await
+                .unwrap()
+        );
+        provider.close().await;
+        let enrollment = fixture.enrollment().unwrap();
+        assert!(enrollment.eligible_turns.is_empty());
+        assert!(!enrollment.path().exists());
+
+        // A subsequent active snapshot can see the start. Closed-session replay cannot.
+        assert!(fixture.poll(false).await);
+        assert!(enrollment.path().exists());
+    }
+
+    #[test]
+    fn old_enrollment_baselines_grant_no_eligibility() {
+        let stored = json!({
+            "root": "/owned",
+            "id": "0123456789abcdef0123456789abcdef",
+            "source_commit": null,
+            "working_directory": "inside",
+            "parent_id": "parent",
+            "baseline": ["old"]
+        });
+        let enrollment: Enrollment = serde_json::from_value(stored).unwrap();
+        assert_eq!(enrollment.id, "0123456789abcdef0123456789abcdef");
+        assert_eq!(enrollment.parent_id.as_deref(), Some("parent"));
+        assert!(enrollment.eligible_turns.is_empty());
+    }
+
+    #[tokio::test]
     async fn stale_native_location_or_changed_revision_never_reinstates_removed_capture() {
         let fixture = Fixture::new().await;
         fixture.checkout.create().unwrap();
+        fixture.start("first").await;
         fixture.history(vec![turn("first", "completed", "First turn")], &fixture.cwd);
         fixture.poll(true).await;
         let target = fixture.target(false);
@@ -903,7 +1290,7 @@ mod tests {
         }
         let provider = fixture.spec.open().await.unwrap();
         assert!(
-            !capture(&fixture.store, &fixture.key, &target, old, &provider, false)
+            !capture(&fixture.store, &fixture.key, &target, old, &provider)
                 .await
                 .unwrap()
         );

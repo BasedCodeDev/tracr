@@ -81,6 +81,19 @@ pub enum Provider {
     Fixture(FixtureProvider),
 }
 impl Provider {
+    pub(crate) async fn capture_session(
+        &self,
+        key: &SessionKey,
+    ) -> Result<Option<(SessionSummary, Option<PathBuf>)>, String> {
+        match self {
+            Self::Codex(provider) => provider
+                .capture_session(key)
+                .await
+                .map_err(|e| e.to_string()),
+            Self::Fixture(_) => Ok(None),
+        }
+    }
+
     pub async fn visible_history(
         &self,
         key: &SessionKey,

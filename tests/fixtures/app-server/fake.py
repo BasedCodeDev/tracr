@@ -277,6 +277,8 @@ with (home / 'requests.jsonl').open('a', buffering=1) as log:
                 while not (home / 'release').exists():
                     time.sleep(.02)
             result = {'thread':dict(id=request['params']['threadId'], name='Task', cwd=settings.get('read_cwd', str(home/'resume')), canAcceptDirectInput=settings.get('direct', True), createdAt=100, updatedAt=200, source='exec')}
+            if 'read_path' in settings:
+                result['thread']['path'] = settings['read_path']
             if settings.get('guardian_read'):
                 result['thread']['source'] = {'subAgent':{'other':'guardian'}}
         else:
