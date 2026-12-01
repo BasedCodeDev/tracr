@@ -31,6 +31,7 @@ const TERMINAL_UPDATE_WARNING: &str =
 mod attention;
 pub(crate) mod bindings;
 pub(crate) mod mouse;
+mod project_transcripts;
 mod session_navigation;
 mod working_changes;
 
@@ -185,6 +186,7 @@ pub struct WorktreePicker {
 enum WorktreePurpose {
     Commit(String),
     ProjectSession(String),
+    ContinueTranscript(Box<crate::project_transcripts::Record>),
 }
 
 fn matching_worktrees(
@@ -232,7 +234,11 @@ fn select_git_worktree(browser: &mut Browser, view: &mut View, picker: &Worktree
             view.message = Some("No Codex source is available to start a session.".into());
             return Action::Continue;
         }
-        return choose_new_session(browser, view, target.path.clone(), false);
+        let action = choose_new_session(browser, view, target.path.clone(), false);
+        if let WorktreePurpose::ContinueTranscript(record) = &picker.purpose {
+            view.transcript_dialogs.continuation = Some(record.as_ref().clone());
+        }
+        return action;
     };
     match matching_worktrees(browser, &picker.repository, oid) {
         Ok(matches) if matches.iter().any(|w| w.path == target.path) => {
@@ -285,6 +291,12 @@ impl FolderNavigation {
     }
 }
 
+#[derive(Default)]
+pub struct TranscriptDialogs {
+    picker: Option<project_transcripts::Picker>,
+    continuation: Option<crate::project_transcripts::Record>,
+}
+
 /// Dialogs, drafts, and feedback preserved for the inactive application area.
 #[derive(Default)]
 pub struct AreaDialogs {
@@ -312,6 +324,7 @@ pub struct AreaDialogs {
     pub creation_folder: Option<std::path::PathBuf>,
     pub automatic_creation: bool,
     pub worktree_picker: Option<WorktreePicker>,
+    pub transcript_dialogs: TranscriptDialogs,
     pub relink: Option<RelinkModal>,
     pub folder_move: Option<crate::folder_move_ui::Modal>,
     pub worktree_create: Option<crate::worktree_create_ui::Modal>,
@@ -713,6 +726,7 @@ pub struct View {
     #[doc(hidden)]
     pub automatic_creation: bool,
     pub worktree_picker: Option<WorktreePicker>,
+    pub transcript_dialogs: TranscriptDialogs,
     pub relink: Option<RelinkModal>,
     pub folder_move: Option<crate::folder_move_ui::Modal>,
     pub worktree_create: Option<crate::worktree_create_ui::Modal>,
@@ -809,6 +823,7 @@ impl Default for View {
             creation_folder: Default::default(),
             automatic_creation: false,
             worktree_picker: Default::default(),
+            transcript_dialogs: Default::default(),
             relink: Default::default(),
             folder_move: Default::default(),
             worktree_create: Default::default(),
@@ -1081,6 +1096,10 @@ impl View {
             &mut self.worktree_picker,
             &mut self.hidden_dialogs.worktree_picker,
         );
+        std::mem::swap(
+            &mut self.transcript_dialogs,
+            &mut self.hidden_dialogs.transcript_dialogs,
+        );
         std::mem::swap(&mut self.relink, &mut self.hidden_dialogs.relink);
         std::mem::swap(&mut self.folder_move, &mut self.hidden_dialogs.folder_move);
         std::mem::swap(
@@ -1177,7 +1196,15 @@ impl View {
         } else if self.help {
             Some(Modal::Help)
         } else {
-            self.worktree_picker.as_ref().map(Modal::WorktreePicker)
+            self.worktree_picker
+                .as_ref()
+                .map(Modal::WorktreePicker)
+                .or_else(|| {
+                    self.transcript_dialogs
+                        .picker
+                        .as_ref()
+                        .map(Modal::ProjectTranscripts)
+                })
         }
     }
 
@@ -1210,6 +1237,7 @@ impl View {
             Some(Modal::Harness(_)) => Surface::Source,
             Some(Modal::OpenSessions(_)) => Surface::OpenSessions,
             Some(Modal::WorktreePicker(_)) => Surface::Worktrees,
+            Some(Modal::ProjectTranscripts(_)) => Surface::ProjectTranscripts,
             Some(Modal::Relink(_) | Modal::FolderMove(_)) => Surface::Paths,
             Some(_) => return None,
             None if self.terminal_focused() && self.terminals.borrow().active.is_some() => {
@@ -2122,6 +2150,7 @@ enum Modal<'a> {
     Harness(usize),
     Help,
     WorktreePicker(&'a WorktreePicker),
+    ProjectTranscripts(&'a project_transcripts::Picker),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DialogOwner {
@@ -2150,6 +2179,7 @@ impl Modal<'_> {
             Self::OpenSessions(_) => DialogOwner::OpenSessions,
             Self::SessionJumpFailure(_) => DialogOwner::SessionJumpFailure,
             Self::WorktreePicker(_) => DialogOwner::Worktrees,
+            Self::ProjectTranscripts(_) => return None,
             Self::CheckoutSetup => DialogOwner::Preview,
             Self::CheckoutReview => DialogOwner::Review,
             Self::Attention if view.checkout_preview.has_dialog() => DialogOwner::Preview,
@@ -2918,6 +2948,7 @@ fn draw_modal(
         Modal::WorktreePicker(picker) => {
             draw_worktree_picker(frame, picker, view.terminal_background, hits)
         }
+        Modal::ProjectTranscripts(picker) => picker.draw(frame, view.terminal_background, hits),
     }
 }
 
@@ -3167,6 +3198,7 @@ fn draw_worktree_picker(
         WorktreePurpose::ProjectSession(name) => {
             format!("New session in {} — choose worktree", safe_text(name))
         }
+        WorktreePurpose::ContinueTranscript(_) => "Continue transcript — choose worktree".into(),
     };
     let manual = hits.offsets.get(mouse::Surface::Worktrees).is_some();
     if manual {
@@ -3807,6 +3839,7 @@ enum Command {
     CreateWorktree,
     CreateProject,
     NewProjectSession,
+    OpenProjectTranscripts,
     DiscardWorktree,
     ArchiveSession,
     DeleteSession,
@@ -4116,6 +4149,7 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
             Some(crate::git_discovery::Outcome::Repository { root: Some(_), .. })
         ) {
             entries.push((CreateProject, "Git", "", "Create project"));
+            entries.push((OpenProjectTranscripts, "Git", "", "Shared transcripts"));
             if !creation_sources(browser).is_empty() {
                 entries.push((NewProjectSession, "Git", "", "New project session"));
             }
@@ -6414,8 +6448,11 @@ pub enum Action {
     ResumePreview,
     CancelResume,
     CreateNew(usize),
+    ReadProjectTranscript,
+    ChooseTranscriptWorktree,
     CreateProject,
     NewProjectSession,
+    OpenProjectTranscripts,
 }
 
 fn selected_session(browser: &Browser) -> Option<crate::domain::SessionSummary> {
@@ -7229,6 +7266,163 @@ async fn handle_project_action(action: Action, browser: &mut Browser, view: &mut
     }
 }
 
+async fn open_project_transcripts(browser: &Browser, view: &mut View) {
+    let Some(crate::git_discovery::Outcome::Repository {
+        repository,
+        root: Some(root),
+    }) = selected_git_context(browser)
+    else {
+        view.message = Some("Select a Git checkout first.".into());
+        return;
+    };
+    let expected = crate::project::Checkout {
+        root: root.clone(),
+        common_dir: repository.common_dir.clone(),
+    };
+    let result = async {
+        if crate::project::Checkout::resolve(&expected.root)
+            .await?
+            .as_ref()
+            != Some(&expected)
+        {
+            return Err("The selected checkout changed. Refresh the Git view.".into());
+        }
+        let repository = crate::git::inventory(&expected.common_dir).await?;
+        tokio::task::spawn_blocking(move || crate::project_transcripts::catalog(&repository))
+            .await
+            .map_err(|error| error.to_string())
+    }
+    .await;
+    match result {
+        Ok(catalog) if catalog.rows.is_empty() => {
+            view.transcript_dialogs.picker = None;
+            view.message = Some(if catalog.skipped == 0 {
+                "No shared transcripts were found in this project.".into()
+            } else {
+                format!(
+                    "No readable shared transcripts. Skipped {} unreadable entries.",
+                    catalog.skipped
+                )
+            });
+        }
+        Ok(catalog) => {
+            let preferred = view
+                .transcript_dialogs
+                .picker
+                .as_ref()
+                .and_then(|picker| picker.rows.get(picker.selected))
+                .map(|row| row.path.as_path());
+            if catalog.skipped != 0 {
+                view.message = Some(format!(
+                    "Skipped {} unreadable project entries.",
+                    catalog.skipped
+                ));
+            } else {
+                view.message = None;
+            }
+            view.transcript_dialogs.picker = Some(project_transcripts::Picker::new(
+                catalog,
+                preferred,
+                &expected.root,
+            ));
+        }
+        Err(error) => view.message = Some(error),
+    }
+}
+
+fn read_project_transcript(browser: &Browser, view: &mut View) {
+    let Some(record) = view
+        .transcript_dialogs
+        .picker
+        .as_ref()
+        .and_then(|picker| picker.rows.get(picker.selected))
+    else {
+        return;
+    };
+    match record.read() {
+        Ok(transcript) => {
+            let mut dialog = crate::error_dialog::ErrorDialog::information(
+                safe_text(&record.title),
+                crate::project_transcripts::display(&transcript),
+            );
+            if !creation_sources(browser).is_empty() && coordination_state_dir(browser).is_some() {
+                dialog.set_follow_up("Continue");
+                dialog.shared_transcript = Some(record.clone());
+            }
+            view.error_dialog = Some(dialog);
+        }
+        Err(error) => {
+            view.error_dialog = Some(crate::error_dialog::ErrorDialog::new(
+                "Could not read the transcript",
+                "Refresh the catalog and try again.",
+                safe_text(&error),
+            ));
+        }
+    }
+}
+
+async fn choose_transcript_worktree(browser: &mut Browser, view: &mut View) {
+    let Some(record) = view
+        .error_dialog
+        .as_ref()
+        .and_then(|dialog| dialog.shared_transcript.clone())
+    else {
+        return;
+    };
+    let result = async {
+        let repository = crate::git::inventory(&record.checkout.common_dir).await?;
+        let matches: Vec<_> = repository
+            .worktrees
+            .iter()
+            .filter(|worktree| {
+                !worktree.bare
+                    && !worktree.prunable
+                    && worktree.path.is_dir()
+                    && crate::project::Checkout {
+                        root: worktree.path.clone(),
+                        common_dir: repository.common_dir.clone(),
+                    }
+                    .initialized()
+                        == Ok(true)
+            })
+            .cloned()
+            .collect();
+        if matches.is_empty() {
+            return Err("No initialized worktree is available for this project.".to_owned());
+        }
+        let selected = matches
+            .iter()
+            .position(|worktree| worktree.path == record.checkout.root)
+            .unwrap_or_default();
+        Ok((repository, matches, selected))
+    }
+    .await;
+    match result {
+        Ok((repository, matches, selected)) => {
+            let common_dir = repository.common_dir.clone();
+            browser.repository_errors.remove(&common_dir);
+            browser.install_repository(repository);
+            view.error_dialog = None;
+            view.transcript_dialogs.picker = None;
+            view.worktree_picker = Some(WorktreePicker {
+                offset: Default::default(),
+                repository: common_dir,
+                purpose: WorktreePurpose::ContinueTranscript(Box::new(record)),
+                matches,
+                selected,
+                page_size: Default::default(),
+            });
+        }
+        Err(error) => {
+            view.error_dialog = Some(crate::error_dialog::ErrorDialog::new(
+                "Could not choose a worktree",
+                "Return to the catalog to try again.",
+                error,
+            ));
+        }
+    }
+}
+
 fn choose_new_session(
     browser: &Browser,
     view: &mut View,
@@ -7236,6 +7430,7 @@ fn choose_new_session(
     automatic: bool,
 ) -> Action {
     let sources = creation_sources(browser);
+    view.transcript_dialogs.continuation = None;
     view.creation_folder = Some(folder);
     view.automatic_creation = automatic;
     if sources.len() == 1 {
@@ -7446,6 +7641,9 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
             crate::error_dialog::Event::FollowUp if dialog.project_launcher_import.is_some() => {
                 return Action::ImportProjectLauncher;
             }
+            crate::error_dialog::Event::FollowUp if dialog.shared_transcript.is_some() => {
+                return Action::ChooseTranscriptWorktree;
+            }
             crate::error_dialog::Event::None | crate::error_dialog::Event::FollowUp => {}
         }
         return Action::Continue;
@@ -7484,6 +7682,28 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
             _ => {}
         }
         view.worktree_picker = Some(picker);
+        return Action::Continue;
+    }
+    if view.source_picker.is_none()
+        && let Some(picker) = view.transcript_dialogs.picker.as_mut()
+    {
+        match key.code {
+            KeyCode::Esc => view.transcript_dialogs.picker = None,
+            KeyCode::Enter if key.kind == KeyEventKind::Press => {
+                return Action::ReadProjectTranscript;
+            }
+            KeyCode::Char('r') if key.kind == KeyEventKind::Press => {
+                return Action::OpenProjectTranscripts;
+            }
+            KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::PageUp
+            | KeyCode::PageDown
+            | KeyCode::Home
+            | KeyCode::End
+            | KeyCode::Char('j' | 'k') => picker.move_selection(key.code),
+            _ => {}
+        }
         return Action::Continue;
     }
     if let Some(modal) = view.worktree_create.as_mut() {
@@ -7686,7 +7906,8 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
                 key.code == KeyCode::BackTab,
             ),
             KeyCode::Enter | KeyCode::Char(' ') if view.source_control == 1 => {
-                view.source_picker = None
+                view.source_picker = None;
+                view.transcript_dialogs.continuation = None;
             }
             KeyCode::Char(' ') if view.source_control == 2 => {
                 let source = sources.get(*selected).copied();
@@ -7695,7 +7916,10 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
                     return Action::CreateNew(source);
                 }
             }
-            KeyCode::Esc => view.source_picker = None,
+            KeyCode::Esc => {
+                view.source_picker = None;
+                view.transcript_dialogs.continuation = None;
+            }
             KeyCode::Up => *selected = selected.saturating_sub(1),
             KeyCode::Down => *selected = (*selected + 1).min(sources.len().saturating_sub(1)),
             KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End => {
@@ -8232,6 +8456,7 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
         Command::RecoverDiscard => return Action::RecoverDiscard,
         Command::CreateProject => return Action::CreateProject,
         Command::NewProjectSession => return Action::NewProjectSession,
+        Command::OpenProjectTranscripts => return Action::OpenProjectTranscripts,
         Command::CreateWorktree => {
             if worktree_unavailable(browser, view).is_some() {
                 return Action::Continue;
@@ -9956,7 +10181,11 @@ pub async fn run_with_browser_settings(
                         Action::CreateProject | Action::NewProjectSession => {
                             handle_project_action(action, &mut browser, &mut view).await;
                         }
+                        Action::OpenProjectTranscripts => open_project_transcripts(&browser, &mut view).await,
+                        Action::ReadProjectTranscript => read_project_transcript(&browser, &mut view),
+                        Action::ChooseTranscriptWorktree => choose_transcript_worktree(&mut browser, &mut view).await,
                         Action::CreateNew(index) => {
+                            let continuation = view.transcript_dialogs.continuation.take();
                             let Some(path) = view.creation_folder.take() else { continue; };
                             let automatic = std::mem::take(&mut view.automatic_creation);
                             if automatic {
@@ -9983,13 +10212,25 @@ pub async fn run_with_browser_settings(
                             }
                             view.message = None;
                             let spec = &browser.specs[index];
-                            let command = match spec.prepare_interactive_new(&path).await {
+                            let context = if let Some(record) = &continuation {
+                                match record.prepare(&path).await {
+                                    Ok(context) => Some(context),
+                                    Err(error) => {
+                                        view.message = Some(error);
+                                        continue;
+                                    }
+                                }
+                            } else { None };
+                            let mut command = match spec.prepare_interactive_new(&path).await {
                                 Ok(command) => command,
                                 Err(error) => {
                                     view.message = Some(error);
                                     continue;
                                 }
                             };
+                            if let Some(context) = context {
+                                context.apply(&mut command);
+                            }
                             let previous_terminals: std::collections::BTreeSet<_> = view.terminals.borrow()
                                 .open_terminals().map(|terminal| terminal.id).collect();
                             let title = crate::inline_terminal::titles::untitled(&path);
@@ -10018,7 +10259,11 @@ pub async fn run_with_browser_settings(
                                 for terminal in view.terminals.borrow().open_terminals()
                                     .filter(|terminal| !previous_terminals.contains(&terminal.id))
                                 {
-                                    capture.mark_new(terminal.id);
+                                    if let Some(record) = &continuation {
+                                        capture.set_parent(terminal.id, record.id.clone());
+                                    } else {
+                                        capture.mark_new(terminal.id);
+                                    }
                                 }
                             }
                         }
@@ -12659,6 +12904,67 @@ mod cleanup_tests {
         let path = view.creation_folder.take().unwrap();
         assert_eq!(browser.specs[0].prepare_new(&path).unwrap().cwd, linked);
         assert!(view.worktree_picker.is_none());
+
+        browser.state_path = Some(temp.path().join("state.json"));
+        view.drawer_git = true;
+        view.git_focus = true;
+        let shared = crate::project_transcripts::tests::write_transcript(
+            &folder,
+            "parent",
+            "Shared question",
+        );
+        let original = std::fs::read_to_string(&shared).unwrap();
+        assert!(
+            menu_entries(&browser, &view)
+                .iter()
+                .any(|entry| entry.command == Command::OpenProjectTranscripts)
+        );
+        assert_eq!(
+            execute_command(Command::OpenProjectTranscripts, &mut browser, &mut view),
+            Action::OpenProjectTranscripts
+        );
+        open_project_transcripts(&browser, &mut view).await;
+        assert_eq!(
+            enter(&mut browser, &mut view),
+            Action::ReadProjectTranscript
+        );
+        read_project_transcript(&browser, &mut view);
+        assert!(
+            view.error_dialog
+                .as_ref()
+                .unwrap()
+                .report()
+                .contains("Shared question")
+        );
+        press(&mut browser, &mut view, KeyCode::Tab);
+        assert_eq!(
+            enter(&mut browser, &mut view),
+            Action::ChooseTranscriptWorktree
+        );
+        choose_transcript_worktree(&mut browser, &mut view).await;
+
+        let picker = view.worktree_picker.as_ref().unwrap();
+        assert_eq!(picker.matches.len(), 1);
+        assert_eq!(picker.matches[0].path, folder);
+        assert_eq!(enter(&mut browser, &mut view), Action::CreateNew(0));
+        let destination = view.creation_folder.take().unwrap();
+        let record = view.transcript_dialogs.continuation.take().unwrap();
+        assert_eq!(record.id, "parent");
+        let mut command = browser.specs[0].prepare_new(&destination).unwrap();
+        record
+            .prepare(&destination)
+            .await
+            .unwrap()
+            .apply(&mut command);
+        assert!(
+            command
+                .args
+                .last()
+                .unwrap()
+                .to_string_lossy()
+                .contains(".aiproj/transcripts/parent.md")
+        );
+        assert_eq!(std::fs::read_to_string(shared).unwrap(), original);
     }
 
     #[tokio::test]

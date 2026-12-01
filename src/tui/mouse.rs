@@ -27,6 +27,7 @@ pub(super) enum Target {
     Search(SessionKey),
     Menu(Command),
     Worktree(PathBuf),
+    ProjectTranscript(PathBuf),
     OpenSession(SessionKey),
     Source(usize),
     Tab(usize),
@@ -72,6 +73,7 @@ pub(super) enum Surface {
     Source,
     OpenSessions,
     Worktrees,
+    ProjectTranscripts,
     Paths,
 }
 #[derive(Clone, Default)]
@@ -375,6 +377,7 @@ impl Router {
                 Surface::Menu
                     | Surface::Search
                     | Surface::Worktrees
+                    | Surface::ProjectTranscripts
                     | Surface::OpenSessions
                     | Surface::Paths
                     | Surface::Source
@@ -382,6 +385,7 @@ impl Router {
                 && !matches!(surface, Surface::OpenSessions if view.open_sessions.is_some())
                 && !matches!(surface, Surface::Search if view.editing)
                 && !matches!(surface, Surface::Worktrees if view.worktree_picker.is_some())
+                && !matches!(surface, Surface::ProjectTranscripts if view.transcript_dialogs.picker.is_some())
             {
                 view.mouse_scroll.remove(*surface);
             }
@@ -856,6 +860,7 @@ impl Target {
                     | Self::FolderPane
                     | Self::Menu(_)
                     | Self::Worktree(_)
+                    | Self::ProjectTranscript(_)
                     | Self::OpenSession(_)
                     | Self::Source(_)
                     | Self::Path(..)
@@ -978,6 +983,15 @@ fn select_target(target: &Target, browser: &mut Browser, view: &mut View) -> boo
                 return false;
             };
             p.selected = i;
+        }
+        Target::ProjectTranscript(path) => {
+            let Some(picker) = view.transcript_dialogs.picker.as_mut() else {
+                return false;
+            };
+            let Some(index) = picker.rows.iter().position(|row| row.path == *path) else {
+                return false;
+            };
+            picker.selected = index;
         }
         Target::Source(id) if view.source_picker.is_some() => {
             let Some(i) = super::creation_sources(browser)

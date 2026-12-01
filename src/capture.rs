@@ -455,7 +455,6 @@ impl Capture {
         self.pending.entry(terminal_id).or_insert(None);
     }
 
-    #[allow(dead_code)] // Called by the shared-transcript continuation flow.
     pub(crate) fn set_parent(&mut self, terminal_id: u64, parent_id: String) {
         self.pending.insert(terminal_id, Some(parent_id));
     }
