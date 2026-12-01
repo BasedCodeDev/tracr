@@ -1,6 +1,6 @@
 # Working changes in the Git graph
 
-- Status: Implemented and ready for feature verification
+- Status: Verified against the revised design
 - Approval: The user approved the revised design, including the file-list-only dialog.
 - Worktree: `.worktrees/working-changes`
 - Feature branch: `working-changes`
@@ -36,3 +36,24 @@ The current implementation displays a single text row above the browsed checkout
 ## Prior tasks and verification
 
 The design revision reopens tasks 1 and 3. Task 3 depends on the revised graph selection from task 1 and the existing checkout reads from task 2. The previous graph and terminal acceptance results covered only the selected checkout's node and cannot verify AC1–AC3 or the new shared-HEAD behavior in AC5. Task 2's checkout-scoped Git reads and the baseline fixture repairs in tasks 4–6 remain applicable. The original review and test results are recorded in `db0a019:SPEC.md`. The current task files record implementation and focused checks.
+
+## Closeout verification
+
+Reviewed `8fced19ef4c6879e50e4b01ae83555a76508fc43` against local `main` at
+`ed7ac790d543fce3fdb902b36220904e24c19cf1`. The feature had no staged,
+unstaged, or untracked implementation changes and no remaining task worktrees.
+
+- AC1, AC3, AC5, and AC7 passed in the graph presentation, rendering, TUI,
+  and worktree status tests. They cover older and shared HEADs, clean and
+  unborn checkout omission, commit and session actions, and selection after
+  discard or commit.
+- AC2, AC4, and AC6–AC8 passed in the Working changes PTY fixture. It opens
+  dirty sibling checkouts from main, exercises the dialog and zoomed pane,
+  and verifies grouped and partially staged files, diffs, unchanged-count
+  edits, staging, commit, and delayed or failed status reads.
+- `scripts/check.sh --offline` passed formatting, build, Clippy, 520 Rust
+  tests, 61 Python tests, and all terminal stages except checkout preview.
+  Ten manual Rust cases were ignored. The preview dialog's command was
+  below the visible region at the longer scratch path. The unchanged
+  checkout-preview fixture passed with `TMPDIR` set to the checkout's `.tmp`.
+- `git diff --check main...HEAD` passed on the reviewed revision.
