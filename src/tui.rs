@@ -176,10 +176,15 @@ fn show_folder_failure(view: &mut View, message: String, recovery: bool) {
 pub struct WorktreePicker {
     offset: std::cell::Cell<usize>,
     repository: std::path::PathBuf,
-    oid: String,
+    purpose: WorktreePurpose,
     matches: Vec<crate::git::Worktree>,
     selected: usize,
     page_size: std::cell::Cell<usize>,
+}
+
+enum WorktreePurpose {
+    Commit(String),
+    ProjectSession(String),
 }
 
 fn matching_worktrees(
@@ -208,7 +213,28 @@ fn select_git_worktree(browser: &mut Browser, view: &mut View, picker: &Worktree
     let Some(target) = picker.matches.get(picker.selected) else {
         return Action::Continue;
     };
-    match matching_worktrees(browser, &picker.repository, &picker.oid) {
+    let WorktreePurpose::Commit(oid) = &picker.purpose else {
+        if browser.repository_errors.contains_key(&picker.repository)
+            || !browser
+                .repositories
+                .get(&picker.repository)
+                .is_some_and(|repo| {
+                    repo.worktrees
+                        .iter()
+                        .any(|w| !w.bare && !w.prunable && w.path == target.path)
+                })
+            || !target.path.is_dir()
+        {
+            view.message = Some("Worktree changed or was removed. Open the project again.".into());
+            return Action::Continue;
+        }
+        if creation_sources(browser).is_empty() {
+            view.message = Some("No Codex source is available to start a session.".into());
+            return Action::Continue;
+        }
+        return choose_new_session(browser, view, target.path.clone(), false);
+    };
+    match matching_worktrees(browser, &picker.repository, oid) {
         Ok(matches) if matches.iter().any(|w| w.path == target.path) => {
             return enter_folder_at(browser, view, &target.path);
         }
@@ -3136,12 +3162,15 @@ fn draw_worktree_picker(
         width: body.width.saturating_sub(1),
         ..body
     };
+    let title = match &picker.purpose {
+        WorktreePurpose::Commit(_) => "Choose worktree — ↑/↓ · Enter selects · Esc cancels".into(),
+        WorktreePurpose::ProjectSession(name) => {
+            format!("New session in {} — choose worktree", safe_text(name))
+        }
+    };
     let manual = hits.offsets.get(mouse::Surface::Worktrees).is_some();
     if manual {
-        frame.render_widget(
-            block("Choose worktree — ↑/↓ · Enter selects · Esc cancels", true),
-            popup,
-        );
+        frame.render_widget(block(title.as_str(), true), popup);
     }
     if !hits.manual_list(
         frame,
@@ -3157,10 +3186,7 @@ fn draw_worktree_picker(
     ) {
         frame.render_stateful_widget(
             List::new(items)
-                .block(
-                    block("Choose worktree — ↑/↓ · Enter selects · Esc cancels", true)
-                        .padding(ratatui::widgets::Padding::right(1)),
-                )
+                .block(block(title.as_str(), true).padding(ratatui::widgets::Padding::right(1)))
                 .highlight_symbol("> ")
                 .highlight_style(selection_style(true, terminal_background)),
             popup,
@@ -3775,6 +3801,8 @@ enum Command {
     OpenSessions,
     OpenFolderSession,
     CreateWorktree,
+    CreateProject,
+    NewProjectSession,
     DiscardWorktree,
     ArchiveSession,
     DeleteSession,
@@ -4079,6 +4107,15 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
                 "Collapse Git history"
             },
         ));
+        if matches!(
+            selected_git_context(browser),
+            Some(crate::git_discovery::Outcome::Repository { root: Some(_), .. })
+        ) {
+            entries.push((CreateProject, "Git", "", "Create project"));
+            if !creation_sources(browser).is_empty() {
+                entries.push((NewProjectSession, "Git", "", "New project session"));
+            }
+        }
         if !view.git_hidden && !view.git_size_limited {
             let git_conversation = selected_git_session(browser, view);
             let session_selected = !view.git_details_focused && git_conversation.is_some();
@@ -6372,6 +6409,8 @@ pub enum Action {
     ResumePreview,
     CancelResume,
     CreateNew(usize),
+    CreateProject,
+    NewProjectSession,
 }
 
 fn selected_session(browser: &Browser) -> Option<crate::domain::SessionSummary> {
@@ -7063,6 +7102,76 @@ fn create_session(browser: &mut Browser, view: &mut View) -> Action {
     choose_new_session(browser, view, folder.clone(), false)
 }
 
+async fn handle_project_action(action: Action, browser: &mut Browser, view: &mut View) {
+    let Some(crate::git_discovery::Outcome::Repository {
+        repository: expected,
+        root: Some(root),
+    }) = selected_git_context(browser)
+    else {
+        view.message = Some("Select a Git checkout first.".into());
+        return;
+    };
+    let root = root.clone();
+    let common_dir = expected.common_dir.clone();
+    let result = async {
+        let checkout = crate::project::Checkout::resolve(&root)
+            .await?
+            .filter(|checkout| checkout.root == root && checkout.common_dir == common_dir)
+            .ok_or("The selected Git checkout changed. Refresh and try again.")?;
+        if action == Action::CreateProject {
+            checkout.create()?;
+            return Ok::<_, String>(None);
+        }
+
+        let repository = crate::git::inventory(&checkout.common_dir).await?;
+        let matches: Vec<_> = repository
+            .worktrees
+            .iter()
+            .filter(|w| !w.bare && !w.prunable && w.path.is_dir())
+            .cloned()
+            .collect();
+        if matches.is_empty() {
+            return Err("No available worktrees for this project.".into());
+        }
+        if !matches.iter().any(|w| {
+            crate::project::Checkout {
+                root: w.path.clone(),
+                common_dir: checkout.common_dir.clone(),
+            }
+            .initialized()
+                == Ok(true)
+        }) {
+            checkout.initialized()?;
+            return Err("Create a project in this repository first.".into());
+        }
+        let selected = matches
+            .iter()
+            .position(|w| w.path == checkout.root)
+            .unwrap_or_default();
+        let name = crate::project::name(&repository).await;
+        browser.repository_errors.remove(&checkout.common_dir);
+        browser.install_repository(repository);
+        Ok(Some(WorktreePicker {
+            offset: Default::default(),
+            repository: checkout.common_dir,
+            purpose: WorktreePurpose::ProjectSession(name),
+            matches,
+            selected,
+            page_size: Default::default(),
+        }))
+    }
+    .await;
+
+    match result {
+        Ok(Some(picker)) => {
+            view.message = None;
+            view.worktree_picker = Some(picker);
+        }
+        Ok(None) => view.message = Some("Agent project initialized in this checkout.".into()),
+        Err(error) => view.message = Some(error),
+    }
+}
+
 fn choose_new_session(
     browser: &Browser,
     view: &mut View,
@@ -7307,7 +7416,7 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
             }
             KeyCode::Enter if key.kind != KeyEventKind::Repeat => {
                 let action = select_git_worktree(browser, view, &picker);
-                if view.git_focus {
+                if view.git_focus && matches!(picker.purpose, WorktreePurpose::Commit(_)) {
                     view.worktree_picker = Some(picker);
                 }
                 return action;
@@ -8029,7 +8138,7 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
                     let picker = WorktreePicker {
                         offset: Default::default(),
                         repository,
-                        oid,
+                        purpose: WorktreePurpose::Commit(oid),
                         matches,
                         selected: 0,
                         page_size: Default::default(),
@@ -8061,6 +8170,8 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
             return Action::OpenSessionRelease;
         }
         Command::RecoverDiscard => return Action::RecoverDiscard,
+        Command::CreateProject => return Action::CreateProject,
+        Command::NewProjectSession => return Action::NewProjectSession,
         Command::CreateWorktree => {
             if worktree_unavailable(browser, view).is_some() {
                 return Action::Continue;
@@ -9770,6 +9881,9 @@ pub async fn run_with_browser_settings(
                             view.message = Some("Resume cancelled.".into());
                             // Cancellation may interrupt an RPC frame. Reconnect rather than reuse it.
                             browser.invalidate_git(); discovery.refresh(&mut browser);
+                        }
+                        Action::CreateProject | Action::NewProjectSession => {
+                            handle_project_action(action, &mut browser, &mut view).await;
                         }
                         Action::CreateNew(index) => {
                             let Some(path) = view.creation_folder.take() else { continue; };
@@ -12349,6 +12463,89 @@ mod cleanup_tests {
             Action::Continue
         );
         assert_eq!(view.focus, 0);
+    }
+
+    #[tokio::test]
+    async fn git_project_menu_creates_marker_and_launches_in_selected_worktree() {
+        use crate::git_discovery::{Outcome, Ownership};
+        use crate::project::tests::git_fixture;
+
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("project");
+        let linked = temp.path().join("linked");
+        std::fs::create_dir(&folder).unwrap();
+        git_fixture(&folder, &["init"]);
+        git_fixture(
+            &folder,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.test",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "Initial",
+            ],
+        );
+        git_fixture(
+            &folder,
+            &["worktree", "add", "-b", "linked", linked.to_str().unwrap()],
+        );
+
+        let mut browser = entry_fixture(0, 1);
+        browser.open_folder(folder.clone());
+        let repository = crate::git::resolve_directory(&folder).await.unwrap();
+        browser.ownership.insert(
+            folder.clone(),
+            Ownership {
+                generation: browser.git_generation,
+                outcome: Some(Outcome::Repository {
+                    repository,
+                    root: Some(folder.clone()),
+                }),
+                previous: None,
+            },
+        );
+        let mut view = View {
+            git_focus: true,
+            ..folder_view()
+        };
+        let entries = menu_entries(&browser, &view);
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.command == Command::CreateProject)
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.command == Command::NewProjectSession)
+        );
+
+        let action = execute_command(Command::CreateProject, &mut browser, &mut view);
+        assert_eq!(action, Action::CreateProject);
+        handle_project_action(action, &mut browser, &mut view).await;
+        assert!(folder.join(".aiproj/project").is_file());
+        assert!(!linked.join(".aiproj/project").exists());
+
+        let action = execute_command(Command::NewProjectSession, &mut browser, &mut view);
+        assert_eq!(action, Action::NewProjectSession);
+        handle_project_action(action, &mut browser, &mut view).await;
+        let picker = view.worktree_picker.as_mut().unwrap();
+        assert!(
+            matches!(&picker.purpose, WorktreePurpose::ProjectSession(name) if name == "project")
+        );
+        assert_eq!(picker.matches.len(), 2);
+        picker.selected = picker
+            .matches
+            .iter()
+            .position(|w| w.path == linked)
+            .unwrap();
+        assert_eq!(enter(&mut browser, &mut view), Action::CreateNew(0));
+        let path = view.creation_folder.take().unwrap();
+        assert_eq!(browser.specs[0].prepare_new(&path).unwrap().cwd, linked);
+        assert!(view.worktree_picker.is_none());
     }
 
     #[tokio::test]

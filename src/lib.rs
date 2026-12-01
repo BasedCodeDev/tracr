@@ -43,6 +43,7 @@ pub mod git_history;
 pub mod git_sessions;
 
 pub mod git_watch;
+pub mod project;
 
 pub mod git_layout;
 
