@@ -6,6 +6,7 @@ pub mod domain;
 pub mod providers;
 
 pub mod browser;
+pub mod capture;
 mod scrollbar;
 #[doc(hidden)]
 pub mod startup_trace;
@@ -43,6 +44,8 @@ pub mod git_history;
 pub mod git_sessions;
 
 pub mod git_watch;
+pub mod project;
+mod project_transcripts;
 
 pub mod git_layout;
 
@@ -76,6 +79,7 @@ mod attention_queue;
 mod terminal_selection;
 
 pub mod search;
+pub mod transcript;
 pub mod worktree_report;
 
 #[doc(hidden)]

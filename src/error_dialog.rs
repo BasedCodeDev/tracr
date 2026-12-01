@@ -14,6 +14,7 @@ pub enum Event {
     Copy,
     Close,
     FollowUp,
+    DismissProjectPrompt,
 }
 pub struct ErrorDialog {
     pub title: String,
@@ -21,6 +22,8 @@ pub struct ErrorDialog {
     body: String,
     information: bool,
     follow_up: Option<&'static str>,
+    pub(crate) project_startup: Option<crate::project::Checkout>,
+    pub(crate) shared_transcript: Option<crate::project_transcripts::Record>,
     content: Option<crate::info_content::Information>,
     pub scroll: u16,
     pub button_focus: usize,
@@ -40,6 +43,8 @@ impl ErrorDialog {
             body: body.into(),
             information: false,
             follow_up: None,
+            project_startup: None,
+            shared_transcript: None,
             content: None,
             scroll: 0,
             button_focus: 1,
@@ -58,6 +63,28 @@ impl ErrorDialog {
     }
 
     fn buttons(&self) -> Vec<Button<Event>> {
+        if self.project_startup.is_some() {
+            return vec![
+                Button {
+                    action: Event::Close,
+                    label: "Not now",
+                    enabled: true,
+                    primary: false,
+                },
+                Button {
+                    action: Event::FollowUp,
+                    label: "Create project",
+                    enabled: true,
+                    primary: true,
+                },
+                Button {
+                    action: Event::DismissProjectPrompt,
+                    label: "Don’t ask again",
+                    enabled: true,
+                    primary: false,
+                },
+            ];
+        }
         let mut buttons = vec![
             Button {
                 action: Event::Copy,
@@ -108,7 +135,9 @@ impl ErrorDialog {
         }
         self.scroll = self.scroll.min(self.scroll_limit.get());
         match key.code {
-            KeyCode::Char('c') if self.copy_task.is_none() => return Event::Copy,
+            KeyCode::Char('c') if self.project_startup.is_none() && self.copy_task.is_none() => {
+                return Event::Copy;
+            }
             KeyCode::Tab | KeyCode::BackTab => {
                 let enabled = self
                     .buttons()
@@ -214,12 +243,16 @@ impl ErrorDialog {
                 .map(|(i, b)| b.width(i == self.button_focus))
                 .sum::<usize>();
         // Use the compact label when the icon and its space are what made the row overflow.
-        if (actions_width - 2..actions_width).contains(&usize::from(regions.actions.width)) {
+        if self.project_startup.is_none()
+            && (actions_width - 2..actions_width).contains(&usize::from(regions.actions.width))
+        {
             buttons[0].label = crate::modal::COPY_ICON;
         }
         crate::modal::buttons(frame, regions.actions, &buttons, Some(self.button_focus));
         frame.render_widget(
-            Paragraph::new(hint(if inner.width < 32 {
+            Paragraph::new(hint(if self.project_startup.is_some() {
+                "Tab selects · Enter activates · Esc closes"
+            } else if inner.width < 32 {
                 "Esc close · c Copy"
             } else if inner.width < 50 {
                 "c Copy message · Esc close"

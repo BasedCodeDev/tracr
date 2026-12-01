@@ -1,4 +1,6 @@
 //! Native single-session relinking. Journals contain metadata, never transcript text.
+pub(crate) mod transcript;
+
 use crate::relocation_profile::Profile;
 use crate::{config::SourceConfig, domain::*, providers::codex::Rpc};
 use serde::{Deserialize, Serialize};
@@ -12,6 +14,7 @@ use std::{
     },
     path::{Path, PathBuf},
 };
+pub use transcript::TranscriptRelink;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Preview {
@@ -24,6 +27,8 @@ pub struct Preview {
     pub fingerprint: Value,
     #[serde(default)]
     pub profile: Profile,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript: Option<Box<TranscriptRelink>>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Journal {
@@ -338,12 +343,27 @@ pub async fn preview(
             version,
             fingerprint: fingerprint(&thread),
             profile: recorded_profile(source, &detail).await?,
+            transcript: None,
         })
     }
     .await;
     rpc.close().await;
     result
 }
+pub async fn preview_with_transcript(
+    binary: &Path,
+    source: &SourceConfig,
+    state: &Path,
+    session: &SessionSummary,
+    target: PathBuf,
+) -> Result<Preview, Failure> {
+    let mut plan = preview(binary, source, session, target).await?;
+    plan.transcript = transcript::preview(state, &plan.key, &plan.old, &plan.target)
+        .await?
+        .map(Box::new);
+    Ok(plan)
+}
+
 pub(crate) fn simple_permissions(
     response: &Value,
     cwd: &Path,
@@ -448,13 +468,14 @@ pub(crate) async fn execute_exclusive(
     source: &SourceConfig,
     state: &Path,
     p: Preview,
+    recovery: bool,
 ) -> Outcome {
     execute_operation(
         binary,
         source,
         state,
         p,
-        false,
+        recovery,
         None,
         WriterPreparation::Direct,
     )
@@ -563,6 +584,15 @@ async fn execute_inner(
             failure: None,
         }
     };
+    let capture = crate::capture::Store::new(state).lock(&p.key)?;
+    if !recovery {
+        TranscriptRelink::verify_preview(p.transcript.as_deref(), &capture, &p.old, &p.target)
+            .await?;
+    } else if j.preview.transcript.is_none() && capture.read()?.is_some() {
+        return Err(
+            "This journal predates transcript capture. Inspect the capture before recovery.".into(),
+        );
+    }
     if recovery && p.profile == Profile::Unknown {
         if j.settings
             .as_ref()
@@ -646,6 +676,7 @@ async fn execute_inner(
             j.permission_validation = Some(PermissionValidation { version: 1, profile: p.profile });
             persist(&path, &j)?;
         }
+        capture.invalidate()?;
         changing = true;
         j.phase = "changing-directory".into();
         persist(&path, &j)?;
@@ -740,6 +771,15 @@ async fn execute_inner(
         }
     }
     result?;
+    if let Some(transcript) = &j.preview.transcript {
+        j.phase = "relocating-transcript".into();
+        persist(&path, &j)?;
+        if let Err(failure) = transcript.apply(&capture, &p.target).await {
+            j.failure = Some(failure.clone().into());
+            persist(&path, &j)?;
+            return Err(failure.into());
+        }
+    }
     j.phase = "complete".into();
     j.failure = None;
     persist(&path, &j)?;

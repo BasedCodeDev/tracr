@@ -36,6 +36,7 @@ impl Session {
                 backlogged: terminal.backlogged,
                 viewport_top: None,
                 suppress_enter_tail: false,
+                supports_prepared_draft: terminal.supports_prepared_draft,
                 spectating: false,
             }),
             preview_owner: None,
@@ -72,6 +73,7 @@ impl Session {
                 .filter(|(owner, _)| *owner == client)
                 .map(|(_, token)| token),
             backlogged: self.pty.as_ref().is_some_and(Pty::backlogged),
+            supports_prepared_draft: true,
             codex_activity: self.codex_activity,
             codex_started_at: self.codex_started_at,
             codex_waiting: self
@@ -1031,6 +1033,19 @@ impl Manager {
             s.write(bytes)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn host_paste_draft(
+        &mut self,
+        client: u64,
+        id: u64,
+        token: u64,
+        text: &str,
+    ) -> io::Result<bool> {
+        match self.controlled(client, id, token) {
+            Some(session) => session.paste_prepared_draft(text),
+            None => Ok(false),
+        }
     }
 
     pub(crate) fn host_focus(

@@ -25,6 +25,8 @@ struct LiveJournal {
     settings: Value,
     phase: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    transcript: Option<relocation::TranscriptRelink>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     verification_error: Option<String>,
 }
 
@@ -73,6 +75,8 @@ pub struct Report {
     pub session: Option<SessionSummary>,
     pub destination: PathBuf,
     pub journal: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transcript_change: Option<String>,
     pub error: Option<String>,
 }
 impl Report {
@@ -83,6 +87,7 @@ impl Report {
             session: None,
             destination,
             journal: None,
+            transcript_change: None,
             error: Some(error),
         }
     }
@@ -214,7 +219,12 @@ async fn perform(
         if !saved_at_destination(binary, source, &session, &target, false).await? {
             return Err("The attempted live update has not been verified at the destination. Inspect the journal and saved session before cleanup.".into());
         }
+        report.transcript_change = journal.transcript.as_ref().map(|plan| plan.description());
         if !request.dry_run {
+            if let Some(transcript) = &journal.transcript {
+                let lock = crate::capture::Store::new(state).lock(&session.key)?;
+                transcript.apply(&lock, &target).await?;
+            }
             journal.phase = "complete".into();
             relocation::persist(&path, &journal)?;
         }
@@ -226,6 +236,25 @@ async fn perform(
         if !same_path(from, old) && old != target {
             return Err("Session is no longer in --from; refusing to move it.".into());
         }
+    }
+    if !request.live
+        && let Some(journal) = relocation::pending(state)?
+            .into_iter()
+            .find(|journal| journal.preview.key == session.key)
+    {
+        let preview = journal.preview;
+        if preview.target != target
+            || request
+                .from
+                .as_ref()
+                .is_some_and(|from| !same_path(from, &preview.old))
+        {
+            return Err(
+                "Retry the original move with the journal's source and destination.".into(),
+            );
+        }
+        drop(coordination);
+        return finish_exclusive(binary, source, state, request, report, preview, true).await;
     }
     if !request.live && old == target {
         if !saved_at_destination(binary, source, &session, &target, session.archived).await? {
@@ -270,16 +299,29 @@ async fn perform(
     }
     // The exclusive path takes the same lock and checks for unresolved live updates again.
     drop(coordination);
-    let preview = relocation::preview(binary, source, &session, target)
+    let preview = relocation::preview_with_transcript(binary, source, state, &session, target)
         .await
         .map_err(|e| e.to_string())?;
+    finish_exclusive(binary, source, state, request, report, preview, false).await
+}
+
+async fn finish_exclusive(
+    binary: &Path,
+    source: &SourceConfig,
+    state: &Path,
+    request: &Request,
+    report: &mut Report,
+    preview: relocation::Preview,
+    recovery: bool,
+) -> Result<(), String> {
+    report.transcript_change = preview.transcript.as_ref().map(|plan| plan.description());
     if request.dry_run {
         report.status = "preview".into();
         return Ok(());
     }
     report.status = "unresolved".into();
-    report.journal = Some(relocation::journal_path(state, &session.key));
-    match relocation::execute_exclusive(binary, source, state, preview).await {
+    report.journal = Some(relocation::journal_path(state, &preview.key));
+    match relocation::execute_exclusive(binary, source, state, preview, recovery).await {
         Outcome::Verified(_) => {
             report.status = "moved".into();
             Ok(())
@@ -401,6 +443,8 @@ async fn live(
         report.status = "already_at_destination".into();
         return Ok(());
     }
+    let transcript = relocation::transcript::preview(state, &session.key, old, target).await?;
+    report.transcript_change = transcript.as_ref().map(|plan| plan.description());
     if request.dry_run {
         report.status = "preview".into();
         return Ok(());
@@ -408,6 +452,9 @@ async fn live(
     if std::fs::canonicalize(target).map_err(|e| e.to_string())? != target {
         return Err("Destination changed during validation.".into());
     }
+    let capture = crate::capture::Store::new(state).lock(&session.key)?;
+    relocation::TranscriptRelink::verify_preview(transcript.as_ref(), &capture, old, target)
+        .await?;
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|e| e.to_string())?
@@ -423,8 +470,10 @@ async fn live(
         created_at: Some(session.created_at),
         settings: invariant_settings(&before),
         phase: "updating".into(),
+        transcript,
         verification_error: None,
     };
+    capture.invalidate()?;
     relocation::persist(&path, &journal)?;
     report.journal = Some(path.clone());
     // From this point a transport failure cannot establish that nothing changed.
@@ -467,6 +516,9 @@ async fn live(
             if at_destination(&read["thread"], session, target)
                 && saved_at_destination(binary, source, session, target, false).await?
             {
+                if let Some(transcript) = &journal.transcript {
+                    transcript.apply(&capture, target).await?;
+                }
                 journal.phase = "complete".into();
                 relocation::persist(&path, &journal)?;
                 report.status = "moved".into();

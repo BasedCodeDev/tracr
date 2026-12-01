@@ -39,7 +39,8 @@ with tempfile.TemporaryDirectory(prefix='tracr-checkout-preview-') as directory:
     git(main, 'init', '-q')
     (main / 'nested').mkdir()
     (main / 'nested' / 'file').touch()
-    (main / '.tracr-preview.toml').write_text('command = ["python3", "./preview.py", "live"]\n')
+    (main / '.aiproj').mkdir()
+    (main / '.aiproj/launcher').write_text('command = ["python3", "./preview.py", "live"]\n')
     (main / 'preview.py').write_text("""
 import json, os, signal, sys, time
 from pathlib import Path
@@ -90,7 +91,7 @@ while True:
     config.write_text('')
     args = [binary, '--config', str(config), '--codex-home', str(home), '--codex-bin', str(fake), str(nested)]
     record = checkout / 'preview.json'
-    command_path = checkout / '.tracr-preview.toml'
+    command_path = checkout / '.aiproj/launcher'
     clipboard = home / 'clipboard.txt'
     copy = home / 'wl-copy'
     copy.write_text('#!/bin/sh\ncat > "$TRACR_FIXTURE_CLIPBOARD"\n')
@@ -221,7 +222,7 @@ while True:
         record.unlink()
         (checkout / 'launches').unlink()
 
-        command_path.write_text((main / '.tracr-preview.toml').read_text() + '# keep project comment\n')
+        command_path.write_text((main / '.aiproj/launcher').read_text() + '# keep project comment\n')
         terminal.send(EDIT)
         terminal.expect('Edit preview')
         terminal.expect('python3 ./preview.py live')

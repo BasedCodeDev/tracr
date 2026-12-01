@@ -207,6 +207,7 @@ fn relink_modal_has_separate_confirmation_and_ignores_escape_while_busy() {
         version: "codex-cli 0.169.0".into(),
         fingerprint: serde_json::json!({}),
         profile: tracr::relocation_profile::Profile::Legacy,
+        transcript: None,
     });
     assert_eq!(
         tui::handle_key(&mut browser, &mut view, key(KeyCode::Enter)),
@@ -655,5 +656,179 @@ async fn versions_are_diagnostic_and_api_failures_remain_recoverable() {
             "{outcome:?}"
         );
         assert!(relocation::pending(&state).unwrap().is_empty());
+    }
+}
+
+async fn initialize_transcript_checkout(path: &Path) {
+    std::fs::create_dir_all(path).unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    tracr::project::Checkout::resolve(path)
+        .await
+        .unwrap()
+        .unwrap()
+        .create()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn transcript_relink_preserves_bytes_and_recovers_after_native_failure() {
+    use tracr::{capture, transcript::Transcript};
+
+    let (root, binary, source, mut session) = fake_profile_fixture(Some(":workspace")).await;
+    let old = session.cwd.clone().unwrap();
+    let target = root.path().join("new");
+    let plain = root.path().join("plain");
+    std::fs::create_dir(&plain).unwrap();
+    initialize_transcript_checkout(&old).await;
+    initialize_transcript_checkout(&target).await;
+
+    let state = root.path().join("state");
+    let store = capture::Store::new(&state);
+    let id = "a".repeat(32);
+    let enrollment: capture::Enrollment = serde_json::from_value(serde_json::json!({
+        "root": old, "id": id, "source_commit": null,
+        "working_directory": ".", "parent_id": null, "baseline": [],
+    }))
+    .unwrap();
+    store.lock(&session.key).unwrap().save(&enrollment).unwrap();
+    let original = enrollment.path();
+    let contents = Transcript {
+        id: id.clone(),
+        source_commit: None,
+        working_directory: ".".into(),
+        parent_id: None,
+        entries: vec![],
+    }
+    .render()
+    .unwrap();
+    capture::ensure_transcript_dir(&old).unwrap();
+    std::fs::write(&original, &contents).unwrap();
+
+    // A move between folders of the same checkout keeps the original file.
+    let nested = old.join("child");
+    std::fs::create_dir(&nested).unwrap();
+    let preview =
+        relocation::preview_with_transcript(&binary, &source, &state, &session, nested.clone())
+            .await
+            .unwrap();
+    assert!(
+        preview
+            .transcript
+            .as_ref()
+            .unwrap()
+            .description()
+            .contains("Keep the transcript")
+    );
+    assert!(matches!(
+        relocation::execute(&binary, &source, &state, preview, false).await,
+        relocation::Outcome::Verified(_)
+    ));
+    session.cwd = Some(nested);
+    assert_eq!(std::fs::read_to_string(&original).unwrap(), contents);
+
+    let destination = capture::ensure_transcript_dir(&target)
+        .unwrap()
+        .join(format!("{id}.md"));
+    std::fs::write(&destination, "unrelated file").unwrap();
+    assert!(
+        relocation::preview_with_transcript(&binary, &source, &state, &session, target.clone())
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&destination).unwrap(),
+        "unrelated file"
+    );
+    std::fs::remove_file(&destination).unwrap();
+    let preview =
+        relocation::preview_with_transcript(&binary, &source, &state, &session, target.clone())
+            .await
+            .unwrap();
+    std::fs::write(&destination, &contents).unwrap();
+    assert!(
+        relocation::preview_with_transcript(&binary, &source, &state, &session, target.clone())
+            .await
+            .is_ok()
+    );
+    std::fs::remove_file(&destination).unwrap();
+    assert!(
+        preview
+            .transcript
+            .as_ref()
+            .unwrap()
+            .description()
+            .contains("Move transcript")
+    );
+
+    let native = source.home.join("native.json");
+    let mut native_state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&native).unwrap()).unwrap();
+    native_state["reject_update"] = true.into();
+    std::fs::write(&native, native_state.to_string()).unwrap();
+    assert!(matches!(
+        relocation::execute(&binary, &source, &state, preview.clone(), false).await,
+        relocation::Outcome::Unresolved(_)
+    ));
+    assert_eq!(std::fs::read_to_string(&original).unwrap(), contents);
+    assert!(!destination.exists());
+
+    // Simulate a retry after a verified copy survived an interruption and the
+    // old file still needs removing. The matching destination is reused.
+    native_state["reject_update"] = false.into();
+    native_state["cwd"] = serde_json::json!(target);
+    std::fs::write(&native, native_state.to_string()).unwrap();
+    std::fs::write(&destination, &contents).unwrap();
+    assert!(matches!(
+        relocation::execute(&binary, &source, &state, preview, true).await,
+        relocation::Outcome::Verified(_)
+    ));
+    assert_eq!(std::fs::read_to_string(&destination).unwrap(), contents);
+    assert!(!original.exists());
+    assert_eq!(
+        store
+            .lock(&session.key)
+            .unwrap()
+            .read()
+            .unwrap()
+            .unwrap()
+            .root,
+        target
+    );
+    session.cwd = Some(target.clone());
+
+    let preview =
+        relocation::preview_with_transcript(&binary, &source, &state, &session, plain.clone())
+            .await
+            .unwrap();
+    assert!(
+        preview
+            .transcript
+            .as_ref()
+            .unwrap()
+            .description()
+            .contains("Remove the working-tree transcript")
+    );
+    assert!(matches!(
+        relocation::execute(&binary, &source, &state, preview, false).await,
+        relocation::Outcome::Verified(_)
+    ));
+    assert!(store.lock(&session.key).unwrap().read().unwrap().is_none());
+    assert!(!destination.exists());
+    assert!(!plain.join(".aiproj").exists());
+    for checkout in [old, target] {
+        let output = std::process::Command::new("git")
+            .args(["ls-files", "--stage"])
+            .current_dir(checkout)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert!(output.stdout.is_empty());
     }
 }

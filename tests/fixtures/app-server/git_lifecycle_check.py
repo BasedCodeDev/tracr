@@ -90,11 +90,20 @@ os.execv(os.environ['GIT_TEST_REAL'], [os.environ['GIT_TEST_REAL'], *args])
                    GIT_TEST_HOME=str(home), GIT_TEST_REAL=real_git,
                    GIT_TEST_GATE_EXPANSION='1' if action == 'progressive' else '0',
                    GIT_TEST_BLOCK=operation or '')
-        terminal = Terminal([binary, '--codex-home', str(home), '--codex-bin', str(executable), str(linked)], env)
+        size = (48, 119) if action in ('presentation', 'follow', 'progressive', 'expansion-quit') else (80, 240)
+        terminal = Terminal([binary, '--codex-home', str(home), '--codex-bin', str(executable), str(linked)],
+                            env, start_in_sessions=False, keep_project_prompt=True, size=size)
         try:
+            terminal.wait(terminal.drawer_focused)
+            if operation != 'directory':
+                # Only the directory fault blocks the project check. Complete the setup
+                # interaction before testing unrelated shortcuts in the other cases.
+                terminal.expect('Create agent project?')
+                terminal.send(b'\x1b')
+                terminal.wait(lambda: 'Create agent project?' not in terminal.text())
+            terminal.send(b'\x1b')
+            terminal.wait(lambda: not terminal.drawer_focused())
             terminal.expect('Task first')
-            if action in ('presentation', 'follow', 'progressive', 'expansion-quit'):
-                terminal.resize(48, 119)
             # Open navigation without giving up the main session workspace.
             terminal.send(b'\x1b`')
             terminal.expect_focus('Folders')

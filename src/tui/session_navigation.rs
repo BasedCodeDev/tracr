@@ -951,8 +951,9 @@ pub(super) mod tests {
                         .output()
                         .unwrap();
                     assert!(git.status.success(), "{:?}", git.stderr);
+                    fs::create_dir(folder.join(".aiproj")).unwrap();
                     fs::write(
-                        folder.join(".tracr-preview.toml"),
+                        folder.join(".aiproj/launcher"),
                         "command = [\"/bin/sh\", \"preview.sh\"]",
                     )
                     .unwrap();

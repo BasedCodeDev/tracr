@@ -227,6 +227,24 @@ with (home / 'requests.jsonl').open('a', buffering=1) as log:
                 while not (home / f'attention-{gate}.release').exists():
                     time.sleep(.01)
             result = {'data': settings.get('attention_turns', {}).get(thread, [])[:1], 'nextCursor': None}
+        elif method == 'thread/turns/list' and 'visible_turns' in settings:
+            params = request['params']
+            assert params['threadId'] == 'transcript-session'
+            assert params['itemsView'] == 'full'
+            assert params['sortDirection'] == 'asc'
+            if settings.get('legacy_history'):
+                print(json.dumps({'id': request['id'], 'error': {
+                    'code': -32601, 'message': 'Method not found'}}), flush=True)
+                continue
+            turn_pages = settings['visible_turns']
+            if params['cursor'] is None:
+                result = {'data': turn_pages[:1], 'nextCursor': 'next-history-page'}
+            else:
+                assert params['cursor'] == 'next-history-page'
+                result = {'data': turn_pages[1:], 'nextCursor': None}
+        elif method == 'thread/read' and settings.get('legacy_history'):
+            assert request['params'] == dict(threadId='transcript-session', includeTurns=True)
+            result = {'thread': {'id': 'transcript-session', 'turns': settings['visible_turns']}}
         elif method == 'thread/turns/list' and 'review_turns' in settings:
             assert request['params'] == dict(threadId='first', itemsView='full', limit=5, sortDirection='desc')
             if gate := settings.get('review_gate'):
@@ -259,6 +277,8 @@ with (home / 'requests.jsonl').open('a', buffering=1) as log:
                 while not (home / 'release').exists():
                     time.sleep(.02)
             result = {'thread':dict(id=request['params']['threadId'], name='Task', cwd=settings.get('read_cwd', str(home/'resume')), canAcceptDirectInput=settings.get('direct', True), createdAt=100, updatedAt=200, source='exec')}
+            if 'read_path' in settings:
+                result['thread']['path'] = settings['read_path']
             if settings.get('guardian_read'):
                 result['thread']['source'] = {'subAgent':{'other':'guardian'}}
         else:

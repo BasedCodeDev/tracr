@@ -937,9 +937,9 @@ Enter an executable and its arguments, then choose **Save & launch** or **Save**
 Use quotes for paths or arguments with spaces. Tracr passes the arguments
 directly to the executable.
 
-**Shared project** saves `.tracr-preview.toml` in the current checkout. Review
-and commit it like any project file. New worktrees inherit it from their starting
-commit. This is the file format.
+**Shared project** saves the command in `.aiproj/launcher` in the current checkout.
+Review and commit it like any project file. New worktrees inherit it from their
+starting commit. The extensionless launcher file uses TOML.
 
 ```toml
 command = ["./scripts/preview", "--open"]

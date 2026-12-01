@@ -1,5 +1,6 @@
 use super::{Approval, Location, Recipe};
 use crate::config::{PreviewOverrides, absolute_path, preview_overrides};
+use crate::project::{LAUNCHER, PROJECT_DIR};
 use std::{
     fs,
     hash::{DefaultHasher, Hash, Hasher},
@@ -70,18 +71,35 @@ pub(crate) struct Snapshot {
     filename: PathBuf,
     target: PathBuf,
     contents: Option<String>,
+    launcher: bool,
 }
 
 impl Snapshot {
     pub(crate) fn read(filename: PathBuf) -> io::Result<Self> {
+        Self::read_file(filename, false)
+    }
+
+    fn read_file(filename: PathBuf, launcher: bool) -> io::Result<Self> {
+        if launcher {
+            match fs::symlink_metadata(filename.parent().expect("launcher has a parent")) {
+                Ok(metadata) if metadata.is_dir() => {}
+                Ok(_) => return Err(io::Error::other("Expected a regular project directory")),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
         match fs::symlink_metadata(&filename) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self {
                 target: filename.clone(),
                 filename,
                 contents: None,
+                launcher,
             }),
             Err(error) => Err(error),
-            Ok(_) => {
+            Ok(metadata) => {
+                if launcher && !metadata.is_file() {
+                    return Err(io::Error::other("Expected a regular launcher file"));
+                }
                 let target = fs::canonicalize(&filename)?;
                 if !fs::metadata(&target)?.is_file() {
                     return Err(io::Error::other("Expected a regular file"));
@@ -91,6 +109,7 @@ impl Snapshot {
                     filename,
                     target,
                     contents,
+                    launcher,
                 })
             }
         }
@@ -105,7 +124,7 @@ impl Snapshot {
     }
 
     fn unchanged(&self) -> Result<(), String> {
-        match Self::read(self.filename.clone()) {
+        match Self::read_file(self.filename.clone(), self.launcher) {
             Ok(current) if current == *self => Ok(()),
             Ok(_) => Err(format!(
                 "Settings changed on disk. Reload the settings and try again.\n{}",
@@ -135,6 +154,7 @@ impl Snapshot {
             Ok(directory)
         };
         let report = |error| format!("Cannot save {}: {error}", self.filename.display());
+        self.unchanged()?;
         let _directory = save().map_err(report)?;
         self.unchanged()?;
         let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(report)?;
@@ -181,7 +201,7 @@ impl Settings {
             Snapshot::read(path.clone())
                 .map_err(|error| format!("Cannot read {}: {error}", path.display()))
         };
-        let shared = snapshot(checkout.root().join(".tracr-preview.toml"));
+        let shared = launcher_snapshot(checkout.root());
         let local = config
             .map(|path| snapshot(path.to_owned()))
             .unwrap_or_else(|| Err("No Tracr config path is available.".into()));
@@ -229,21 +249,7 @@ impl Settings {
     }
 
     pub fn shared_command(&self) -> Result<Option<Vec<String>>, String> {
-        let document = self.shared.as_ref().map_err(Clone::clone)?.document()?;
-        let Some(item) = document.get("command") else {
-            return Ok(None);
-        };
-        let command = item
-            .as_array()
-            .and_then(|array| {
-                array
-                    .iter()
-                    .map(|arg| arg.as_str().map(str::to_owned))
-                    .collect::<Option<Vec<_>>>()
-            })
-            .ok_or("Shared preview command must be an array of strings.")?;
-        validate(&command)?;
-        Ok(Some(command))
+        read_command(self.shared.as_ref().map_err(Clone::clone)?)
     }
 
     pub fn effective(&self) -> Result<Option<(Scope, Vec<String>)>, String> {
@@ -338,6 +344,35 @@ impl Settings {
     }
 }
 
+fn launcher_snapshot(root: &Path) -> Result<Snapshot, String> {
+    let path = root.join(PROJECT_DIR).join(LAUNCHER);
+    Snapshot::read_file(path.clone(), true)
+        .map_err(|error| format!("Cannot read {}: {error}", path.display()))
+}
+
+fn read_command(snapshot: &Snapshot) -> Result<Option<Vec<String>>, String> {
+    let document = snapshot.document()?;
+    let Some(item) = document.get("command") else {
+        return Ok(None);
+    };
+    let command = item
+        .as_array()
+        .and_then(|array| {
+            array
+                .iter()
+                .map(|arg| arg.as_str().map(str::to_owned))
+                .collect::<Option<Vec<_>>>()
+        })
+        .ok_or_else(|| {
+            format!(
+                "{}: Preview command must be an array of strings.",
+                snapshot.filename.display()
+            )
+        })?;
+    validate(&command).map_err(|error| format!("{}: {error}", snapshot.filename.display()))?;
+    Ok(Some(command))
+}
+
 fn with_command(previous: Option<&Item>, command: &[String]) -> Item {
     let mut array: Array = command.iter().map(String::as_str).collect();
     if let Some(previous) = previous.and_then(Item::as_value) {
@@ -363,6 +398,7 @@ pub(super) fn validate(command: &[String]) -> Result<(), String> {
 pub(super) fn test_checkout(root: &Path) -> Checkout {
     let git = root.join(".git");
     fs::create_dir_all(&git).unwrap();
+    fs::create_dir_all(root.join(PROJECT_DIR)).unwrap();
     Checkout {
         locations: [root.to_owned(), git.clone(), git.clone()]
             .map(|path| Location::read(path).unwrap()),
@@ -378,7 +414,7 @@ mod tests {
     fn refuses_changed_settings_and_unwritable_destination() {
         let temp = tempfile::tempdir().unwrap();
         let checkout = test_checkout(&temp.path().join("worktree"));
-        let file = checkout.root().join(".tracr-preview.toml");
+        let file = checkout.root().join(PROJECT_DIR).join(LAUNCHER);
         let parent = temp.path().join("settings");
         let config = parent.join("config.toml");
         let settings = Settings::read(checkout, Some(&config));
@@ -422,7 +458,7 @@ mod tests {
     fn malformed_shared_settings_allow_a_local_override() {
         let temp = tempfile::tempdir().unwrap();
         let checkout = test_checkout(&temp.path().join("worktree"));
-        let file = checkout.root().join(".tracr-preview.toml");
+        let file = checkout.root().join(PROJECT_DIR).join(LAUNCHER);
         let config = temp.path().join("active.toml");
         let malformed = "command = [";
         fs::write(&file, malformed).unwrap();
@@ -436,6 +472,56 @@ mod tests {
         assert_eq!(updated.effective().unwrap(), Some((Scope::Local, command)));
         assert_eq!(fs::read_to_string(file).unwrap(), malformed);
         assert!(fs::read_to_string(config).unwrap().starts_with("# keep"));
+    }
+
+    #[test]
+    fn launcher_uses_new_shared_file_and_keeps_checkout_override_precedence() {
+        let temp = tempfile::tempdir().unwrap();
+        let checkout = test_checkout(&temp.path().join("worktree"));
+        fs::write(
+            checkout.root().join(".tracr-preview.toml"),
+            "command = [\"old\"]",
+        )
+        .unwrap();
+        let config = temp.path().join("config.toml");
+        let settings = Settings::read(checkout, Some(&config));
+        assert_eq!(settings.effective().unwrap(), None);
+
+        let shared = vec!["preview".into(), "one argument".into()];
+        let settings = settings
+            .write(&Change::Command(Scope::Shared, shared.clone()))
+            .unwrap();
+        assert_eq!(
+            settings.effective().unwrap(),
+            Some((Scope::Shared, shared.clone()))
+        );
+
+        let local = vec!["local".into(), "with spaces".into()];
+        let settings = settings
+            .write(&Change::Command(Scope::Local, local.clone()))
+            .unwrap();
+        assert_eq!(settings.effective().unwrap(), Some((Scope::Local, local)));
+        let settings = settings.write(&Change::ClearOverride).unwrap();
+        assert_eq!(settings.effective().unwrap(), Some((Scope::Shared, shared)));
+    }
+
+    #[test]
+    fn launcher_write_refuses_a_replaced_project_directory_symlink() {
+        let temp = tempfile::tempdir().unwrap();
+        let checkout = test_checkout(&temp.path().join("worktree"));
+        let project = checkout.root().join(PROJECT_DIR);
+        let external = temp.path().join("other-directory");
+        fs::create_dir(&external).unwrap();
+        let settings = Settings::read(checkout, None);
+        fs::remove_dir(&project).unwrap();
+        std::os::unix::fs::symlink(&external, &project).unwrap();
+
+        assert!(
+            settings
+                .write(&Change::Command(Scope::Shared, vec!["preview".into()]))
+                .is_err()
+        );
+        assert!(!external.join(LAUNCHER).exists());
     }
 
     #[test]

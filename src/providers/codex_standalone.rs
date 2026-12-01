@@ -5,11 +5,13 @@ use crate::{
 };
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
+    ffi::CString,
     fs::{self, OpenOptions},
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::Path,
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 const READ_LIMIT: u64 = 1024 * 1024;
@@ -145,6 +147,149 @@ pub(crate) fn snapshot(source: &SourceConfig) -> BTreeMap<SessionKey, Observatio
             )
         })
         .collect()
+}
+
+/// Only use the rollout named by Codex for this thread and contained in its sessions tree.
+pub(crate) fn capture_rollout(home: &Path, path: &Path) -> Option<PathBuf> {
+    let name = path.file_name()?.to_str()?;
+    if !path.is_absolute() || !name.starts_with("rollout-") || !name.ends_with(".jsonl") {
+        return None;
+    }
+    let parent = path.parent()?.canonicalize().ok()?;
+    let sessions = home.canonicalize().ok()?.join("sessions");
+    parent.starts_with(sessions).then(|| parent.join(name))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct RolloutCursor {
+    identity: (u64, u64),
+    offset: u64,
+}
+
+/// Read new complete rollout records. Advance past large tool records without holding their
+/// contents in memory. The caller checkpoints the cursor only after saving eligibility.
+pub(crate) fn capture_starts(
+    path: &Path,
+    id: &str,
+    after: SystemTime,
+    through: SystemTime,
+    cursor: Option<RolloutCursor>,
+) -> Option<(BTreeSet<String>, RolloutCursor)> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    let identity = (metadata.dev(), metadata.ino());
+    let mut offset = match cursor {
+        Some(cursor) if cursor.identity == identity && cursor.offset <= metadata.len() => {
+            cursor.offset
+        }
+        Some(_) => return None,
+        None => {
+            let mut header = Vec::new();
+            let count = BufReader::new((&mut file).take(READ_LIMIT))
+                .read_until(b'\n', &mut header)
+                .ok()?;
+            if header.last() != Some(&b'\n') {
+                return None;
+            }
+            let meta: Value = serde_json::from_slice(&header).ok()?;
+            if meta["type"] != "session_meta"
+                || meta["payload"]["id"].as_str() != Some(id)
+                || super::codex::is_guardian(&meta["payload"])
+            {
+                return None;
+            }
+            count as u64
+        }
+    };
+
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut reader = BufReader::new(file.take(metadata.len().checked_sub(offset)?));
+    let mut turns = BTreeSet::new();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let count = reader
+            .by_ref()
+            .take(READ_LIMIT)
+            .read_until(b'\n', &mut line)
+            .ok()?;
+        if count == 0 {
+            break;
+        }
+        if line.last() != Some(&b'\n') {
+            // A large complete line can be skipped. Preserve the offset of a partial line.
+            let mut skipped = count as u64;
+            loop {
+                let remainder = reader.fill_buf().ok()?;
+                if remainder.is_empty() {
+                    break;
+                }
+                if let Some(newline) = remainder.iter().position(|&byte| byte == b'\n') {
+                    reader.consume(newline + 1);
+                    offset += skipped + (newline + 1) as u64;
+                    break;
+                }
+                skipped += remainder.len() as u64;
+                let consumed = remainder.len();
+                reader.consume(consumed);
+            }
+            continue;
+        }
+        let event: Value = serde_json::from_slice(&line).ok()?;
+        let payload = &event["payload"];
+        if event["type"] == "event_msg"
+            && payload["type"] == "task_started"
+            && let (Some(turn_id), Some(timestamp), Some(started_at)) = (
+                payload["turn_id"].as_str().filter(|id| !id.is_empty()),
+                event["timestamp"].as_str().and_then(rollout_time),
+                payload["started_at"].as_u64(),
+            )
+            && let Some(earliest_start) = UNIX_EPOCH.checked_add(Duration::from_secs(started_at))
+            && earliest_start <= timestamp
+        {
+            if timestamp > through {
+                // The native writer appended between the clock and the file size sample.
+                break;
+            }
+            // Codex timestamps the envelope when its writer flushes it. A delayed write
+            // can cross an enablement boundary. Only the payload gives the start time, at
+            // second precision, so a second overlapping the boundary grants no eligibility.
+            if after < earliest_start {
+                turns.insert(turn_id.to_owned());
+            }
+        }
+        offset += count as u64;
+    }
+    Some((turns, RolloutCursor { identity, offset }))
+}
+
+fn rollout_time(timestamp: &str) -> Option<SystemTime> {
+    // Codex serializes envelope timestamps in UTC to milliseconds.
+    let (date, fractional) = timestamp.split_once('.')?;
+    let millis = fractional.strip_suffix('Z')?;
+    if date.len() != 19 || millis.len() != 3 || !millis.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let date = CString::new(date).ok()?;
+    // SAFETY: libc initializes and reads a valid tm and the date is NUL terminated.
+    let seconds = unsafe {
+        let mut parsed: libc::tm = std::mem::zeroed();
+        let end = libc::strptime(date.as_ptr(), c"%Y-%m-%dT%H:%M:%S".as_ptr(), &mut parsed);
+        if end.is_null() || *end != 0 {
+            return None;
+        }
+        libc::timegm(&mut parsed)
+    };
+    UNIX_EPOCH
+        .checked_add(Duration::from_secs(u64::try_from(seconds).ok()?))?
+        .checked_add(Duration::from_millis(millis.parse().ok()?))
 }
 
 fn read_rollout(fd: &Path, path: &Path, id: &str) -> Option<Observation> {

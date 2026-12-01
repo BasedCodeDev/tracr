@@ -543,7 +543,7 @@ impl Editor {
             .map(|path| path.display().to_string());
         let detail = match (self.scope, self.command.is_empty()) {
             (_, true) => example,
-            (Scope::Shared, false) => "Writes .tracr-preview.toml in this checkout.",
+            (Scope::Shared, false) => "Writes .aiproj/launcher in this checkout.",
             (Scope::Local, false) => local_path.as_deref().unwrap_or("Tracr config"),
         };
         let (detail, color) = if busy {
@@ -945,7 +945,7 @@ mod tests {
         origin.focus = Editor::LAUNCH_FOCUS;
         assert!(origin.arguments().is_ok());
 
-        std::fs::write(root.join(".tracr-preview.toml"), "command = [\"other\"]").unwrap();
+        std::fs::write(root.join(".aiproj/launcher"), "command = [\"other\"]").unwrap();
         let mut first = Editor::new(Settings::read(checkout.clone(), None));
         first.resume(origin.draft());
         assert!(first.arguments().is_err());

@@ -614,12 +614,57 @@ impl CodexProvider {
             git,
         })
     }
-}
-impl SessionProvider for CodexProvider {
-    async fn search_content(
+
+    async fn read_session(
         &self,
         key: &SessionKey,
-    ) -> Result<Vec<crate::search::Content>, ProviderError> {
+    ) -> Result<Option<(SessionSummary, Option<std::path::PathBuf>)>, ProviderError> {
+        if key.source_id != self.source.id || key.provider.0 != "codex" {
+            return Ok(None);
+        }
+        let thread = self
+            .rpc
+            .lock()
+            .await
+            .call(
+                "thread/read",
+                json!({"threadId":key.native_id,"includeTurns":false}),
+            )
+            .await?;
+        let thread = &thread["thread"];
+        if is_guardian(thread) {
+            return Ok(None);
+        }
+        let rollout = thread["path"].as_str().map(std::path::PathBuf::from);
+        let summary = Self::summary(&self.source, thread.clone(), false)?;
+        Ok(Some((summary, rollout)))
+    }
+
+    pub(crate) async fn capture_session(
+        &self,
+        key: &SessionKey,
+    ) -> Result<Option<(SessionSummary, Option<std::path::PathBuf>)>, ProviderError> {
+        Ok(self.read_session(key).await?.map(|(summary, path)| {
+            let rollout = path
+                .as_deref()
+                .and_then(|path| super::codex_standalone::capture_rollout(&self.source.home, path));
+            (summary, rollout)
+        }))
+    }
+
+    pub(crate) async fn visible_history(
+        &self,
+        key: &SessionKey,
+    ) -> Result<Vec<crate::transcript::VisibleHistoryTurn>, ProviderError> {
+        self.read_history(key, crate::transcript::visible_turns)
+            .await
+    }
+
+    async fn read_history<T>(
+        &self,
+        key: &SessionKey,
+        project: fn(&Value) -> Result<Vec<T>, ProviderError>,
+    ) -> Result<Vec<T>, ProviderError> {
         if key.provider.0 != "codex" || key.source_id != self.source.id {
             return Err(ProviderError::InvalidData("Session source mismatch".into()));
         }
@@ -652,11 +697,11 @@ impl SessionProvider for CodexProvider {
                             "Session identity mismatch".into(),
                         ));
                     }
-                    return crate::search::extract_turns(&value["thread"]["turns"]);
+                    return project(&value["thread"]["turns"]);
                 }
                 other => other?,
             };
-            content.extend(crate::search::extract_turns(&response["data"])?);
+            content.extend(project(&response["data"])?);
             cursor = match response.get("nextCursor") {
                 None | Some(Value::Null) => return Ok(content),
                 Some(Value::String(next)) if seen.insert(next.clone()) => Some(next.clone()),
@@ -667,6 +712,15 @@ impl SessionProvider for CodexProvider {
                 }
             };
         }
+    }
+}
+
+impl SessionProvider for CodexProvider {
+    async fn search_content(
+        &self,
+        key: &SessionKey,
+    ) -> Result<Vec<crate::search::Content>, ProviderError> {
+        self.read_history(key, crate::search::extract_turns).await
     }
     async fn prepare_resume(
         &self,
@@ -897,22 +951,7 @@ impl SessionProvider for CodexProvider {
         })
     }
     async fn read(&self, key: &SessionKey) -> Result<Option<SessionSummary>, ProviderError> {
-        if key.source_id != self.source.id || key.provider.0 != "codex" {
-            return Ok(None);
-        }
-        let response = self
-            .rpc
-            .lock()
-            .await
-            .call(
-                "thread/read",
-                json!({"threadId":key.native_id,"includeTurns":false}),
-            )
-            .await?;
-        if is_guardian(&response["thread"]) {
-            return Ok(None);
-        }
-        Self::summary(&self.source, response["thread"].clone(), false).map(Some)
+        Ok(self.read_session(key).await?.map(|(summary, _)| summary))
     }
 }
 

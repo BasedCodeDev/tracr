@@ -81,6 +81,32 @@ pub enum Provider {
     Fixture(FixtureProvider),
 }
 impl Provider {
+    pub(crate) async fn capture_session(
+        &self,
+        key: &SessionKey,
+    ) -> Result<Option<(SessionSummary, Option<PathBuf>)>, String> {
+        match self {
+            Self::Codex(provider) => provider
+                .capture_session(key)
+                .await
+                .map_err(|e| e.to_string()),
+            Self::Fixture(_) => Ok(None),
+        }
+    }
+
+    pub async fn visible_history(
+        &self,
+        key: &SessionKey,
+    ) -> Result<Vec<crate::transcript::VisibleHistoryTurn>, String> {
+        match self {
+            Self::Codex(provider) => provider
+                .visible_history(key)
+                .await
+                .map_err(|e| e.to_string()),
+            Self::Fixture(_) => Err("Fixture data does not contain session history.".into()),
+        }
+    }
+
     pub(crate) async fn search_content(
         &self,
         key: &SessionKey,
@@ -109,7 +135,7 @@ impl Provider {
         }
         .map_err(|e| e.to_string())
     }
-    async fn read(&self, key: &SessionKey) -> Result<Option<SessionSummary>, String> {
+    pub(crate) async fn read(&self, key: &SessionKey) -> Result<Option<SessionSummary>, String> {
         match self {
             Self::Codex(p) => p.read(key).await,
             Self::Fixture(p) => p.read(key).await,

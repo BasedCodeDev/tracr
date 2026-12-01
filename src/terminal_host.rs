@@ -145,6 +145,8 @@ pub(crate) struct Terminal {
     pub closing: bool,
     pub control: Option<u64>,
     pub backlogged: bool,
+    #[serde(default)]
+    pub supports_prepared_draft: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_activity: Option<RuntimeStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -305,6 +307,7 @@ pub(crate) enum Request {
     Promote(u64),
     Stop(u64),
     Input(u64, u64, Vec<u8>),
+    PasteDraft(u64, u64, String),
     Resize(u64, u64, (u16, u16)),
     Focus(u64, u64, bool),
     CloseReviewed(Target, Vec<u64>),
@@ -1416,6 +1419,9 @@ impl Host {
                 manager.host_input(client, id, control, bytes)?;
                 Ok(Reply::Ok)
             }
+            Request::PasteDraft(id, control, text) => manager
+                .host_paste_draft(client, id, control, &text)
+                .map(Reply::Validated),
             Request::Resize(id, control, size) => {
                 manager.host_resize(client, id, control, size)?;
                 Ok(Reply::Ok)
