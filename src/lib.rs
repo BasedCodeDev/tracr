@@ -77,6 +77,7 @@ mod attention_queue;
 mod terminal_selection;
 
 pub mod search;
+pub mod transcript;
 pub mod worktree_report;
 
 #[doc(hidden)]

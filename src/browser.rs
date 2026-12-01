@@ -81,6 +81,19 @@ pub enum Provider {
     Fixture(FixtureProvider),
 }
 impl Provider {
+    pub async fn visible_history(
+        &self,
+        key: &SessionKey,
+    ) -> Result<Vec<crate::transcript::VisibleHistoryTurn>, String> {
+        match self {
+            Self::Codex(provider) => provider
+                .visible_history(key)
+                .await
+                .map_err(|e| e.to_string()),
+            Self::Fixture(_) => Err("Fixture data does not contain session history.".into()),
+        }
+    }
+
     pub(crate) async fn search_content(
         &self,
         key: &SessionKey,
