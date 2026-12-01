@@ -15,6 +15,10 @@ Update the Working changes PTY fixture to browse main and inspect dirty sibling 
 
 - Branch: `based-task/working-changes/task-3-r2`
 - Worktree: `/home/seb/Work/Based.Tracr/.worktrees/working-changes-task-3-r2`
+- Normal Git now opens the selected checkout's live grouped file list through `i` or Actions. The dialog uses the existing information controls. The zoomed pane uses the same checkout status reader and retains its patch navigation.
+- `cargo fmt --all --check`, `cargo build --offline --locked`, `cargo clippy --offline --locked --all-targets -- -D warnings`, and `git diff --check` passed.
+- `cargo test --offline --locked --lib git_` passed 81 tests with one manual case ignored. `--lib working_changes` passed 3 tests, `--lib worktree_status` passed 2 tests, and `--test git_render` passed 11 tests with one manual case ignored.
+- The expanded Working changes PTY fixture passed three consecutive final runs. It browses main and opens each dirty sibling's own read-only dialog and zoomed list, checks keyboard, mouse, and Actions entry, and covers manual refresh and error recovery, delayed cross-checkout results, existing diffs, and committing from the selected node. The Git sessions, worktree status, stash history and Git lifecycle PTY regressions passed.
 
 ## Original attempt
 

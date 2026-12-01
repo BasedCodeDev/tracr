@@ -1,4 +1,5 @@
 use super::{Browser, KeyCode, KeyEvent, KeyEventKind, mouse};
+use crate::error_dialog::ErrorDialog;
 use crate::working_changes::{self, Entry, Group};
 use ratatui::{
     Frame,
@@ -57,11 +58,135 @@ impl Drop for Diff {
     }
 }
 
-pub struct Pane {
+struct Files {
     root: PathBuf,
     revision: u64,
-    status: Option<JoinHandle<Result<Vec<Entry>, String>>>,
-    files: Option<Result<Vec<Entry>, String>>,
+    task: Option<JoinHandle<Result<Vec<Entry>, String>>>,
+    result: Option<Result<Vec<Entry>, String>>,
+}
+
+impl Files {
+    fn new(root: PathBuf, browser: &Browser) -> Self {
+        let mut files = Self {
+            root,
+            revision: 0,
+            task: None,
+            result: None,
+        };
+        files.reload(browser);
+        files
+    }
+
+    fn needs_reload(&self, browser: &Browser) -> bool {
+        self.revision != browser.worktree_status_revision(&self.root)
+    }
+
+    fn reload(&mut self, browser: &Browser) {
+        self.revision = browser.worktree_status_revision(&self.root);
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+        let root = self.root.clone();
+        self.task = Some(tokio::spawn(
+            async move { working_changes::read(&root).await },
+        ));
+    }
+
+    fn ready(&self, browser: &Browser) -> bool {
+        self.needs_reload(browser) || self.task.as_ref().is_some_and(JoinHandle::is_finished)
+    }
+
+    async fn tick(&mut self, browser: &Browser) -> bool {
+        if self.needs_reload(browser) {
+            self.reload(browser);
+        }
+        if !self.task.as_ref().is_some_and(JoinHandle::is_finished) {
+            return false;
+        }
+        self.result = Some(
+            self.task
+                .take()
+                .unwrap()
+                .await
+                .unwrap_or_else(|error| Err(error.to_string())),
+        );
+        true
+    }
+
+    fn entries(&self) -> Result<&[Entry], &str> {
+        match self.result.as_ref() {
+            None => Err("Loading working changes…"),
+            Some(Ok(entries)) if entries.is_empty() => Err("Clean — no uncommitted changes"),
+            Some(Ok(entries)) => Ok(entries),
+            Some(Err(error)) => Err(error),
+        }
+    }
+}
+
+impl Drop for Files {
+    fn drop(&mut self) {
+        if let Some(task) = &self.task {
+            task.abort();
+        }
+    }
+}
+
+pub struct Dialog {
+    files: Files,
+    pub(super) dialog: ErrorDialog,
+}
+
+impl Dialog {
+    pub(super) fn new(root: PathBuf, browser: &Browser) -> Self {
+        let files = Files::new(root, browser);
+        let dialog = ErrorDialog::information("Working changes", Self::body(&files));
+        Self { files, dialog }
+    }
+
+    fn body(files: &Files) -> String {
+        let mut body = crate::browser::safe_text(&files.root.to_string_lossy());
+        match files.entries() {
+            Ok(entries) => {
+                for (entry, heading) in grouped(entries) {
+                    if let Some(heading) = heading {
+                        body.push_str("\n\n");
+                        body.push_str(heading);
+                    }
+                    body.push_str("\n  ");
+                    body.push_str(&crate::browser::safe_text(&entry.path.to_string_lossy()));
+                }
+            }
+            Err(status) => {
+                body.push_str("\n\n");
+                body.push_str(status);
+            }
+        }
+        body
+    }
+
+    pub(super) fn ready(&self, browser: &Browser) -> bool {
+        self.files.ready(browser)
+            || self
+                .dialog
+                .copy_task
+                .as_ref()
+                .is_some_and(JoinHandle::is_finished)
+    }
+
+    pub(super) async fn tick(&mut self, browser: &Browser) {
+        if self.files.tick(browser).await {
+            self.dialog.set_body(Self::body(&self.files));
+        }
+        self.dialog.tick().await;
+    }
+
+    pub(super) fn refresh(&mut self, browser: &Browser) {
+        self.files.reload(browser);
+    }
+}
+
+pub struct Pane {
+    files: Files,
     selected: Option<FileKey>,
     diff: Option<Diff>,
     top: Cell<usize>,
@@ -71,44 +196,22 @@ pub struct Pane {
 
 impl Pane {
     pub(super) fn new(root: PathBuf, browser: &Browser) -> Self {
-        let mut pane = Self {
-            root,
-            revision: 0,
-            status: None,
-            files: None,
+        Self {
+            files: Files::new(root, browser),
             selected: None,
             diff: None,
             top: Cell::new(0),
             page: Cell::new(1),
             follow_selection: Cell::new(true),
-        };
-        pane.reload(browser);
-        pane
+        }
     }
 
     pub(super) fn root(&self) -> &Path {
-        &self.root
-    }
-
-    fn reload(&mut self, browser: &Browser) {
-        self.revision = browser.worktree_status_revision(&self.root);
-        if let Some(task) = self.status.take() {
-            task.abort();
-        }
-        if let Some(diff) = &mut self.diff
-            && let Some(task) = diff.task.take()
-        {
-            task.abort();
-        }
-        let root = self.root.clone();
-        self.status = Some(tokio::spawn(
-            async move { working_changes::read(&root).await },
-        ));
+        &self.files.root
     }
 
     pub(super) fn ready(&self, browser: &Browser) -> bool {
-        self.revision != browser.worktree_status_revision(&self.root)
-            || self.status.as_ref().is_some_and(JoinHandle::is_finished)
+        self.files.ready(browser)
             || self
                 .diff
                 .as_ref()
@@ -117,24 +220,20 @@ impl Pane {
     }
 
     pub(super) async fn tick(&mut self, browser: &Browser) {
-        if self.revision != browser.worktree_status_revision(&self.root) {
-            self.reload(browser);
+        if self.files.needs_reload(browser)
+            && let Some(diff) = &mut self.diff
+            && let Some(task) = diff.task.take()
+        {
+            task.abort();
         }
-        if self.status.as_ref().is_some_and(JoinHandle::is_finished) {
-            self.files = Some(
-                self.status
-                    .take()
-                    .unwrap()
-                    .await
-                    .unwrap_or_else(|error| Err(error.to_string())),
-            );
+        if self.files.tick(browser).await {
             let selected = self.selected_entry().cloned();
             if selected.is_none() {
                 self.selected = self.entries().first().map(FileKey::from);
                 self.follow_selection.set(true);
             }
             if let Some(diff) = self.diff.take() {
-                self.diff = selected.map(|entry| Diff::request(&self.root, entry, diff.scroll));
+                self.diff = selected.map(|entry| Diff::request(self.root(), entry, diff.scroll));
             }
         }
         if let Some(diff) = &mut self.diff
@@ -151,10 +250,7 @@ impl Pane {
     }
 
     fn entries(&self) -> &[Entry] {
-        match self.files.as_ref() {
-            Some(Ok(entries)) => entries,
-            _ => &[],
-        }
+        self.files.entries().unwrap_or_default()
     }
 
     fn selected_index(&self) -> Option<usize> {
@@ -181,7 +277,7 @@ impl Pane {
             return false;
         };
         self.selected = Some(file);
-        self.diff = Some(Diff::request(&self.root, entry, 0));
+        self.diff = Some(Diff::request(self.root(), entry, 0));
         self.follow_selection.set(true);
         true
     }
@@ -287,32 +383,16 @@ impl Pane {
             }
             return;
         }
-        let entries = match self.files.as_ref() {
-            None => {
-                return crate::commit_info::draw_placeholder(
-                    frame,
-                    area,
-                    "Loading working changes…",
-                );
-            }
-            Some(Ok(entries)) if entries.is_empty() => {
-                return crate::commit_info::draw_placeholder(
-                    frame,
-                    area,
-                    "Clean — no uncommitted changes",
-                );
-            }
-            Some(Ok(entries)) => entries,
-            Some(Err(error)) => return crate::commit_info::draw_placeholder(frame, area, error),
+        let entries = match self.files.entries() {
+            Ok(entries) => entries,
+            Err(status) => return crate::commit_info::draw_placeholder(frame, area, status),
         };
         let selected = self.selected_index();
         let mut rows = Vec::new();
-        let mut group = None;
         let mut selected_row = None;
-        for (index, entry) in entries.iter().enumerate() {
-            if group != Some(entry.group) {
-                rows.push((None, group_name(entry.group).into()));
-                group = Some(entry.group);
+        for (index, (entry, heading)) in grouped(entries).enumerate() {
+            if let Some(heading) = heading {
+                rows.push((None, heading.into()));
             }
             if selected == Some(index) {
                 selected_row = Some(rows.len());
@@ -350,7 +430,7 @@ impl Pane {
             if let Some(entry) = entry {
                 hits.add(
                     rect,
-                    mouse::Target::WorkingChange(self.root.clone(), FileKey::from(*entry)),
+                    mouse::Target::WorkingChange(self.root().to_owned(), FileKey::from(*entry)),
                 );
             }
         }
@@ -365,14 +445,6 @@ impl Pane {
     }
 }
 
-impl Drop for Pane {
-    fn drop(&mut self) {
-        if let Some(task) = &self.status {
-            task.abort();
-        }
-    }
-}
-
 fn movement(code: KeyCode, current: usize, page: usize, max: usize) -> Option<usize> {
     Some(match code {
         KeyCode::Up | KeyCode::Char('k') => current.saturating_sub(1),
@@ -382,6 +454,14 @@ fn movement(code: KeyCode, current: usize, page: usize, max: usize) -> Option<us
         KeyCode::Home => 0,
         KeyCode::End => max,
         _ => return None,
+    })
+}
+
+fn grouped(entries: &[Entry]) -> impl Iterator<Item = (&Entry, Option<&'static str>)> {
+    entries.iter().scan(None, |group, entry| {
+        let heading =
+            (group.replace(entry.group) != Some(entry.group)).then(|| group_name(entry.group));
+        Some((entry, heading))
     })
 }
 

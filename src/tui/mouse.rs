@@ -685,6 +685,7 @@ fn scroll(surface: Surface, top: usize, max: usize, view: &mut View) -> Option<A
             Relink => view.relink_scroll = value,
             SessionInfo => view.info.as_mut()?.dialog.scroll = value,
             CommitInfo => view.commit_info.as_mut()?.dialog.scroll = value,
+            WorkingChanges => view.working_changes_dialog.as_mut()?.dialog.scroll = value,
             _ => return None,
         },
         Surface::Dialog(_) => return None,
@@ -762,6 +763,7 @@ fn dialog_control(target: &Target, browser: &mut Browser, view: &mut View) -> Op
         Error => view.error_dialog.as_mut()?.button_focus = i,
         SessionInfo => view.info.as_mut()?.dialog.button_focus = i,
         CommitInfo => view.commit_info.as_mut()?.dialog.button_focus = i,
+        WorkingChanges => view.working_changes_dialog.as_mut()?.dialog.button_focus = i,
         SessionRelease => view.session_release.as_mut()?.focus_button(i),
         Discard => {
             let m = view.discard.as_mut()?;

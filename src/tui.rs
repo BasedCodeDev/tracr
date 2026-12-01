@@ -279,6 +279,7 @@ pub struct AreaDialogs {
     pub relink_scroll_limit: std::cell::Cell<u16>,
     pub info: Option<InfoModal>,
     pub commit_info: Option<crate::commit_info::Dialog>,
+    pub working_changes_dialog: Option<working_changes::Dialog>,
     pub message: Option<String>,
     pub preparing: bool,
     pub source_picker: Option<usize>,
@@ -678,6 +679,7 @@ pub struct View {
     pub search_page: std::cell::RefCell<ListPage>,
     pub info: Option<InfoModal>,
     pub commit_info: Option<crate::commit_info::Dialog>,
+    pub working_changes_dialog: Option<working_changes::Dialog>,
     pub message: Option<String>,
     pub preparing: bool,
     pub source_picker: Option<usize>,
@@ -774,6 +776,7 @@ impl Default for View {
             search_page: Default::default(),
             info: Default::default(),
             commit_info: Default::default(),
+            working_changes_dialog: Default::default(),
             message: Default::default(),
             preparing: Default::default(),
             source_picker: Default::default(),
@@ -1030,6 +1033,10 @@ impl View {
         );
         std::mem::swap(&mut self.info, &mut self.hidden_dialogs.info);
         std::mem::swap(&mut self.commit_info, &mut self.hidden_dialogs.commit_info);
+        std::mem::swap(
+            &mut self.working_changes_dialog,
+            &mut self.hidden_dialogs.working_changes_dialog,
+        );
         std::mem::swap(&mut self.message, &mut self.hidden_dialogs.message);
         std::mem::swap(&mut self.preparing, &mut self.hidden_dialogs.preparing);
         std::mem::swap(
@@ -1121,6 +1128,8 @@ impl View {
             Some(Modal::FolderMove(modal))
         } else if let Some(info) = &self.commit_info {
             Some(Modal::CommitInfo(info))
+        } else if let Some(changes) = &self.working_changes_dialog {
+            Some(Modal::WorkingChanges(changes))
         } else if let Some(info) = &self.info {
             Some(Modal::SessionInfo(info))
         } else if self.preparing {
@@ -2080,6 +2089,7 @@ enum Modal<'a> {
     WorktreeCreate(&'a crate::worktree_create_ui::Modal),
     FolderMove(&'a crate::folder_move_ui::Modal),
     CommitInfo(&'a crate::commit_info::Dialog),
+    WorkingChanges(&'a working_changes::Dialog),
     SessionInfo(&'a InfoModal),
     Relink(&'a RelinkModal),
     Search,
@@ -2101,6 +2111,7 @@ enum DialogOwner {
     WorktreeCreate,
     FolderMove,
     CommitInfo,
+    WorkingChanges,
     SessionInfo,
     Relink,
     Search,
@@ -2130,6 +2141,7 @@ impl Modal<'_> {
             Self::WorktreeCreate(_) => DialogOwner::WorktreeCreate,
             Self::FolderMove(_) => DialogOwner::FolderMove,
             Self::CommitInfo(_) => DialogOwner::CommitInfo,
+            Self::WorkingChanges(_) => DialogOwner::WorkingChanges,
             Self::SessionInfo(_) => DialogOwner::SessionInfo,
             Self::Relink(_) => DialogOwner::Relink,
             Self::Search => DialogOwner::Search,
@@ -2866,6 +2878,7 @@ fn draw_modal(
         Modal::CommitInfo(info) => {
             info.draw_with_hints(frame, &|s| view.bindings.footer(browser, view, s), hits)
         }
+        Modal::WorkingChanges(changes) => changes.dialog.draw_with_animation(frame, None, &hint),
         Modal::SessionInfo(info) => {
             info.dialog
                 .draw_with_animation(frame, Some(&view.activity_animation), &|s| {
@@ -4069,6 +4082,7 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
         if !view.git_hidden && !view.git_size_limited {
             let git_conversation = selected_git_session(browser, view);
             let session_selected = !view.git_details_focused && git_conversation.is_some();
+            let changes_selected = selected_working_changes(browser, view).is_some();
             entries.push((
                 if session_selected { Info } else { CommitInfo },
                 "Git",
@@ -4078,11 +4092,13 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
                 } else if view.git_details_focused {
                     "Focus Git history"
                 } else if view.git_zoomed {
-                    if view.working_changes.is_some() {
+                    if changes_selected {
                         "Focus working changes"
                     } else {
                         "Focus commit details"
                     }
+                } else if changes_selected {
+                    "Working changes information"
                 } else {
                     "Commit information"
                 },
@@ -4546,7 +4562,7 @@ fn unavailable(command: Command, browser: &Browser, view: &View) -> Option<Strin
         Command::CreateWorktree => worktree_unavailable(browser, view),
         Command::CommitInfo
             if selected_commit(browser, view).is_none()
-                && !(view.git_zoomed && selected_working_changes(browser, view).is_some()) =>
+                && selected_working_changes(browser, view).is_none() =>
         {
             Some("Select a visible Git commit first.".into())
         }
@@ -7315,6 +7331,21 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
         }
         return Action::Continue;
     }
+    if let Some(changes) = view.working_changes_dialog.as_mut() {
+        if key.code == KeyCode::Char('r')
+            && key.kind == KeyEventKind::Press
+            && key.modifiers == KeyModifiers::NONE
+        {
+            changes.refresh(browser);
+        } else {
+            match changes.dialog.key(key) {
+                crate::error_dialog::Event::Copy => changes.dialog.start_copy(),
+                crate::error_dialog::Event::Close => view.working_changes_dialog = None,
+                crate::error_dialog::Event::None | crate::error_dialog::Event::FollowUp => {}
+            }
+        }
+        return Action::Continue;
+    }
     if let Some(info) = view.info.as_mut() {
         match info.dialog.key(key) {
             crate::error_dialog::Event::Copy => return Action::CopyInformation,
@@ -7660,6 +7691,9 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
         return Action::Continue;
     }
     if view.git_zoomed && view.git_details_focused && key.modifiers == KeyModifiers::NONE {
+        if view.working_changes.is_some() {
+            sync_git_details(browser, view);
+        }
         if view
             .working_changes
             .as_mut()
@@ -8105,9 +8139,13 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
             }
         }
         Command::CommitInfo => {
-            if view.git_zoomed && selected_working_changes(browser, view).is_some() {
-                sync_git_details(browser, view);
-                view.git_details_focused = !view.git_details_focused;
+            if let Some(root) = selected_working_changes(browser, view) {
+                if view.git_zoomed {
+                    sync_git_details(browser, view);
+                    view.git_details_focused = !view.git_details_focused;
+                } else {
+                    view.working_changes_dialog = Some(working_changes::Dialog::new(root, browser));
+                }
             } else if let Some((repository, oid)) = selected_commit(browser, view) {
                 if view.git_zoomed {
                     sync_git_details(browser, view);
@@ -8778,6 +8816,7 @@ pub async fn run_with_browser_settings(
             let hidden_tick = hidden_busy && now >= modal_deadline;
             if hidden_tick { modal_deadline = now + Duration::from_millis(100); }
             let activity = view.session_release.as_ref().is_some_and(|modal| modal.ready()) || view.discard.as_ref().is_some_and(|modal| modal.ready()) || view.folder_navigation.ready(now, input_waiting) || hidden_tick || view.commit_info.as_ref().is_some_and(|info| info.ready()) || view.git_details.as_ref().is_some_and(|info| info.ready()) || view.working_changes.as_ref().is_some_and(|pane| pane.ready(&browser)) || reload_requested || view.worktree_create.as_ref().is_some_and(|modal| modal.ready()) || resized || (!defer_git && (candidates_dirty || git_discovery.needs_poll() || view.history.needs_poll())) || copy_ready || picker_ready || modal_timer
+                || view.working_changes_dialog.as_ref().is_some_and(|changes| changes.ready(&browser))
                 || pending[usize::from(view.dialog_area)].as_ref().is_some_and(|p| p.task.is_finished())
                 || relink_task[usize::from(view.dialog_area)].as_ref().is_some_and(|task| task.is_finished()) || folder_task[usize::from(view.dialog_area)].as_ref().is_some_and(|task| task.is_finished())
                 || !relink_rx[usize::from(view.dialog_area)].is_empty() || !folder_rx[usize::from(view.dialog_area)].is_empty()
@@ -9010,6 +9049,7 @@ pub async fn run_with_browser_settings(
                 refresh_recovery(relocation_state.as_deref(), &mut view);
             }
             if let Some(info)=view.commit_info.as_mut(){info.tick().await;}
+            if let Some(changes) = view.working_changes_dialog.as_mut() { changes.tick(&browser).await; }
             if let Some(dialog)=view.error_dialog.as_mut(){dialog.tick().await;}
             if let Some(info)=view.info.as_mut(){info.refresh(&browser);info.dialog.tick().await;}
             if relink_task[usize::from(view.dialog_area)].as_ref().is_some_and(|t|t.is_finished()) {
@@ -9857,6 +9897,9 @@ pub async fn run_with_browser_settings(
     git_discovery.shutdown().await;
     view.commit_info = None;
     view.hidden_dialogs.commit_info = None;
+    view.working_changes = None;
+    view.working_changes_dialog = None;
+    view.hidden_dialogs.working_changes_dialog = None;
     crate::git::drain_reads().await;
     drop(pending);
     discovery.close(&mut browser).await;

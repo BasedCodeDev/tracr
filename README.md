@@ -357,11 +357,12 @@ With fewer than 12 content rows, only the focused drawer panel is shown.
   to the originating area.
 - Page Up / Page Down move by one visible page in lists, search results, and pickers.
   Home / End select the first / last item.
-- Select **Working changes** above the selected checkout’s HEAD and press `z`
-  to see its staged, unstaged, and untracked files. Press `Tab` to focus the
-  right pane, then select a file and press `Enter` to view its diff. You can
-  also click a file. `Esc` returns from the diff to the file list. The pane
-  updates as files change and stays available when the checkout is clean.
+- A hollow **Working changes** node appears above the HEAD of each dirty checkout.
+  Select a node and press `i` to see that checkout’s staged, unstaged, and
+  untracked files. In zoomed Git, select the node to show the list on the right.
+  Press `i` or `Tab` to focus that pane, then press `Enter` on a file or click it
+  to see its diff. `Esc` returns from the diff to the file list. When a selected
+  checkout becomes clean, the node disappears and selection moves to its HEAD.
 - Git Worktrees anchors the default branch's first-parent history in the leftmost
   graph lane and colors that lane and its branch label cyan. Other graph lanes use
   the remaining colors. Detection prefers local `main`, then `master`, then

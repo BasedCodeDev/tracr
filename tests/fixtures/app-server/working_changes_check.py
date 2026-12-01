@@ -1,60 +1,121 @@
-"""Zoomed Git inspects live changes and keeps each checkout isolated."""
+"""Follow live Working changes nodes and inspect each checkout from main."""
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 from pty_support import Terminal
 
 binary = str(Path(sys.argv[1]).resolve())
+git_binary = shutil.which('git')
 with tempfile.TemporaryDirectory(prefix='tracr-changes-') as tmp:
     root = Path(tmp)
     main = root / 'project'
     linked = root / 'linked'
+    peer = root / 'peer'
     main.mkdir()
     env = {**os.environ, 'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_CONFIG_NOSYSTEM': '1'}
 
-    def git(*args):
+    def git(checkout, *args):
         return subprocess.run(
-            ['git', '-C', str(main), '-c', 'user.name=Test',
+            [git_binary, '-C', str(checkout), '-c', 'user.name=Test',
              '-c', 'user.email=test@example.invalid', *args],
             env=env, check=True, capture_output=True,
         )
 
-    git('init', '-qb', 'main')
-    mixed = main / 'mixed.txt'
-    mixed.write_text('base-version\n')
-    git('add', 'mixed.txt')
-    git('commit', '-qm', 'Base commit')
-    git('worktree', 'add', '--detach', str(linked))
+    git(main, 'init', '-qb', 'main')
+    (main / 'mixed.txt').write_text('base-version\n')
+    git(main, 'add', 'mixed.txt')
+    git(main, 'commit', '-qm', 'Base commit')
+    git(main, 'worktree', 'add', '-qb', 'linked', str(linked))
+    git(main, 'worktree', 'add', '--detach', str(peer))
+    git(main, 'commit', '--allow-empty', '-qm', 'Main commit')
+    (main / 'project-only.txt').write_text('project-only-content\n')
     (linked / 'linked-only.txt').write_text('linked-only-content\n')
+    (peer / 'peer-only.txt').write_text('peer-only-content\n')
+    mixed = linked / 'mixed.txt'
     mixed.write_text('staged-version\n')
-    git('add', 'mixed.txt')
+    git(linked, 'add', 'mixed.txt')
     mixed.write_text('first-worktree-version\n')
-    (main / 'untracked.txt').write_text('untracked-content\n')
+
+    # Delay or fail an explicitly requested linked-checkout status read. The
+    # control files live outside the checkouts so they do not trigger a watch.
+    wrapper = root / 'bin/git'
+    wrapper.parent.mkdir()
+    wrapper.write_text("""#!/usr/bin/env python3
+import os
+from pathlib import Path
+import sys
+import time
+
+args = sys.argv[1:]
+root = Path(os.environ['TRACR_CHANGES_FIXTURE'])
+if 'status' in args and '-C' in args and Path(args[args.index('-C') + 1]) == root / 'linked':
+    if (root / 'fail-status').exists():
+        print('linked status unavailable', file=sys.stderr)
+        sys.exit(1)
+    if (root / 'delay-status').exists():
+        (root / 'status-delayed').touch()
+        while (root / 'delay-status').exists():
+            time.sleep(.02)
+git = os.environ['TRACR_CHANGES_REAL_GIT']
+os.execv(git, [git, *args])
+""")
+    wrapper.chmod(0o755)
 
     fixture = root / 'catalog.json'
     session = json.loads(Path(__file__).parents[1].joinpath('sessions/catalog.json').read_text())['sessions'][0]
     session.update(cwd=str(main), archived=False)
     fixture.write_text(json.dumps({'sessions': [session]}))
 
-    def open_changes(terminal, checkout):
-        terminal.resize(40, 119)
-        terminal.send(b'\x1b`')
-        terminal.expect('Base commit')
-        label = f'Working changes · {checkout}'
-        terminal.expect(label)
-        terminal.send(b'\x1b[1;3C')
-        terminal.expect_focus('Git Worktrees')
-        rows, cols = terminal.dimensions
-        row, col = next((row, line.index(label)) for row in range(rows)
-                        if label in (line := terminal.line(row, 0, cols)))
-        terminal.send(f'\x1b[<0;{col + 1};{row + 1}M\x1b[<0;{col + 1};{row + 1}mz'.encode())
-        terminal.wait(lambda: 'Working changes' in terminal.line(0))
+    def label(checkout):
+        return f'Working changes · {checkout.name}'
 
-    def details_text(terminal):
+    client_env = {**env, 'PATH': f'{wrapper.parent}{os.pathsep}{env["PATH"]}',
+                  'TRACR_CHANGES_FIXTURE': str(root), 'TRACR_CHANGES_REAL_GIT': git_binary}
+    terminal = Terminal([binary, 'browse', '--fixture', str(fixture), str(main)], client_env)
+
+    def locate(text):
+        rows, cols = terminal.dimensions
+        for row in range(rows):
+            line = terminal.line(row, 0, cols)
+            if text in line:
+                return row, line.index(text)
+        return None
+
+    def click(text):
+        row, col = locate(text)
+        terminal.send(f'\x1b[<0;{col + 1};{row + 1}M\x1b[<0;{col + 1};{row + 1}m'.encode())
+
+    def expect_selected(text, *, timeout=15):
+        def selected():
+            position = locate(text)
+            return position is not None and terminal.line(position[0]).lstrip('┏┃│ ').startswith('>')
+        terminal.wait(selected, timeout=timeout)
+
+    def expect_selected_node(checkout):
+        expect_selected(label(checkout))
+
+    def select_node(checkout):
+        node = label(checkout)
+        terminal.expect(node)
+        deadline = time.monotonic() + 15
+        while True:
+            # A cached node can be visible while Git refresh is still settling.
+            if locate(node) is not None:
+                click(node)
+            try:
+                expect_selected(node, timeout=.5)
+                return
+            except AssertionError:
+                if time.monotonic() >= deadline:
+                    raise
+
+    def details_text():
         rows, cols = terminal.dimensions
         start = terminal.line(0, 0, cols).find('Working changes')
         if start < 0:
@@ -62,51 +123,129 @@ with tempfile.TemporaryDirectory(prefix='tracr-changes-') as tmp:
         lines = (terminal.line(row, start, cols).strip('│┃ ') for row in range(1, rows - 1))
         return ' '.join(' '.join(lines).split())
 
-    def expect_details(terminal, text):
-        terminal.wait(lambda: text in details_text(terminal))
+    def expect_details(text):
+        terminal.wait(lambda: text in details_text())
 
-    terminal = Terminal([binary, 'browse', '--fixture', str(fixture), str(main)], env)
-    try:
-        open_changes(terminal, main.name)
-        expect_details(terminal, 'Staged > mixed.txt Unstaged mixed.txt Untracked untracked.txt')
-        terminal.send(b'\t\r')
-        expect_details(terminal, '-base-version +staged-version')
+    def open_dialog():
+        terminal.send(b'i')
+        terminal.expect('╭ Working changes ')
+
+    def dialog_text():
+        position = locate('╭ Working changes ')
+        if position is None:
+            return ''
+        top, left = position
+        right = terminal.line(top).index('╮', left)
+        lines = []
+        for row in range(top + 1, terminal.dimensions[0]):
+            line = terminal.line(row, left, right + 1)
+            if not line.startswith('│'):
+                break
+            lines.append(line[1:-1].strip())
+        return ' '.join(' '.join(lines).split())
+
+    def expect_dialog(text):
+        terminal.wait(lambda: text in dialog_text())
+
+    def close_dialog():
         terminal.send(b'\x1b')
-        expect_details(terminal, 'Staged > mixed.txt')
-        terminal.send(b'\x1b[B\r')
-        expect_details(terminal, '-staged-version +first-worktree-version')
-        mixed.write_text('second-worktree-version\n')
-        expect_details(terminal, '-staged-version +second-worktree-version')
-        mixed.write_text('third-worktree-version\n')
-        expect_details(terminal, '-staged-version +third-worktree-version')
+        terminal.wait(lambda: '╭ Working changes ' not in terminal.text())
 
-        git('add', 'mixed.txt', 'untracked.txt')
-        expect_details(terminal, 'Staged > mixed.txt untracked.txt')
-        terminal.wait(lambda: 'Unstaged · mixed.txt' not in terminal.text())
-        terminal.send(b'\r')
-        expect_details(terminal, '-base-version +third-worktree-version')
-        git('commit', '-qm', 'Clean commit')
-        terminal.expect('Commit information')
-        terminal.expect_selected_commit('Clean commit')
-        assert f'Working changes · {main.name}' not in terminal.text()
-        terminal.send(b'r')
-        terminal.expect_selected_commit('Clean commit')
-        terminal.finish()
-    finally:
-        terminal.close()
-
-    terminal = Terminal([binary, 'browse', '--fixture', str(fixture), str(linked)], env)
     try:
-        open_changes(terminal, linked.name)
-        expect_details(terminal, 'Untracked > linked-only.txt')
-        assert 'mixed.txt' not in terminal.text()
-        terminal.text()
-        rows, cols = terminal.dimensions
-        row, col = next((row, line.index('linked-only.txt')) for row in range(rows)
-                        if 'linked-only.txt' in (line := terminal.line(row, 0, cols)))
-        terminal.send(f'\x1b[<0;{col + 1};{row + 1}M\x1b[<0;{col + 1};{row + 1}m'.encode())
-        terminal.expect('+linked-only-content')
+        terminal.resize(40, 119)
+        terminal.send(b'\x1b`')
+        for checkout in (main, linked, peer):
+            terminal.expect(label(checkout))
+
+        main_row = locate('Main commit')[0]
+        linked_row = locate(label(linked))[0]
+        peer_row = locate(label(peer))[0]
+        base_row = locate('Base commit')[0]
+        assert locate(label(main))[0] < main_row < linked_row < peer_row < base_row
+        assert all('○' in terminal.line(row) for row in (locate(label(main))[0], linked_row, peer_row))
+
+        terminal.send(b'\x1b[1;3C')
+        terminal.expect_focus('Git Worktrees')
+        terminal.send(b'\x1b[F\x1b[A')
+        expect_selected_node(peer)
+        open_dialog()
+        expect_dialog('Untracked peer-only.txt')
+        assert 'linked-only.txt' not in dialog_text()
+        close_dialog()
+        expect_selected_node(peer)
+
+        select_node(linked)
+        terminal.action('Working changes information')
+        terminal.expect('╭ Working changes ')
+        expect_dialog('Staged mixed.txt Unstaged mixed.txt Untracked linked-only.txt')
+        assert 'peer-only.txt' not in dialog_text()
+        assert 'project-only.txt' not in dialog_text()
+        click('mixed.txt')
+        (linked / 'while-open.txt').write_text('still in the file list\n')
+        expect_dialog('while-open.txt')
+
+        # The flag itself is outside the watch roots. Refreshing the open
+        # dialog must read Git and surface the failure without losing focus.
+        (root / 'fail-status').touch()
+        terminal.send(b'r')
+        expect_dialog('linked status unavailable')
+        (root / 'fail-status').unlink()
+        terminal.send(b'r')
+        expect_dialog('while-open.txt')
+        (linked / 'while-open.txt').unlink()
+        terminal.wait(lambda: 'while-open.txt' not in dialog_text())
+        expect_dialog('Staged mixed.txt Unstaged mixed.txt Untracked linked-only.txt')
+        close_dialog()
+        # The background status monitor can observe the same injected error.
+        # Refresh the graph before selecting the recovered checkout again.
+        terminal.send(b'r')
+        select_node(linked)
+
+        # Switch away from a checkout with an outstanding status read while
+        # keeping the browsed folder on main.
+        (root / 'delay-status').touch()
+        terminal.send(b'z')
+        terminal.wait(lambda: (root / 'status-delayed').exists())
+        terminal.expect('Loading working changes')
+        select_node(peer)
+        expect_details('Untracked > peer-only.txt')
+        (root / 'delay-status').unlink()
+        terminal.send(b'i')
+        terminal.wait(lambda: '┏Working changes' in terminal.line(0))
+        expect_details('Untracked > peer-only.txt')
+        assert 'mixed.txt' not in details_text()
+        terminal.send(b'\r')
+        expect_details('+peer-only-content')
+        terminal.send(b'\x1b')
+        expect_details('Untracked > peer-only.txt')
+
+        select_node(linked)
+        expect_details('Staged > mixed.txt Unstaged mixed.txt Untracked linked-only.txt')
+        terminal.send(b'i\r')
+        expect_details('-base-version +staged-version')
+        terminal.send(b'\x1b')
+        expect_details('Staged > mixed.txt')
+        terminal.send(b'\x1b[B\r')
+        expect_details('-staged-version +first-worktree-version')
+        mixed.write_text('second-worktree-version\n')
+        expect_details('-staged-version +second-worktree-version')
+        mixed.write_text('third-worktree-version\n')
+        expect_details('-staged-version +third-worktree-version')
+
+        git(linked, 'add', 'mixed.txt', 'linked-only.txt')
+        expect_details('Staged > linked-only.txt mixed.txt')
+        terminal.wait(lambda: 'Unstaged · mixed.txt' not in terminal.text())
+        terminal.send(b'\x1b[B\r')
+        expect_details('-base-version +third-worktree-version')
+        git(linked, 'commit', '-qm', 'Clean linked commit')
+        terminal.expect('Commit information')
+        expect_selected('Clean linked commit')
+        assert label(linked) not in terminal.text()
+        assert label(main) in terminal.text()
+        assert label(peer) in terminal.text()
+        terminal.send(b'r')
+        expect_selected('Clean linked commit')
         terminal.finish()
     finally:
         terminal.close()
-print('live working changes, staged and unstaged patches, clean transition, and checkout isolation: passed')
+print('live working changes, checkout isolation, file-list dialog, and zoomed diffs: passed')
