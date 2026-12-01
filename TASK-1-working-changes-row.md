@@ -3,7 +3,7 @@
 - Feature: working-changes
 - Criteria: AC1, AC2 (selection and layout), AC3, AC5 (graph and navigation), AC7 (node lifecycle and selection)
 - Dependencies: 2
-- Status: ready
+- Status: in progress
 
 Reopened after review. Replace the former single row with one connected hollow node per dirty checkout in the displayed repository. Use the worktree inventory and status keyed by checkout path. Insert each node above its own loaded HEAD, including linked and detached checkouts whose HEAD is older than the browsed checkout's HEAD. Show distinct labeled nodes for dirty checkouts that share a HEAD. Clean, bare, and unborn checkouts have no node. Integrate each node with existing graph lanes and keep navigation and hit testing usable for surrounding commit and session rows.
 
@@ -15,7 +15,8 @@ Verify a dirty sibling at an older commit while browsing main, dirty worktrees s
 
 ## Revised attempt
 
-- Branch, worktree, checks, and landed commit to be recorded during implementation.
+- Branch: `based-task/working-changes/task-1-r2`
+- Worktree: `/home/seb/Work/Based.Tracr/.worktrees/working-changes-task-1-r2`
 
 ## Original attempt
 
