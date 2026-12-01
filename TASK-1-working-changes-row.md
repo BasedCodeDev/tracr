@@ -3,7 +3,7 @@
 - Feature: working-changes
 - Criteria: AC1, AC2 (selection and layout), AC3 (row availability), AC5
 - Dependencies: None
-- Status: in progress
+- Status: done
 
 Add one checkout-keyed selection immediately above the selected checkout's HEAD. Use the existing displayed checkout context, including folders inside a checkout, linked worktrees and detached HEAD. Keep the row for clean checkouts with a commit and omit it when there is no HEAD commit. Keyboard navigation and mouse selection must work in both layouts, and changing layouts must preserve selection. Keep follow-HEAD behavior and normal commit and session actions. Commit commands must never act on the working-changes row's anchor.
 
@@ -19,3 +19,4 @@ Verify keyboard and mouse paths, zoom persistence, checkout switching, unborn ch
 - `cargo test --offline --lib tui::cleanup_tests::git_` passed all 19 tests, including keyboard and mouse selection in both layouts, zoom persistence, detached checkout selection, and unborn checkout omission.
 - `cargo test --offline --lib git_` passed 80 tests with one manual performance test ignored. The checkout-local `TMPDIR` was also set as `GIT_CEILING_DIRECTORIES` so Git discovery fixtures with no repository remained outside the enclosing checkout's repository scope.
 - `cargo fmt --all -- --check` and `git diff --check` passed.
+- Landed: `a7315b4e3bbe1a0546673f9a39f1089be974e1db`. Coordinator rechecked the integrated diff and reran the Git test group (80 passed, one ignored).
