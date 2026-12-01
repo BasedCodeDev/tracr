@@ -1,6 +1,6 @@
 # Working changes in the Git graph
 
-- Status: Approved and ready for implementation
+- Status: Implemented and ready for feature verification
 - Approval: The user approved the revised design, including the file-list-only dialog.
 - Worktree: `.worktrees/working-changes`
 - Feature branch: `working-changes`
