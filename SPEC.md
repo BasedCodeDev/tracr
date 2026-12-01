@@ -1,63 +1,50 @@
-# Working changes in Git history
+# Working changes in the Git graph
 
-- Status: Verified and ready for closeout.
-- Approval: The user approved this design and its acceptance criteria in the delivery conversation.
+- Status: Reopened for design review
 - Worktree: `.worktrees/working-changes`
 - Feature branch: `working-changes`
 - Local merge target: `main`
+- Previous verified checkpoint: `db0a019`
+- Local merge `dd64c92` was undone. The previous implementation and numbered tasks remain on this feature branch.
 
 ## User problem
 
-The Git graph marks dirty checkouts, and Folders shows counts. The Git tab has no view of the current changed files or their contents.
+The current implementation displays a single text row above the browsed checkout's HEAD. A dirty linked worktree such as `project-sessions` can be visible elsewhere in the graph with an asterisk and still offer no working changes node beside its own history.
 
-## Agreed scope
+## Revised behavior agreed so far
 
-Add a selectable, read-only **Working changes** row to the Git graph. In zoomed Git, the right pane follows the selected row and shows current working changes.
-
-## Decisions
-
-- **Q1, accepted default.** Show one row for the selected checkout, directly above its HEAD in the newest-first graph. Resolve the checkout from the browsed folder, including its subfolders. The row belongs to that checkout even if other branches have newer commits or another checkout shares the HEAD commit.
-- **Q2, explicit clarification.** The row requires a checkout with a HEAD commit. An unborn repository has no row. An existing checkout with a HEAD commit keeps the row when clean, so it can confirm there are no changes.
-- **Q3, accepted default.** The row is selectable in both the normal and zoomed Git panel. Pressing `z` with the row selected opens the working-changes details.
-- **Q4, accepted default.** Show staged, unstaged, and untracked files and provide a diff for each. A file changed in both the index and the working tree appears in both applicable groups. Ignore files excluded by Git status.
-- **Q5, accepted default.** Selecting a checkout or pressing `f` follows its HEAD commit. Up from that commit or a click selects Working changes. The row is a distinct selection keyed by checkout path. Preserve it across layout changes and updates within the same checkout. Commit actions require a commit selection.
-- **Q6, accepted default.** Focus the right pane with the existing split controls. Enter or a click on a file opens its scrollable diff in that pane. Escape from the diff restores the file list and its selection.
-
-## Data and refresh
-
-- Read file status asynchronously from the checkout root. Use Git's staged comparison (HEAD to index) and unstaged comparison (index to working tree). Show untracked text files as additions and indicate when Git reports binary content. Keep paths literal, including filenames containing spaces or pathspec characters. Use read-only Git commands with external diff and text conversion disabled.
-- Read fresh status when the right pane opens. Reuse worktree and Git metadata invalidation for as-you-work updates, and refresh on the existing manual refresh action. Invalidate on relevant events even when file counts are unchanged. Refresh a visible diff when its file changes, and return to the list if that entry disappears.
-- Key requests and results by checkout and, for diffs, by status group and path. Discard results from superseded requests. Show loading, clean and read-error states. Keep status and diff reads independent of history refresh so the graph stays responsive.
+- A checkout's uncommitted changes appear as a selectable hollow circle in the Git graph. Put the node above the commit the checkout is based on, with a visible connection to that commit. A dirty linked worktree is discoverable at its own HEAD while the user browses the repository's main checkout. This replaces the previous single-row decision (Q1).
+- Show the working changes for the checkout represented by the selected node. Use the checkout path as its identity. Keep the right-hand details when Git is zoomed. The normal-layout information entry point and exact selection behavior are under review.
+- The node requires a HEAD commit, preserving the user's earlier clarification about unborn checkouts (Q2). Whether to display a node for a clean checkout is reopened in Q7.
+- Keep the approved staged, unstaged and untracked file groups, per-file diffs, and read-only live refresh (Q4 and Q6). Git can list the same path in both staged and unstaged when the index and working tree differ.
 
 ## Acceptance criteria
 
-- **AC1.** A user can select the Working changes row directly above the selected checkout's HEAD in either Git layout, using keyboard or mouse.
-- **AC2.** With Git zoomed, selecting the row shows the selected checkout's current working changes on the right. Zooming from the selected row opens the same view. Selecting a commit again shows that commit's details.
-- **AC3.** The row remains available when a checkout with a HEAD commit becomes clean, and its details show the clean state. An unborn checkout has no row.
-- **AC4.** The file list reflects staged, unstaged, and untracked changes. A file with both staged and unstaged edits appears in both groups and exposes the corresponding diff from each entry.
-- **AC5.** Checkout changes and `f` select HEAD. A linked or detached checkout displays its own files even when another checkout shares its commit. Normal commit and session rows keep their actions.
-- **AC6.** Enter or a click opens the file diff on the right. Escape restores the file list at that file. The Git graph and Working changes selection remain visible.
-- **AC7.** While inspecting changes, edit a file twice without changing the file counts, stage it, then commit it. The view reflects the changed diff, new group and clean state. A manual refresh also reloads the view.
-- **AC8.** Rapid selection changes and checkout switches never display a stale result from another checkout or file. A status or diff read failure appears in the details pane and leaves Git navigation usable.
+- **AC1.** A dirty worktree whose HEAD is lower in the shared history has a selectable, connected hollow node above its own commit. Verify this while browsing main, with another dirty checkout visible elsewhere in the graph.
+- **AC2.** In zoomed Git, selecting a node shows its checkout's files on the right. A commit selection shows its commit details. Normal-layout invocation is pending Q9.
+- **AC3.** A checkout without a HEAD commit has no node. Clean checkout behavior is pending Q7.
+- **AC4.** The file list groups staged, unstaged and untracked changes and shows the correct comparison for each selected entry, including when a path appears in two groups.
+- **AC5.** Follow HEAD selects the commit. Checkouts with a shared HEAD remain independently inspectable. The graph treatment is pending Q8. Commit and session rows continue to expose their own actions.
+- **AC6.** Enter or clicking a file opens its diff. Escape returns to the file list at that file.
+- **AC7.** File edits with unchanged counts, staging, committing and manual refresh update the applicable checkout's details. Node transitions are pending Q7.
+- **AC8.** Changing the selected node or file cannot show a superseded result from another checkout or file. Read failures leave graph navigation usable.
 
-## Integrated verification
+## Prior tasks and verification
 
-Reviewed feature tip `79e75df78143823545abdab7c7267de9426b7a0c` against local `main` at `ed7ac790d543fce3fdb902b36220904e24c19cf1`. The feature tree and index were clean. All three implementation tasks landed and their isolated worktrees and branches were removed.
+Tasks 1 and 3 require review against the revised graph and information behavior before implementation resumes. The previous graph and terminal acceptance results covered only the selected checkout's node and cannot verify AC1–AC3 or the new shared-HEAD behavior in AC5. Task 2's checkout-scoped Git reads and the baseline fixture repairs in tasks 4–6 remain relevant. The original review and test results are recorded in `db0a019:SPEC.md`.
 
-- **AC1, AC2, AC3, AC5.** Graph and TUI tests verified keyboard and mouse selection, zoom persistence, no row for an unborn checkout, and HEAD following. The terminal fixture verified switching back to commit information, the clean state, and detached-checkout isolation.
-- **AC4, AC6, AC7.** The backend tests verified actual staged and unstaged patches, literal and non-UTF-8 paths, rename, binary and untracked handling. The Working changes PTY test verified entering and leaving a patch and receiving edits, stage and commit transitions while the view stayed open.
-- **AC8.** A disposable PTY run delayed one Git diff, then opened another. Only the newer diff rendered. An injected Git diff failure appeared in the pane, and commit navigation remained usable.
-- **Passed.** Formatting, build, Clippy with warnings denied, full Rust suite, Python unit suite, Working changes PTY, Git sessions PTY, Git watch, stash history and worktree status. The complete verifier passed 35 of 43 stages.
-- **Full verifier.** Eight stages failed on both the feature and the exact local main snapshot in this environment: Git lifecycle, inline terminal, terminal sharing, release, session release, worktree creation, worktree overlay and worktree discard. The feature had no additional failing stage. Git lifecycle and worktree overlay were independently reproduced on the baseline and timed out waiting for a fake worktree daemon. Fixing the wider terminal test suite is outside the approved feature.
-- **Evidence.** The comparative runs used `./scripts/check.sh --offline` with local socket access. Logs and the delayed-diff check are in checkout-local `.tmp/based-code/`. Using the fixture temp directory as `GIT_CEILING_DIRECTORIES` prevented Git discovery from finding the enclosing repository in unrelated fixtures.
+## Open decisions
 
-## Baseline repair
+Q7–Q9 are pending. Selection when a node disappears depends on Q7.
 
-The user approved repairing the pre-existing checks before merge. The Working changes behavior and acceptance criteria are unchanged. Repair tasks retain the behavioral coverage of the failing fixtures and must pass locally before the full verifier is rerun.
+## Pending round
 
-## Final verification
+**Round 1 — Working changes in the graph**
 
-Verified feature tip `49f628f` against local `main` at `ed7ac79`. The index was clean. The only unstaged change was an unrelated deletion of `todo.txt`, outside the verified changes. All six tasks landed and their task branches and worktrees were removed.
+| Decision | Recommendation |
+|---|---|
+| **Q7.** Should a hollow node appear only while its checkout has staged, unstaged, or untracked changes? | **Yes.** It represents the changes flagged by the checkout’s asterisk and keeps clean branches from adding rows to the graph. |
+| **Q8.** If two dirty worktrees share a HEAD commit, should each get its own labeled hollow node connected to that commit? | **Yes.** Each worktree has its own files and index. A node labeled with its checkout name makes either set of changes accessible from the same commit. |
+| **Q9.** Should you be able to highlight a node with the keyboard or click it, then press `i` to open its file list from the normal Git view? | **Yes.** It uses the existing Git information shortcut. In the zoomed Git view, the file list follows the selected node and `i` focuses the details pane. |
 
-- `./scripts/check.sh --offline` passed all 43 stages, including the eight formerly failing fixtures and the dedicated Working changes acceptance test. The fixture repairs use disposable daemon readiness, current terminal dimensions, consistent mock titles and exact modal or graph assertions rather than relying on startup timing and unwrapped paths.
-- `git diff --check` passed. The approved AC1–AC8 evidence above still applies because the repair commits changed only test fixtures and workflow documentation.
+Reply with any changes or questions. I’ll accept the other in-scope recommendations. Say “continue” to accept the whole round.
