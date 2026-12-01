@@ -59,7 +59,8 @@ with tempfile.TemporaryDirectory(prefix='tracr-attention-legacy-') as directory:
     main = home / 'main'
     main.mkdir()
     git(main, 'init', '-q')
-    (main / '.tracr-preview.toml').write_text('command = ["sleep", "60"]\n')
+    (main / '.aiproj').mkdir()
+    (main / '.aiproj/launcher').write_text('command = ["sleep", "60"]\n')
     git(main, 'add', '.')
     git(main, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'Preview')
     folders = {id: home / id for id in ('first', 'second')}

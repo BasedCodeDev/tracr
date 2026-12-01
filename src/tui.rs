@@ -6370,6 +6370,7 @@ impl InfoModal {
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum Action {
     CopyErrorReport,
+    ImportProjectLauncher,
     CopyInformation,
     CloseInformation,
     Continue,
@@ -7102,6 +7103,58 @@ fn create_session(browser: &mut Browser, view: &mut View) -> Action {
     choose_new_session(browser, view, folder.clone(), false)
 }
 
+fn create_project(checkout: &crate::project::Checkout, view: &mut View) -> Result<(), String> {
+    let initialized = checkout.initialized()?;
+    checkout.create()?;
+    view.message = Some("Agent project initialized in this checkout.".into());
+    if !initialized {
+        match crate::checkout_preview::settings::LauncherImport::offer(checkout) {
+            Ok(Some(import)) => {
+                let command = safe_text(&shell_words::join(import.command()));
+                let mut dialog = crate::error_dialog::ErrorDialog::information(
+                    "Import preview launcher?",
+                    format!(
+                        "Copy the legacy shared preview command into .aiproj/launcher?\n\n{command}\n\nClose to keep the new project without importing the command."
+                    ),
+                );
+                dialog.set_follow_up("Import");
+                dialog.project_launcher_import = Some(import);
+                view.error_dialog = Some(dialog);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                view.error_dialog = Some(crate::error_dialog::ErrorDialog::new(
+                    "Could not read the legacy preview command",
+                    "The project was created. Set up its preview command with F5.",
+                    error,
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn import_project_launcher(view: &mut View) {
+    let Some(import) = view
+        .error_dialog
+        .as_mut()
+        .and_then(|dialog| dialog.project_launcher_import.take())
+    else {
+        return;
+    };
+    view.error_dialog = None;
+    match import.apply().await {
+        Ok(()) => view.message = Some("Shared preview launcher imported.".into()),
+        Err(error) => {
+            view.error_dialog = Some(crate::error_dialog::ErrorDialog::new(
+                "Could not import the shared preview launcher",
+                "The project is available. Set up its preview command with F5.",
+                error,
+            ));
+        }
+    }
+}
+
 async fn handle_project_action(action: Action, browser: &mut Browser, view: &mut View) {
     let Some(crate::git_discovery::Outcome::Repository {
         repository: expected,
@@ -7119,7 +7172,7 @@ async fn handle_project_action(action: Action, browser: &mut Browser, view: &mut
             .filter(|checkout| checkout.root == root && checkout.common_dir == common_dir)
             .ok_or("The selected Git checkout changed. Refresh and try again.")?;
         if action == Action::CreateProject {
-            checkout.create()?;
+            create_project(&checkout, view)?;
             return Ok::<_, String>(None);
         }
 
@@ -7167,7 +7220,7 @@ async fn handle_project_action(action: Action, browser: &mut Browser, view: &mut
             view.message = None;
             view.worktree_picker = Some(picker);
         }
-        Ok(None) => view.message = Some("Agent project initialized in this checkout.".into()),
+        Ok(None) => {}
         Err(error) => view.message = Some(error),
     }
 }
@@ -7386,6 +7439,9 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
         match dialog.key(key) {
             crate::error_dialog::Event::Copy => return Action::CopyErrorReport,
             crate::error_dialog::Event::Close => view.error_dialog = None,
+            crate::error_dialog::Event::FollowUp if dialog.project_launcher_import.is_some() => {
+                return Action::ImportProjectLauncher;
+            }
             crate::error_dialog::Event::None | crate::error_dialog::Event::FollowUp => {}
         }
         return Action::Continue;
@@ -9882,6 +9938,7 @@ pub async fn run_with_browser_settings(
                             // Cancellation may interrupt an RPC frame. Reconnect rather than reuse it.
                             browser.invalidate_git(); discovery.refresh(&mut browser);
                         }
+                        Action::ImportProjectLauncher => import_project_launcher(&mut view).await,
                         Action::CreateProject | Action::NewProjectSession => {
                             handle_project_action(action, &mut browser, &mut view).await;
                         }
@@ -12523,11 +12580,36 @@ mod cleanup_tests {
                 .any(|entry| entry.command == Command::NewProjectSession)
         );
 
+        let legacy = folder.join(".tracr-preview.toml");
+        let launcher = folder.join(".aiproj/launcher");
+        let command = "command = [\"preview\", \"an argument with spaces\"]\n";
+        std::fs::write(&legacy, command).unwrap();
         let action = execute_command(Command::CreateProject, &mut browser, &mut view);
         assert_eq!(action, Action::CreateProject);
         handle_project_action(action, &mut browser, &mut view).await;
         assert!(folder.join(".aiproj/project").is_file());
         assert!(!linked.join(".aiproj/project").exists());
+        assert!(!launcher.exists());
+        assert!(view.error_dialog.is_some());
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        assert_eq!(
+            handle_area_key(&mut browser, &mut view, key(KeyCode::Tab)),
+            Action::Continue
+        );
+        assert_eq!(
+            handle_area_key(&mut browser, &mut view, key(KeyCode::Enter)),
+            Action::ImportProjectLauncher
+        );
+        import_project_launcher(&mut view).await;
+        let text = std::fs::read_to_string(&launcher).unwrap();
+        let document: toml::Value = toml::from_str(&text).unwrap();
+        let args = document["command"].as_array().unwrap();
+        assert_eq!(args[0].as_str(), Some("preview"));
+        assert_eq!(args[1].as_str(), Some("an argument with spaces"));
+        assert_eq!(std::fs::read_to_string(legacy).unwrap(), command);
+        assert!(view.error_dialog.is_none());
+        handle_project_action(Action::CreateProject, &mut browser, &mut view).await;
+        assert!(view.error_dialog.is_none());
 
         let action = execute_command(Command::NewProjectSession, &mut browser, &mut view);
         assert_eq!(action, Action::NewProjectSession);

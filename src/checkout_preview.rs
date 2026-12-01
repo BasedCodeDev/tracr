@@ -899,12 +899,13 @@ mod tests {
             key: None,
             folder: temp.path().into(),
         };
+        let checkout = settings::test_checkout(temp.path());
         std::fs::write(
-            temp.path().join(".tracr-preview.toml"),
+            checkout.root().join(".aiproj/launcher"),
             "command = [\"false\"]",
         )
         .unwrap();
-        let settings = Settings::read(settings::test_checkout(temp.path()), None);
+        let settings = Settings::read(checkout, None);
         let (scope, command) = settings.effective().unwrap().unwrap();
         let editor = Editor::new(settings.clone());
         let task = tokio::spawn(async { Ok(settings) });
@@ -980,8 +981,9 @@ mod tests {
         let main = temp.path().join("main");
         std::fs::create_dir(&main).unwrap();
         git(&main, &["init", "-q"]);
+        std::fs::create_dir(main.join(".aiproj")).unwrap();
         std::fs::write(
-            main.join(".tracr-preview.toml"),
+            main.join(".aiproj/launcher"),
             "command = [\"/bin/sh\", \"./preview.sh\"]",
         )
         .unwrap();
