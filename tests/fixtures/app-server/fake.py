@@ -191,8 +191,11 @@ with (home / 'requests.jsonl').open('a', buffering=1) as log:
                     for i, folder in enumerate(settings.get('benchmark_folders', []))
                 )
             if settings.get('session_title_fixture') and params['useStateDbOnly'] and not archived and not cursor:
-                result['data'].extend(dict(item, id=thread_id)
-                                      for thread_id in settings.get('session_titles', {}))
+                result['data'].extend(
+                    dict(item, id=thread_id, name=metadata.get('name'),
+                         preview=metadata.get('preview', ''))
+                    for thread_id, metadata in settings.get('session_titles', {}).items()
+                )
             if settings.get('startup_gates') and not params['useStateDbOnly'] and not archived and not cursor:
                 result['data'].append(dict(item, id='reconciled-only'))
             if (home / 'created.json').exists() and not archived and not cursor:

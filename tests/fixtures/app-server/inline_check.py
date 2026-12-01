@@ -33,7 +33,8 @@ with tempfile.TemporaryDirectory(prefix='tracr-inline-') as directory:
         terminal.wait(lambda: (home/'terminal-size.json').exists() and size()['columns'] == 240)
         initial_columns = 240
         terminal.resize(40, 160)
-        terminal.wait(lambda: size()['columns'] == 160 and size()['rows'] == 40)
+        # Tracr reserves the last row for its terminal controls.
+        terminal.wait(lambda: size()['columns'] == 160 and size()['rows'] == 39)
         terminal.send(b'\x1b`')
         terminal.expect_action('Background session')
         terminal.wait(lambda: size()['columns'] == 99)
@@ -60,7 +61,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-inline-') as directory:
         terminal.expect('Open here')
         terminal.send(b'\r')
         terminal.expect('FAKE CODING SESSION')
-        terminal.wait(lambda: size()['columns'] == 100 and size()['rows'] == 30)
+        terminal.wait(lambda: size()['columns'] == 100 and size()['rows'] == 29)
         assert size()['pid'] == first['pid']
         terminal.resize(80, 240)
         terminal.wait(lambda: size()['columns'] == 240)
