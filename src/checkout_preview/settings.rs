@@ -373,47 +373,6 @@ fn read_command(snapshot: &Snapshot) -> Result<Option<Vec<String>>, String> {
     Ok(Some(command))
 }
 
-pub(crate) struct LauncherImport {
-    checkout: crate::project::Checkout,
-    target: Snapshot,
-    command: Vec<String>,
-}
-
-impl LauncherImport {
-    pub(crate) fn offer(checkout: &crate::project::Checkout) -> Result<Option<Self>, String> {
-        let target = launcher_snapshot(&checkout.root)?;
-        if target.contents.is_some() {
-            return Ok(None);
-        }
-        let legacy = checkout.root.join(".tracr-preview.toml");
-        let legacy = Snapshot::read(legacy.clone())
-            .map_err(|error| format!("Cannot read {}: {error}", legacy.display()))?;
-        Ok(read_command(&legacy)?.map(|command| Self {
-            checkout: checkout.clone(),
-            target,
-            command,
-        }))
-    }
-
-    pub(crate) fn command(&self) -> &[String] {
-        &self.command
-    }
-
-    pub(crate) async fn apply(self) -> Result<(), String> {
-        if crate::project::Checkout::resolve(&self.checkout.root)
-            .await?
-            .as_ref()
-            != Some(&self.checkout)
-            || !self.checkout.initialized()?
-        {
-            return Err("The selected agent project changed before importing its launcher.".into());
-        }
-        let mut document = DocumentMut::new();
-        document["command"] = with_command(None, &self.command);
-        self.target.write(document)
-    }
-}
-
 fn with_command(previous: Option<&Item>, command: &[String]) -> Item {
     let mut array: Array = command.iter().map(String::as_str).collect();
     if let Some(previous) = previous.and_then(Item::as_value) {

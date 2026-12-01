@@ -939,9 +939,7 @@ directly to the executable.
 
 **Shared project** saves the command in `.aiproj/launcher` in the current checkout.
 Review and commit it like any project file. New worktrees inherit it from their
-starting commit. When **Create project** in the Folders actions finds a legacy
-`.tracr-preview.toml` with a shared command, it offers to import that command once.
-The extensionless launcher file uses TOML.
+starting commit. The extensionless launcher file uses TOML.
 
 ```toml
 command = ["./scripts/preview", "--open"]
