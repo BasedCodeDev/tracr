@@ -1,6 +1,6 @@
 # Working changes in Git history
 
-- Status: Approved and ready for task breakdown
+- Status: Implemented. Feature acceptance passed. Full verifier failed on existing baseline failures in this environment.
 - Approval: The user approved this design and its acceptance criteria in the delivery conversation.
 - Worktree: `.worktrees/working-changes`
 - Feature branch: `working-changes`
@@ -39,3 +39,16 @@ Add a selectable, read-only **Working changes** row to the Git graph. In zoomed 
 - **AC6.** Enter or a click opens the file diff on the right. Escape restores the file list at that file. The Git graph and Working changes selection remain visible.
 - **AC7.** While inspecting changes, edit a file twice without changing the file counts, stage it, then commit it. The view reflects the changed diff, new group and clean state. A manual refresh also reloads the view.
 - **AC8.** Rapid selection changes and checkout switches never display a stale result from another checkout or file. A status or diff read failure appears in the details pane and leaves Git navigation usable.
+
+## Integrated verification
+
+Reviewed feature tip `79e75df78143823545abdab7c7267de9426b7a0c` against local `main` at `ed7ac790d543fce3fdb902b36220904e24c19cf1`. The feature tree and index were clean. All three implementation tasks landed and their isolated worktrees and branches were removed.
+
+- **AC1, AC2, AC3, AC5.** Graph and TUI tests verified keyboard and mouse selection, zoom persistence, no row for an unborn checkout, and HEAD following. The terminal fixture verified switching back to commit information, the clean state, and detached-checkout isolation.
+- **AC4, AC6, AC7.** The backend tests verified actual staged and unstaged patches, literal and non-UTF-8 paths, rename, binary and untracked handling. The Working changes PTY test verified entering and leaving a patch and receiving edits, stage and commit transitions while the view stayed open.
+- **AC8.** A disposable PTY run delayed one Git diff, then opened another. Only the newer diff rendered. An injected Git diff failure appeared in the pane, and commit navigation remained usable.
+- **Passed.** Formatting, build, Clippy with warnings denied, full Rust suite, Python unit suite, Working changes PTY, Git sessions PTY, Git watch, stash history and worktree status. The complete verifier passed 35 of 43 stages.
+- **Full verifier.** Eight stages failed on both the feature and the exact local main snapshot in this environment: Git lifecycle, inline terminal, terminal sharing, release, session release, worktree creation, worktree overlay and worktree discard. The feature had no additional failing stage. Git lifecycle and worktree overlay were independently reproduced on the baseline and timed out waiting for a fake worktree daemon. Fixing the wider terminal test suite is outside the approved feature.
+- **Evidence.** The comparative runs used `./scripts/check.sh --offline` with local socket access. Logs and the delayed-diff check are in checkout-local `.tmp/based-code/`. Using the fixture temp directory as `GIT_CEILING_DIRECTORIES` prevented Git discovery from finding the enclosing repository in unrelated fixtures.
+
+The full-verifier failures leave the based:test verdict incomplete and the local merge pending.
