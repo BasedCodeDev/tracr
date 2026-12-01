@@ -7155,22 +7155,14 @@ fn create_session(browser: &mut Browser, view: &mut View) -> Action {
     choose_new_session(browser, view, folder.clone(), false)
 }
 
-async fn startup_project_prompt(
-    browser: &Browser,
+fn startup_project_prompt(
+    checkout: crate::project::Checkout,
+    state_path: Option<&Path>,
 ) -> Result<Option<crate::error_dialog::ErrorDialog>, String> {
-    let Some(folder) = browser.launch_folder.as_deref() else {
-        return Ok(None);
-    };
-    if creation_sources(browser).is_empty() {
-        return Ok(None);
-    }
-    let Some(checkout) = crate::project::Checkout::resolve(folder).await? else {
-        return Ok(None);
-    };
     if checkout.initialized()? {
         return Ok(None);
     }
-    let preference_error = match browser.state_path.as_deref() {
+    let preference_error = match state_path {
         Some(state) => match crate::state::project_prompt_dismissed(state, &checkout.common_dir) {
             Ok(true) => return Ok(None),
             Ok(false) => None,
@@ -8981,14 +8973,10 @@ pub async fn run_with_browser_settings(
             .map_err(|e| format!("{}: {e}", path.display()))?;
         view.checkout_preview.set_config(config);
     }
-    let mut project_prompt = match startup_project_prompt(&browser).await {
-        Ok(dialog) => dialog,
-        Err(error) => {
-            view.message
-                .get_or_insert_with(|| format!("Project setup: {error}"));
-            None
-        }
-    };
+    let mut project_startup_folder = browser
+        .launch_folder
+        .clone()
+        .filter(|_| !creation_sources(&browser).is_empty());
     let host_protocol = Some(usize::from(crate::terminal_host::VERSION));
     let terminal_host_trace = trace.clone();
     let client = crate::terminal_host::Client::connect(|stage| trace.mark(stage, host_protocol));
@@ -9159,9 +9147,36 @@ pub async fn run_with_browser_settings(
                 discovery.refresh(&mut browser);
             }
             view.select_dialog_area(view.drawer_open);
-            if view.drawer_open && view.dialog_owner().is_none() && project_prompt.is_some() {
-                view.error_dialog = project_prompt.take();
-                idle.wake();
+            // Reuse the cancellable directory discovery without interrupting active work.
+            if view.drawer_open && view.dialog_owner().is_none() && view.terminals.borrow().active.is_none()
+                && let Some(outcome) = project_startup_folder.as_ref()
+                    .and_then(|folder| browser.ownership.get(folder))
+                    .and_then(|ownership| ownership.outcome.as_ref())
+            {
+                project_startup_folder = None;
+                use crate::git_discovery::Outcome;
+                let prompt = match outcome {
+                    Outcome::Repository { repository, root: Some(root) } => startup_project_prompt(
+                        crate::project::Checkout {
+                            root: root.clone(),
+                            common_dir: repository.common_dir.clone(),
+                        },
+                        browser.state_path.as_deref(),
+                    ),
+                    Outcome::Unavailable(error) => Err(error.clone()),
+                    _ => Ok(None),
+                };
+                match prompt {
+                    Ok(Some(dialog)) => {
+                        view.error_dialog = Some(dialog);
+                        idle.wake();
+                    }
+                    Err(error) if view.message.is_none() => {
+                        view.message = Some(format!("Project setup: {error}"));
+                        idle.wake();
+                    }
+                    _ => (),
+                }
             }
             let mut session_metadata_changed = false;
             for _ in 0..100 {
@@ -9319,6 +9334,7 @@ pub async fn run_with_browser_settings(
                 let mut candidates = Vec::new();
                 candidates.extend(terminal_folder.iter().cloned());
                 if let FolderFilter::Path(path) = &browser.folder { candidates.push(path.clone()); }
+                candidates.extend(project_startup_folder.iter().cloned());
                 candidates.extend(browser.folder_tree().iter().filter_map(|r| match &r.filter { FolderFilter::Path(p) => Some(p.clone()), _ => None }));
                 candidates.extend(browser.terminal_folders().cloned());
                 candidates.extend(browser.catalog().iter().filter_map(|s| s.cwd.clone()));
@@ -12877,6 +12893,14 @@ mod cleanup_tests {
         assert_eq!(view.focus, 0);
     }
 
+    async fn fixture_project_prompt(browser: &Browser) -> Option<crate::error_dialog::ErrorDialog> {
+        let checkout = crate::project::Checkout::resolve(browser.launch_folder.as_deref().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        startup_project_prompt(checkout, browser.state_path.as_deref()).unwrap()
+    }
+
     #[tokio::test]
     async fn startup_project_requires_confirmation_and_skips_initialized_checkouts() {
         let temp = tempfile::tempdir().unwrap();
@@ -12888,7 +12912,7 @@ mod cleanup_tests {
         let mut browser = entry_fixture(0, 1);
         browser.launch_folder = Some(nested);
         let mut view = folder_view();
-        view.error_dialog = startup_project_prompt(&browser).await.unwrap();
+        view.error_dialog = fixture_project_prompt(&browser).await;
         assert!(view.error_dialog.is_some());
         assert!(!marker.exists());
 
@@ -12900,7 +12924,7 @@ mod cleanup_tests {
         assert!(view.error_dialog.is_none());
         assert!(!marker.exists());
 
-        view.error_dialog = startup_project_prompt(&browser).await.unwrap();
+        view.error_dialog = fixture_project_prompt(&browser).await;
         handle_area_key(&mut browser, &mut view, key(KeyCode::Tab));
         assert_eq!(
             handle_area_key(&mut browser, &mut view, key(KeyCode::Enter)),
@@ -12908,7 +12932,7 @@ mod cleanup_tests {
         );
         confirm_startup_project(&mut view).await;
         assert!(marker.is_file());
-        assert!(startup_project_prompt(&browser).await.unwrap().is_none());
+        assert!(fixture_project_prompt(&browser).await.is_none());
     }
 
     #[tokio::test]
@@ -12980,7 +13004,7 @@ mod cleanup_tests {
         let blocked = temp.path().join("blocked");
         std::fs::write(&blocked, "").unwrap();
         browser.state_path = Some(blocked.join("browser-state.json"));
-        view.error_dialog = startup_project_prompt(&browser).await.unwrap();
+        view.error_dialog = fixture_project_prompt(&browser).await;
         assert!(
             view.error_dialog
                 .as_ref()
@@ -13012,13 +13036,13 @@ mod cleanup_tests {
         restarted.state_path = Some(state);
         for launch in [folder.clone(), linked.clone()] {
             restarted.launch_folder = Some(launch);
-            assert!(startup_project_prompt(&restarted).await.unwrap().is_none());
+            assert!(fixture_project_prompt(&restarted).await.is_none());
         }
         let other = temp.path().join("other");
         std::fs::create_dir(&other).unwrap();
         git_fixture(&other, &["init"]);
         restarted.launch_folder = Some(other);
-        assert!(startup_project_prompt(&restarted).await.unwrap().is_some());
+        assert!(fixture_project_prompt(&restarted).await.is_some());
 
         let legacy = folder.join(".tracr-preview.toml");
         let launcher = folder.join(".aiproj/launcher");

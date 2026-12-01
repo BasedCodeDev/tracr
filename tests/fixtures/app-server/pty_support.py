@@ -73,10 +73,11 @@ def stop_terminal_host():
 
 
 class Terminal:
-    def __init__(self, command, env=None, *, start_in_sessions=True, keep_project_prompt=False):
+    def __init__(self, command, env=None, *, start_in_sessions=True, keep_project_prompt=False,
+                 size=(80, 240)):
         self.state = tempfile.TemporaryDirectory(prefix='tracr-pty-state-')
         self.master, self.slave = pty.openpty()
-        self.resize(80, 240)
+        self.resize(*size)
         self.original = termios.tcgetattr(self.slave)
         def setup():
             os.setsid()
@@ -84,8 +85,9 @@ class Terminal:
         self.child = subprocess.Popen(command, stdin=self.slave, stdout=self.slave, stderr=self.slave,
                                       preexec_fn=setup, env={**(env if env is not None else os.environ), 'XDG_RUNTIME_DIR': terminal_runtime(), 'XDG_STATE_HOME': ((env or {}).get('XDG_STATE_HOME') if (env or {}).get('XDG_STATE_HOME') != os.environ.get('XDG_STATE_HOME') else None) or self.state.name, 'TERM':'xterm-256color'})
         self.output = bytearray()
-        # Unrelated fixtures decline setup so they can exercise their own input flow.
-        self._check_project_prompt = not keep_project_prompt
+        # Unrelated fixtures decline setup even if Git discovery finishes after the first frame.
+        self._startup_frame_pending = not keep_project_prompt
+        self._auto_dismiss_project_prompt = not keep_project_prompt
         self._dismissing_project_prompt = False
         # Most interaction fixtures exercise Sessions first. Startup coverage opts
         # out so it can verify the real initial drawer and its focus explicitly.
@@ -159,7 +161,7 @@ class Terminal:
         os.write(self.master, data)
     def wait(self, predicate, timeout=15):
         end = time.monotonic() + timeout
-        while self._check_project_prompt or self._dismissing_project_prompt or not predicate():
+        while self._startup_frame_pending or self._dismissing_project_prompt or not predicate():
             if time.monotonic() > end:
                 raise AssertionError(self.text()[-3000:])
             if select.select([self.master], [], [], .05)[0]:
@@ -174,15 +176,19 @@ class Terminal:
                         return
                     raise RuntimeError('terminal EOF before expected state')
                 self.output.extend(data)
-                if self._check_project_prompt and self.output.endswith((b'\x1b[?25l', b'\x1b[?25h')):
+                if (self._startup_frame_pending or self._auto_dismiss_project_prompt
+                        or self._dismissing_project_prompt) and data.endswith((b'\x1b[?25l', b'\x1b[?25h')):
                     screen = self.text()
-                    self._check_project_prompt = 'Folders' not in screen
-                    if 'Create agent project?' in screen:
-                        self._check_project_prompt = False
-                        self.send(b'\x1b')
+                    if self._startup_frame_pending and 'Folders' in screen:
+                        self._startup_frame_pending = False
+                    visible = 'Create agent project?' in screen
+                    if visible and self._auto_dismiss_project_prompt:
+                        self._startup_frame_pending = False
+                        self._auto_dismiss_project_prompt = False
                         self._dismissing_project_prompt = True
-                elif self._dismissing_project_prompt and 'Create agent project?' not in self.text():
-                    self._dismissing_project_prompt = False
+                        self.send(b'\x1b')
+                    elif self._dismissing_project_prompt and not visible:
+                        self._dismissing_project_prompt = False
             elif self.child.poll() is not None and not predicate():
                 raise RuntimeError(f'terminal process exited unexpectedly: {self.child.returncode}')
     def expect(self, text):
