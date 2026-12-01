@@ -8728,6 +8728,9 @@ pub async fn run_with_browser_settings(
         None;
     let launch_dir = std::env::current_dir()?;
     let relocation_state = coordination_state_dir(&browser).map(Path::to_path_buf);
+    let mut transcript_capture = relocation_state
+        .as_deref()
+        .map(crate::capture::Capture::new);
     let recovery = trace.span("ui_recovery_check");
     if let Some((count, folder)) = refresh_recovery(relocation_state.as_deref(), &mut view) {
         if folder {
@@ -8878,6 +8881,12 @@ pub async fn run_with_browser_settings(
                 if browser.set_hosted_sessions(hosted) || context_changed {
                     idle.wake();
                 }
+            }
+            if let Some(capture) = &mut transcript_capture
+                && let Some(notice) = capture.tick(&browser, view.terminals.get_mut()).await
+            {
+                view.message.get_or_insert(notice);
+                idle.wake();
             }
             view.attention.update(&browser, view.terminals.get_mut()).await;
             if host.borrow().online() {
@@ -9976,6 +9985,8 @@ pub async fn run_with_browser_settings(
                                     continue;
                                 }
                             };
+                            let previous_terminals: std::collections::BTreeSet<_> = view.terminals.borrow()
+                                .open_terminals().map(|terminal| terminal.id).collect();
                             let title = crate::inline_terminal::titles::untitled(&path);
                             save_folder(&mut browser, last_folder.as_deref(), &mut view);
                             if automatic {
@@ -9997,6 +10008,13 @@ pub async fn run_with_browser_settings(
                                 }
                                 view.focus = 1;
                                 view.git_focus = false;
+                            }
+                            if let Some(capture) = &mut transcript_capture {
+                                for terminal in view.terminals.borrow().open_terminals()
+                                    .filter(|terminal| !previous_terminals.contains(&terminal.id))
+                                {
+                                    capture.mark_new(terminal.id);
+                                }
                             }
                         }
                         Action::ResumeSelected | Action::ResumePreview => {
@@ -10035,12 +10053,20 @@ pub async fn run_with_browser_settings(
                                             .unwrap_or_else(|| session.cwd.clone());
                                         view.preparing = true;
                                         view.message = None;
+                                        let capture = transcript_capture.as_ref().and_then(|capture| {
+                                            let source = browser.specs.iter().find(|spec| spec.creation_source_id() == Some(&session.key.source_id))?;
+                                            Some((capture.store.clone(), source.clone(), observed_cwd.clone()?))
+                                        });
                                         pending[usize::from(view.dialog_area)] = Some(PendingResume {
                                             origin: browser.folder.clone(),
                                             observed_cwd,
                                             preview,
                                             task: tokio::spawn(async move {
-                                                provider.prepare_resume(&session).await
+                                                let command = provider.prepare_resume(&session).await?;
+                                                if let Some((capture, source, cwd)) = capture {
+                                                    capture.prime(&session.key, cwd, &source).await;
+                                                }
+                                                Ok(command)
                                             }),
                                         });
                                     }

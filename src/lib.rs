@@ -6,6 +6,7 @@ pub mod domain;
 pub mod providers;
 
 pub mod browser;
+pub mod capture;
 mod scrollbar;
 #[doc(hidden)]
 pub mod startup_trace;

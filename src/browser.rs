@@ -122,7 +122,7 @@ impl Provider {
         }
         .map_err(|e| e.to_string())
     }
-    async fn read(&self, key: &SessionKey) -> Result<Option<SessionSummary>, String> {
+    pub(crate) async fn read(&self, key: &SessionKey) -> Result<Option<SessionSummary>, String> {
         match self {
             Self::Codex(p) => p.read(key).await,
             Self::Fixture(p) => p.read(key).await,
