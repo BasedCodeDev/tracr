@@ -161,12 +161,15 @@ os.execv(git, [git, *args])
         linked_row = locate(label(linked))[0]
         peer_row = locate(label(peer))[0]
         base_row = locate('Base commit')[0]
-        assert locate(label(main))[0] < main_row < linked_row < peer_row < base_row
+        assert main_row < locate(label(main))[0] < base_row < linked_row < peer_row
+        assert '[main *]' in terminal.line(locate(label(main))[0] + 1)
+        assert 'linked *]' in terminal.line(linked_row + 1)
+        assert '[Detached HEAD]' in terminal.line(peer_row + 1)
         assert all('○' in terminal.line(row) for row in (locate(label(main))[0], linked_row, peer_row))
 
         terminal.send(b'\x1b[1;3C')
         terminal.expect_focus('Git Worktrees')
-        terminal.send(b'\x1b[F\x1b[A')
+        terminal.send(b'\x1b[F')
         expect_selected_node(peer)
         open_dialog()
         expect_dialog('Untracked peer-only.txt')

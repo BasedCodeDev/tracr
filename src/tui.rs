@@ -2592,19 +2592,10 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
                 .rows
                 .iter()
                 .filter_map(|row| match row {
-                    Row::WorkingChanges {
-                        anchor,
-                        label,
-                        sibling_above,
-                        ..
-                    } => Some(
-                        Line::from(view.history.working_changes_spans(
-                            *anchor,
-                            *sibling_above,
-                            label,
-                        ))
-                        .width()
-                        .saturating_sub(width),
+                    Row::WorkingChanges { anchor, label, .. } => Some(
+                        Line::from(view.history.working_changes_spans(*anchor, label))
+                            .width()
+                            .saturating_sub(width),
                     ),
                     Row::References { line, .. } => Some(
                         view.history
@@ -2649,14 +2640,9 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
                 .map(|(index, row)| {
                     let spans = match row {
                         Row::Graph(i) => view.history.row_spans(&view.history.rows[*i]),
-                        Row::WorkingChanges {
-                            anchor,
-                            label,
-                            sibling_above,
-                            ..
-                        } => view
-                            .history
-                            .working_changes_spans(*anchor, *sibling_above, label),
+                        Row::WorkingChanges { anchor, label, .. } => {
+                            view.history.working_changes_spans(*anchor, label)
+                        }
                         Row::References { anchor, line } => {
                             let mut spans = view.history.continuation_spans(*anchor);
                             spans.extend(line.spans.iter().cloned());
@@ -10908,10 +10894,10 @@ mod cleanup_tests {
     }
 
     #[tokio::test]
-    async fn git_working_changes_nodes_are_selectable_above_each_checkout_head() {
-        use crate::git::{Directory, Head, Worktree};
+    async fn git_working_changes_nodes_are_selectable_above_their_headings() {
+        use crate::git::{Directory, Head, RefKind, RefLabel, Worktree};
         use crate::git_discovery::Outcome;
-        use crate::git_sessions::tests::fixture;
+        use crate::git_sessions::tests::{add_session, fixture};
         use crate::worktree_status::Counts;
 
         let (mut browser, mut history) = fixture().await;
@@ -10953,6 +10939,25 @@ mod cleanup_tests {
             );
         }
 
+        history.set_references(std::collections::BTreeMap::from([(
+            "older".into(),
+            vec![RefLabel {
+                kind: RefKind::Local,
+                name: "feature".into(),
+            }],
+        )]));
+        add_session(
+            &mut browser,
+            "Waiting session",
+            "/worktree",
+            "/worktree",
+            "/repo/.git",
+            RuntimeStatus::Waiting {
+                approval: false,
+                input: true,
+            },
+            1,
+        );
         let mut view = View {
             history,
             git_focus: true,
@@ -10963,7 +10968,7 @@ mod cleanup_tests {
         };
         let folder = browser.folder.clone();
         assert_eq!(selected_commit(&browser, &view).unwrap().1, "head");
-        press(&mut browser, &mut view, KeyCode::Up);
+        press(&mut browser, &mut view, KeyCode::Down);
         assert_eq!(
             selected_working_changes(&browser, &view).as_deref(),
             Some(Path::new("/repo"))
@@ -10974,7 +10979,7 @@ mod cleanup_tests {
         assert!(view.worktree_picker.is_none());
         press(&mut browser, &mut view, KeyCode::Char('f'));
         assert_eq!(selected_commit(&browser, &view).unwrap().1, "head");
-        press(&mut browser, &mut view, KeyCode::Down);
+        press(&mut browser, &mut view, KeyCode::End);
         assert_eq!(
             selected_working_changes(&browser, &view).as_deref(),
             Some(Path::new("/detached"))
@@ -11002,10 +11007,30 @@ mod cleanup_tests {
                 .iter()
                 .position(|line| line.contains("Working changes · worktree"))
                 .unwrap();
-            assert!(rendered[row - 1].contains("○"));
-            assert!(rendered[row - 1].contains("Working changes · detached"));
-            assert!(rendered[row].contains("├─○"));
-            assert!(rendered[row + 1].contains("older"));
+            assert!(rendered[row - 1].contains("older"));
+            assert!(rendered[row + 1].contains("[feature]"));
+            assert!(rendered[row + 2].contains("Waiting session"));
+            let detached_row = rendered
+                .iter()
+                .position(|line| line.contains("Working changes · detached"))
+                .unwrap();
+            assert!(rendered[detached_row + 1].contains("[Detached HEAD] /detached"));
+            let label_col = unicode_width::UnicodeWidthStr::width(
+                rendered[row].split_once("Working changes").unwrap().0,
+            ) as u16;
+            assert_eq!(
+                buffer[(label_col, row as u16)].fg,
+                Color::Rgb(143, 188, 230)
+            );
+            assert!(
+                buffer
+                    .content
+                    .chunks_exact(usize::from(buffer.area.width))
+                    .nth(row + 2)
+                    .unwrap()
+                    .iter()
+                    .any(|cell| cell.fg == WAITING_COLOR)
+            );
             let prefix = rendered[row].split_once("○").unwrap().0;
             let col = unicode_width::UnicodeWidthStr::width(prefix) as u16;
 
@@ -11027,6 +11052,21 @@ mod cleanup_tests {
             );
             assert_eq!(browser.folder, folder);
         }
+        let mut presentation = view.git_sessions.borrow_mut();
+        presentation.width = Some(10);
+        presentation.sync(&browser, &view.history);
+        let selected = presentation.selected;
+        let crate::git_sessions::Row::WorkingChanges { heading_rows, .. } =
+            presentation.rows[selected]
+        else {
+            panic!("expected the working changes selection")
+        };
+        assert!(heading_rows > 1);
+        assert!(
+            presentation
+                .range(heading_rows + 1)
+                .contains(&(selected + heading_rows))
+        );
     }
 
     #[tokio::test]

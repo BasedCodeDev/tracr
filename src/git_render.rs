@@ -29,6 +29,8 @@ pub const BRANCH_COLOR: ratatui::style::Color = ratatui::style::Color::Yellow;
 /// Quiet, consistent accent for linked-worktree markers in both panes.
 pub const DIRTY_COLOR: ratatui::style::Color = ratatui::style::Color::Rgb(184, 151, 94);
 
+pub const WORKING_CHANGES_COLOR: ratatui::style::Color = ratatui::style::Color::Rgb(143, 188, 230);
+
 pub const WORKTREE_COLOR: ratatui::style::Color = ratatui::style::Color::Rgb(129, 151, 181);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -285,35 +287,31 @@ pub fn render_cancellable(layout: &Layout, cancelled: impl Fn() -> bool) -> Opti
     Some(result)
 }
 
-/// Insert a working checkout spur above its HEAD, within the gap to the next lane.
-pub fn working_changes_connection(
-    row: &crate::git::GraphRow,
-    previous: Option<&crate::git::GraphRow>,
-    sibling_above: bool,
-) -> Vec<GraphSpan> {
+/// Decorate the annotation lane below a checkout's HEAD.
+pub fn working_changes_connection(row: &crate::git::GraphRow) -> Vec<GraphSpan> {
+    let mut column = 0;
+    let node = row.graph_spans.iter().find_map(|span| {
+        if let Some(offset) = span.text.chars().position(|glyph| glyph == '●') {
+            return Some((column + offset, span.color));
+        }
+        column += span.text.chars().count();
+        None
+    });
+    let continuation = annotation_continuation(row);
+    let Some((column, tint)) = node else {
+        return continuation;
+    };
     let mut line = Line(
-        row.graph_spans
+        continuation
             .iter()
             .flat_map(|span| span.text.chars().map(move |glyph| (glyph, span.color)))
             .collect(),
     );
-    let Some(column) = line.0.iter().position(|(glyph, _)| *glyph == '●') else {
-        return line.finish(None).spans;
-    };
-    let incoming = previous
-        .and_then(|row| row.graph.chars().nth(column))
-        .is_some_and(|glyph| matches!(glyph, '●' | '│' | '┊' | '├' | '┤' | '╭' | '╮' | BRIDGE));
-    let tint = line.0[column].1;
     line.0.resize(line.0.len().max(column + 3), (' ', None));
-    line.0[column] = (
-        if sibling_above || incoming {
-            '├'
-        } else {
-            '╭'
-        },
-        tint,
-    );
-    line.0[column + 1] = ('─', tint);
+    if !row.parents.is_empty() {
+        line.0[column] = ('├', tint);
+        line.0[column + 1] = ('─', tint);
+    }
     line.0[column + 2] = (WORKING_CHANGES_NODE, tint);
     line.finish(None).spans
 }

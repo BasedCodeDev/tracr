@@ -150,7 +150,7 @@ pub enum Row {
         anchor: usize,
         checkout: PathBuf,
         label: String,
-        sibling_above: bool,
+        heading_rows: usize,
     },
     References {
         anchor: usize,
@@ -168,6 +168,7 @@ pub enum Row {
 pub enum CommitSection {
     References(Vec<Line<'static>>),
     Checkout {
+        dirty_checkout: Option<PathBuf>,
         heading: Vec<Line<'static>>,
         sessions: Vec<usize>,
     },
@@ -180,8 +181,7 @@ pub fn compose_rows(
     rows: &[GraphRow],
     tails: &BTreeMap<usize, std::ops::Range<usize>>,
     session_oids: &[&str],
-    working_changes: &BTreeMap<String, Vec<PathBuf>>,
-    sections: impl Fn(&str, &[usize]) -> Vec<CommitSection>,
+    sections: impl Fn(&GraphRow, &[usize]) -> Vec<CommitSection>,
 ) -> Vec<Row> {
     let mut attached: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     for (index, oid) in session_oids.iter().enumerate() {
@@ -190,36 +190,23 @@ pub fn compose_rows(
     let mut result = Vec::new();
     let mut i = 0;
     while i < rows.len() {
-        if rows[i].stash.is_none()
-            && let Some(checkouts) = rows[i]
-                .oid
-                .as_ref()
-                .and_then(|oid| working_changes.get(oid))
-        {
-            for (index, checkout) in checkouts.iter().enumerate() {
-                let name = checkout.file_name();
-                let shared_name = checkouts
-                    .iter()
-                    .filter(|path| path.file_name() == name)
-                    .count()
-                    > 1;
-                let label = if shared_name {
-                    checkout.to_string_lossy()
-                } else {
-                    name.unwrap_or(checkout.as_os_str()).to_string_lossy()
-                };
-                result.push(Row::WorkingChanges {
-                    anchor: i,
-                    checkout: checkout.clone(),
-                    label: crate::browser::safe_text(&label),
-                    sibling_above: index > 0,
-                });
-            }
-        }
         result.push(Row::Graph(i));
         if let Some(oid) = rows[i].oid.as_deref() {
             let indices = attached.get(oid).map_or(&[][..], Vec::as_slice);
-            for section in sections(oid, indices) {
+            let sections = sections(&rows[i], indices);
+            let mut checkout_names = BTreeMap::new();
+            for section in &sections {
+                if let CommitSection::Checkout {
+                    dirty_checkout: Some(path),
+                    ..
+                } = section
+                {
+                    *checkout_names
+                        .entry(path.file_name().map(ToOwned::to_owned))
+                        .or_insert(0) += 1;
+                }
+            }
+            for section in sections {
                 let (heading, sessions) = match section {
                     CommitSection::References(lines) => {
                         result.extend(
@@ -229,7 +216,26 @@ pub fn compose_rows(
                         );
                         continue;
                     }
-                    CommitSection::Checkout { heading, sessions } => {
+                    CommitSection::Checkout {
+                        dirty_checkout,
+                        heading,
+                        sessions,
+                    } => {
+                        if let Some(checkout) = dirty_checkout {
+                            let name = checkout.file_name();
+                            let label =
+                                if checkout_names.get(&name.map(ToOwned::to_owned)) == Some(&1) {
+                                    name.unwrap_or(checkout.as_os_str())
+                                } else {
+                                    checkout.as_os_str()
+                                };
+                            result.push(Row::WorkingChanges {
+                                anchor: i,
+                                label: crate::browser::safe_text(&label.to_string_lossy()),
+                                checkout,
+                                heading_rows: heading.len(),
+                            });
+                        }
                         let start = result.len();
                         result.extend(
                             heading
@@ -271,83 +277,7 @@ pub fn compose_rows(
     result
 }
 
-fn commit_sections(
-    history: &History,
-    oid: &str,
-    width: usize,
-    indices: &[usize],
-    annotations: &[Annotation],
-    branch_colors: &BTreeMap<&str, (u8, Color)>,
-    detached_roots: &[PathBuf],
-) -> Vec<CommitSection> {
-    let labels = history.reference_labels(oid);
-    let local_branches: std::collections::BTreeSet<_> = labels
-        .iter()
-        .filter(|label| label.kind == RefKind::Local)
-        .map(|label| label.name.as_str())
-        .collect();
-    let mut attached: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-    let mut detached: BTreeMap<&Path, Vec<usize>> = detached_roots
-        .iter()
-        .map(|root| (root.as_path(), Vec::new()))
-        .collect();
-    let mut unmatched = Vec::new();
-    for &index in indices {
-        match annotations[index].branch.as_deref() {
-            Some(branch) if local_branches.contains(branch) => {
-                attached.entry(branch).or_default().push(index)
-            }
-            None => detached
-                .entry(&annotations[index].root)
-                .or_default()
-                .push(index),
-            _ => unmatched.push(index),
-        }
-    }
-
-    let mut groups = Vec::new();
-    let mut references = Vec::new();
-    let mut other_refs = Vec::new();
-    for label in labels {
-        let local = (label.kind == RefKind::Local).then_some(label.name.as_str());
-        let color = local
-            .and_then(|name| branch_colors.get(name))
-            .map(|&(_, color)| color);
-        let line = history.reference_label(label, color);
-        let Some(sessions) = local.and_then(|name| attached.remove(name)) else {
-            if local.is_some() {
-                references.extend(history.wrap_reference_labels(width, [line]));
-            } else {
-                other_refs.push(line);
-            }
-            continue;
-        };
-        groups.push(CommitSection::Checkout {
-            heading: history.wrap_reference_labels(width, [line]),
-            sessions,
-        });
-    }
-    references.extend(history.wrap_reference_labels(width, other_refs));
-    let mut sections = Vec::new();
-    if !references.is_empty() {
-        sections.push(CommitSection::References(references));
-    }
-    sections.extend(groups);
-    for (root, sessions) in detached {
-        let heading = Line::from(format!(
-            "[Detached HEAD] {}",
-            crate::browser::safe_text(&root.display().to_string())
-        ));
-        sections.push(CommitSection::Checkout {
-            heading: history.wrap_reference_labels(width, [heading]),
-            sessions,
-        });
-    }
-    if !unmatched.is_empty() {
-        sections.push(CommitSection::Sessions(unmatched));
-    }
-    sections
-}
+type DirtyCheckouts = BTreeMap<PathBuf, Option<String>>;
 
 fn session_tree_prefixes(rows: &[Row], annotations: &[Annotation]) -> Vec<String> {
     let section_key = |row: &Row| match row {
@@ -407,10 +337,162 @@ pub struct Presentation {
     reference_offset: usize,
     height: usize,
     detached_roots: BTreeMap<String, Vec<PathBuf>>,
-    working_changes: BTreeMap<String, Vec<PathBuf>>,
+    working_changes: BTreeMap<String, DirtyCheckouts>,
     pending_checkout_head: Option<String>,
 }
 impl Presentation {
+    fn commit_sections(
+        &self,
+        history: &History,
+        oid: &str,
+        stash: bool,
+        indices: &[usize],
+        branch_colors: &BTreeMap<&str, (u8, Color)>,
+    ) -> Vec<CommitSection> {
+        let width = self.width.unwrap_or(usize::MAX);
+        let annotations = &self.annotations;
+        let detached_roots = self.detached_roots.get(oid).into_iter().flatten();
+        let dirty = self.working_changes.get(oid).filter(|_| !stash);
+        let labels = history.reference_labels(oid);
+        let local_branches: std::collections::BTreeSet<_> = labels
+            .iter()
+            .filter(|label| label.kind == RefKind::Local)
+            .map(|label| label.name.as_str())
+            .collect();
+        let mut attached: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        let mut detached: BTreeMap<&Path, Vec<usize>> = detached_roots
+            .map(|root| (root.as_path(), Vec::new()))
+            .collect();
+        let mut dirty_sessions: BTreeMap<&Path, Vec<usize>> = BTreeMap::new();
+        let mut dirty_branches: BTreeMap<Option<&str>, Vec<&PathBuf>> = BTreeMap::new();
+        for (path, branch) in dirty.into_iter().flatten() {
+            dirty_branches
+                .entry(branch.as_deref())
+                .or_default()
+                .push(path);
+        }
+        let mut unmatched = Vec::new();
+        for &index in indices {
+            let annotation = &annotations[index];
+            if dirty.is_some_and(|dirty| dirty.contains_key(&annotation.root)) {
+                dirty_sessions
+                    .entry(&annotation.root)
+                    .or_default()
+                    .push(index);
+                continue;
+            }
+            match annotation.branch.as_deref() {
+                Some(branch) if local_branches.contains(branch) => {
+                    attached.entry(branch).or_default().push(index)
+                }
+                None => detached
+                    .entry(&annotations[index].root)
+                    .or_default()
+                    .push(index),
+                _ => unmatched.push(index),
+            }
+        }
+
+        let checkout_section = |path: &Path, line, sessions| CommitSection::Checkout {
+            dirty_checkout: dirty
+                .filter(|dirty| dirty.contains_key(path))
+                .map(|_| path.to_path_buf()),
+            heading: history.wrap_reference_labels(width, [line]),
+            sessions,
+        };
+        let path_heading = |line: &Line<'static>, path: &Path| {
+            let mut line = line.clone();
+            line.spans.push(ratatui::text::Span::raw(format!(
+                " {}",
+                crate::browser::safe_text(&path.display().to_string())
+            )));
+            line
+        };
+        let mut groups = Vec::new();
+        let mut sections = Vec::new();
+        let mut references = Vec::new();
+        let mut other_refs = Vec::new();
+        for label in labels {
+            let local = (label.kind == RefKind::Local).then_some(label.name.as_str());
+            let color = local
+                .and_then(|name| branch_colors.get(name))
+                .map(|&(_, color)| color);
+            let line = history.reference_label(label, color);
+            if let Some(paths) = local.and_then(|name| dirty_branches.remove(&Some(name))) {
+                let other_sessions = local.is_some_and(|name| attached.contains_key(name));
+                let qualify = paths.len() > 1 || other_sessions;
+                for path in paths {
+                    let heading = if qualify {
+                        path_heading(&line, path)
+                    } else {
+                        line.clone()
+                    };
+                    let sessions = dirty_sessions.remove(path.as_path()).unwrap_or_default();
+                    let has_sessions = !sessions.is_empty();
+                    let section = checkout_section(path, heading, sessions);
+                    if !has_sessions {
+                        if !references.is_empty() {
+                            sections
+                                .push(CommitSection::References(std::mem::take(&mut references)));
+                        }
+                        sections.push(section);
+                    } else {
+                        groups.push(section);
+                    }
+                }
+                if !other_sessions {
+                    continue;
+                }
+            }
+            let Some(sessions) = local.and_then(|name| attached.remove(name)) else {
+                if local.is_some() {
+                    references.extend(history.wrap_reference_labels(width, [line]));
+                } else {
+                    other_refs.push(line);
+                }
+                continue;
+            };
+            groups.push(CommitSection::Checkout {
+                dirty_checkout: None,
+                heading: history.wrap_reference_labels(width, [line]),
+                sessions,
+            });
+        }
+        references.extend(history.wrap_reference_labels(width, other_refs));
+        if !references.is_empty() {
+            sections.push(CommitSection::References(references));
+        }
+        sections.extend(groups);
+        for (branch, paths) in dirty_branches {
+            let Some(branch) = branch else { continue };
+            for path in paths {
+                let label = crate::git::RefLabel {
+                    kind: RefKind::Local,
+                    name: branch.to_owned(),
+                };
+                let line = history
+                    .reference_label(&label, branch_colors.get(branch).map(|&(_, color)| color));
+                sections.push(checkout_section(
+                    path,
+                    path_heading(&line, path),
+                    dirty_sessions.remove(path.as_path()).unwrap_or_default(),
+                ));
+            }
+        }
+        for (root, sessions) in detached {
+            let heading = path_heading(&Line::from("[Detached HEAD]"), root);
+            sections.push(checkout_section(
+                root,
+                heading,
+                dirty_sessions.remove(root).unwrap_or(sessions),
+            ));
+        }
+        if !unmatched.is_empty() {
+            sections.push(CommitSection::Sessions(unmatched));
+        }
+        sections
+    }
+
     pub fn sync(&mut self, browser: &Browser, history: &History) {
         let repository = history.repository();
         let history_oid = history
@@ -427,7 +509,7 @@ impl Presentation {
             .as_ref()
             .and_then(|id| browser.repositories.get(id));
         let mut detached_roots: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
-        let mut working_changes: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+        let mut working_changes: BTreeMap<String, DirtyCheckouts> = BTreeMap::new();
         for worktree in repo
             .into_iter()
             .flat_map(|repo| &repo.worktrees)
@@ -451,14 +533,15 @@ impl Presentation {
                         .is_ok_and(crate::worktree_status::Counts::dirty)
                 })
             {
-                working_changes
-                    .entry(head.clone())
-                    .or_default()
-                    .push(worktree.path.clone());
+                working_changes.entry(head.clone()).or_default().insert(
+                    worktree.path.clone(),
+                    worktree
+                        .branch
+                        .as_deref()
+                        .and_then(|name| name.strip_prefix("refs/heads/"))
+                        .map(crate::browser::safe_text),
+                );
             }
-        }
-        for checkouts in working_changes.values_mut() {
-            checkouts.sort();
         }
         let old_offset = self.cursor().saturating_sub(self.top);
         let old_selection = self.selection.clone();
@@ -470,7 +553,7 @@ impl Presentation {
         } else if let Some(Selection::WorkingChanges(checkout)) = &self.selection {
             if !working_changes
                 .values()
-                .any(|checkouts| checkouts.contains(checkout))
+                .any(|checkouts| checkouts.contains_key(checkout))
             {
                 self.pending_checkout_head = browser
                     .clean_worktree_heads
@@ -517,23 +600,10 @@ impl Presentation {
                     }
                 }
             }
-            self.rows = compose_rows(
-                &history.rows,
-                &history.tails,
-                &oids,
-                &self.working_changes,
-                |oid, indices| {
-                    commit_sections(
-                        history,
-                        oid,
-                        self.width.unwrap_or(usize::MAX),
-                        indices,
-                        &self.annotations,
-                        &branch_colors,
-                        self.detached_roots.get(oid).map_or(&[], Vec::as_slice),
-                    )
-                },
-            );
+            self.rows = compose_rows(&history.rows, &history.tails, &oids, |row, indices| {
+                let oid = row.oid.as_deref().expect("commit annotation anchor");
+                self.commit_sections(history, oid, row.stash.is_some(), indices, &branch_colors)
+            });
             self.tree_prefixes = session_tree_prefixes(&self.rows, &self.annotations);
             self.positions = self
                 .rows
@@ -708,6 +778,9 @@ impl Presentation {
                     ..
                 }) if cursor - heading < height => {
                     first = *heading;
+                }
+                Some(Row::WorkingChanges { heading_rows, .. }) if *heading_rows < height => {
+                    bottom = self.selected + heading_rows;
                 }
                 Some(Row::Graph(_)) => {
                     // Keep the commit subject and its leading references together when they fit.
