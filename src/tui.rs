@@ -10894,7 +10894,7 @@ mod cleanup_tests {
     }
 
     #[tokio::test]
-    async fn git_working_changes_nodes_are_selectable_above_their_headings() {
+    async fn git_working_changes_nodes_are_selectable_below_their_headings() {
         use crate::git::{Directory, Head, RefKind, RefLabel, Worktree};
         use crate::git_discovery::Outcome;
         use crate::git_sessions::tests::{add_session, fixture};
@@ -11007,14 +11007,14 @@ mod cleanup_tests {
                 .iter()
                 .position(|line| line.contains("Working changes · worktree"))
                 .unwrap();
-            assert!(rendered[row - 1].contains("older"));
-            assert!(rendered[row + 1].contains("[feature]"));
-            assert!(rendered[row + 2].contains("Waiting session"));
+            assert!(rendered[row - 2].contains("older"));
+            assert!(rendered[row - 1].contains("[feature]"));
+            assert!(rendered[row + 1].contains("Waiting session"));
             let detached_row = rendered
                 .iter()
                 .position(|line| line.contains("Working changes · detached"))
                 .unwrap();
-            assert!(rendered[detached_row + 1].contains("[Detached HEAD] /detached"));
+            assert!(rendered[detached_row - 1].contains("[Detached HEAD] /detached"));
             let label_col = unicode_width::UnicodeWidthStr::width(
                 rendered[row].split_once("Working changes").unwrap().0,
             ) as u16;
@@ -11026,7 +11026,7 @@ mod cleanup_tests {
                 buffer
                     .content
                     .chunks_exact(usize::from(buffer.area.width))
-                    .nth(row + 2)
+                    .nth(row + 1)
                     .unwrap()
                     .iter()
                     .any(|cell| cell.fg == WAITING_COLOR)
@@ -11062,10 +11062,10 @@ mod cleanup_tests {
             panic!("expected the working changes selection")
         };
         assert!(heading_rows > 1);
-        assert!(
-            presentation
-                .range(heading_rows + 1)
-                .contains(&(selected + heading_rows))
+        presentation.top = selected;
+        assert_eq!(
+            presentation.range(heading_rows + 1),
+            selected - heading_rows..selected + 1
         );
     }
 

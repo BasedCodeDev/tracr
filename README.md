@@ -357,7 +357,7 @@ With fewer than 12 content rows, only the focused drawer panel is shown.
   to the originating area.
 - Page Up / Page Down move by one visible page in lists, search results, and pickers.
   Home / End select the first / last item.
-- A hollow **Working changes** node appears directly above each dirty checkout’s
+- A hollow **Working changes** node appears directly below each dirty checkout’s
   heading in the commit’s section.
   Select a node and press `i` to see that checkout’s staged, unstaged, and
   untracked files. In zoomed Git, select the node to show the list on the right.

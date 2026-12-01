@@ -221,6 +221,12 @@ pub fn compose_rows(
                         heading,
                         sessions,
                     } => {
+                        let start = result.len();
+                        result.extend(
+                            heading
+                                .into_iter()
+                                .map(|line| Row::References { anchor: i, line }),
+                        );
                         if let Some(checkout) = dirty_checkout {
                             let name = checkout.file_name();
                             let label =
@@ -233,15 +239,9 @@ pub fn compose_rows(
                                 anchor: i,
                                 label: crate::browser::safe_text(&label.to_string_lossy()),
                                 checkout,
-                                heading_rows: heading.len(),
+                                heading_rows: result.len() - start,
                             });
                         }
-                        let start = result.len();
-                        result.extend(
-                            heading
-                                .into_iter()
-                                .map(|line| Row::References { anchor: i, line }),
-                        );
                         (Some(start), sessions)
                     }
                     CommitSection::Sessions(sessions) => (None, sessions),
@@ -780,7 +780,7 @@ impl Presentation {
                     first = *heading;
                 }
                 Some(Row::WorkingChanges { heading_rows, .. }) if *heading_rows < height => {
-                    bottom = self.selected + heading_rows;
+                    first = cursor - heading_rows;
                 }
                 Some(Row::Graph(_)) => {
                     // Keep the commit subject and its leading references together when they fit.

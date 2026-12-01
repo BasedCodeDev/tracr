@@ -162,9 +162,13 @@ os.execv(git, [git, *args])
         peer_row = locate(label(peer))[0]
         base_row = locate('Base commit')[0]
         assert main_row < locate(label(main))[0] < base_row < linked_row < peer_row
-        assert '[main *]' in terminal.line(locate(label(main))[0] + 1)
-        assert 'linked *]' in terminal.line(linked_row + 1)
-        assert '[Detached HEAD]' in terminal.line(peer_row + 1)
+        assert '[main *]' in terminal.line(locate(label(main))[0] - 1)
+        assert 'linked *]' in terminal.line(linked_row - 1)
+        # The detached heading includes a full path and can occupy several rows.
+        heading_col = terminal.line(linked_row + 1).index('[Detached HEAD]')
+        heading = ''.join(terminal.line(row)[heading_col:].rstrip(' │┃')
+                          for row in range(linked_row + 1, peer_row))
+        assert heading.endswith('/peer'), heading
         assert all('○' in terminal.line(row) for row in (locate(label(main))[0], linked_row, peer_row))
 
         terminal.send(b'\x1b[1;3C')
