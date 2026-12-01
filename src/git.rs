@@ -1,4 +1,5 @@
 //! Read-only Git discovery and graph access. Commands never invoke a shell.
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -205,6 +206,24 @@ pub(crate) async fn read(path: &Path, args: &[&str]) -> Result<Vec<u8>, String> 
 }
 
 async fn read_input(path: &Path, args: &[&str], input: Option<Vec<u8>>) -> Result<Vec<u8>, String> {
+    let output = read_output(path, args, input).await?;
+    checked_output(output, false)
+}
+
+pub(crate) async fn read_diff(
+    path: &Path,
+    args: &[&OsStr],
+    no_index: bool,
+) -> Result<Vec<u8>, String> {
+    let output = read_output(path, args, None).await?;
+    checked_output(output, no_index)
+}
+
+async fn read_output(
+    path: &Path,
+    args: &[impl AsRef<OsStr>],
+    input: Option<Vec<u8>>,
+) -> Result<std::process::Output, String> {
     let mut command = Command::new("git");
     command
         .arg("--no-pager")
@@ -287,18 +306,27 @@ async fn read_input(path: &Path, args: &[&str], input: Option<Vec<u8>>) -> Resul
         workers.retain(|worker| !worker.is_finished());
         workers.push(worker);
     }
-    let output = receiver
+    receiver
         .await
-        .map_err(|_| "Git reader stopped".to_string())??;
-    if !output.status.success() {
-        return Err(crate::browser::safe_text(&String::from_utf8_lossy(
-            &output.stderr,
-        )));
-    }
-    Ok(output.stdout)
+        .map_err(|_| "Git reader stopped".to_string())?
 }
 
-fn path_bytes(bytes: &[u8]) -> PathBuf {
+fn checked_output(output: std::process::Output, no_index: bool) -> Result<Vec<u8>, String> {
+    // A no-index diff reports differences with exit status 1. It can also
+    // return 1 for path errors, which produce a diagnostic instead of a patch.
+    if output.status.success()
+        || (no_index
+            && output.status.code() == Some(1)
+            && (!output.stdout.is_empty() || output.stderr.is_empty()))
+    {
+        return Ok(output.stdout);
+    }
+    Err(crate::browser::safe_text(&String::from_utf8_lossy(
+        &output.stderr,
+    )))
+}
+
+pub(crate) fn path_bytes(bytes: &[u8]) -> PathBuf {
     use std::os::unix::ffi::OsStringExt;
     std::ffi::OsString::from_vec(bytes.to_vec()).into()
 }

@@ -347,6 +347,8 @@ pub struct Browser {
     pub repositories: BTreeMap<PathBuf, crate::git::Repository>,
     worktree_order: BTreeMap<PathBuf, (u64, BTreeMap<String, usize>)>,
     pub worktree_status: BTreeMap<PathBuf, crate::worktree_status::Status>,
+    pub(crate) worktree_status_revisions: BTreeMap<PathBuf, u64>,
+    pub(crate) clean_worktree_heads: BTreeMap<PathBuf, String>,
     remembered_sessions: BTreeMap<PathBuf, SessionKey>,
     pub state_path: Option<PathBuf>,
     pub launch_folder: Option<PathBuf>,
@@ -369,6 +371,13 @@ pub struct Browser {
     pub details: BTreeMap<SessionKey, Result<Option<SessionSummary>, String>>,
 }
 impl Browser {
+    pub(crate) fn worktree_status_revision(&self, root: &std::path::Path) -> u64 {
+        self.worktree_status_revisions
+            .get(root)
+            .copied()
+            .unwrap_or(0)
+    }
+
     pub fn new(specs: Vec<SourceSpec>) -> Self {
         Self {
             cache: None,
@@ -383,6 +392,8 @@ impl Browser {
             repositories: BTreeMap::new(),
             worktree_order: BTreeMap::new(),
             worktree_status: BTreeMap::new(),
+            worktree_status_revisions: BTreeMap::new(),
+            clean_worktree_heads: BTreeMap::new(),
             remembered_sessions: BTreeMap::new(),
             state_path: None,
             launch_folder: None,

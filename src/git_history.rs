@@ -786,6 +786,33 @@ impl History {
         self.graph_spans(&annotation)
     }
 
+    pub(crate) fn working_changes_spans(
+        &self,
+        anchor: usize,
+        sibling_above: bool,
+        label: &str,
+    ) -> Vec<Span<'static>> {
+        let graph_spans = crate::git_render::working_changes_connection(
+            &self.rows[anchor],
+            anchor.checked_sub(1).and_then(|index| self.rows.get(index)),
+            sibling_above,
+        );
+        let row = GraphRow {
+            graph: graph_spans.iter().map(|span| span.text.as_str()).collect(),
+            graph_spans,
+            oid: None,
+            stash: None,
+            parents: Vec::new(),
+            subject: String::new(),
+        };
+        let mut spans = self.graph_spans(&row);
+        spans.push(Span::styled(
+            format!("Working changes · {label}"),
+            Style::default().fg(crate::git_render::DIRTY_COLOR),
+        ));
+        spans
+    }
+
     pub fn session_spans(&self, anchor: usize, connector: Option<usize>) -> Vec<Span<'static>> {
         let mut result = match connector {
             Some(index) => self.graph_spans(&self.rows[index]),

@@ -44,7 +44,7 @@ fn scope(browser: &Browser, view: &View) -> Scope {
         Some(Modal::OpenSessions(_)) => OPEN,
         Some(Modal::Search) => SEARCH,
         Some(Modal::CommitInfo(_)) => COMMIT,
-        Some(Modal::SessionInfo(_)) => INFO,
+        Some(Modal::SessionInfo(_) | Modal::WorkingChanges(_)) => INFO,
         Some(Modal::Error(_)) => REPORT,
         Some(Modal::Help) => HELP,
         Some(Modal::WorktreePicker(_)) => WORKTREE_PICK,

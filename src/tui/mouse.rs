@@ -31,6 +31,7 @@ pub(super) enum Target {
     Source(usize),
     Tab(usize),
     CommitHash(String),
+    WorkingChange(PathBuf, super::working_changes::FileKey),
     Path(PathBuf, bool),
     PreviewCommand(bool),
     GitCommand(Command),
@@ -61,6 +62,7 @@ pub(crate) struct HitMap {
 pub(super) enum Surface {
     Dialog(super::DialogOwner),
     Details,
+    WorkingChanges,
     Bindings,
     Folders,
     Git,
@@ -564,6 +566,20 @@ impl Router {
             {
                 Some(execute_command(command, browser, view))
             }
+            Some(Target::WorkingChange(root, file))
+                if event.kind == Kind::Down(MouseButton::Left) =>
+            {
+                if view.git_zoomed
+                    && !view.modal_open()
+                    && super::selected_working_changes(browser, view).as_ref() == Some(&root)
+                    && let Some(pane) = view.working_changes.as_mut()
+                    && pane.root() == root
+                    && pane.open(file)
+                {
+                    view.git_details_focused = true;
+                }
+                Some(Action::Continue)
+            }
             Some(Target::Tab(i)) if event.kind == Kind::Down(MouseButton::Left) => {
                 if let Some(info) = view.commit_info.as_mut() {
                     info.select_tab(i);
@@ -669,11 +685,13 @@ fn scroll(surface: Surface, top: usize, max: usize, view: &mut View) -> Option<A
             Relink => view.relink_scroll = value,
             SessionInfo => view.info.as_mut()?.dialog.scroll = value,
             CommitInfo => view.commit_info.as_mut()?.dialog.scroll = value,
+            WorkingChanges => view.working_changes_dialog.as_mut()?.dialog.scroll = value,
             _ => return None,
         },
         Surface::Dialog(_) => return None,
         Surface::Bindings => view.binding_editor.as_mut()?.mouse_top = Some(top),
         Surface::Details => view.git_details.as_mut()?.dialog.scroll = value,
+        Surface::WorkingChanges => view.working_changes.as_mut()?.scroll_to(top),
         s => {
             if s == Surface::Git {
                 view.history.scroll_to_boundary(top == max);
@@ -745,6 +763,7 @@ fn dialog_control(target: &Target, browser: &mut Browser, view: &mut View) -> Op
         Error => view.error_dialog.as_mut()?.button_focus = i,
         SessionInfo => view.info.as_mut()?.dialog.button_focus = i,
         CommitInfo => view.commit_info.as_mut()?.dialog.button_focus = i,
+        WorkingChanges => view.working_changes_dialog.as_mut()?.dialog.button_focus = i,
         SessionRelease => view.session_release.as_mut()?.focus_button(i),
         Discard => {
             let m = view.discard.as_mut()?;

@@ -32,6 +32,7 @@ mod attention;
 pub(crate) mod bindings;
 pub(crate) mod mouse;
 mod session_navigation;
+mod working_changes;
 
 pub struct RelinkModal {
     pub session: crate::domain::SessionSummary,
@@ -278,6 +279,7 @@ pub struct AreaDialogs {
     pub relink_scroll_limit: std::cell::Cell<u16>,
     pub info: Option<InfoModal>,
     pub commit_info: Option<crate::commit_info::Dialog>,
+    pub working_changes_dialog: Option<working_changes::Dialog>,
     pub message: Option<String>,
     pub preparing: bool,
     pub source_picker: Option<usize>,
@@ -638,6 +640,7 @@ pub struct View {
     pub git_hidden: bool,
     pub git_zoomed: bool,
     pub git_details: Option<crate::commit_info::Dialog>,
+    pub working_changes: Option<working_changes::Pane>,
     pub git_details_key: Option<(std::path::PathBuf, String)>,
     pub git_details_focused: bool,
     pub git_details_tab: usize,
@@ -676,6 +679,7 @@ pub struct View {
     pub search_page: std::cell::RefCell<ListPage>,
     pub info: Option<InfoModal>,
     pub commit_info: Option<crate::commit_info::Dialog>,
+    pub working_changes_dialog: Option<working_changes::Dialog>,
     pub message: Option<String>,
     pub preparing: bool,
     pub source_picker: Option<usize>,
@@ -734,6 +738,7 @@ impl Default for View {
             git_hidden: Default::default(),
             git_zoomed: false,
             git_details: None,
+            working_changes: None,
             git_details_key: None,
             git_details_focused: false,
             git_details_tab: 0,
@@ -771,6 +776,7 @@ impl Default for View {
             search_page: Default::default(),
             info: Default::default(),
             commit_info: Default::default(),
+            working_changes_dialog: Default::default(),
             message: Default::default(),
             preparing: Default::default(),
             source_picker: Default::default(),
@@ -1027,6 +1033,10 @@ impl View {
         );
         std::mem::swap(&mut self.info, &mut self.hidden_dialogs.info);
         std::mem::swap(&mut self.commit_info, &mut self.hidden_dialogs.commit_info);
+        std::mem::swap(
+            &mut self.working_changes_dialog,
+            &mut self.hidden_dialogs.working_changes_dialog,
+        );
         std::mem::swap(&mut self.message, &mut self.hidden_dialogs.message);
         std::mem::swap(&mut self.preparing, &mut self.hidden_dialogs.preparing);
         std::mem::swap(
@@ -1068,6 +1078,7 @@ impl View {
         }
         if !self.git_zoomed {
             self.git_details = None;
+            self.working_changes = None;
             self.git_details_key = None;
             self.git_details_focused = false;
             self.git_details_tab = 0;
@@ -1117,6 +1128,8 @@ impl View {
             Some(Modal::FolderMove(modal))
         } else if let Some(info) = &self.commit_info {
             Some(Modal::CommitInfo(info))
+        } else if let Some(changes) = &self.working_changes_dialog {
+            Some(Modal::WorkingChanges(changes))
         } else if let Some(info) = &self.info {
             Some(Modal::SessionInfo(info))
         } else if self.preparing {
@@ -2076,6 +2089,7 @@ enum Modal<'a> {
     WorktreeCreate(&'a crate::worktree_create_ui::Modal),
     FolderMove(&'a crate::folder_move_ui::Modal),
     CommitInfo(&'a crate::commit_info::Dialog),
+    WorkingChanges(&'a working_changes::Dialog),
     SessionInfo(&'a InfoModal),
     Relink(&'a RelinkModal),
     Search,
@@ -2097,6 +2111,7 @@ enum DialogOwner {
     WorktreeCreate,
     FolderMove,
     CommitInfo,
+    WorkingChanges,
     SessionInfo,
     Relink,
     Search,
@@ -2126,6 +2141,7 @@ impl Modal<'_> {
             Self::WorktreeCreate(_) => DialogOwner::WorktreeCreate,
             Self::FolderMove(_) => DialogOwner::FolderMove,
             Self::CommitInfo(_) => DialogOwner::CommitInfo,
+            Self::WorkingChanges(_) => DialogOwner::WorkingChanges,
             Self::SessionInfo(_) => DialogOwner::SessionInfo,
             Self::Relink(_) => DialogOwner::Relink,
             Self::Search => DialogOwner::Search,
@@ -2394,10 +2410,17 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
         } else {
             Padding::horizontal(1)
         };
-        let block = pane_block("Commit information", view.git_details_focused).padding(padding);
+        let title = if view.working_changes.is_some() {
+            "Working changes"
+        } else {
+            "Commit information"
+        };
+        let block = pane_block(title, view.git_details_focused).padding(padding);
         let inner = block.inner(area);
         frame.render_widget(block, area);
-        if let Some(info) = &view.git_details {
+        if let Some(pane) = &view.working_changes {
+            pane.draw(frame, inner, view.git_details_focused, hits);
+        } else if let Some(info) = &view.git_details {
             let controls = crate::modal::collect_controls(|| {
                 info.draw_panel_with_hints(
                     frame,
@@ -2478,6 +2501,20 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
                 .rows
                 .iter()
                 .filter_map(|row| match row {
+                    Row::WorkingChanges {
+                        anchor,
+                        label,
+                        sibling_above,
+                        ..
+                    } => Some(
+                        Line::from(view.history.working_changes_spans(
+                            *anchor,
+                            *sibling_above,
+                            label,
+                        ))
+                        .width()
+                        .saturating_sub(width),
+                    ),
                     Row::References { line, .. } => Some(
                         view.history
                             .reference_line_width(line)
@@ -2521,6 +2558,14 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
                 .map(|(index, row)| {
                     let spans = match row {
                         Row::Graph(i) => view.history.row_spans(&view.history.rows[*i]),
+                        Row::WorkingChanges {
+                            anchor,
+                            label,
+                            sibling_above,
+                            ..
+                        } => view
+                            .history
+                            .working_changes_spans(*anchor, *sibling_above, label),
                         Row::References { anchor, line } => {
                             let mut spans = view.history.continuation_spans(*anchor);
                             spans.extend(line.spans.iter().cloned());
@@ -2547,7 +2592,7 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
                         Row::Session { annotation, .. } => view
                             .activity_animation
                             .supports(presentation.annotations[*annotation].status),
-                        Row::Graph(_) => false,
+                        Row::Graph(_) | Row::WorkingChanges { .. } => false,
                     };
                     if animated {
                         activity.push((index, Line::from(spans.clone())));
@@ -2833,6 +2878,7 @@ fn draw_modal(
         Modal::CommitInfo(info) => {
             info.draw_with_hints(frame, &|s| view.bindings.footer(browser, view, s), hits)
         }
+        Modal::WorkingChanges(changes) => changes.dialog.draw_with_animation(frame, None, &hint),
         Modal::SessionInfo(info) => {
             info.dialog
                 .draw_with_animation(frame, Some(&view.activity_animation), &|s| {
@@ -4036,6 +4082,7 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
         if !view.git_hidden && !view.git_size_limited {
             let git_conversation = selected_git_session(browser, view);
             let session_selected = !view.git_details_focused && git_conversation.is_some();
+            let changes_selected = selected_working_changes(browser, view).is_some();
             entries.push((
                 if session_selected { Info } else { CommitInfo },
                 "Git",
@@ -4045,7 +4092,13 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
                 } else if view.git_details_focused {
                     "Focus Git history"
                 } else if view.git_zoomed {
-                    "Focus commit details"
+                    if changes_selected {
+                        "Focus working changes"
+                    } else {
+                        "Focus commit details"
+                    }
+                } else if changes_selected {
+                    "Working changes information"
                 } else {
                     "Commit information"
                 },
@@ -4125,19 +4178,41 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
                 GitUp | GitDown | GitLeft | GitRight | GitPageUp | GitPageDown | GitHome | GitEnd
             )
         });
-        for (code, shortcut, label) in [
-            (KeyCode::Left, "←", "Previous details tab"),
-            (KeyCode::Right, "→", "Next details tab"),
-            (KeyCode::Up, "↑ / k", "Scroll details up"),
-            (KeyCode::Down, "↓ / j", "Scroll details down"),
-            (KeyCode::PageUp, "PageUp", "Scroll details page up"),
-            (KeyCode::PageDown, "PageDown", "Scroll details page down"),
-            (KeyCode::Home, "Home", "Start of details"),
-            (KeyCode::End, "End", "End of details"),
-            (KeyCode::Char('c'), "c", "Copy commit details"),
-            (KeyCode::Char('y'), "y", "Copy commit hash"),
-        ] {
-            entries.push((CommitDetailsKey(code), "Commit details", shortcut, label));
+        let actions: &[(KeyCode, &str, &str)] = if let Some(pane) = &view.working_changes {
+            if pane.showing_diff() {
+                &[
+                    (KeyCode::Esc, "Esc", "Return to changed files"),
+                    (KeyCode::Up, "↑ / k", "Scroll diff up"),
+                    (KeyCode::Down, "↓ / j", "Scroll diff down"),
+                ]
+            } else {
+                &[
+                    (KeyCode::Enter, "Enter", "Open file diff"),
+                    (KeyCode::Up, "↑ / k", "Previous file"),
+                    (KeyCode::Down, "↓ / j", "Next file"),
+                ]
+            }
+        } else {
+            &[
+                (KeyCode::Left, "←", "Previous details tab"),
+                (KeyCode::Right, "→", "Next details tab"),
+                (KeyCode::Up, "↑ / k", "Scroll details up"),
+                (KeyCode::Down, "↓ / j", "Scroll details down"),
+                (KeyCode::PageUp, "PageUp", "Scroll details page up"),
+                (KeyCode::PageDown, "PageDown", "Scroll details page down"),
+                (KeyCode::Home, "Home", "Start of details"),
+                (KeyCode::End, "End", "End of details"),
+                (KeyCode::Char('c'), "c", "Copy commit details"),
+                (KeyCode::Char('y'), "y", "Copy commit hash"),
+            ]
+        };
+        let section = if view.working_changes.is_some() {
+            "Working changes"
+        } else {
+            "Commit details"
+        };
+        for &(code, shortcut, label) in actions {
+            entries.push((CommitDetailsKey(code), section, shortcut, label));
         }
     }
     entries.push((ToggleDrawer, "Navigation", "Alt+`", "Toggle Tracr drawer"));
@@ -4213,9 +4288,21 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
         });
         for entry in &mut entries {
             match entry.0 {
-                CyclePane | CyclePaneBack => entry.3 = "Switch Git / commit details",
+                CyclePane | CyclePaneBack => {
+                    entry.3 = if view.working_changes.is_some() {
+                        "Switch Git / working changes"
+                    } else {
+                        "Switch Git / commit details"
+                    }
+                }
                 PaneUp => entry.3 = "Focus Git Worktrees",
-                PaneDown => entry.3 = "Focus commit details",
+                PaneDown => {
+                    entry.3 = if view.working_changes.is_some() {
+                        "Focus working changes"
+                    } else {
+                        "Focus commit details"
+                    }
+                }
                 _ => {}
             }
         }
@@ -4322,7 +4409,25 @@ fn sync_git_details(browser: &Browser, view: &mut View) {
     if let Some(info) = &view.git_details {
         view.git_details_tab = info.selected_tab();
     }
-    // Keep the matching details while the graph itself retains its old preview.
+    // A pending checkout navigation cannot reuse the previous checkout’s changes.
+    let changes = view
+        .git_zoomed
+        .then(|| selected_working_changes(browser, view))
+        .flatten();
+    if view
+        .working_changes
+        .as_ref()
+        .map(working_changes::Pane::root)
+        != changes.as_deref()
+    {
+        view.working_changes = changes.map(|root| working_changes::Pane::new(root, browser));
+    }
+    if view.working_changes.is_some() {
+        view.git_details = None;
+        view.git_details_key = None;
+        return;
+    }
+    // The commit pane can retain details while the matching graph preview is visible.
     if view.git_zoomed && git_preview_pending(browser, view) {
         return;
     }
@@ -4348,22 +4453,37 @@ fn sync_git_details(browser: &Browser, view: &mut View) {
     }
 }
 
+pub(crate) fn selected_working_changes(
+    browser: &Browser,
+    view: &View,
+) -> Option<std::path::PathBuf> {
+    if git_preview_blocked(browser, view)
+        || !view.git_focus
+        || view.git_hidden
+        || view.git_size_limited
+    {
+        return None;
+    }
+    let mut presentation = view.git_sessions.borrow_mut();
+    presentation.sync(browser, &view.history);
+    presentation
+        .working_changes()
+        .map(std::path::Path::to_path_buf)
+}
+
 fn selected_commit(browser: &Browser, view: &View) -> Option<(std::path::PathBuf, String)> {
     if git_preview_blocked(browser, view)
         || !view.git_focus
         || view.git_hidden
         || view.git_size_limited
+        || selected_working_changes(browser, view).is_some()
         || (!view.git_zoomed && selected_git_session(browser, view).is_some())
     {
         return None;
     }
-    let anchor = if view.git_zoomed {
-        let mut presentation = view.git_sessions.borrow_mut();
-        presentation.sync(browser, &view.history);
-        presentation.anchor()?
-    } else {
-        view.history.selected
-    };
+    let mut presentation = view.git_sessions.borrow_mut();
+    presentation.sync(browser, &view.history);
+    let anchor = presentation.anchor()?;
     Some((
         view.history.repository()?,
         view.history.rows.get(anchor)?.oid.clone()?,
@@ -4383,7 +4503,10 @@ fn worktree_unavailable(browser: &Browser, view: &View) -> Option<String> {
     {
         return Some("Select a commit rather than a stash to create a worktree.".into());
     }
-    if view.git_focus && selected_git_session(browser, view).is_some() {
+    if view.git_focus
+        && (selected_git_session(browser, view).is_some()
+            || selected_working_changes(browser, view).is_some())
+    {
         return Some("Select a commit to create a worktree.".into());
     }
     if creation_sources(browser).is_empty() {
@@ -4437,8 +4560,14 @@ fn unavailable(command: Command, browser: &Browser, view: &View) -> Option<Strin
             Some("Select a concrete folder first.".into())
         }
         Command::CreateWorktree => worktree_unavailable(browser, view),
-        Command::CommitInfo if selected_commit(browser, view).is_none() => {
+        Command::CommitInfo
+            if selected_commit(browser, view).is_none()
+                && selected_working_changes(browser, view).is_none() =>
+        {
             Some("Select a visible Git commit first.".into())
+        }
+        Command::GitSelectWorktree if selected_working_changes(browser, view).is_some() => {
+            Some("Select a commit to open its worktree.".into())
         }
         Command::FolderLeft | Command::FolderRight
             if !matches!(browser.folder, FolderFilter::Path(_)) =>
@@ -7202,6 +7331,21 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
         }
         return Action::Continue;
     }
+    if let Some(changes) = view.working_changes_dialog.as_mut() {
+        if key.code == KeyCode::Char('r')
+            && key.kind == KeyEventKind::Press
+            && key.modifiers == KeyModifiers::NONE
+        {
+            changes.refresh(browser);
+        } else {
+            match changes.dialog.key(key) {
+                crate::error_dialog::Event::Copy => changes.dialog.start_copy(),
+                crate::error_dialog::Event::Close => view.working_changes_dialog = None,
+                crate::error_dialog::Event::None | crate::error_dialog::Event::FollowUp => {}
+            }
+        }
+        return Action::Continue;
+    }
     if let Some(info) = view.info.as_mut() {
         match info.dialog.key(key) {
             crate::error_dialog::Event::Copy => return Action::CopyInformation,
@@ -7547,6 +7691,16 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
         return Action::Continue;
     }
     if view.git_zoomed && view.git_details_focused && key.modifiers == KeyModifiers::NONE {
+        if view.working_changes.is_some() {
+            sync_git_details(browser, view);
+        }
+        if view
+            .working_changes
+            .as_mut()
+            .is_some_and(|pane| pane.key(key))
+        {
+            return Action::Continue;
+        }
         if matches!(
             key.code,
             KeyCode::Esc | KeyCode::Backspace | KeyCode::Char('i')
@@ -7834,7 +7988,10 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
         }
         Command::BackgroundTerminal => view.terminals.borrow_mut().background(),
         Command::GitSelectWorktree => {
-            if view.git_hidden || view.git_size_limited {
+            if view.git_hidden
+                || view.git_size_limited
+                || selected_working_changes(browser, view).is_some()
+            {
                 return Action::Continue;
             }
             if let Some(annotation) = selected_git_session(browser, view) {
@@ -7970,7 +8127,9 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
             open_help(browser, view);
         }
         Command::CommitDetailsKey(code) => {
-            if let Some(info) = view.git_details.as_mut() {
+            if let Some(pane) = &mut view.working_changes {
+                pane.key(KeyEvent::new(code, KeyModifiers::NONE));
+            } else if let Some(info) = view.git_details.as_mut() {
                 if matches!(
                     info.key(KeyEvent::new(code, KeyModifiers::NONE)),
                     crate::error_dialog::Event::Copy
@@ -7980,7 +8139,14 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
             }
         }
         Command::CommitInfo => {
-            if let Some((repository, oid)) = selected_commit(browser, view) {
+            if let Some(root) = selected_working_changes(browser, view) {
+                if view.git_zoomed {
+                    sync_git_details(browser, view);
+                    view.git_details_focused = !view.git_details_focused;
+                } else {
+                    view.working_changes_dialog = Some(working_changes::Dialog::new(root, browser));
+                }
+            } else if let Some((repository, oid)) = selected_commit(browser, view) {
                 if view.git_zoomed {
                     sync_git_details(browser, view);
                     view.git_details_focused = !view.git_details_focused;
@@ -8649,7 +8815,8 @@ pub async fn run_with_browser_settings(
                 || view.hidden_dialogs.info.as_ref().is_some_and(|i| i.dialog.copy_task.is_some());
             let hidden_tick = hidden_busy && now >= modal_deadline;
             if hidden_tick { modal_deadline = now + Duration::from_millis(100); }
-            let activity = view.session_release.as_ref().is_some_and(|modal| modal.ready()) || view.discard.as_ref().is_some_and(|modal| modal.ready()) || view.folder_navigation.ready(now, input_waiting) || hidden_tick || view.commit_info.as_ref().is_some_and(|info| info.ready()) || view.git_details.as_ref().is_some_and(|info| info.ready()) || reload_requested || view.worktree_create.as_ref().is_some_and(|modal| modal.ready()) || resized || (!defer_git && (candidates_dirty || git_discovery.needs_poll() || view.history.needs_poll())) || copy_ready || picker_ready || modal_timer
+            let activity = view.session_release.as_ref().is_some_and(|modal| modal.ready()) || view.discard.as_ref().is_some_and(|modal| modal.ready()) || view.folder_navigation.ready(now, input_waiting) || hidden_tick || view.commit_info.as_ref().is_some_and(|info| info.ready()) || view.git_details.as_ref().is_some_and(|info| info.ready()) || view.working_changes.as_ref().is_some_and(|pane| pane.ready(&browser)) || reload_requested || view.worktree_create.as_ref().is_some_and(|modal| modal.ready()) || resized || (!defer_git && (candidates_dirty || git_discovery.needs_poll() || view.history.needs_poll())) || copy_ready || picker_ready || modal_timer
+                || view.working_changes_dialog.as_ref().is_some_and(|changes| changes.ready(&browser))
                 || pending[usize::from(view.dialog_area)].as_ref().is_some_and(|p| p.task.is_finished())
                 || relink_task[usize::from(view.dialog_area)].as_ref().is_some_and(|task| task.is_finished()) || folder_task[usize::from(view.dialog_area)].as_ref().is_some_and(|task| task.is_finished())
                 || !relink_rx[usize::from(view.dialog_area)].is_empty() || !folder_rx[usize::from(view.dialog_area)].is_empty()
@@ -8730,9 +8897,7 @@ pub async fn run_with_browser_settings(
             {
                 let mut presentation = view.git_sessions.borrow_mut();
                 presentation.sync(&browser, &view.history);
-                if presentation.session().is_some() {
-                    if let Some(anchor) = presentation.anchor() { view.history.selected = anchor; }
-                }
+                presentation.sync_history_anchor(&mut view.history);
             }
             view.folder_navigation.finish();
             git_preview.finish("ok", None);
@@ -8884,6 +9049,7 @@ pub async fn run_with_browser_settings(
                 refresh_recovery(relocation_state.as_deref(), &mut view);
             }
             if let Some(info)=view.commit_info.as_mut(){info.tick().await;}
+            if let Some(changes) = view.working_changes_dialog.as_mut() { changes.tick(&browser).await; }
             if let Some(dialog)=view.error_dialog.as_mut(){dialog.tick().await;}
             if let Some(info)=view.info.as_mut(){info.refresh(&browser);info.dialog.tick().await;}
             if relink_task[usize::from(view.dialog_area)].as_ref().is_some_and(|t|t.is_finished()) {
@@ -9046,6 +9212,7 @@ pub async fn run_with_browser_settings(
             sync_terminal_view(&browser, &view);
             sync_git_details(&browser, &mut view);
             if let Some(info) = view.git_details.as_mut() { info.tick().await; }
+            if let Some(pane) = view.working_changes.as_mut() { pane.tick(&browser).await; }
             let frame_timing = trace.span("ui_draw_frame");
             let size = terminal.size()?;
             let folder_rows = view.folder_rows(&browser);
@@ -9730,6 +9897,9 @@ pub async fn run_with_browser_settings(
     git_discovery.shutdown().await;
     view.commit_info = None;
     view.hidden_dialogs.commit_info = None;
+    view.working_changes = None;
+    view.working_changes_dialog = None;
+    view.hidden_dialogs.working_changes_dialog = None;
     crate::git::drain_reads().await;
     drop(pending);
     discovery.close(&mut browser).await;
@@ -10131,6 +10301,128 @@ mod cleanup_tests {
         ] {
             press(&mut browser, &mut view, code);
             assert_eq!(view.search_selected.as_ref(), Some(&only));
+        }
+    }
+
+    #[tokio::test]
+    async fn git_working_changes_nodes_are_selectable_above_each_checkout_head() {
+        use crate::git::{Directory, Head, Worktree};
+        use crate::git_discovery::Outcome;
+        use crate::git_sessions::tests::fixture;
+        use crate::worktree_status::Counts;
+
+        let (mut browser, mut history) = fixture().await;
+        browser.folder = FolderFilter::Path("/repo".into());
+        browser.apply_ownership(
+            browser.git_generation,
+            "/repo".into(),
+            Outcome::Repository {
+                repository: Directory {
+                    common_dir: "/repo/.git".into(),
+                    git_dir: "/repo/.git".into(),
+                },
+                root: Some("/repo".into()),
+            },
+        );
+        history.checkout(Some("/repo".into()), false).await;
+        history.head = Some(Head {
+            oid: Some("head".into()),
+            branch: Some("main".into()),
+        });
+        let repo = browser
+            .repositories
+            .get_mut(Path::new("/repo/.git"))
+            .unwrap();
+        repo.worktrees[1].head = Some("older".into());
+        let detached = Worktree {
+            path: "/detached".into(),
+            branch: None,
+            ..repo.worktrees[1].clone()
+        };
+        repo.worktrees.push(detached);
+        for path in ["/repo", "/worktree", "/detached"] {
+            browser.worktree_status.insert(
+                path.into(),
+                Ok(Counts {
+                    modified: 1,
+                    ..Counts::default()
+                }),
+            );
+        }
+
+        let mut view = View {
+            history,
+            git_focus: true,
+            drawer_open: true,
+            drawer_git: true,
+            dialog_area: true,
+            ..View::default()
+        };
+        let folder = browser.folder.clone();
+        assert_eq!(selected_commit(&browser, &view).unwrap().1, "head");
+        press(&mut browser, &mut view, KeyCode::Up);
+        assert_eq!(
+            selected_working_changes(&browser, &view).as_deref(),
+            Some(Path::new("/repo"))
+        );
+        assert!(selected_commit(&browser, &view).is_none());
+        assert!(worktree_unavailable(&browser, &view).is_some());
+        press(&mut browser, &mut view, KeyCode::Enter);
+        assert!(view.worktree_picker.is_none());
+        press(&mut browser, &mut view, KeyCode::Char('f'));
+        assert_eq!(selected_commit(&browser, &view).unwrap().1, "head");
+        press(&mut browser, &mut view, KeyCode::Down);
+        assert_eq!(
+            selected_working_changes(&browser, &view).as_deref(),
+            Some(Path::new("/detached"))
+        );
+
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 32)).unwrap();
+        for zoomed in [false, true] {
+            if view.git_zoomed != zoomed {
+                let previous = selected_working_changes(&browser, &view);
+                press(&mut browser, &mut view, KeyCode::Char('z'));
+                assert_eq!(selected_working_changes(&browser, &view), previous);
+            }
+            assert_eq!(view.git_zoomed, zoomed);
+            let mut hits = mouse::HitMap::default();
+            terminal
+                .draw(|frame| draw_frame(frame, &browser, &view, &mut hits))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let rendered: Vec<String> = buffer
+                .content
+                .chunks(usize::from(buffer.area.width))
+                .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+                .collect();
+            let row = rendered
+                .iter()
+                .position(|line| line.contains("Working changes · worktree"))
+                .unwrap();
+            assert!(rendered[row - 1].contains("○"));
+            assert!(rendered[row - 1].contains("Working changes · detached"));
+            assert!(rendered[row].contains("├─○"));
+            assert!(rendered[row + 1].contains("older"));
+            let prefix = rendered[row].split_once("○").unwrap().0;
+            let col = unicode_width::UnicodeWidthStr::width(prefix) as u16;
+
+            let mut pointer = mouse::Router::default();
+            pointer.publish(hits, &mut view);
+            pointer.dispatch(
+                event::MouseEvent {
+                    kind: event::MouseEventKind::Down(event::MouseButton::Left),
+                    column: col,
+                    row: row as u16,
+                    modifiers: KeyModifiers::NONE,
+                },
+                &mut browser,
+                &mut view,
+            );
+            assert_eq!(
+                selected_working_changes(&browser, &view).as_deref(),
+                Some(Path::new("/worktree"))
+            );
+            assert_eq!(browser.folder, folder);
         }
     }
 

@@ -30,47 +30,71 @@ impl Counts {
     }
 }
 pub type Status = Result<Counts, String>;
-fn parse(data: &[u8]) -> Status {
-    let mut counts = Counts::default();
-    let mut records = data.split(|b| *b == 0).filter(|r| !r.is_empty());
+pub(crate) struct StatusRecord<'a> {
+    pub index: u8,
+    pub worktree: u8,
+    pub path: &'a [u8],
+    pub source: Option<&'a [u8]>,
+}
+
+pub(crate) fn visit_status(
+    data: &[u8],
+    mut visit: impl FnMut(StatusRecord<'_>) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut records = data.split(|b| *b == 0).filter(|record| !record.is_empty());
     while let Some(record) = records.next() {
         if record.len() < 4 || record[2] != b' ' {
             return Err("Invalid Git status output".into());
         }
-        let (x, y) = (record[0], record[1]);
-        if x == b'?' && y == b'?' {
-            counts.untracked += 1;
+        let (index, worktree) = (record[0], record[1]);
+        if (index, worktree) == (b'!', b'!') {
             continue;
         }
-        if x == b'!' && y == b'!' {
-            continue;
-        }
-        if x != b' ' {
-            counts.staged += 1;
-        }
-        if y != b' ' {
-            counts.modified += 1;
-        }
-        if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
-            records.next().ok_or("Incomplete Git rename status")?;
-        }
+        let source = if matches!(index, b'R' | b'C') || matches!(worktree, b'R' | b'C') {
+            Some(records.next().ok_or("Incomplete Git rename status")?)
+        } else {
+            None
+        };
+        visit(StatusRecord {
+            index,
+            worktree,
+            path: &record[3..],
+            source,
+        })?;
     }
+    Ok(())
+}
+
+fn parse(data: &[u8]) -> Status {
+    let mut counts = Counts::default();
+    visit_status(data, |record| {
+        if (record.index, record.worktree) == (b'?', b'?') {
+            counts.untracked += 1;
+        } else {
+            counts.staged += usize::from(record.index != b' ');
+            counts.modified += usize::from(record.worktree != b' ');
+        }
+        Ok(())
+    })?;
     Ok(counts)
 }
-pub async fn read(path: &Path) -> Status {
-    parse(
-        &crate::git::read(
-            path,
-            &[
-                "status",
-                "--porcelain=v1",
-                "-z",
-                "--untracked-files=all",
-                "--ignore-submodules=none",
-            ],
-        )
-        .await?,
+
+pub(crate) async fn read_porcelain(path: &Path) -> Result<Vec<u8>, String> {
+    crate::git::read(
+        path,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ],
     )
+    .await
+}
+
+pub async fn read(path: &Path) -> Status {
+    parse(&read_porcelain(path).await?)
 }
 
 #[derive(Default)]
@@ -139,7 +163,7 @@ pub struct Monitor {
     roots: BTreeSet<PathBuf>,
     fallback: Option<Instant>,
     pending: BTreeMap<PathBuf, Instant>,
-    tasks: BTreeMap<PathBuf, JoinHandle<Status>>,
+    tasks: BTreeMap<PathBuf, JoinHandle<(Status, Option<String>)>>,
     generation: Option<u64>,
 }
 impl Monitor {
@@ -223,6 +247,12 @@ impl Monitor {
         browser
             .worktree_status
             .retain(|path, _| self.roots.contains(path));
+        browser
+            .worktree_status_revisions
+            .retain(|path, _| self.roots.contains(path));
+        browser
+            .clean_worktree_heads
+            .retain(|path, _| self.roots.contains(path));
     }
     pub async fn tick(&mut self, browser: &mut crate::browser::Browser) -> bool {
         let previous_count = browser.worktree_status.len();
@@ -266,17 +296,27 @@ impl Monitor {
             .collect();
         let mut changed = browser.worktree_status.len() != previous_count;
         for path in finished {
-            let result = self
+            let (result, clean_head) = self
                 .tasks
                 .remove(&path)
                 .unwrap()
                 .await
-                .unwrap_or_else(|e| Err(e.to_string()));
-            if !self.pending.contains_key(&path)
-                && browser.worktree_status.get(&path) != Some(&result)
-            {
-                browser.worktree_status.insert(path, result);
-                changed = true;
+                .unwrap_or_else(|e| (Err(e.to_string()), None));
+            if !self.pending.contains_key(&path) {
+                if let Some(head) = clean_head {
+                    browser.clean_worktree_heads.insert(path.clone(), head);
+                } else if !result.as_ref().is_ok_and(|counts| !counts.dirty()) {
+                    browser.clean_worktree_heads.remove(&path);
+                }
+                let revision = browser
+                    .worktree_status_revisions
+                    .entry(path.clone())
+                    .or_default();
+                *revision = revision.wrapping_add(1);
+                if browser.worktree_status.get(&path) != Some(&result) {
+                    browser.worktree_status.insert(path, result);
+                    changed = true;
+                }
             }
         }
         let due: Vec<_> = self
@@ -289,8 +329,28 @@ impl Monitor {
         for path in due {
             self.pending.remove(&path);
             let target = path.clone();
-            self.tasks
-                .insert(path, tokio::spawn(async move { read(&target).await }));
+            let was_dirty = browser
+                .worktree_status
+                .get(&path)
+                .is_some_and(|status| status.as_ref().is_ok_and(Counts::dirty));
+            self.tasks.insert(
+                path,
+                tokio::spawn(async move {
+                    let status = read(&target).await;
+                    // A clean transition may be a commit. Read HEAD here so a
+                    // slower worktree inventory cannot select the previous commit.
+                    let clean_head =
+                        if was_dirty && status.as_ref().is_ok_and(|counts| !counts.dirty()) {
+                            crate::git::head(&target)
+                                .await
+                                .ok()
+                                .and_then(|head| head.oid)
+                        } else {
+                            None
+                        };
+                    (status, clean_head)
+                }),
+            );
         }
         changed
     }
@@ -428,6 +488,31 @@ mod tests {
             },
         )
         .await;
+        async fn expect_revision(
+            monitor: &mut Monitor,
+            browser: &mut crate::browser::Browser,
+            path: &Path,
+            previous: u64,
+        ) {
+            tokio::time::timeout(Duration::from_secs(8), async {
+                while browser.worktree_status_revision(path) == previous {
+                    monitor.tick(browser).await;
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+            })
+            .await
+            .expect("status revision did not advance");
+        }
+        let revision = browser.worktree_status_revision(&linked);
+        assert_ne!(revision, 0);
+        let previous_status = browser.worktree_status[&linked].clone();
+        std::fs::write(linked.join("tracked"), "still modified").unwrap();
+        expect_revision(&mut monitor, &mut browser, &linked, revision).await;
+        assert_eq!(browser.worktree_status[&linked], previous_status);
+        let revision = browser.worktree_status_revision(&linked);
+        browser.git_generation += 1;
+        expect_revision(&mut monitor, &mut browser, &linked, revision).await;
+        assert_eq!(browser.worktree_status[&linked], previous_status);
         git(&linked, &["add", "tracked"]);
         expect(
             &mut monitor,
@@ -441,6 +526,36 @@ mod tests {
         .await;
         git(&linked, &["reset", "--hard", "HEAD"]);
         expect(&mut monitor, &mut browser, &linked, Counts::default()).await;
+        let before = crate::git::head(&linked).await.unwrap().oid.unwrap();
+        assert_eq!(browser.clean_worktree_heads[&linked], before);
+        std::fs::write(linked.join("tracked"), "to commit").unwrap();
+        expect(
+            &mut monitor,
+            &mut browser,
+            &linked,
+            Counts {
+                modified: 1,
+                ..Counts::default()
+            },
+        )
+        .await;
+        assert!(!browser.clean_worktree_heads.contains_key(&linked));
+        git(
+            &linked,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=t@example.invalid",
+                "commit",
+                "-aqm",
+                "updated",
+            ],
+        );
+        expect(&mut monitor, &mut browser, &linked, Counts::default()).await;
+        let after = crate::git::head(&linked).await.unwrap().oid.unwrap();
+        assert_ne!(before, after);
+        assert_eq!(browser.clean_worktree_heads[&linked], after);
         std::fs::write(main.join("new\nfile"), "new").unwrap();
         expect(
             &mut monitor,

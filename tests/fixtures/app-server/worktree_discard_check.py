@@ -1102,7 +1102,8 @@ def check_archive_recovery(root, binary):
              'createdAt': 41, 'updatedAt': 41}
     store = home / 'threads.json'
     save_state(store, dict(chats={tid: selected, other['id']: other}, deleted=[]))
-    env = {**os.environ, 'XDG_STATE_HOME': str(root / 'state'), 'TMPDIR': str(root)}
+    env = {**os.environ, 'XDG_STATE_HOME': str(root / 'state'), 'TMPDIR': str(root),
+           'GIT_CEILING_DIRECTORIES': str(root)}
     env.pop('TRACR_DEV_CONTROL', None)
     t = Terminal([binary, '--codex-home', str(home), '--codex-bin',
                   str(Path(__file__).resolve()), str(folder)], env)

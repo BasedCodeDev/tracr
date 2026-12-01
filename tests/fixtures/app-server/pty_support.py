@@ -142,7 +142,7 @@ class Terminal:
     def line(self, row, start=0, end=240):
         self.text()
         return ''.join(self.cells.get((row, col), ' ') for col in range(start, end))
-    def expect_selected_commit(self, title):
+    def expect_selected_commit(self, title, *, timeout=15):
         def selected():
             self.text()
             for row in range(self.dimensions[0]):
@@ -150,7 +150,7 @@ class Terminal:
                 if '> ● ' in line and title in line:
                     return True
             return False
-        self.wait(selected)
+        self.wait(selected, timeout=timeout)
 
     def send(self, data):
         os.write(self.master, data)

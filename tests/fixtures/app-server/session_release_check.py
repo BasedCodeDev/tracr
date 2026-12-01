@@ -53,7 +53,7 @@ def verify_conversations(saved, locations):
         methods = {
             json.loads(line)['method'] for line in (home / 'requests.jsonl').read_text().splitlines()
         }
-        assert methods <= {'initialize', 'thread/list', 'thread/read'}, methods
+        assert methods <= {'initialize', 'thread/list', 'thread/read', 'thread/turns/list'}, methods
 
 
 def scroll_pages(t, pages):
@@ -159,8 +159,10 @@ with tempfile.TemporaryDirectory(prefix='tracr-session-release-') as tmp:
         assert resumes(home) == 0
 
         t.send(b'\x1b`')
-        t.expect('Idle Selected idle conversation')
+        t.expect('Idle · Selected idle conversation')
+        t.expect('[HEAD] Idle release fixture')
         t.send(b'\x1b[1;3C')
+        t.expect_focus('Git Worktrees')
         t.expect_action('Select worktree folder')
         t.send(b'\x1b[B')
         t.expect_action('Stop session…')
@@ -263,7 +265,8 @@ def check_managed_close(keep_side_loaded, individual=False):
         t = terminal(root, project, [home])
         try:
             t.expect('Managed side chat')
-            t.send(b'\x1b[F')
+            t.send(b'\x1b[H\x1b[B')
+            t.expect('> Managed parent Idle')
             t.inspect('ID: session')
             t.send(b'\r')
             t.expect('DISPOSABLE IDLE CODEX TERMINAL')

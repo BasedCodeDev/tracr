@@ -1,6 +1,7 @@
 """Idle relocation confirmation, progress and still-loaded retry/cancel."""
 import json
 from pathlib import Path
+import re
 import sys
 import time
 import tempfile
@@ -8,6 +9,35 @@ from pty_support import Terminal
 
 binary=str(Path(sys.argv[1]).resolve())
 fake=str(Path(__file__).with_name('release_fake.py').resolve())
+
+
+def expect_recovery_paths(terminal, source, destination):
+    # Read the modal body without its borders or wrapping padding. A checkout-local
+    # fixture directory can be wider than the modal even on a wide terminal.
+    rows, cols = terminal.dimensions
+    terminal.text()
+    screen = [
+        ''.join(terminal.cells.get((row, col), ' ') for col in range(cols))
+        for row in range(rows)
+    ]
+    title = '┌Session is still loaded'
+    top = next(row for row, line in enumerate(screen) if title in line)
+    left = screen[top].index(title)
+    right = screen[top].index('┐', left)
+    fields = []
+    for line in screen[top + 1:]:
+        if line[left] != '│':
+            break
+        content = line[left + 2:right - 1].strip()
+        if not fields and not content.startswith('From:'):
+            continue
+        if not content:
+            break
+        fields.append(content)
+    displayed = r'\s*'.join(map(re.escape, fields))
+    assert re.fullmatch(displayed, f'From: {source}\nDestination: {destination}'), fields
+
+
 for attached in [False,True]:
     with tempfile.TemporaryDirectory(prefix='tracr-release-ui-') as tmp:
         root=Path(tmp);home=root/'codex';home.mkdir()
@@ -27,7 +57,7 @@ for attached in [False,True]:
                 before=(home/'live_requests.jsonl').read_text().count('thread/resume')
                 deadline=time.monotonic()+.3;t.wait(lambda:time.monotonic()>=deadline)
                 assert (home/'live_requests.jsonl').read_text().count('thread/resume')==before
-                assert str(old) in t.text() and str(new) in t.text()
+                expect_recovery_paths(t, old, new)
                 t.send(b'\r')
                 t.wait(lambda: 'Session is still loaded' not in t.text())
             else:t.expect('Session relinked and verified.')
@@ -53,7 +83,7 @@ for scenario in ['retry','stale','terminals']:
             before=(home/'live_requests.jsonl').read_text().count('thread/resume')
             t.send(b'\t\r');t.wait(lambda:(home/'live_requests.jsonl').read_text().count('thread/resume')>before)
             t.expect('Session is still loaded');t.expect('[Cancel]')
-            assert str(new) in t.text()
+            expect_recovery_paths(t, old, new)
             t.resize(24,50);t.expect('[Cancel]');t.resize(80,240)
             settings=json.loads(native.read_text());settings['attached']=False
             if scenario=='stale':

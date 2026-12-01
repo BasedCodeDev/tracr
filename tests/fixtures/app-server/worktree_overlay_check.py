@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from pty_support import Terminal
+from pty_support import Terminal, fixture_daemon
 
 binary = str(Path(sys.argv[1]).resolve())
 with tempfile.TemporaryDirectory(prefix='tracr-worktree-overlay-') as directory:
@@ -27,6 +27,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-worktree-overlay-') as directory:
     shutil.copyfile(Path(__file__).with_name('fake.py'), executable)
     executable.chmod(0o755)
     (home / 'fake.json').write_text(json.dumps({'report_size': True, 'read_cwd': str(checkout)}))
+    fixture_daemon(home)
     terminal = Terminal([binary, '--codex-home', directory, '--codex-bin', str(executable), str(checkout)], env)
     try:
         terminal.inspect('ID: first')
@@ -42,9 +43,17 @@ with tempfile.TemporaryDirectory(prefix='tracr-worktree-overlay-') as directory:
             terminal.wait(matches)
 
         label('feature/overlay')
-        terminal.wait(lambda: (home / 'terminal-size.json').exists())
-        size = json.loads((home / 'terminal-size.json').read_text())
-        assert (size['rows'], size['columns']) == terminal.dimensions
+        size_report = home / 'terminal-size.json'
+
+        def fullscreen_size():
+            if not size_report.exists():
+                return False
+            size = json.loads(size_report.read_text())
+            rows, columns = terminal.dimensions
+            # Tracr reserves the final row for its terminal controls.
+            return (size['rows'], size['columns']) == (rows - 1, columns)
+
+        terminal.wait(fullscreen_size)
         (checkout / 'new.txt').write_text('untracked\n')
         label('feature/overlay *')
         git(checkout, 'add', 'new.txt')
@@ -62,6 +71,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-worktree-overlay-') as directory:
         terminal.send(b'\x1b`')
         label('feature/overlay')
         terminal.resize(30, 45)
+        terminal.wait(fullscreen_size)
         label('feature/overlay')
         terminal.send(b'x')
         terminal.wait(lambda: 'FAKE CODING SESSION' not in terminal.text())

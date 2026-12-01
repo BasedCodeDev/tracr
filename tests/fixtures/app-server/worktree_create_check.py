@@ -15,19 +15,24 @@ def open_worktree(terminal, expected='Starting commit:', menu=False):
     # Retry only opening this non-mutating form; never retry creation.
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
-        if menu:
-            terminal.action('Create worktree')
-        else:
-            terminal.send(b'w')
         try:
+            if menu:
+                terminal.send(b'?')
+                terminal.expect('Search:')
+                terminal.send(b'Create worktree')
+                terminal.wait(lambda: terminal.text().count('Create worktree') >= 2,
+                              timeout=.5)
+                terminal.send(b'\r')
+            else:
+                terminal.send(b'w')
             terminal.wait(lambda: expected in terminal.text(), timeout=.5)
             return
         except AssertionError:
             screen = terminal.text()
             if 'Actions & shortcuts' in screen:
-                terminal.send(b'\x1b')
+                terminal.send(b'?')
                 terminal.wait(lambda: 'Actions & shortcuts' not in terminal.text())
-            elif 'Create worktree' in screen:
+            elif '╭ Create worktree' in screen:
                 terminal.expect(expected)
                 return
             elif 'Worktree information' in screen:
@@ -58,7 +63,8 @@ with tempfile.TemporaryDirectory(prefix='tracr-create-worktree-') as directory:
         t.send(b'\x1b`')
         t.expect('Second creation commit')
         # Folders menu and keyboard use the same action; escape before execution is inert.
-        t.expect_focus('Folders');t.expect_action('Create worktree');open_worktree(t, menu=True)
+        t.expect_focus('Folders')
+        open_worktree(t, menu=True)
         t.send(b'cancelled')
         t.send(b'\r\r')
         t.expect('>[ Create worktree ]')
@@ -97,7 +103,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-create-worktree-') as directory:
         # Wait for refreshed ownership before opening the next operation.
         t.expect('[HEAD]');t.expect('[◇ from-history]')
         # Existing branch rejection retains the editable input.
-        t.expect_action('Create worktree');open_worktree(t, menu=True)
+        open_worktree(t, menu=True)
         t.send(b'from-history\r\r\r')
         t.expect('That branch already exists')
         t.expect('from-history')
