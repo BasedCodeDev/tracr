@@ -1,10 +1,18 @@
 //! Recoverable directory rename plus native Codex session updates.
-use crate::{config::SourceConfig, domain::*, providers::codex::Rpc, relocation as r};
+use crate::{
+    capture::Store,
+    config::SourceConfig,
+    domain::*,
+    git,
+    providers::codex::Rpc,
+    relocation::{self as r, TranscriptRelink},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    io::Write,
     os::{
         fd::AsRawFd,
         unix::{
@@ -65,7 +73,190 @@ pub struct Plan {
     pub parent: Identity,
     pub sources: Vec<Source>,
     pub entries: Vec<Entry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    project_links: Vec<LinkedProject>,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct LinkedProject {
+    root: PathBuf,
+    common_dir: PathBuf,
+    git_dir: PathBuf,
+    root_identity: Identity,
+    common_identity: Identity,
+    git_identity: Identity,
+    gitfile: String,
+    backlink: String,
+}
+
+impl LinkedProject {
+    fn metadata(path: &Path) -> Result<String> {
+        crate::capture::read_file(path)?
+            .ok_or_else(|| format!("Git link missing: {}", path.display()))
+    }
+
+    async fn inspect(root: &Path) -> Result<Option<Self>> {
+        let directory = git::resolve_directory(root).await?;
+        if directory.git_dir == directory.common_dir {
+            return Ok(None);
+        }
+        if directory.git_dir.parent() != Some(directory.common_dir.join("worktrees").as_path()) {
+            return Err(format!("Unsupported linked checkout: {}", root.display()));
+        }
+        let links = Self {
+            root: root.to_owned(),
+            root_identity: identity(root)?,
+            common_identity: identity(&directory.common_dir)?,
+            git_identity: identity(&directory.git_dir)?,
+            gitfile: Self::metadata(&root.join(".git"))?,
+            backlink: Self::metadata(&directory.git_dir.join("gitdir"))?,
+            git_dir: directory.git_dir,
+            common_dir: directory.common_dir,
+        };
+        if !Self::registered(&links.root, &links.common_dir, &links.git_dir).await? {
+            return Err(format!(
+                "Linked checkout registration changed: {}",
+                root.display()
+            ));
+        }
+        Ok(Some(links))
+    }
+
+    async fn registered(root: &Path, common_dir: &Path, git_dir: &Path) -> Result<bool> {
+        let registration = git::inventory(common_dir).await?.worktrees;
+        Ok(registration
+            .iter()
+            .any(|entry| entry.path == root && !entry.prunable)
+            && git::resolve_directory(root)
+                .await
+                .is_ok_and(|git| git.git_dir == git_dir && git.common_dir == common_dir))
+    }
+
+    async fn repair(&self, from: &Path, to: &Path) -> Result<()> {
+        let mapped = |path: &Path| {
+            path.strip_prefix(from)
+                .map_or_else(|_| path.to_owned(), |suffix| to.join(suffix))
+        };
+        let root = mapped(&self.root);
+        let common_dir = mapped(&self.common_dir);
+        let git_dir = mapped(&self.git_dir);
+        if identity(&root)? != self.root_identity
+            || identity(&common_dir)? != self.common_identity
+            || identity(&git_dir)? != self.git_identity
+        {
+            return Err("Linked checkout or its Git directories changed during the move.".into());
+        }
+        if Self::registered(&root, &common_dir, &git_dir).await? {
+            // Recovery can find both files already written after an interrupted fsync.
+            return Self::sync_links(&root, &git_dir);
+        }
+        let gitfile = root.join(".git");
+        let backlink = git_dir.join("gitdir");
+        let original = self
+            .gitfile
+            .strip_prefix("gitdir: ")
+            .ok_or("Invalid original checkout Git link")?;
+        let expected_gitfile = format!(
+            "gitdir: {}\n",
+            Self::path_text(&root, &git_dir, Path::new(original).is_relative())?
+        );
+        let expected_backlink = format!(
+            "{}\n",
+            Self::path_text(&git_dir, &gitfile, Path::new(&self.backlink).is_relative())?
+        );
+        let current_gitfile = Self::metadata(&gitfile)?;
+        let current_backlink = Self::metadata(&backlink)?;
+        if (current_gitfile != self.gitfile && current_gitfile != expected_gitfile)
+            || (current_backlink != self.backlink && current_backlink != expected_backlink)
+        {
+            return Err("Linked checkout pointers changed during the move.".into());
+        }
+        // Git's broad repair command normalizes other registered links in mixed
+        // repositories. Replace only this journal's two pointers instead.
+        Self::update_pointer(&gitfile, &current_gitfile, &expected_gitfile)?;
+        Self::update_pointer(&backlink, &current_backlink, &expected_backlink)?;
+        Self::sync_links(&root, &git_dir)?;
+        if !Self::registered(&root, &common_dir, &git_dir).await? {
+            return Err(format!(
+                "Moved checkout registration could not be verified: {}",
+                root.display()
+            ));
+        }
+        Ok(())
+    }
+    fn path_text(base: &Path, target: &Path, relative: bool) -> Result<String> {
+        let path = if relative {
+            let shared = base
+                .components()
+                .zip(target.components())
+                .take_while(|(a, b)| a == b)
+                .count();
+            let mut path = PathBuf::new();
+            for _ in base.components().skip(shared) {
+                path.push("..");
+            }
+            path.extend(target.components().skip(shared));
+            path
+        } else {
+            target.to_owned()
+        };
+        path.into_os_string()
+            .into_string()
+            .map_err(|_| "Linked checkout Git paths must be UTF-8.".into())
+    }
+
+    fn update_pointer(path: &Path, current: &str, expected: &str) -> Result<()> {
+        if current == expected {
+            return Ok(());
+        }
+        let parent = path.parent().ok_or("Invalid Git pointer path")?;
+        let mut replacement = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+        let metadata = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+        if !metadata.is_file() || Self::metadata(path)? != current {
+            return Err(format!(
+                "Git pointer changed during repair: {}",
+                path.display()
+            ));
+        }
+        replacement
+            .as_file()
+            .set_permissions(metadata.permissions())
+            .map_err(|e| e.to_string())?;
+        replacement
+            .write_all(expected.as_bytes())
+            .map_err(|e| e.to_string())?;
+        replacement
+            .as_file()
+            .sync_all()
+            .map_err(|e| e.to_string())?;
+        replacement.persist(path).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn sync_links(root: &Path, git_dir: &Path) -> Result<()> {
+        for directory in [root, git_dir] {
+            fs::File::open(directory)
+                .and_then(|file| file.sync_all())
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+}
+
+async fn project_links(entries: &[Entry]) -> Result<Vec<LinkedProject>> {
+    let roots: BTreeSet<_> = entries
+        .iter()
+        .filter_map(|entry| entry.session.transcript.as_deref()?.carried_root())
+        .collect();
+    let mut links = Vec::new();
+    for root in roots {
+        if let Some(link) = LinkedProject::inspect(root).await? {
+            links.push(link);
+        }
+    }
+    Ok(links)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Journal {
     pub format: u32,
@@ -319,15 +510,19 @@ pub async fn preview(
                     return Err("Session changed during discovery.".into());
                 }
                 let profile = r::recorded_profile(&source.config(), &detail).await?;
+                let session_target = if cwd == old {
+                    target.clone()
+                } else {
+                    target.join(cwd.strip_prefix(&old).map_err(|e| e.to_string())?)
+                };
+                let transcript = r::transcript::preview_folder(
+                    state, key, &cwd, &session_target, (&old, &target),
+                ).await?.map(Box::new);
                 Ok(Entry {
                     session: r::Preview {
                         key: key.clone(),
                         old: cwd.clone(),
-                        target: if cwd == old {
-                            target.clone()
-                        } else {
-                            target.join(cwd.strip_prefix(&old).map_err(|e| e.to_string())?)
-                        },
+                        target: session_target,
                         archived: *archived,
                         created_at: thread["createdAt"]
                             .as_i64()
@@ -335,7 +530,7 @@ pub async fn preview(
                         version: version.clone(),
                         fingerprint: r::fingerprint(thread),
                         profile,
-                        transcript: None,
+                        transcript,
                     },
                     title: thread["name"].as_str().unwrap_or(&key.native_id).into(),
                     directory,
@@ -358,6 +553,7 @@ pub async fn preview(
         ));
     }
     entries.sort_by(|a, b| a.session.key.cmp(&b.session.key));
+    let project_links = project_links(&entries).await?;
     Ok(Plan {
         old,
         target,
@@ -365,6 +561,7 @@ pub async fn preview(
         parent,
         sources,
         entries,
+        project_links,
     })
 }
 fn source_for<'a>(plan: &'a Plan, key: &SessionKey) -> Result<&'a Source> {
@@ -546,6 +743,39 @@ async fn execute_inner(
             return Err(format!("Session directory changed: {}", path.display()));
         }
     }
+    let capture = Store::new(state);
+    let locks = j
+        .plan
+        .entries
+        .iter()
+        .map(|entry| capture.lock(&entry.session.key))
+        .collect::<Result<Vec<_>>>()?;
+    for (entry, capture) in j.plan.entries.iter().zip(&locks) {
+        let p = &entry.session;
+        if !moved {
+            TranscriptRelink::verify_folder_preview(
+                p.transcript.as_deref(),
+                capture,
+                &p.old,
+                &p.target,
+                (&j.plan.old, &j.plan.target),
+            )
+            .await?;
+        } else if p.transcript.is_none() && capture.read()?.is_some() {
+            return Err(
+                "The folder move journal has no plan for this session's transcript.".into(),
+            );
+        }
+    }
+    if !moved {
+        if project_links(&j.plan.entries).await? != j.plan.project_links {
+            return Err("Linked checkout registration changed since preview.".into());
+        }
+        for capture in &locks {
+            // Invalidate observations prepared before the move, including same-checkout moves.
+            capture.invalidate()?;
+        }
+    }
     save(state, &j)?;
     let mut owners: Vec<Option<Rpc>> = (0..j.plan.entries.len()).map(|_| None).collect();
     let mut changed = moved;
@@ -640,6 +870,13 @@ async fn execute_inner(
         if !renamed(&j.plan)? {
             return Err("Folder rename was not verified.".into());
         }
+        if !j.plan.project_links.is_empty() {
+            j.phase = "repairing-linked-checkouts".into();
+            save(state, &j)?;
+            for link in &j.plan.project_links {
+                link.repair(&j.plan.old, &j.plan.target).await?;
+            }
+        }
         j.phase = "updating-sessions".into();
         save(state, &j)?;
         for (i, owner) in owners.iter_mut().enumerate() {
@@ -712,6 +949,20 @@ async fn execute_inner(
             .await;
             *owner = Some(rpc);
             verify?;
+        }
+        if j.plan
+            .entries
+            .iter()
+            .any(|entry| entry.session.transcript.is_some())
+        {
+            j.phase = "relocating-transcripts".into();
+            save(state, &j)?;
+            notify(tx, "Applying verified transcript changes…");
+            for (entry, capture) in j.plan.entries.iter().zip(&locks) {
+                if let Some(transcript) = &entry.session.transcript {
+                    transcript.apply(capture, &entry.session.target).await?;
+                }
+            }
         }
         Ok(())
     }

@@ -9578,8 +9578,17 @@ pub async fn run_with_browser_settings(
                         if let Some(modal)=view.folder_move.as_mut(){modal.busy=false;modal.message=None;modal.plan=Some(plan);}
                     },
                     Ok(FolderMoveResult::Applied(crate::folder_move::Outcome::Complete(plan)))=>{
-                        folder_relocated=Some((plan.target.clone(),browser.selected.clone()));
-                        browser.open_folder(plan.target);view.folder_move=None;view.focus=0;
+                        let mut destination = plan.target.clone();
+                        if let Some(relative) = browser.focus_root.as_deref()
+                            .and_then(|root| root.strip_prefix(&plan.old).ok())
+                        {
+                            if !relative.as_os_str().is_empty() {
+                                destination = plan.target.join(relative);
+                            }
+                            browser.focus_root = Some(destination.clone());
+                        }
+                        folder_relocated = Some((destination.clone(), browser.selected.clone()));
+                        browser.open_folder(destination);view.folder_move=None;view.focus=0;
                         view.message=Some("Folder and sessions moved and verified.".into());browser.invalidate_git(); discovery.refresh(&mut browser);
                     },
                     other=>{

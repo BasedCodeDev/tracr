@@ -119,7 +119,7 @@ impl Store {
             return Err(io::Error::last_os_error().to_string());
         }
         Ok(SessionLock {
-            _guard: guard,
+            guard,
             path: self.directory.join(format!("{stem}.json")),
             key: key.clone(),
         })
@@ -127,9 +127,17 @@ impl Store {
 }
 
 pub struct SessionLock {
-    _guard: File,
+    guard: File,
     path: PathBuf,
     key: SessionKey,
+}
+
+impl Drop for SessionLock {
+    fn drop(&mut self) {
+        // A forked child can briefly share this open description before exec.
+        // Release the lock explicitly so a completed operation releases capture promptly.
+        unsafe { libc::flock(self.guard.as_raw_fd(), libc::LOCK_UN) };
+    }
 }
 
 impl SessionLock {
@@ -411,7 +419,19 @@ async fn prepare(
     if !checkout.initialized()? || marker_stamp(&checkout)?.as_ref() != Some(&marker) {
         return Ok(None);
     }
-    let record = store.lock(key)?.snapshot()?;
+    let lock = store.lock(key);
+    let state = store.directory.parent().expect("capture state directory");
+    if crate::folder_move::pending(state)?.is_some_and(|journal| {
+        journal
+            .plan
+            .entries
+            .iter()
+            .any(|entry| entry.session.key == *key)
+    }) {
+        // The folder journal must finish ownership changes before capture can resume.
+        return Ok(None);
+    }
+    let record = lock?.snapshot()?;
     if record
         .enrollment
         .as_ref()
@@ -1001,6 +1021,111 @@ mod tests {
             "status": status,
             "items": [{ "id": "reply", "type": "agentMessage", "text": body }]
         })
+    }
+
+    #[tokio::test]
+    async fn whole_checkout_move_keeps_transcript_and_resumes_capture() {
+        use crate::folder_move::{self, Outcome, Source};
+
+        let mut fixture = Fixture::new().await;
+        fixture.checkout.create().unwrap();
+        fixture.start("original").await;
+        let original = turn("original", "completed", "Before checkout move");
+        fixture.history(vec![original.clone()], &fixture.cwd);
+        assert!(fixture.poll(true).await);
+        let mut enrollment = fixture.enrollment().unwrap();
+        let original_file = fs::read_to_string(enrollment.path()).unwrap();
+
+        let SourceSpec::Codex { source, .. } = &fixture.spec else {
+            unreachable!();
+        };
+        let native = source.home.join("native.json");
+        let mut native_state = json!({"cwd": fixture.cwd, "archived": false, "profile": ":workspace", "reject_update": true, "session_id":fixture.key.native_id});
+        fs::write(&native, native_state.to_string()).unwrap();
+        let sources = vec![Source {
+            binary: Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/app-server/relink_fake.py"),
+            home: source.home.clone(),
+            id: source.id.clone(),
+        }];
+        let state = fixture._scratch.path().join("state");
+        let target = fixture._scratch.path().join("new-checkout");
+        let plan = folder_move::preview(
+            sources.clone(),
+            fixture.checkout.root.clone(),
+            target.clone(),
+            &state,
+        )
+        .await
+        .unwrap();
+        assert!(
+            plan.entries[0]
+                .session
+                .transcript
+                .as_ref()
+                .unwrap()
+                .description()
+                .contains("Carry the transcript with its checkout")
+        );
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let result =
+            folder_move::execute(plan, state.clone(), sources.clone(), false, tx.clone()).await;
+        assert!(
+            matches!(result, Outcome::Failed { recovery: true, .. }),
+            "{result:?}"
+        );
+        let old_path = enrollment.path();
+        let moved_path = target.join(old_path.strip_prefix(&enrollment.root).unwrap());
+        assert_eq!(fs::read_to_string(&moved_path).unwrap(), original_file);
+        assert!(!old_path.exists());
+        assert_eq!(fixture.enrollment().unwrap(), enrollment);
+
+        native_state["reject_update"] = false.into();
+        fs::write(&native, native_state.to_string()).unwrap();
+        let saved = folder_move::pending(&state).unwrap().unwrap();
+        let result =
+            folder_move::execute(saved.plan, state.clone(), sources.clone(), true, tx.clone())
+                .await;
+        assert!(matches!(result, Outcome::Complete(_)), "{result:?}");
+        enrollment.root = target.clone();
+        let moved = fixture.enrollment().unwrap();
+        assert_eq!(moved, enrollment);
+        assert_eq!(fs::read_to_string(moved.path()).unwrap(), original_file);
+        assert_eq!(fs::read_dir(transcript_dir(&target)).unwrap().count(), 1);
+
+        // Losing the final acknowledgement must neither duplicate the file nor
+        // allow capture to change ownership while the journal still needs recovery.
+        let path = state.join("folder-moves/current.json");
+        let mut journal: folder_move::Journal =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        journal.phase = "relocating-transcripts".into();
+        fs::write(path, serde_json::to_vec(&journal).unwrap()).unwrap();
+        fixture.cwd = target.join("inside");
+        fixture.checkout = Checkout::resolve(&fixture.cwd).await.unwrap().unwrap();
+        assert!(
+            prepare(&fixture.store, &fixture.key, &fixture.target(false))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let result = folder_move::execute(journal.plan, state, sources, true, tx).await;
+        assert!(matches!(result, Outcome::Complete(_)), "{result:?}");
+        assert_eq!(fs::read_to_string(moved.path()).unwrap(), original_file);
+        fixture.observation = Observation::now();
+        fixture.start("continued").await;
+        fixture.history(
+            vec![
+                original,
+                turn("continued", "completed", "After checkout move"),
+            ],
+            &fixture.cwd,
+        );
+        assert!(fixture.poll(false).await);
+        let transcript = Transcript::parse(&fs::read_to_string(moved.path()).unwrap()).unwrap();
+        assert_eq!(transcript.id, enrollment.id);
+        assert_eq!(transcript.parent_id, enrollment.parent_id);
+        assert_eq!(transcript.entries.len(), 2);
+        assert_eq!(transcript.entries[1].text, "After checkout move");
     }
 
     #[tokio::test]

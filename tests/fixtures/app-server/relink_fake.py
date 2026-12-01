@@ -22,12 +22,13 @@ for line in sys.stdin:
     if 'id' not in request:continue
     with (home/'requests.jsonl').open('a') as log:log.write(line)
     state=json.loads((home/'native.json').read_text())
+    session_id=state.get('session_id', 'session')
     metadata=home/'sessions'/'fixture.jsonl'
     metadata.parent.mkdir(exist_ok=True)
     recorded=state.get('recorded_profile', state.get('profile'))
     if isinstance(recorded,str):recorded={'id':recorded}
-    write_metadata(metadata, json.dumps({'type':'session_meta','payload':{'id':'session'}})+'\n'+json.dumps({'type':'turn_context','payload':{'active_permission_profile':recorded}})+'\n')
-    thread=dict(path=str(metadata),id='session',name=state.get('title', 'Relink fixture'),preview='',cwd=state['cwd'],createdAt=100,updatedAt=state.get('updated_at', 200),source='cli',historyMode='legacy',model='probe',modelProvider='probe',canAcceptDirectInput=True)
+    write_metadata(metadata, json.dumps({'type':'session_meta','payload':{'id':session_id}})+'\n'+json.dumps({'type':'turn_context','payload':{'active_permission_profile':recorded}})+'\n')
+    thread=dict(path=str(metadata),id=session_id,name=state.get('title', 'Relink fixture'),preview='',cwd=state['cwd'],createdAt=100,updatedAt=state.get('updated_at', 200),source='cli',historyMode='legacy',model='probe',modelProvider='probe',canAcceptDirectInput=True)
     if 'attached_to' in state:thread['attachedToThreadId']=state['attached_to']
     side = metadata.with_name('side-fixture.jsonl')
     if state.get('managed'):
@@ -42,7 +43,7 @@ for line in sys.stdin:
         elif method=='thread/read':
             if params.get('threadId') == 'side-fixture':
                 thread = dict(id='side-fixture', name='Managed side chat', createdAt=101, updatedAt=201,
-                              cwd=state['cwd'], path=str(side), attachedToThreadId='session')
+                              cwd=state['cwd'], path=str(side), attachedToThreadId=session_id)
             elif 'read_cwd' in state:
                 thread['cwd'] = state['read_cwd']
             result={'thread':thread}

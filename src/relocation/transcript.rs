@@ -17,14 +17,25 @@ pub struct TranscriptRelink {
     source: Enrollment,
     destination: Option<PathBuf>,
     digest: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    carried: bool,
 }
 
 impl TranscriptRelink {
+    pub(crate) fn carried_root(&self) -> Option<&Path> {
+        self.carried.then_some(&self.source.root)
+    }
+
     pub fn description(&self) -> String {
         match self.destination.as_ref() {
             Some(root) if *root == self.source.root => {
                 "Keep the transcript in this worktree.".into()
             }
+            Some(root) if self.carried => format!(
+                "Carry the transcript with its checkout: {} → {}",
+                self.source.path().display(),
+                self.target_file(root).display()
+            ),
             Some(root) => format!(
                 "Move transcript: {} → {}",
                 self.source.path().display(),
@@ -45,7 +56,14 @@ impl TranscriptRelink {
     }
 
     async fn validate_destination(&self, target: &Path) -> Result<(), String> {
-        if destination_root(target).await? != self.destination {
+        let root = if self.carried {
+            Checkout::resolve(target)
+                .await?
+                .map(|checkout| checkout.root)
+        } else {
+            destination_root(target).await?
+        };
+        if root != self.destination {
             return Err(
                 "Destination project changed. Inspect the relocation before continuing.".into(),
             );
@@ -59,8 +77,25 @@ impl TranscriptRelink {
         old: &Path,
         target: &Path,
     ) -> Result<(), String> {
-        if plan(lock.read()?, old, target).await?.as_ref() != planned {
+        if plan(lock.read()?, old, target, None).await?.as_ref() != planned {
             return Err("Transcript changed. Create a fresh relink preview.".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn verify_folder_preview(
+        planned: Option<&Self>,
+        lock: &SessionLock,
+        old: &Path,
+        target: &Path,
+        folder: (&Path, &Path),
+    ) -> Result<(), String> {
+        if plan(lock.read()?, old, target, Some(folder))
+            .await?
+            .as_ref()
+            != planned
+        {
+            return Err("Transcript changed. Create a fresh folder move preview.".into());
         }
         Ok(())
     }
@@ -75,6 +110,22 @@ impl TranscriptRelink {
         let enrollment = lock.read()?;
         if enrollment.as_ref() != Some(&self.source) && enrollment.as_ref() != expected {
             return Err("Transcript capture ownership changed during relocation.".into());
+        }
+        if self.carried {
+            // The atomic folder rename already moved this file. Journal only the
+            // ownership update, keeping the bytes and history that traveled with it.
+            let target_path = destination.path();
+            let contents = owned_file(&destination.root, &target_path, &destination.id)?;
+            if contents.as_deref().map(digest) != self.digest {
+                return Err(format!(
+                    "Transcript changed after preview: {}",
+                    target_path.display()
+                ));
+            }
+            if enrollment.as_ref() != expected {
+                lock.save(&destination)?;
+            }
+            return Ok(());
         }
         let source_path = self.source.path();
         let source = owned_file(&self.source.root, &source_path, &self.source.id)?;
@@ -170,7 +221,17 @@ pub(crate) async fn preview(
     old: &Path,
     target: &Path,
 ) -> Result<Option<TranscriptRelink>, String> {
-    plan(Store::new(state).inspect(key)?, old, target).await
+    plan(Store::new(state).inspect(key)?, old, target, None).await
+}
+
+pub(crate) async fn preview_folder(
+    state: &Path,
+    key: &SessionKey,
+    old: &Path,
+    target: &Path,
+    folder: (&Path, &Path),
+) -> Result<Option<TranscriptRelink>, String> {
+    plan(Store::new(state).inspect(key)?, old, target, Some(folder)).await
 }
 
 async fn destination_root(target: &Path) -> Result<Option<PathBuf>, String> {
@@ -184,6 +245,7 @@ async fn plan(
     enrollment: Option<Enrollment>,
     old: &Path,
     target: &Path,
+    folder: Option<(&Path, &Path)>,
 ) -> Result<Option<TranscriptRelink>, String> {
     let Some(source) = enrollment else {
         return Ok(None);
@@ -193,14 +255,34 @@ async fn plan(
     {
         return Err("Transcript ownership no longer matches the original session checkout.".into());
     }
-    let destination = destination_root(target).await?;
+    let (destination, carried) = if let Some((from, to)) = folder {
+        if let Ok(relative) = source.root.strip_prefix(from) {
+            if Checkout::resolve(old).await?.map(|checkout| checkout.root)
+                != Some(source.root.clone())
+            {
+                return Err("The session's checkout changed before the folder move.".into());
+            }
+            (Some(to.join(relative)), true)
+        } else {
+            // The target does not yet exist. With no checkout traveling in the
+            // source subtree, its current parent determines project ownership.
+            (
+                destination_root(to.parent().ok_or("Invalid destination folder")?).await?,
+                false,
+            )
+        }
+    } else {
+        (destination_root(target).await?, false)
+    };
     let source_file = owned_file(&source.root, &source.path(), &source.id)?;
     let plan = TranscriptRelink {
         source,
         destination,
         digest: source_file.as_deref().map(digest),
+        carried,
     };
-    if let Some(root) = &plan.destination
+    if !plan.carried
+        && let Some(root) = &plan.destination
         && root != &plan.source.root
         && let Some(existing) = read_worktree_file(root, &plan.target_file(root))?
         && Some(&existing) != source_file.as_ref()

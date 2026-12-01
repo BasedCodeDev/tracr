@@ -356,6 +356,9 @@ impl Modal {
                     },
                     entry.session.target.display()
                 ));
+                if let Some(transcript) = &entry.session.transcript {
+                    text.push_str(&format!("  {}\n", transcript.description()));
+                }
             }
         }
         if let Some(message) = &self.message {

@@ -443,3 +443,337 @@ async fn moves_relative_worktrees_and_their_descendant_sessions() {
     assert!(!listing.contains("prunable"));
     assert!(listing.contains(target.join(".worktrees/feature").to_str().unwrap()));
 }
+
+#[tokio::test]
+async fn folder_moves_apply_transcript_effects_after_native_verification() {
+    use tracr::{
+        capture::{Enrollment, Store, ensure_transcript_dir},
+        domain::{ProviderId, SessionKey},
+        project::Checkout,
+        transcript::Transcript,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let checkout = root.join("checkout");
+    let sibling = root.join("sibling");
+    let old = checkout.join("original");
+    fs::create_dir_all(&old).unwrap();
+    fs::create_dir(&sibling).unwrap();
+    let state = root.join("state");
+    let source = source(root, 0, &old, false);
+    let key = SessionKey {
+        provider: ProviderId("codex".into()),
+        source_id: source.id.clone(),
+        native_id: "session".into(),
+    };
+    let store = Store::new(&state);
+    let snapshot = |directory: &Path| {
+        let output = std::process::Command::new("git")
+            .current_dir(directory)
+            .args(["ls-files", "--stage"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        output.stdout
+    };
+    for directory in [&checkout, &sibling] {
+        fs::write(directory.join("staged"), "staged before move\n").unwrap();
+        for args in [&["init", "-q"][..], &["add", "staged"][..]] {
+            assert!(
+                std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(directory)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        Checkout::resolve(directory)
+            .await
+            .unwrap()
+            .unwrap()
+            .create()
+            .unwrap();
+    }
+    let index = [snapshot(&checkout), snapshot(&sibling)];
+    let id = "a".repeat(32);
+    let parent_id = Some("b".repeat(32));
+    let enrollment: Enrollment = serde_json::from_value(json!({
+        "root": checkout, "id": id, "source_commit": null,
+        "working_directory": "original", "parent_id": parent_id,
+        "eligible_turns": ["observed"]
+    }))
+    .unwrap();
+    store.lock(&key).unwrap().save(&enrollment).unwrap();
+    let contents = Transcript {
+        id,
+        source_commit: None,
+        working_directory: "original".into(),
+        parent_id,
+        entries: vec![],
+    }
+    .render()
+    .unwrap();
+    ensure_transcript_dir(&checkout).unwrap();
+    let transcript = enrollment.path();
+    fs::write(&transcript, &contents).unwrap();
+
+    let inside = checkout.join("inside");
+    let plan = folder_move::preview(vec![source.clone()], old, inside.clone(), &state)
+        .await
+        .unwrap();
+    assert!(
+        plan.entries[0]
+            .session
+            .transcript
+            .as_ref()
+            .unwrap()
+            .description()
+            .contains("Keep the transcript")
+    );
+    let result = execute(plan, &state, false).await;
+    assert!(matches!(result, Outcome::Complete(_)), "{result:?}");
+    assert_eq!(
+        store.lock(&key).unwrap().read().unwrap(),
+        Some(enrollment.clone())
+    );
+    assert_eq!(fs::read_to_string(&transcript).unwrap(), contents);
+
+    let linked = sibling.join("linked");
+    let plan = folder_move::preview(vec![source.clone()], inside, linked.clone(), &state)
+        .await
+        .unwrap();
+    assert!(
+        plan.entries[0]
+            .session
+            .transcript
+            .as_ref()
+            .unwrap()
+            .description()
+            .contains("Move transcript")
+    );
+    change(&source, "reject_update", json!(true));
+    let result = execute(plan, &state, false).await;
+    assert!(
+        matches!(result, Outcome::Failed { recovery: true, .. }),
+        "{result:?}"
+    );
+    assert_eq!(fs::read_to_string(&transcript).unwrap(), contents);
+    let mut moved = enrollment;
+    moved.root = sibling.clone();
+    assert!(!moved.path().exists());
+    assert!(linked.is_dir());
+    change(&source, "reject_update", json!(false));
+
+    // Simulate a verified copy already on disk when the last run was interrupted.
+    ensure_transcript_dir(&sibling).unwrap();
+    fs::write(moved.path(), &contents).unwrap();
+    let plan = folder_move::pending(&state).unwrap().unwrap().plan;
+    let result = execute(plan, &state, true).await;
+    assert!(matches!(result, Outcome::Complete(_)), "{result:?}");
+    assert_eq!(
+        store.lock(&key).unwrap().read().unwrap(),
+        Some(moved.clone())
+    );
+    assert_eq!(fs::read_to_string(moved.path()).unwrap(), contents);
+    assert!(!transcript.exists());
+
+    let outside = root.join("outside");
+    let plan = folder_move::preview(vec![source.clone()], linked, outside.clone(), &state)
+        .await
+        .unwrap();
+    assert!(
+        plan.entries[0]
+            .session
+            .transcript
+            .as_ref()
+            .unwrap()
+            .description()
+            .contains("Remove the working-tree transcript")
+    );
+    change(&source, "reject_update", json!(true));
+    let result = execute(plan, &state, false).await;
+    assert!(
+        matches!(result, Outcome::Failed { recovery: true, .. }),
+        "{result:?}"
+    );
+    assert_eq!(fs::read_to_string(moved.path()).unwrap(), contents);
+    change(&source, "reject_update", json!(false));
+    let plan = folder_move::pending(&state).unwrap().unwrap().plan;
+    let result = execute(plan, &state, true).await;
+    assert!(matches!(result, Outcome::Complete(_)), "{result:?}");
+    assert!(!moved.path().exists());
+    assert!(store.lock(&key).unwrap().read().unwrap().is_none());
+    assert_eq!(read(&source)["cwd"], outside.to_str().unwrap());
+    assert_eq!([snapshot(&checkout), snapshot(&sibling)], index);
+}
+
+#[tokio::test]
+async fn relative_linked_checkout_move_repairs_registration_and_recovers() {
+    use std::process::Command;
+    use tracr::{
+        capture::{Enrollment, Store, ensure_transcript_dir},
+        domain::{ProviderId, SessionKey},
+        project::Checkout,
+        transcript::Transcript,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let primary = root.join("primary");
+    let old = primary.join("linked");
+    let new_parent = root.join("different/depth");
+    let target = new_parent.join("renamed");
+    let unrelated = root.join("unrelated");
+    fs::create_dir_all(&new_parent).unwrap();
+    fs::create_dir(&primary).unwrap();
+    let git = |cwd: &Path, args: &[&str]| {
+        let result = Command::new("git")
+            .current_dir(cwd)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        String::from_utf8(result.stdout).unwrap()
+    };
+    git(&primary, &["init", "-q"]);
+    git(
+        &primary,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "Initial",
+        ],
+    );
+    git(
+        &primary,
+        &[
+            "worktree",
+            "add",
+            "--relative-paths",
+            "-qb",
+            "linked",
+            old.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    git(
+        &primary,
+        &[
+            "worktree",
+            "add",
+            "--no-relative-paths",
+            "-qb",
+            "unrelated",
+            unrelated.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    fs::write(unrelated.join("staged"), "unrelated fixture").unwrap();
+    git(&unrelated, &["add", "staged"]);
+    let unrelated_snapshot = || {
+        [
+            fs::read(unrelated.join(".git")).unwrap(),
+            fs::read(primary.join(".git/worktrees/unrelated/gitdir")).unwrap(),
+            fs::read(primary.join(".git/worktrees/unrelated/index")).unwrap(),
+        ]
+    };
+    let unaffected = unrelated_snapshot();
+    assert!(unaffected[0].starts_with(b"gitdir: /"));
+    Checkout::resolve(&old)
+        .await
+        .unwrap()
+        .unwrap()
+        .create()
+        .unwrap();
+    fs::write(old.join("staged"), "index fixture").unwrap();
+    git(&old, &["add", "staged"]);
+    let index = git(&old, &["ls-files", "--stage"]);
+    let backlink = primary.join(".git/worktrees/linked/gitdir");
+    let original_backlink = fs::read_to_string(&backlink).unwrap();
+    let source = source(root, 0, &old, false);
+    let state = root.join("state");
+    let key = SessionKey {
+        provider: ProviderId("codex".into()),
+        source_id: source.id.clone(),
+        native_id: "session".into(),
+    };
+    let store = Store::new(&state);
+    let id = "a".repeat(32);
+    let enrollment: Enrollment = serde_json::from_value(json!({
+        "root": old, "id": id, "source_commit": null, "working_directory": ".",
+        "parent_id": null, "eligible_turns": ["observed"],
+    }))
+    .unwrap();
+    store.lock(&key).unwrap().save(&enrollment).unwrap();
+    let contents = Transcript {
+        id,
+        source_commit: None,
+        working_directory: ".".into(),
+        parent_id: None,
+        entries: vec![],
+    }
+    .render()
+    .unwrap();
+    ensure_transcript_dir(&old).unwrap();
+    fs::write(enrollment.path(), &contents).unwrap();
+
+    let plan = folder_move::preview(vec![source.clone()], old.clone(), target.clone(), &state)
+        .await
+        .unwrap();
+    change(&source, "reject_update", json!(true));
+    let result = execute(plan, &state, false).await;
+    assert!(
+        matches!(result, Outcome::Failed { recovery: true, .. }),
+        "{result:?}"
+    );
+    assert!(!old.exists());
+    assert_eq!(git(&target, &["branch", "--show-current"]).trim(), "linked");
+    assert_eq!(git(&target, &["ls-files", "--stage"]), index);
+    assert_eq!(
+        store.lock(&key).unwrap().read().unwrap(),
+        Some(enrollment.clone())
+    );
+    let mut expected = enrollment;
+    expected.root = target.clone();
+    assert_eq!(fs::read_to_string(expected.path()).unwrap(), contents);
+    assert_eq!(read(&source)["cwd"], old.to_str().unwrap());
+    let repaired = git(&primary, &["worktree", "list", "--porcelain"]);
+    assert!(repaired.contains(target.to_str().unwrap()));
+    assert!(!repaired.contains(old.to_str().unwrap()));
+    assert!(!repaired.contains("prunable"));
+    assert_eq!(unrelated_snapshot(), unaffected);
+
+    // Simulate a killed Git repair after it updated only the forward pointer.
+    fs::write(backlink, original_backlink).unwrap();
+    change(&source, "reject_update", json!(false));
+    let plan = folder_move::pending(&state).unwrap().unwrap().plan;
+    let result = execute(plan, &state, true).await;
+    assert!(matches!(result, Outcome::Complete(_)), "{result:?}");
+    assert_eq!(
+        git(&primary, &["worktree", "list", "--porcelain"]),
+        repaired
+    );
+    assert_eq!(git(&target, &["ls-files", "--stage"]), index);
+    assert_eq!(
+        store.lock(&key).unwrap().read().unwrap(),
+        Some(expected.clone())
+    );
+    assert_eq!(fs::read_to_string(expected.path()).unwrap(), contents);
+    assert_eq!(read(&source)["cwd"], target.to_str().unwrap());
+    assert!(
+        fs::read_to_string(target.join(".git"))
+            .unwrap()
+            .starts_with("gitdir: ../")
+    );
+}
