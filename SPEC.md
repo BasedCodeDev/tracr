@@ -1,0 +1,41 @@
+# Working changes in Git history
+
+- Status: Approved and ready for task breakdown
+- Approval: The user approved this design and its acceptance criteria in the delivery conversation.
+- Worktree: `.worktrees/working-changes`
+- Feature branch: `working-changes`
+- Local merge target: `main`
+
+## User problem
+
+The Git graph marks dirty checkouts, and Folders shows counts. The Git tab has no view of the current changed files or their contents.
+
+## Agreed scope
+
+Add a selectable, read-only **Working changes** row to the Git graph. In zoomed Git, the right pane follows the selected row and shows current working changes.
+
+## Decisions
+
+- **Q1, accepted default.** Show one row for the selected checkout, directly above its HEAD in the newest-first graph. Resolve the checkout from the browsed folder, including its subfolders. The row belongs to that checkout even if other branches have newer commits or another checkout shares the HEAD commit.
+- **Q2, explicit clarification.** The row requires a checkout with a HEAD commit. An unborn repository has no row. An existing checkout with a HEAD commit keeps the row when clean, so it can confirm there are no changes.
+- **Q3, accepted default.** The row is selectable in both the normal and zoomed Git panel. Pressing `z` with the row selected opens the working-changes details.
+- **Q4, accepted default.** Show staged, unstaged, and untracked files and provide a diff for each. A file changed in both the index and the working tree appears in both applicable groups. Ignore files excluded by Git status.
+- **Q5, accepted default.** Selecting a checkout or pressing `f` follows its HEAD commit. Up from that commit or a click selects Working changes. The row is a distinct selection keyed by checkout path. Preserve it across layout changes and updates within the same checkout. Commit actions require a commit selection.
+- **Q6, accepted default.** Focus the right pane with the existing split controls. Enter or a click on a file opens its scrollable diff in that pane. Escape from the diff restores the file list and its selection.
+
+## Data and refresh
+
+- Read file status asynchronously from the checkout root. Use Git's staged comparison (HEAD to index) and unstaged comparison (index to working tree). Show untracked text files as additions and indicate when Git reports binary content. Keep paths literal, including filenames containing spaces or pathspec characters. Use read-only Git commands with external diff and text conversion disabled.
+- Read fresh status when the right pane opens. Reuse worktree and Git metadata invalidation for as-you-work updates, and refresh on the existing manual refresh action. Invalidate on relevant events even when file counts are unchanged. Refresh a visible diff when its file changes, and return to the list if that entry disappears.
+- Key requests and results by checkout and, for diffs, by status group and path. Discard results from superseded requests. Show loading, clean and read-error states. Keep status and diff reads independent of history refresh so the graph stays responsive.
+
+## Acceptance criteria
+
+- **AC1.** A user can select the Working changes row directly above the selected checkout's HEAD in either Git layout, using keyboard or mouse.
+- **AC2.** With Git zoomed, selecting the row shows the selected checkout's current working changes on the right. Zooming from the selected row opens the same view. Selecting a commit again shows that commit's details.
+- **AC3.** The row remains available when a checkout with a HEAD commit becomes clean, and its details show the clean state. An unborn checkout has no row.
+- **AC4.** The file list reflects staged, unstaged, and untracked changes. A file with both staged and unstaged edits appears in both groups and exposes the corresponding diff from each entry.
+- **AC5.** Checkout changes and `f` select HEAD. A linked or detached checkout displays its own files even when another checkout shares its commit. Normal commit and session rows keep their actions.
+- **AC6.** Enter or a click opens the file diff on the right. Escape restores the file list at that file. The Git graph and Working changes selection remain visible.
+- **AC7.** While inspecting changes, edit a file twice without changing the file counts, stage it, then commit it. The view reflects the changed diff, new group and clean state. A manual refresh also reloads the view.
+- **AC8.** Rapid selection changes and checkout switches never display a stale result from another checkout or file. A status or diff read failure appears in the details pane and leaves Git navigation usable.
