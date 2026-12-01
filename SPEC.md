@@ -2,7 +2,7 @@
 
 Feature branch `session-switch-platform` targets local `main` in Based.Tracr. The starting revision is `4c1def3`.
 
-Status: approved and ready for task breakdown.
+Status: verified for local closeout.
 
 The user authorized the complete design by invoking `based:based-code` in response to the final approval request.
 
@@ -49,3 +49,29 @@ platforms remains deferred.
 ## Deferred decision
 
 - **Q11 (original session navigation spec).** Whether Swap Here and Spectate here should remain available when the controlling view is known and its platform cannot focus it.
+
+## Integrated verification
+
+Reviewed clean feature tip `d8481e868a050b4a50506571f3ce7599430145bc`
+against local `main` at `4c1def31420e799ef4d7357f1435a7786af51d87`.
+
+| Criterion | Evidence |
+|---|---|
+| AC-1 | Manual open and Next attention use the same focus call. The UI carries registrations without reading native identities or versions. |
+| AC-2 | The Linux fixtures cover exact Hyprland and Herdr identity, confirmation, and revalidation before dispatch. Live manual and Next attention requests focused the exact Foot window on another workspace. The next key reached the running session. |
+| AC-3 | The alternate adapter runs both production routing paths through successful activation, a host view change after selection, and unconfirmed activation. Existing fallback and input ownership checks passed. |
+| AC-4 | The host wire fixture compares the existing Linux payload and registration bytes. Mixed previous and refactored binaries shared a real host and focused the owning window in both launch orders. Adapter selection and compatibility remain in the focus layer. |
+| AC-5 | The maintainer guide documents discovery, registration, activation and revalidation, and which shared checks to run. |
+
+Format, build, strict all-target Clippy, 515 Rust tests, and 61
+Python tests passed. Ten Rust tests were ignored by the existing suite.
+The offline runner passed 34 of 42 stages on both the baseline and the
+feature. The other eight PTY checks failed at the same assertions on
+both trees. Those checks covered Git lifecycle, Git sessions, inline
+resize, the terminal-sharing picker title, session release, and worktree
+creation, overlay, and discard. The feature met its acceptance criteria.
+
+Short canonical temporary directories kept fixture sockets within the
+Unix path limit and made the baseline comparison reproducible.
+The live Hyprland fixtures waited for the target to register before
+sending input, then restored the original desktop focus.
