@@ -4121,6 +4121,12 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
                 ));
             }
         }
+        if matches!(
+            selected_git_context(browser),
+            Some(crate::git_discovery::Outcome::Repository { root: Some(_), .. })
+        ) {
+            entries.push((CreateProject, "Folders", "", "Create project"));
+        }
         entries.push((CreateWorktree, "Folders", "w", "Create worktree"));
         if folder_child.is_none()
             && let Some(selected) = crate::worktree_discard_ui::selected(browser)
@@ -4153,7 +4159,6 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
             selected_git_context(browser),
             Some(crate::git_discovery::Outcome::Repository { root: Some(_), .. })
         ) {
-            entries.push((CreateProject, "Git", "", "Create project"));
             entries.push((OpenProjectTranscripts, "Git", "", "Shared transcripts"));
             if !creation_sources(browser).is_empty() {
                 entries.push((NewProjectSession, "Git", "", "New project session"));
@@ -7207,7 +7212,14 @@ async fn handle_project_action(action: Action, browser: &mut Browser, view: &mut
         root: Some(root),
     }) = selected_git_context(browser)
     else {
-        view.message = Some("Select a Git checkout first.".into());
+        view.message = Some(
+            if action == Action::CreateProject {
+                "Select a folder inside a Git checkout first."
+            } else {
+                "Select a Git checkout first."
+            }
+            .into(),
+        );
         return;
     };
     let root = root.clone();
@@ -12804,7 +12816,7 @@ mod cleanup_tests {
     }
 
     #[tokio::test]
-    async fn git_project_menu_creates_marker_and_launches_in_selected_worktree() {
+    async fn folder_project_menu_creates_marker_and_launches_in_selected_worktree() {
         use crate::git_discovery::{Outcome, Ownership};
         use crate::project::tests::git_fixture;
 
@@ -12832,10 +12844,12 @@ mod cleanup_tests {
         );
 
         let mut browser = entry_fixture(0, 1);
-        browser.open_folder(folder.clone());
+        let nested = folder.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        browser.open_folder(nested.clone());
         let repository = crate::git::resolve_directory(&folder).await.unwrap();
         browser.ownership.insert(
-            folder.clone(),
+            nested,
             Ownership {
                 generation: browser.git_generation,
                 outcome: Some(Outcome::Repository {
@@ -12845,13 +12859,16 @@ mod cleanup_tests {
                 previous: None,
             },
         );
-        let mut view = View {
-            git_focus: true,
-            ..folder_view()
-        };
+        let mut view = folder_view();
+        assert!(
+            menu_entries(&browser, &view)
+                .iter()
+                .any(|entry| entry.command == Command::CreateProject)
+        );
+        view.git_focus = true;
         let entries = menu_entries(&browser, &view);
         assert!(
-            entries
+            !entries
                 .iter()
                 .any(|entry| entry.command == Command::CreateProject)
         );
@@ -12860,6 +12877,7 @@ mod cleanup_tests {
                 .iter()
                 .any(|entry| entry.command == Command::NewProjectSession)
         );
+        view.git_focus = false;
 
         let legacy = folder.join(".tracr-preview.toml");
         let launcher = folder.join(".aiproj/launcher");
@@ -12892,6 +12910,7 @@ mod cleanup_tests {
         handle_project_action(Action::CreateProject, &mut browser, &mut view).await;
         assert!(view.error_dialog.is_none());
 
+        view.git_focus = true;
         let action = execute_command(Command::NewProjectSession, &mut browser, &mut view);
         assert_eq!(action, Action::NewProjectSession);
         handle_project_action(action, &mut browser, &mut view).await;
