@@ -1,6 +1,7 @@
 # Working changes in the Git graph
 
-- Status: Awaiting design approval
+- Status: Approved and ready for implementation
+- Approval: The user approved the revised design, including the file-list-only dialog.
 - Worktree: `.worktrees/working-changes`
 - Feature branch: `working-changes`
 - Local merge target: `main`
@@ -34,4 +35,4 @@ The current implementation displays a single text row above the browsed checkout
 
 ## Prior tasks and verification
 
-Tasks 1 and 3 require review against the revised graph and information behavior before implementation resumes. The previous graph and terminal acceptance results covered only the selected checkout's node and cannot verify AC1–AC3 or the new shared-HEAD behavior in AC5. Task 2's checkout-scoped Git reads and the baseline fixture repairs in tasks 4–6 remain relevant. The original review and test results are recorded in `db0a019:SPEC.md`.
+Tasks 1 and 3 are reopened for the revised graph and information behavior. Task 1 is ready. Task 3 depends on the revised graph selection from task 1 and the existing checkout reads from task 2. The previous graph and terminal acceptance results covered only the selected checkout's node and cannot verify AC1–AC3 or the new shared-HEAD behavior in AC5. Task 2's checkout-scoped Git reads and the baseline fixture repairs in tasks 4–6 remain applicable. The original review and test results are recorded in `db0a019:SPEC.md`.

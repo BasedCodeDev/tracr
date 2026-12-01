@@ -1,17 +1,23 @@
-# Task 1 — Select Working changes in the graph
+# Task 1 — Add selectable working-changes nodes for dirty checkouts
 
 - Feature: working-changes
-- Criteria: AC1, AC2 (selection and layout), AC3 (row availability), AC5
-- Dependencies: None
-- Status: done
+- Criteria: AC1, AC2 (selection and layout), AC3, AC5 (graph and navigation), AC7 (node lifecycle and selection)
+- Dependencies: 2
+- Status: ready
 
-Add one checkout-keyed selection immediately above the selected checkout's HEAD. Use the existing displayed checkout context, including folders inside a checkout, linked worktrees and detached HEAD. Keep the row for clean checkouts with a commit and omit it when there is no HEAD commit. Keyboard navigation and mouse selection must work in both layouts, and changing layouts must preserve selection. Keep follow-HEAD behavior and normal commit and session actions. Commit commands must never act on the working-changes row's anchor.
+Reopened after review. Replace the former single row with one connected hollow node per dirty checkout in the displayed repository. Use the worktree inventory and status keyed by checkout path. Insert each node above its own loaded HEAD, including linked and detached checkouts whose HEAD is older than the browsed checkout's HEAD. Show distinct labeled nodes for dirty checkouts that share a HEAD. Clean, bare, and unborn checkouts have no node. Integrate each node with existing graph lanes and keep navigation and hit testing usable for surrounding commit and session rows.
 
-Expose a crate-level TUI helper `selected_working_changes(browser: &Browser, view: &View) -> Option<PathBuf>` within `tui.rs` for task 3. Return the path in both layouts when the row is the active Git selection, and respect the existing Git visibility and stale-preview guards. Task 3 owns the right pane.
+Preserve keyboard and click selection across layout changes and refreshes by checkout path. When the selected checkout becomes clean, select its current HEAD. Use the new HEAD after a commit, even if status and HEAD updates arrive separately. Discarding changes selects the existing HEAD. Keep `f` following the browsed checkout's commit, and keep the browsed folder when inspecting another checkout's node. Commit and session actions retain their usual targets.
 
-Verify keyboard and mouse paths, zoom persistence, checkout switching, unborn checkout omission, and a detached or linked checkout sharing HEAD. Run focused `git_sessions` and relevant TUI unit tests.
+Keep the `selected_working_changes(browser, view) -> Option<PathBuf>` entry point for task 3. Return the selected node's checkout in either layout, using the existing Git visibility and stale-preview guards. Task 3 owns file details and their through-UI acceptance.
 
-## Attempts
+Verify a dirty sibling at an older commit while browsing main, dirty worktrees sharing HEAD, no nodes for clean and unborn checkouts, keyboard and mouse selection, zoom persistence, and selection after both commit and discard. Run the focused graph, rendering, and TUI tests. Keep the Git lifecycle fixture's clean HEAD navigation assertions aligned with the revised row rules.
+
+## Revised attempt
+
+- Branch, worktree, checks, and landed commit to be recorded during implementation.
+
+## Original attempt
 
 - Branch: `based-task/working-changes/task-1`
 - Worktree: `/home/seb/Work/Based.Tracr/.worktrees/working-changes-task-1`

@@ -1,17 +1,21 @@
-# Task 3 — Inspect live file changes in zoom
+# Task 3 — Inspect the selected checkout's live file list
 
 - Feature: working-changes
-- Criteria: AC2, AC3, AC4, AC6, AC7, AC8
+- Criteria: AC2, AC4, AC5 (checkout isolation), AC6, AC7 (live lists), AC8
 - Dependencies: 1, 2
-- Status: done
+- Status: blocked
 
-Show the working-changes details in the zoomed Git right pane while the checkout-keyed row is selected. Integrate keyboard and mouse focus, group file entries, and open a scrollable file diff in place. Escape restores the list selection. Provide loading, clean and error states. Read on opening and on invalidation, refresh an open diff, return to the list when its entry disappears, and discard superseded results. Restore the usual commit tabs when returning to a commit selection. Keep graph navigation responsive.
+Reopened after review. In normal Git, route `i` on a working-changes node to a read-only file-list dialog. In zoomed Git, selecting the node retargets the existing right pane and `i` focuses it. Identify the checkout from the selected node even when the browsed folder belongs to another worktree. Group staged, unstaged, and untracked files, retaining both entries when one path is partially staged. Use the existing commit details when selection returns to a commit.
 
-The checkout revision is available through `Browser::worktree_status_revision(&self, root: &Path) -> u64`. A completed read with identical counts advances this revision without marking the global views dirty. Check the open pane's revision and task readiness in the idle activity condition so it updates while no input is arriving. Identify a file selection by group and path and use the latest corresponding entry when loading its diff.
+Reuse task 2's checkout reads and revision invalidation for loading, live updates, manual refresh, and read errors. Discard superseded results from another node or file. The normal dialog is file-list only. Use regression checks for the existing zoomed file diff and Escape behavior.
 
-Run focused TUI and backend tests. Use a terminal acceptance fixture for the normal entry point, selection and zoom, partially staged and untracked files, live content edits with unchanged counts, stage and commit transitions, and checkout isolation.
+Update the Working changes PTY fixture to browse main and inspect dirty sibling nodes at their own HEADs, including siblings that share a commit. Exercise keyboard and mouse selection, the normal-view file list, zoom and focus, partially staged and untracked files, edits with unchanged counts, staging, a commit and clean transition, and stale result and read error handling. Run the focused TUI, backend and PTY checks.
 
-## Attempts
+## Revised attempt
+
+- Branch, worktree, checks, and landed commit to be recorded during implementation.
+
+## Original attempt
 
 - Branch: `based-task/working-changes/task-3`
 - Worktree: `/home/seb/Work/Based.Tracr/.worktrees/working-changes-task-3`
