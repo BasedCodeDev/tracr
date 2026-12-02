@@ -19,7 +19,6 @@ const CODING: Scope = 1024 | SELECTED_TEXT;
 const OTHER: Scope = 2048;
 const REPORT: Scope = 4096;
 const HELP: Scope = 8192;
-const ATTENTION_SCREEN: Scope = 16384;
 const SETUP: Scope = 1 << 15;
 const REVIEW: Scope = 1 << 16;
 const DISCARD: Scope = 1 << 17;
@@ -30,8 +29,6 @@ const WORKTREE_PICK: Scope = 1 << 21;
 const GIT_ZOOM: Scope = 1 << 22;
 const PATH_LIST: Scope = 1 << 24;
 const PATH_INPUT: Scope = 1 << 25;
-const ATTENTION_REVISION: Scope = 1 << 26;
-const ATTENTION: Scope = ATTENTION_SCREEN | ATTENTION_REVISION;
 const PATH_PICKER: Scope = PATH_LIST | PATH_INPUT;
 const GIT_HISTORY: Scope = GIT | GIT_ZOOM;
 const FOLDERS: Scope = FOLDER | CHILD;
@@ -40,6 +37,11 @@ const ALL: Scope = !0;
 const SESSIONS_TOGGLE: &str = "sessions.toggle";
 
 fn scope(browser: &Browser, view: &View) -> Scope {
+    match view.checkout_modal() {
+        Some(Modal::CheckoutSetup) => return SETUP,
+        Some(Modal::CheckoutReview) => return REVIEW,
+        _ => {}
+    }
     match view.workflow_modal() {
         Some(Modal::OpenSessions(_)) => OPEN,
         Some(Modal::Search) => SEARCH,
@@ -69,8 +71,6 @@ fn scope(browser: &Browser, view: &View) -> Scope {
         Some(Modal::FolderMove(m)) if m.recovery => MOVE_RECOVERY,
         Some(Modal::Relink(m)) if m.recovery && m.preview.is_some() => MOVE_RECOVERY,
         Some(_) => OTHER,
-        None if attention::revision_prompt(view) => ATTENTION_REVISION,
-        None if view.attention.enabled => ATTENTION_SCREEN,
         None if view.checkout_preview.has_dialog() => SETUP,
         None if view.review_captures_input() => REVIEW,
         None if view.terminal_focused() && view.terminals.borrow().active.is_some() => {
@@ -116,15 +116,14 @@ fn catalog() -> Vec<Binding> {
     };
     add(
         "Global",
-        ALL & !ATTENTION,
+        ALL,
         "drawer.toggle",
         "Toggle Tracr drawer",
         "Alt+`",
     );
-    add("Global", ALL, "attention.next", "Next attention", "Alt+~");
     add(
         "Global",
-        BROWSE | CODING | ATTENTION | OPEN,
+        BROWSE | CODING | OPEN,
         SESSIONS_TOGGLE,
         "Toggle Open sessions picker",
         "Alt+g",
@@ -508,14 +507,6 @@ fn catalog() -> Vec<Binding> {
         "Scroll details down",
         "Down|j",
     );
-    add("Attention", ATTENTION, "attention.done", "Done", "F7");
-    add(
-        "Attention",
-        ATTENTION,
-        "attention.queue",
-        "Exit Attention mode",
-        "Shift+F5|Alt+`",
-    );
     add(
         "Git",
         GIT_ZOOM,
@@ -773,6 +764,9 @@ impl Bindings {
                 .ok_or("Expected [keybindings] table")?
                 .iter()
             {
+                if matches!(id, "attention.next" | "attention.done" | "attention.queue") {
+                    continue;
+                }
                 if !ROWS.iter().any(|r| r.id == id) {
                     return Err(format!("Unknown shortcut action {id}"));
                 }
@@ -1557,6 +1551,25 @@ mod tests {
     fn index(id: &str) -> usize {
         ROWS.iter().position(|r| r.id == id).unwrap()
     }
+    #[test]
+    fn retired_attention_bindings_do_not_invalidate_other_overrides() {
+        let bindings = Bindings::from_config(
+            PathBuf::from("tracr.toml"),
+            r#"
+[keybindings]
+"attention.next" = ["F12"]
+"attention.done" = ["F7"]
+"attention.queue" = ["Shift+F5"]
+"session.background" = ["F12"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            bindings.overrides,
+            Overrides::from([("session.background".into(), vec!["F12".into()])])
+        );
+    }
+
     #[test]
     fn two_instances_preserve_unrelated_edits_and_detect_stale_bindings() {
         let dir = tempfile::tempdir().unwrap();

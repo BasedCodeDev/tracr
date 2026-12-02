@@ -1,6 +1,6 @@
 //! Mouse routing uses only geometry and identities from the last completed draw.
 use super::{Action, FolderFilter, FolderPaneRow};
-use super::{Browser, Command, View, attention, execute_command, preview_runtime};
+use super::{Browser, Command, View, execute_command};
 use crate::domain::SessionKey;
 use crossterm::event::{Event, MouseButton, MouseEvent, MouseEventKind as Kind};
 use ratatui::layout::Rect;
@@ -38,7 +38,6 @@ pub(super) enum Target {
     GitCommand(Command),
     Terminal(u64),
     Preview(SessionKey),
-    Attention(attention::Control),
     Actions,
     Bindings,
     Dialog(super::DialogOwner, crate::modal::Control, u64),
@@ -556,14 +555,7 @@ impl Router {
                 Some(execute_command(Command::ToggleDrawer, browser, view))
             }
             Some(Target::PreviewCommand(edit)) if event.kind == Kind::Down(MouseButton::Left) => {
-                if edit {
-                    if let Some(owner) = view.checkout_preview_owner(browser) {
-                        view.checkout_preview.press(owner, true);
-                    }
-                    Some(Action::Continue)
-                } else {
-                    Some(super::preview_shortcut(browser, view))
-                }
+                Some(super::preview_shortcut(browser, view, edit))
             }
             Some(Target::GitCommand(command))
                 if event.kind == Kind::Down(MouseButton::Left) && view.git_zoomed =>
@@ -643,10 +635,6 @@ impl Router {
                 {
                     view.binding_editor = None;
                 }
-                Some(Action::Continue)
-            }
-            Some(Target::Attention(control)) if event.kind == Kind::Down(MouseButton::Left) => {
-                attention::click(control, browser, view);
                 Some(Action::Continue)
             }
             Some(Target::Preview(key))
@@ -739,10 +727,7 @@ fn dialog_control(target: &Target, browser: &mut Browser, view: &mut View) -> Op
         }
         Preview => {
             if view.checkout_preview.focus_mouse_control(control) && button {
-                view.checkout_preview
-                    .input(Event::Key(key.into()), |owner| {
-                        preview_runtime(browser, owner)
-                    });
+                view.checkout_preview.input(Event::Key(key.into()));
             }
             return Some(Action::Continue);
         }
@@ -1766,32 +1751,6 @@ mod tests {
         ));
         assert_eq!(browser.selected, Some(key.clone()));
         assert!(browser.saved_session(&key).is_some());
-    }
-
-    #[test]
-    fn attention_footer_only_activates_on_left_press() {
-        let mut browser = entry_fixture(1, 1);
-        let mut view = View::default();
-        view.attention.enabled = true;
-        let mut pointer = Router::default();
-        let mut display = Terminal::new(TestBackend::new(90, 15)).unwrap();
-        pointer.publish(render(&mut display, &browser, &view), &mut view);
-        assert!(
-            !pointer
-                .dispatch(event(Kind::Moved, 1, 14), &mut browser, &mut view)
-                .is_some()
-        );
-        assert!(view.attention.enabled);
-        assert!(
-            pointer
-                .dispatch(
-                    event(Kind::Down(MouseButton::Left), 1, 14),
-                    &mut browser,
-                    &mut view
-                )
-                .is_some()
-        );
-        assert!(!view.attention.enabled);
     }
 
     #[test]

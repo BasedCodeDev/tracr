@@ -2,9 +2,7 @@ use super::{Approval, Location, Recipe};
 use crate::config::{PreviewOverrides, absolute_path, preview_overrides};
 use crate::project::{LAUNCHER, PROJECT_DIR};
 use std::{
-    fs,
-    hash::{DefaultHasher, Hash, Hasher},
-    io,
+    fs, io,
     io::Write,
     os::fd::AsRawFd,
     path::{Path, PathBuf},
@@ -188,14 +186,6 @@ pub(super) struct Settings {
 }
 
 impl Settings {
-    pub(super) fn version(&self) -> u64 {
-        let mut hasher = DefaultHasher::new();
-        self.checkout.locations.hash(&mut hasher);
-        self.shared.hash(&mut hasher);
-        self.local.hash(&mut hasher);
-        hasher.finish()
-    }
-
     pub fn read(checkout: Checkout, config: Option<&Path>) -> Self {
         let snapshot = |path: PathBuf| {
             Snapshot::read(path.clone())

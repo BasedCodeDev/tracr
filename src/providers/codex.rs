@@ -145,46 +145,6 @@ const REVIEW_DEADLINE: Duration = Duration::from_secs(3);
 const REVIEW_TURNS: usize = 5;
 const REVIEW_CHARACTERS: usize = 2_000;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TurnState {
-    InProgress,
-    Completed,
-    Other,
-}
-
-pub(crate) struct LatestTurn {
-    pub id: String,
-    pub state: TurnState,
-}
-
-pub(crate) async fn latest_turn(
-    binary: &Path,
-    source: &SourceConfig,
-    thread: &str,
-) -> Option<LatestTurn> {
-    timeout(REVIEW_DEADLINE, async {
-        let mut rpc = Rpc::start(binary, &source.home).await.ok()?;
-        let result = rpc.call(
-            "thread/turns/list",
-            json!({"threadId":thread, "itemsView":"notLoaded", "limit":1, "sortDirection":"desc"}),
-        ).await.ok()?;
-        let turn = result["data"].as_array()?.first()?;
-        let id = turn["id"].as_str().filter(|id| !id.is_empty())?;
-        let state = match turn["status"].as_str()? {
-            "completed" => TurnState::Completed,
-            "inProgress" => TurnState::InProgress,
-            _ => TurnState::Other,
-        };
-        Some(LatestTurn {
-            id: id.into(),
-            state,
-        })
-    })
-    .await
-    .ok()
-    .flatten()
-}
-
 pub(crate) async fn review_reply(
     binary: &Path,
     source: &SourceConfig,

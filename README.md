@@ -295,28 +295,9 @@ focused so the current location is visible. In normal mode, press
 **Alt+backtick** (the key below Escape, no Shift needed) to toggle the drawer.
 The drawer shortcut works while coding and over dialogs.
 
-Press **Alt+~** (Alt+Shift+backtick) or choose **Next attention** in Tracr’s
-Actions menu from the browser, a terminal, or an Attention review. Tracr goes
-to a reachable view that already controls a session in a folder or Git
-worktree. Approval and input requests come before completed turns, oldest
-first within each group. The visit cycle is shared across Tracr views, so
-repeated requests visit other eligible sessions before returning to a previous
-one. A new approval or input request can enter the current cycle immediately.
-When no destination is reachable, Tracr stays where it is and shows a message.
-
-Press **F5** to start a local Attention review and open the preview for the
-active terminal or the session selected in the focused panel. Choose **Launch**
-to run the preview and **Stop preview** to return to the revision prompt.
-**F5** reopens the preview from that prompt. In normal mode, **Shift+F5** edits
-the preview command. During a review, **Shift+F5** or **Alt+backtick** stops the
-running preview and exits Attention mode.
-
-**F7 Done & next** acknowledges the current completed turn across all Tracr
-views, then looks for the next destination. A later completed turn or new
-request makes the session eligible again. Replying, the agent resuming work,
-and new items arriving all leave focus where it is. **Next attention** and
-**Done & next** show the destination’s current terminal or review. Press **F5**
-there to start a review.
+Press **F5** to launch the checkout preview. With the Workspace menu open, F5
+uses the background session’s checkout. Closing the preview returns to the same
+tab and row. **Shift+F5** edits the launcher command.
 
 At 120 columns and 12 rows or larger, the drawer opens on the left and the coding
 area resizes beside it. While browsing sessions, the drawer stays visible and
@@ -660,14 +641,12 @@ Parent folders and worktrees have independent views. **Ctrl+B** returns to
 the folder’s history and keeps the session open. **Ctrl+C** still interrupts
 Codex. **Alt+backtick** toggles the drawer, and keyboard input follows focus.
 
-Press **Alt+G** to open **Open sessions** while browsing, using an agent, or
-at the Attention revision prompt. **O**, **o**, and **g** also open the picker
+Press **Alt+G** to open **Open sessions** while browsing or using an agent. **O**, **o**, and **g** also open the picker
 while browsing. Folders groups open sessions by location, and Git shows them
 below each displayed worktree’s HEAD. A session appears once in each applicable
 view. Newly started sessions join the lists as soon as Tracr verifies their
 identity. Use the arrow keys or **j/k** to select a session, **Enter** to open it,
-or **Alt+G** or **Esc** to go back. Choosing a different session from the
-Attention revision prompt exits Attention mode. To rebind **Alt+G**, look for
+or **Alt+G** or **Esc** to go back. To rebind **Alt+G**, look for
 **Toggle Open sessions picker** in Keyboard shortcuts.
 
 Folders, Sessions, and Git Worktrees group Codex subagents under their parent
@@ -684,7 +663,7 @@ press **m** to move its conversation to a branch checkout in the same repository
 Opening a session from Folders, Sessions, Git Worktrees, search, or
 **Open sessions** uses the same rule. If another eligible Tracr view displays
 and controls it, opening the session focuses that view. The source keeps its
-list, selection, and scroll position. An open dialog or Attention review in
+list, selection, and scroll position. An open dialog in
 the destination stays in place. If the session is already under your control,
 you stay there. If the previous view switched away or closed, opening the
 session locally reuses its running terminal and scrollback.
@@ -696,9 +675,7 @@ choose how to proceed.
 - **Swap Here** exchanges the sessions in the two views, including input
   control. A session behind your picker or Actions menu counts. From an empty
   view, the other view returns to its session list. The views stay in place
-  and the sessions keep their scrollback and pending agent approvals. An
-  Attention review moves with its session at the same step, including the
-  output and controls of any running preview. A pending **Stop session**
+  and the sessions keep their scrollback and pending agent approvals. A pending **Stop session**
   confirmation also moves with its session. The session keeps running until
   you confirm **Stop** in the receiving view.
 - **Spectate here** opens a read-only view for watching, scrolling, and
@@ -984,14 +961,11 @@ launcher in the foreground for the whole review and keep its workers in the
 same process group so Tracr can stop them. Each Tracr instance manages one
 preview.
 
-While the preview is open, the originating terminal shows **Preview running**
-with the session title and the latest completed Codex reply when available.
-Press Enter or F5 to return to prompting, or click **Stop preview**.
-The popup closes immediately. A brief **Stopping preview…** status appears
-while Tracr gives the preview process time to exit and cleans up its workers.
-Alt+backtick opens the drawer during review. Switching terminals, starting
-another Codex turn, removing the checkout, or quitting Tracr also stops the
-preview.
+While the preview is open, Tracr shows the checkout path and the latest
+completed Codex reply when available. Escape returns to the previous view
+and leaves the preview running. F5 reopens it. Inside the preview, press
+F5 or select **Stop preview** to stop its process group. Removing the checkout
+or quitting Tracr also stops the preview.
 
 After a normal exit, Tracr briefly shows **Preview complete** when you return
 to the terminal. When the command fails, Tracr shows the end of its output with

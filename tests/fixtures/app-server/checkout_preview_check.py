@@ -12,7 +12,6 @@ import tomllib
 from pty_support import Terminal, fixture_daemon
 
 F5 = b'\x1b[15~'
-ALT_BACKTICK = b'\x1b`'
 EDIT = b'\x1b[15;2~'
 F5_REPEAT = b'\x1b[15;1:2~'
 F5_RELEASE = b'\x1b[15;1:3~'
@@ -153,16 +152,6 @@ while True:
         terminal.expect('>[ Save & launch ]')
         terminal.send(b'\r')
 
-    def exit_attention(terminal, key=ALT_BACKTICK):
-        terminal.expect('Exit Attention mode')
-        terminal.send(key)
-        terminal.wait(lambda: 'Exit Attention mode' not in terminal.text())
-
-    def launch_from_editor(terminal):
-        terminal.send(EDIT)
-        terminal.expect('Edit preview')
-        save_and_launch(terminal)
-
     def turn(turn_id, status, text):
         return dict(id=turn_id, status=status, items=[
             dict(id=turn_id, type='agentMessage', text=text, phase='final_answer')
@@ -199,11 +188,12 @@ while True:
         terminal.expect('Task first')
         assert not (home / 'launch.json').exists()
         command_path.unlink()
+        terminal.send(b'o')
+        terminal.expect('Open sessions (1)')
         terminal.send(F5)
         terminal.expect('Set up preview')
         terminal.expect('Shared project')
-        terminal.expect('Exit Attention mode')
-        terminal.expect('COMPOSER first')
+        assert not (home / 'launch.json').exists()
         paste(terminal, '"unclosed')
         terminal.expect('Close the quote')
         terminal.send(b'\x15')
@@ -214,9 +204,19 @@ while True:
         save_and_launch(terminal)
         setup = preview_moment(terminal, 'setup')
         assert setup['args'] == ['雪 and spaces', '']
-        assert '--remote' in json.loads((home / 'launch.json').read_text())['args']
+        assert not (home / 'launch.json').exists()
         assert 'command = ["python3", "./preview.py", "setup", "雪 and spaces", ""]' in command_path.read_text()
-        exit_attention(terminal, EDIT)
+        terminal.send(b'\x1b')
+        terminal.expect('Open sessions (1)')
+        assert running(setup['leader'])
+        terminal.send(b'\r')
+        terminal.wait((home / 'launch.json').exists)
+        terminal.expect('F5 Preview')
+        assert '--remote' in json.loads((home / 'launch.json').read_text())['args']
+        terminal.send(F5)
+        terminal.expect('Preview running')
+        assert running(setup['leader'])
+        terminal.send(F5)
         stopped(terminal, setup)
         terminal.expect('F5 Preview')
         record.unlink()
@@ -298,7 +298,7 @@ while True:
         assert lines[session_row].index('Task first') == border + 3
         terminal.send(b'\x1b[19~\t')  # F8 leaves the review open.
         terminal.expect('>[ Cancel ]')
-        exit_attention(terminal)
+        terminal.send(b'\x1b')
         terminal.wait(lambda: 'Launch checkout preview?' not in terminal.text())
         assert not record.exists()
 
@@ -307,7 +307,7 @@ while True:
         terminal.expect('Launch checkout preview?')
         terminal.expect('Loading review notes')
         cancelled_pid = review_pid(terminal, 'cancelled')
-        exit_attention(terminal)
+        terminal.send(b'\x1b')
         terminal.wait(lambda: not running(cancelled_pid))
         assert not record.exists()
 
@@ -330,7 +330,8 @@ while True:
         terminal.send(F5_REPEAT + F5_RELEASE + b'\x1b[O\x1b[I')
         terminal.expect('Preview running')
         terminal.expect('Loading review notes')
-        assert any('feature' in terminal.line(i).partition('Task first')[2] for i in range(terminal.dimensions[0]))
+        assert any(str(checkout) in terminal.line(i) or 'feature' in terminal.line(i)
+                   for i in range(terminal.dimensions[0]))
         assert running(first['leader'])
         (home / 'review-first.release').touch()
         terminal.expect('What to review')
@@ -346,7 +347,6 @@ while True:
         terminal.send(b'\x1b[5~' * 20)
         terminal.expect('Component: Preview')
         terminal.expect('>[ Stop preview ]')
-        assert 'feature' not in terminal.line(0)
         assert all(text not in terminal.text() for text in ('Session details', 'Checkout', 'window switcher'))
         terminal.resize(24, 80)
 
@@ -364,7 +364,6 @@ while True:
         terminal.send(b'\r')
         expect_stopping(terminal)
         assert running(first['leader'])
-        terminal.send(b'during-cleanup' + ENTER_REPEAT + ENTER_RELEASE)
         stopped(terminal, first)
         terminal.expect('F5 Preview')
         assert received() == before
@@ -404,7 +403,6 @@ while True:
         terminal.expect('F5 Preview')
         assert 'Preview complete' not in terminal.text()
         # The completion hint belongs to the normal terminal footer.
-        exit_attention(terminal)
         terminal.send(b'\x1b[I')
         terminal.expect('Preview complete · F5 Preview')
 
@@ -436,87 +434,29 @@ while True:
         save_and_launch(terminal)
         revised = preview_moment(terminal, 'live')
         settings('active')
-        stopped(terminal, revised)
+        terminal.send(b'\x1b')
+        terminal.wait(lambda: 'Preview running' not in terminal.text())
         terminal.expect('F5 Preview')
+        terminal.send(b'continue-coding')
+        terminal.wait(lambda: b'continue-coding' in received())
+        assert running(revised['leader'])
 
+        # A running preview survives a local session switch in the same Tracr.
         settings()
-        record.unlink()
-        exit_attention(terminal)
-        launch_from_editor(terminal)
-        backgrounded = preview_moment(terminal, 'live')
-        terminal.send(b'\x1b`')
-        terminal.expect_focus('Folders · ')
         terminal.send(b'\x02')
-        stopped(terminal, backgrounded)
-
-        # Open another terminal and use the drawer's picker to switch to it
-        # directly from the reviewing terminal.
-        terminal.send(b'\x1b`/second\r')
+        terminal.expect('Sessions')
+        terminal.send(b'/second')
+        terminal.expect('Task second')
+        terminal.send(b'\r')
         terminal.wait(lambda: 'second' in json.loads((home / 'launch.json').read_text())['args'])
         terminal.expect('F5 Preview')
-        terminal.send(b'\x02/first\r')
-        terminal.expect('F5 Preview')
-        record.unlink()
-        launch_from_editor(terminal)
-        switched = preview_moment(terminal, 'live')
-        terminal.expect('Preview running')
-        terminal.send(b'\x1b`g')
-        terminal.expect('Open sessions (2)')
-        assert running(switched['leader'])
-        terminal.send(b'\x1b[F\r')
-        stopped(terminal, switched)
-        terminal.expect('F5 Preview')
-
-        # Remembered terminals are not separate Attention destinations.
-        approval = dict(type='active', activeFlags=['waitingOnApproval'])
-        idle = dict(type='idle', activeFlags=[])
-        titles = {session: {'name': f'Task {session}'} for session in ('first', 'second')}
-        completed = turn('already-completed', 'completed', 'Check the ready checkout.')
-        settings(live_threads=dict(first=approval, second=idle), live_metadata=titles,
-                 attention_turns=dict(second=[completed]))
-        terminal.resize(30, 120)
-        terminal.send(ALT_BACKTICK + b'o')
-        terminal.expect('Open sessions (2)')
-        terminal.expect('Approval · Task first')
-        terminal.expect('COMPOSER second')
-        terminal.send(b'\x1b~')
-        terminal.expect('No reachable sessions need attention')
-        assert 'Open sessions (2)' in terminal.text()
-        terminal.send(b'\x1b')
-        terminal.wait(lambda: 'Open sessions (2)' not in terminal.text())
-        terminal.action('Next attention')
-        terminal.expect('No reachable sessions need attention')
-        terminal.send(ALT_BACKTICK)
-        terminal.expect('COMPOSER second')
-        assert 'Launch checkout preview?' not in terminal.text()
-
-        record.unlink(missing_ok=True)
-        command_path.write_text('command = ["python3", "./preview.py", "live", "ready"]\n')
+        assert running(revised['leader'])
         terminal.send(F5)
-        terminal.expect('Launch checkout preview?')
-        terminal.expect('Check the ready checkout.')
-        approve(terminal)
-        manual = preview_moment(terminal, 'live')
-        assert manual['args'] == ['ready']
         terminal.expect('Preview running')
-        terminal.send(b'\x1b[96;4u\x1b[96;4:2u\x1b[96;4:3u')
-        terminal.expect('No reachable sessions need attention')
-        assert 'Preview running' in terminal.text()
-        footer_row = terminal.dimensions[0] - 1
-        actions = terminal.line(footer_row).index(' Actions ')
-        click(terminal, actions + 1, footer_row)
-        terminal.expect('Actions & shortcuts')
-        terminal.send(b'Next attention\r')
-        terminal.wait(lambda: 'Actions & shortcuts' not in terminal.text())
-        assert 'Preview running' in terminal.text()
-        terminal.send(F5)
-        stopped(terminal, manual)
-        terminal.expect('Request a revision')
-        terminal.send(b'\x1b[18~')
-        terminal.expect('No reachable sessions need attention')
-        assert 'COMPOSER second' in terminal.text()
+        assert json.loads(record.read_text())['leader'] == revised['leader']
+        click_stop(terminal)
+        stopped(terminal, revised)
         terminal.expect('F5 Preview')
-        settings()
     finally:
         terminal.close()
 
@@ -547,7 +487,7 @@ while True:
         assert overridden['args'] == preview_args[3:]
         git(main, 'worktree', 'remove', '--force', str(checkout))
         stopped(terminal, overridden)
-        terminal.wait(lambda: 'Exit Attention mode' not in terminal.text())
+        terminal.wait(lambda: 'Preview running' not in terminal.text())
     finally:
         terminal.close()
 

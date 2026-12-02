@@ -28,7 +28,6 @@ use std::{
 const TERMINAL_UPDATE_WARNING: &str =
     "Terminal updates degraded · Reopen Tracr to restore notifications";
 
-mod attention;
 pub(crate) mod bindings;
 pub(crate) mod mouse;
 mod project_transcripts;
@@ -646,8 +645,6 @@ pub struct View {
     #[doc(hidden)]
     pub session_create_folder: Option<FolderFilter>,
     pub drawer_reminder: std::cell::Cell<DrawerReminder>,
-    #[doc(hidden)]
-    pub attention: attention::Attention,
     // Keyboard focus / explicit opening; wide session browsing also pins visibility.
     pub drawer_open: bool,
     pub drawer_git: bool,
@@ -758,7 +755,6 @@ impl Default for View {
             selected_session_terminal: None,
             session_create_folder: None,
             drawer_reminder: Default::default(),
-            attention: Default::default(),
             drawer_open: Default::default(),
             drawer_git: Default::default(),
             dialog_area: Default::default(),
@@ -1166,9 +1162,7 @@ impl View {
         }
         match self.workflow_modal() {
             Some(Modal::TranscriptDraft(_)) => {}
-            None if !self.attention.enabled
-                && !self.checkout_preview.has_dialog()
-                && !self.review_captures_input() => {}
+            None if !self.checkout_preview.has_dialog() && !self.review_captures_input() => {}
             _ => return false,
         }
         self.transcript_drafts
@@ -1237,25 +1231,23 @@ impl View {
         }
     }
 
+    fn checkout_modal(&self) -> Option<Modal<'_>> {
+        if !matches!(self.workflow_modal(), None | Some(Modal::OpenSessions(_))) {
+            return None;
+        }
+        if self.checkout_preview.checkout_dialog() {
+            Some(Modal::CheckoutSetup)
+        } else if self.checkout_preview.checkout_run_visible() {
+            Some(Modal::CheckoutReview)
+        } else {
+            None
+        }
+    }
+
     fn dialog_owner(&self) -> Option<DialogOwner> {
-        if let Some(modal) = self.workflow_modal() {
-            return modal.control_owner(self);
-        }
-        if self.attention.enabled {
-            return Modal::Attention.control_owner(self);
-        }
-        if self.terminal_focused() {
-            if self.checkout_preview.has_dialog() {
-                return Some(DialogOwner::Preview);
-            }
-            if self
-                .checkout_preview
-                .shows_review(self.terminals.borrow().active)
-            {
-                return Some(DialogOwner::Review);
-            }
-        }
-        None
+        self.checkout_modal()
+            .or_else(|| self.workflow_modal())?
+            .control_owner()
     }
 
     fn list_surface(&self) -> Option<mouse::Surface> {
@@ -1286,10 +1278,7 @@ impl View {
     }
 
     fn review_captures_input(&self) -> bool {
-        self.terminal_focused()
-            && self
-                .checkout_preview
-                .owns_review(self.terminals.borrow().active)
+        matches!(self.checkout_modal(), Some(Modal::CheckoutReview))
     }
 
     fn checkout_preview_owner(&self, browser: &Browser) -> Option<crate::checkout_preview::Owner> {
@@ -1299,7 +1288,6 @@ impl View {
             .open_terminals()
             .find(|terminal| terminal.id == id)?;
         (!terminal.is_closing()).then(|| crate::checkout_preview::Owner {
-            id,
             key: terminals.context_key(terminal, browser).cloned(),
             folder: terminal.folder.clone(),
         })
@@ -2027,8 +2015,6 @@ fn browser_footer(_area: Rect, browser: &Browser, view: &View) -> (String, u16) 
     }
     let message = if view.preparing {
         "Preparing resume… Esc cancels".into()
-    } else if let Some(notice) = view.attention.notice() {
-        notice.into()
     } else {
         view.message
             .as_ref()
@@ -2041,11 +2027,6 @@ fn browser_footer(_area: Rect, browser: &Browser, view: &View) -> (String, u16) 
         } else {
             message
         };
-    let message = match (view.attention.enabled, message.is_empty()) {
-        (true, true) => attention::ENABLED_LABEL.into(),
-        (true, false) => format!("{} | {message}", attention::ENABLED_LABEL),
-        (false, _) => message,
-    };
     let height = u16::from(!message.is_empty());
     (message, height)
 }
@@ -2158,7 +2139,6 @@ fn git_session_spans(
 }
 
 enum Modal<'a> {
-    Attention,
     Bindings(&'a bindings::Editor),
     CheckoutSetup,
     CheckoutReview,
@@ -2204,7 +2184,7 @@ enum DialogOwner {
     Help,
 }
 impl Modal<'_> {
-    fn control_owner(&self, view: &View) -> Option<DialogOwner> {
+    fn control_owner(&self) -> Option<DialogOwner> {
         Some(match self {
             Self::OpenSessions(_) => DialogOwner::OpenSessions,
             Self::SessionJumpFailure(_) => DialogOwner::SessionJumpFailure,
@@ -2212,14 +2192,6 @@ impl Modal<'_> {
             Self::ProjectTranscripts(_) | Self::TranscriptDraft(_) => return None,
             Self::CheckoutSetup => DialogOwner::Preview,
             Self::CheckoutReview => DialogOwner::Review,
-            Self::Attention if view.checkout_preview.has_dialog() => DialogOwner::Preview,
-            Self::Attention
-                if view
-                    .checkout_preview
-                    .shows_review(view.terminals.borrow().active) =>
-            {
-                DialogOwner::Review
-            }
             Self::TerminalRecovery(_) => DialogOwner::TerminalRecovery,
             Self::Error(_) => DialogOwner::Error,
             Self::SessionRelease(_) => DialogOwner::SessionRelease,
@@ -2256,27 +2228,8 @@ fn draw_frame(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mut 
 
     let active = view.terminals.borrow().active;
     let fullscreen_terminal = !view.drawer_open && active.is_some();
-    let modal = if let Some(modal) = view.workflow_modal() {
-        Some(modal)
-    } else if view.attention.enabled && attention::shows_modal(view) {
-        Some(Modal::Attention)
-    } else if view.attention.enabled {
-        attention::draw_focus(frame, browser, view, hits);
-        return;
-    } else if fullscreen_terminal && view.checkout_preview.has_dialog() {
-        Some(Modal::CheckoutSetup)
-    } else if fullscreen_terminal && view.checkout_preview.shows_review(active) {
-        Some(Modal::CheckoutReview)
-    } else {
-        None
-    };
-
-    if (view.open_sessions.is_some() || view.help)
-        && view.attention.reviewing()
-        && fullscreen_terminal
-    {
-        attention::draw_focus(frame, browser, view, hits);
-    } else if fullscreen_terminal {
+    let modal = view.checkout_modal().or_else(|| view.workflow_modal());
+    if fullscreen_terminal {
         draw_fullscreen_terminal(frame, browser, view, modal.is_none(), hits);
     } else {
         draw_browser(frame, browser, view, hits);
@@ -2299,7 +2252,7 @@ fn draw_frame(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mut 
             view.terminal_background,
             Some(&view.activity_animation),
             |frame| {
-                if let Some(owner) = modal.control_owner(view) {
+                if let Some(owner) = modal.control_owner() {
                     let controls = crate::modal::collect_controls(|| {
                         draw_modal(frame, browser, view, modal, hits)
                     });
@@ -2342,15 +2295,6 @@ fn draw_frame(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mut 
                 }
             },
         );
-        if let Some(notice) = view.attention.notice() {
-            let width = area.width.min(notice.len() as u16);
-            if area.height > 0 && width > 0 {
-                frame.render_widget(
-                    Paragraph::new(notice).style(Style::default().fg(Color::Cyan).bg(Color::Black)),
-                    Rect::new(area.right() - width, area.y, width, 1),
-                );
-            }
-        }
     }
 }
 
@@ -2365,12 +2309,7 @@ fn draw_fullscreen_terminal(
     if area.height >= 4 {
         area.height -= 1;
         let mut bar = Rect::new(area.x, area.bottom(), area.width, 1);
-        let preview = view
-            .terminals
-            .borrow()
-            .active
-            .map(|id| view.checkout_preview.label(id))
-            .unwrap_or_default();
+        let preview = view.checkout_preview.label();
         let controls = [
             ("[Drawer]", Some(mouse::Target::Drawer)),
             ("Actions", Some(mouse::Target::Actions)),
@@ -2433,19 +2372,10 @@ fn draw_fullscreen_terminal(
         }
     }
     let mut terminals = view.terminals.borrow_mut();
-    let reviewing = view.checkout_preview.owns_review(terminals.active);
-    let label = (!reviewing)
-        .then(|| terminals.active_folder())
-        .flatten()
+    let label = terminals
+        .active_folder()
         .and_then(|folder| crate::inline_terminal::WorktreeLabel::for_folder(browser, &folder));
-    terminals.draw_with_worktree(
-        frame,
-        area,
-        focused && !reviewing,
-        false,
-        label.as_ref(),
-        None,
-    );
+    terminals.draw_with_worktree(frame, area, focused, false, label.as_ref(), None);
     let mut reminder = view.drawer_reminder.get();
     let visible = reminder.visible(
         std::time::Instant::now(),
@@ -2457,22 +2387,6 @@ fn draw_fullscreen_terminal(
             Paragraph::new(view.bindings.hint("drawer.toggle", "Alt+`"))
                 .style(Style::default().fg(Color::DarkGray).bg(Color::Black)),
             Rect::new(area.x + 4, area.y + 2, area.width.saturating_sub(4), 1),
-        );
-    }
-    if focused
-        && let Some(notice) = view
-            .attention
-            .notice()
-            .or(view.attention.enabled.then_some(attention::ENABLED_LABEL))
-    {
-        frame.render_widget(
-            Paragraph::new(notice).style(Style::default().fg(Color::Cyan).bg(Color::Black)),
-            Rect::new(
-                area.x,
-                area.y,
-                area.width.min(notice.len() as u16),
-                area.height.min(1),
-            ),
         );
     }
 }
@@ -2918,21 +2832,39 @@ fn draw_modal(
 ) {
     let hint = |s: &str| view.bindings.footer(browser, view, s);
     match modal {
-        Modal::Attention => attention::draw_focus(frame, browser, view, hits),
         Modal::Bindings(editor) => editor.draw(frame, &view.bindings, hits),
-        Modal::CheckoutSetup => view.checkout_preview.draw_dialog(frame, &hint),
+        Modal::CheckoutSetup => {
+            if let Some(owner) = view.checkout_preview.checkout_owner() {
+                let title = owner
+                    .key
+                    .as_ref()
+                    .and_then(|key| browser.session_record(key))
+                    .map_or_else(
+                        || owner.folder.display().to_string(),
+                        |session| session.title.clone(),
+                    );
+                view.checkout_preview.draw_review_dialog(
+                    frame,
+                    &title,
+                    view.checkout_preview.checkout_branch(browser),
+                    &hint,
+                );
+            } else {
+                view.checkout_preview.draw_dialog(frame, &hint);
+            }
+        }
         Modal::PreparingResume => {
             let inner = crate::modal::shell(frame, "Preparing resume", 42, 5);
             frame.render_widget(Paragraph::new("Esc cancels"), inner);
         }
         Modal::CheckoutReview => {
-            let terminals = view.terminals.borrow();
-            let title = terminals
-                .open_terminals()
-                .find(|terminal| Some(terminal.id) == terminals.active)
-                .map(|terminal| terminals.display_title(terminal, browser));
-            view.checkout_preview
-                .draw_review(frame, title.as_deref().unwrap_or(""), None);
+            if let Some(root) = view.checkout_preview.checkout_root() {
+                view.checkout_preview.draw_review(
+                    frame,
+                    &root.display().to_string(),
+                    view.checkout_preview.checkout_branch(browser),
+                );
+            }
         }
         Modal::TerminalRecovery(dialog) => dialog.draw_with_hints(frame, &hint),
         Modal::Error(dialog) => {
@@ -3857,7 +3789,6 @@ pub(crate) fn render_picker(
 enum Command {
     Bindings,
     ToggleDrawer,
-    NextAttention,
     MoveToSession(u64),
     SwapSession(u64, crate::terminal_host::SwapSource),
     SpectateSession(u64),
@@ -3944,7 +3875,6 @@ fn available_when_folders_hidden(command: Command) -> bool {
         Command::Bindings
             | Command::FolderToggle
             | Command::OpenSessions
-            | Command::NextAttention
             | Command::MoveToSession(_)
             | Command::SwapSession(..)
             | Command::SpectateSession(_)
@@ -4323,7 +4253,6 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
         }
     }
     entries.push((ToggleDrawer, "Navigation", "Alt+`", "Toggle Tracr drawer"));
-    entries.push((NextAttention, "Navigation", "Alt+~", "Next attention"));
     if view.browser_drawer_pinned() {
         for entry in &mut entries {
             if entry.0 == ToggleDrawer || (entry.0 == GitReturn && !view.git_zoomed) {
@@ -6478,7 +6407,6 @@ pub enum Action {
     Quit,
     Refresh,
     ResumeSelected,
-    ResumePreview,
     CancelResume,
     CreateNew(usize),
     ReadProjectTranscript,
@@ -6822,11 +6750,10 @@ fn open_conversation(
         // Do not mutate the browser before an existing session's route is known.
         return session_navigation::open_conversation_terminal(browser, view, id, key);
     }
-    let previous = view.terminals.borrow().active;
     if promote_session_preview(view, &key) {
         let active = view.terminals.borrow().active;
-        if let Some(id) = active.filter(|_| view.message.is_none()) {
-            session_navigation::open_local(browser, view, id, previous);
+        if active.is_some() && view.message.is_none() {
+            session_navigation::open_local(browser, view);
             browser.selected = Some(key);
         }
         return Action::Continue;
@@ -6883,85 +6810,36 @@ fn open_conversation(
     }
 }
 
-fn preview_shortcut(browser: &mut Browser, view: &mut View) -> Action {
-    let selected = if let Some(Modal::OpenSessions(picker)) = view.workflow_modal() {
-        let rows = OpenSessionPicker::rows(browser);
-        let Some(row) = rows.get(picker.selection(&rows)) else {
-            return Action::Continue;
-        };
-        let key = row.session.key.clone();
-        view.open_sessions = None;
-        Some(key)
-    } else if view.modal_open() || view.checkout_preview.has_dialog() {
-        return Action::Continue;
-    } else if view.terminal_focused()
-        && let Some(owner) = view.checkout_preview_owner(browser)
+fn preview_shortcut(browser: &Browser, view: &mut View, edit: bool) -> Action {
+    if view.checkout_preview.has_dialog()
+        || !matches!(view.workflow_modal(), None | Some(Modal::OpenSessions(_)))
     {
-        attention::open_preview(view, owner);
         return Action::Continue;
-    } else {
-        match view.context() {
-            0 => view
-                .folder_child(browser)
-                .and_then(FolderChild::key)
-                .cloned(),
-            1 => {
-                if let Some(id) = view.selected_session_terminal(browser) {
-                    open_session_terminal(browser, view, id);
-                    if view.message.is_none()
-                        && let Some(owner) = view.checkout_preview_owner(browser)
-                    {
-                        attention::open_preview(view, owner);
-                    }
-                    return Action::Continue;
-                }
-                selected_session(browser).map(|session| session.key)
-            }
-            _ => selected_git_session(browser, view).map(|annotation| annotation.session.key),
-        }
-    };
-    let key = match selected {
-        Some(key) => key,
-        None => {
-            if let Some(owner) = view.checkout_preview_owner(browser) {
-                attention::open_preview(view, owner);
-                return Action::Continue;
-            }
-            let Some(session) = selected_session(browser) else {
-                view.message = Some("Select a session to open its preview.".into());
-                return Action::Continue;
-            };
-            session.key
-        }
-    };
-    let hosted = {
-        let terminals = view.terminals.borrow();
-        terminals.hosted_session_id(&key).or_else(|| {
-            terminals
-                .open_terminals()
-                .find(|terminal| terminals.context_key(terminal, browser) == Some(&key))
-                .map(|terminal| terminal.id)
+    }
+    if view.checkout_preview.show_running_checkout() {
+        return Action::Continue;
+    }
+    let target = view
+        .checkout_preview_owner(browser)
+        .map(|owner| (owner.folder, owner.key))
+        .or_else(|| {
+            let key = view
+                .open_sessions
+                .as_ref()
+                .and_then(|picker| picker.selected.clone())
+                .or_else(|| browser.selected.clone())?;
+            Some((browser.session_folder(&key)?.to_owned(), Some(key)))
         })
-    };
-    if let Some(id) = hosted {
-        open_session_terminal(browser, view, id);
-        if view.message.is_none()
-            && let Some(owner) = view.checkout_preview_owner(browser)
-        {
-            attention::open_preview(view, owner);
-        }
-        return Action::Continue;
+        .or_else(|| match &browser.folder {
+            FolderFilter::Path(folder) => Some((folder.clone(), None)),
+            _ => None,
+        });
+    if let Some((folder, key)) = target {
+        view.checkout_preview.press_checkout(folder, key, edit);
+    } else {
+        view.message = Some("Select a checkout to launch its preview.".into());
     }
-    match open_conversation(browser, view, key.clone()) {
-        Action::ResumeSelected => Action::ResumePreview,
-        Action::Continue => {
-            if view.message.is_none() {
-                session_navigation::finish_resume_preview(browser, view, &key);
-            }
-            Action::Continue
-        }
-        action => action,
-    }
+    Action::Continue
 }
 
 fn focus_sessions_at_folder(browser: &mut Browser, view: &mut View, folder: &Path) {
@@ -7154,14 +7032,6 @@ fn show_session_terminal(browser: &mut Browser, view: &mut View) {
         && !matches!(&browser.folder, FolderFilter::Path(path) if path == &folder)
     {
         open_session_folder(browser, &folder);
-    }
-}
-
-// F5 and the legacy Attention review workflow intentionally open in this view.
-fn open_session_terminal(browser: &mut Browser, view: &mut View, id: u64) {
-    open_terminal(view, id);
-    if view.message.is_none() {
-        show_session_terminal(browser, view);
     }
 }
 
@@ -7576,11 +7446,7 @@ fn open_sessions_shortcut(view: &View, key: KeyEvent) -> bool {
     key.code == KeyCode::Char('g')
         && key.modifiers == KeyModifiers::ALT
         && (matches!(view.workflow_modal(), Some(Modal::OpenSessions(_)))
-            || !view.modal_open()
-                && (view.attention.reviewing()
-                    || !view.attention.enabled
-                        && !view.checkout_preview.has_dialog()
-                        && !view.review_captures_input()))
+            || !view.modal_open() && !view.checkout_preview.has_dialog())
 }
 
 fn toggle_open_sessions(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Action {
@@ -7588,16 +7454,6 @@ fn toggle_open_sessions(browser: &mut Browser, view: &mut View, key: KeyEvent) -
         return execute_command(Command::OpenSessions, browser, view);
     }
     Action::Continue
-}
-
-fn attention_shortcut(key: KeyEvent) -> bool {
-    let alt = KeyModifiers::ALT;
-    let alt_shift = alt | KeyModifiers::SHIFT;
-    match key.code {
-        KeyCode::Char('~') => key.modifiers == alt || key.modifiers == alt_shift,
-        KeyCode::Char('`') => key.modifiers == alt_shift,
-        _ => false,
-    }
 }
 
 fn stop_session_key(key: KeyEvent) -> bool {
@@ -7628,18 +7484,14 @@ fn handle_mapped_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> A
     if open_sessions_shortcut(view, key) {
         return toggle_open_sessions(browser, view, key);
     }
-    if key.code == KeyCode::F(5) && key.modifiers == KeyModifiers::NONE {
+    if key.code == KeyCode::F(5)
+        && matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT)
+    {
         return if key.kind == KeyEventKind::Press {
-            preview_shortcut(browser, view)
+            preview_shortcut(browser, view, key.modifiers == KeyModifiers::SHIFT)
         } else {
             Action::Continue
         };
-    }
-    if attention_shortcut(key) {
-        if key.kind == KeyEventKind::Press {
-            return execute_command(Command::NextAttention, browser, view);
-        }
-        return Action::Continue;
     }
     if view.error_dialog.is_some()
         || view.terminal_recovery.is_some()
@@ -8435,10 +8287,6 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
     let previous_context = view.context();
     match command {
         Command::ToggleDrawer => view.toggle_drawer(),
-        Command::NextAttention => {
-            attention::next(browser, view);
-            return Action::Continue;
-        }
         Command::SwapSession(_, source) => {
             if let Some(destination) = view.help_entries.as_ref().and_then(|entries| {
                 entries
@@ -8879,7 +8727,6 @@ struct PendingResume {
     origin: FolderFilter,
     task: tokio::task::JoinHandle<Result<crate::domain::ResumeCommand, String>>,
     observed_cwd: Option<std::path::PathBuf>,
-    preview: bool,
 }
 impl Drop for PendingResume {
     fn drop(&mut self) {
@@ -8915,16 +8762,6 @@ fn track_startup_wait(
     } else if let Some(span) = span.take() {
         span.finish("ok", None);
     }
-}
-
-fn preview_runtime(
-    browser: &Browser,
-    owner: &crate::checkout_preview::Owner,
-) -> crate::domain::RuntimeStatus {
-    owner
-        .key
-        .as_ref()
-        .map_or(Default::default(), |key| browser.runtime_status(key))
 }
 
 pub async fn run(browser: Browser) -> Result<(), Box<dyn std::error::Error>> {
@@ -9244,27 +9081,10 @@ pub async fn run_with_browser_settings(
                 view.message.get_or_insert(notice);
                 idle.wake();
             }
-            view.attention.update(&browser, view.terminals.get_mut()).await;
-            if host.borrow().online() {
-                let displayed = session_navigation::manager_display(&view);
-                view.attention.publish(&browser, view.terminals.get_mut(), displayed);
-            }
-            if attention::poll_focus(&browser, &mut view) {
-                idle.wake();
-            }
             if view.checkout_preview.needs_poll() {
                 let review_captures_input = view.review_captures_input();
-                let owner = view.checkout_preview_owner(&browser);
-                let interactive = view.terminal_focused()
-                    || attention::displayed_review(&view).is_some_and(|id| owner.as_ref().is_some_and(|owner| owner.id == id));
-                if view.checkout_preview.update(
-                    owner.as_ref(),
-                    interactive,
-                    outer_focused,
-                    |owner| preview_runtime(&browser, owner),
-                    |owner, root| owner.key.as_ref().and_then(|key| browser.session_folder(key))
-                        .map(|folder| folder.starts_with(root)),
-                ).await {
+                let preview_feedback_visible = outer_focused && view.terminal_focused();
+                if view.checkout_preview.update(preview_feedback_visible).await {
                     idle.wake();
                 }
                 if view.checkout_preview.poll_review(&browser).await {
@@ -9705,23 +9525,17 @@ pub async fn run_with_browser_settings(
                             ));
                         } else {
                             use session_navigation::OpenOutcome;
-                            let previous = view.terminals.borrow().active;
                             let key = &command.session.key;
                             let mut capture_observation = None;
-                            let result = match session_navigation::reuse(&mut browser, &mut view, key, ready.preview) {
+                            let result = match session_navigation::reuse(&mut browser, &mut view, key) {
                                 Some(outcome) => Ok(outcome),
                                 None => {
                                     save_folder(&mut browser, last_folder.as_deref(), &mut view);
                                     capture_observation = Some(crate::capture::Observation::now());
-                                    if ready.preview {
-                                        view.terminals.borrow_mut().launch(&command.launch, Some(key.clone()), command.session.title.clone())
-                                            .map(|()| OpenOutcome::Opened)
-                                    } else {
-                                        session_navigation::launch(
-                                            &mut browser, &mut view, &command.launch, Some(key.clone()),
-                                            command.session.title.clone(), false,
-                                        ).map_err(Into::into)
-                                    }
+                                    session_navigation::launch(
+                                        &mut browser, &mut view, &command.launch, Some(key.clone()),
+                                        command.session.title.clone(), false,
+                                    )
                                 }
                             };
                             match result {
@@ -9733,14 +9547,11 @@ pub async fn run_with_browser_settings(
                                         open_session_folder(&mut browser, &command.cwd);
                                     }
                                     let active = view.terminals.borrow().active;
-                                    if let Some(id) = active {
-                                        session_navigation::open_local(&mut browser, &mut view, id, previous);
+                                    if active.is_some() {
+                                        session_navigation::open_local(&mut browser, &mut view);
                                     }
                                     browser.selected = Some(key.clone());
                                     candidates_dirty |= view.sync_terminal_folders(&mut browser);
-                                    if ready.preview {
-                                        session_navigation::finish_resume_preview(&browser, &mut view, key);
-                                    }
                                 }
                                 Ok(OpenOutcome::Jumped | OpenOutcome::Failed) => (),
                                 Err(error) => view.message = Some(format!("Could not resume Codex: {error}")),
@@ -9785,10 +9596,7 @@ pub async fn run_with_browser_settings(
                     idle.wake();
                 }
                 let stop = session_navigation::displayed_stop(&view, displayed);
-                let review = attention::transfer_review(&view, displayed);
-                if view.terminals.get_mut().publish_view(displayed, stop, review).unwrap_or(false) {
-                    view.attention.publish(&browser, view.terminals.get_mut(), displayed);
-                }
+                let _ = view.terminals.get_mut().publish_view(displayed, stop);
             }
             pointer.publish(hits, &mut view);
             frame_timing.finish("ok", None);
@@ -9815,7 +9623,6 @@ pub async fn run_with_browser_settings(
             }
             idle.deadline = next_age_update(&browser, &view, size.height)
                 .into_iter().chain(view.drawer_reminder.get().deadline).chain(animation_deadline)
-                .chain(view.attention.deadline().filter(|deadline| *deadline > now))
                 .chain(platform_discovery.retry_deadline().filter(|_| host.borrow().online())).min();
             }
             let busy = view.session_preview.borrow().active() || terminal_copy.is_some() || !view.terminals.borrow().is_empty() || browser.loading() || git_discovery.pending() || view.history.loading() || pending.iter().any(Option::is_some) || relink_task.iter().any(Option::is_some) || folder_task.iter().any(Option::is_some)
@@ -9833,8 +9640,7 @@ pub async fn run_with_browser_settings(
             guard.enhanced(input_reader.enhanced())?;
             let review_captures_input = view.review_captures_input();
             let terminal_focus = outer_focused && view.terminal_focused()
-                && !view.checkout_preview.has_dialog() && !review_captures_input
-                && !attention::holds_terminal(&view);
+                && !view.checkout_preview.has_dialog() && !review_captures_input;
             if let Err(error) = view.terminals.borrow_mut().sync_focus(terminal_focus) { view.message = Some(error.to_string()); }
             let backlogged = !review_captures_input && view.terminals.borrow().input_backlogged();
             let notification_fd = host.borrow().notification_fd();
@@ -9859,7 +9665,7 @@ pub async fn run_with_browser_settings(
                     pointer.clear_click();
                     if matches!(incoming, Event::Key(key)
                         if !matches!(key.code, KeyCode::Enter | KeyCode::Char(' ' | '?'))
-                            && !open_sessions_shortcut(&view, key) && !attention_shortcut(key))
+                            && !open_sessions_shortcut(&view, key))
                     {
                         if let Some(surface) = view.list_surface() { view.mouse_scroll.remove(surface); }
                         view.mouse_folder_top = None;
@@ -9888,10 +9694,10 @@ pub async fn run_with_browser_settings(
                         if view.folder_navigation.pending() { view.folder_navigation.deadline = Some(std::time::Instant::now()); }
                         continue;
                     }
-                    if !forward_released_key && let Event::Key(key) = incoming
-                        && attention_shortcut(key)
+                    if matches!(view.checkout_modal(), Some(Modal::CheckoutSetup))
+                        && matches!(incoming, Event::Key(_) | Event::Paste(_))
                     {
-                        handle_mapped_key(&mut browser, &mut view, key);
+                        view.checkout_preview.input(incoming);
                         continue;
                     }
                     if !forward_released_key && let Event::Key(key) = &incoming
@@ -9900,28 +9706,10 @@ pub async fn run_with_browser_settings(
                         toggle_open_sessions(&mut browser, &mut view, *key);
                         continue;
                     }
-                    if !forward_released_key && (attention::exit_shortcut(&incoming, &mut view) || !view.modal_open() && attention::focus_input(&incoming, &browser, &mut view)) {
-                        continue;
-                    }
-                    if view.checkout_preview.has_dialog() && !view.modal_open() {
-                        view.checkout_preview.input(incoming, |owner| preview_runtime(&browser, owner));
-                        continue;
-                    }
                     if review_captures_input && !view.help
                         && !matches!(&incoming, Event::Key(key) if drawer_shortcut(*key))
                     {
                         view.checkout_preview.review_input(incoming);
-                        continue;
-                    }
-                    if !forward_released_key && let Event::Key(key) = &incoming
-                        && key.code == KeyCode::F(5)
-                        && key.modifiers == KeyModifiers::SHIFT
-                        && view.terminal_focused()
-                        && let Some(owner) = view.checkout_preview_owner(&browser)
-                    {
-                        if key.kind == KeyEventKind::Press {
-                            view.checkout_preview.press(owner, true);
-                        }
                         continue;
                     }
                     if !forward_released_key
@@ -9943,7 +9731,7 @@ pub async fn run_with_browser_settings(
                     }
                     let previous_terminal = view.terminals.borrow().active;
                     let wants_preview = matches!(&incoming, Event::Key(key)
-                        if key.code == KeyCode::F(5) && key.modifiers == KeyModifiers::NONE);
+                        if key.code == KeyCode::F(5) && matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT));
                     let terminal_input = if forward_released_key {
                         view.terminals.borrow_mut().forward_input(&incoming, packet.key.as_ref())
                     } else if view.terminal_focused() && !wants_preview {
@@ -10381,12 +10169,11 @@ pub async fn run_with_browser_settings(
                             let title = crate::inline_terminal::titles::untitled(&path);
                             save_folder(&mut browser, last_folder.as_deref(), &mut view);
                             if automatic {
-                                let previous = view.terminals.borrow().active;
                                 match session_navigation::launch(&mut browser, &mut view, &command, None, title, true) {
                                     Ok(session_navigation::OpenOutcome::Opened) => {
                                         let active = view.terminals.borrow().active;
-                                        if let Some(id) = active {
-                                            session_navigation::open_local(&mut browser, &mut view, id, previous);
+                                        if active.is_some() {
+                                            session_navigation::open_local(&mut browser, &mut view);
                                         }
                                     }
                                     Ok(session_navigation::OpenOutcome::Jumped | session_navigation::OpenOutcome::Failed) => (),
@@ -10417,19 +10204,16 @@ pub async fn run_with_browser_settings(
                                 }
                             }
                         }
-                        Action::ResumeSelected | Action::ResumePreview => {
-                            let preview = matches!(action, Action::ResumePreview);
+                        Action::ResumeSelected => {
                             let key = view.resume_selection.take().or_else(|| browser.selected.clone());
                             let Some(key) = key else { continue; };
-                            let previous = view.terminals.borrow().active;
-                            if let Some(outcome) = session_navigation::reuse(&mut browser, &mut view, &key, preview) {
+                            if let Some(outcome) = session_navigation::reuse(&mut browser, &mut view, &key) {
                                 if outcome == session_navigation::OpenOutcome::Opened {
                                     let active = view.terminals.borrow().active;
-                                    if let Some(id) = active {
-                                        session_navigation::open_local(&mut browser, &mut view, id, previous);
+                                    if active.is_some() {
+                                        session_navigation::open_local(&mut browser, &mut view);
                                     }
                                     browser.selected = Some(key.clone());
-                                    if preview { session_navigation::finish_resume_preview(&browser, &mut view, &key); }
                                 }
                                 continue;
                             }
@@ -10456,7 +10240,6 @@ pub async fn run_with_browser_settings(
                                         pending[usize::from(view.dialog_area)] = Some(PendingResume {
                                             origin: browser.folder.clone(),
                                             observed_cwd,
-                                            preview,
                                             task: tokio::spawn(async move {
                                                 provider.prepare_resume(&session).await
                                             }),
@@ -10548,31 +10331,6 @@ mod cleanup_tests {
     }
 
     #[test]
-    fn attention_review_keeps_controls_readable() {
-        let browser = entry_fixture(3, 1);
-        let mut view = folder_view();
-        view.attention.enabled = true;
-        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
-        terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
-        let buffer = terminal.backend().buffer();
-        let assert_label = |label: &str, color, modifier| {
-            let cells = buffer
-                .content
-                .windows(label.len())
-                .find(|cells| cells.iter().map(|cell| cell.symbol()).collect::<String>() == label)
-                .unwrap();
-            assert!(
-                cells
-                    .iter()
-                    .all(|cell| cell.fg == color && cell.modifier == modifier)
-            );
-        };
-        assert_label("Request a revision", Color::Cyan, Modifier::empty());
-        assert_label("Exit Attention mode", Color::Cyan, Modifier::empty());
-        assert_label("Actions", Color::Cyan, Modifier::empty());
-    }
-
-    #[test]
     fn recovery_dialog_owns_the_foreground_during_relocation() {
         let browser = entry_fixture(1, 1);
         let view = View {
@@ -10652,6 +10410,67 @@ mod cleanup_tests {
     }
 
     #[tokio::test]
+    async fn preview_uses_background_checkout_and_preserves_folder_selection() {
+        let folder = tempfile::tempdir().unwrap();
+        let checkout = folder.path();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(checkout)
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::create_dir(checkout.join(".aiproj")).unwrap();
+        std::fs::write(
+            checkout.join(".aiproj/launcher"),
+            "command = ['background-preview']\n",
+        )
+        .unwrap();
+        let mut browser = entry_fixture(1, 1);
+        let selected = browser.selected.clone();
+        assert_ne!(browser.folder, FolderFilter::Path(checkout.to_owned()));
+        let mut view = folder_view();
+        view.terminals
+            .get_mut()
+            .launch(
+                &crate::domain::LaunchCommand {
+                    executable: "/bin/sleep".into(),
+                    args: vec!["30".into()],
+                    cwd: checkout.to_owned(),
+                    env: vec![],
+                },
+                None,
+                "Background".into(),
+            )
+            .unwrap();
+        let tab = view.context();
+        press(&mut browser, &mut view, KeyCode::F(5));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !view.checkout_preview.checkout_dialog() {
+                view.checkout_preview.update(true).await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut screen = Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+        screen.draw(|frame| draw(frame, &browser, &view)).unwrap();
+        let snapshot: String = screen
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(snapshot.contains("background-preview"), "{snapshot}");
+        view.checkout_preview.input(Event::Key(KeyCode::Esc.into()));
+        assert!(view.drawer_open);
+        assert_eq!(view.context(), tab);
+        assert_eq!(browser.selected, selected);
+    }
+
+    #[tokio::test]
     async fn terminal_dialogs_dim_the_agent_and_leave_its_cursor_inactive() {
         let folder = tempfile::tempdir().unwrap();
         let browser = Browser::new(vec![]);
@@ -10724,10 +10543,6 @@ mod cleanup_tests {
         };
         assert_overlay(&view, "Open sessions");
         view.open_sessions = None;
-        let owner = view.checkout_preview_owner(&browser).unwrap();
-        attention::open_preview(&mut view, owner);
-        assert_overlay(&view, "Preparing preview");
-        attention::exit(&mut view);
         terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
         assert_eq!(terminal.backend().buffer()[(0, 0)], original);
         terminal.backend_mut().assert_cursor_position((14, 0));
@@ -12913,16 +12728,16 @@ mod cleanup_tests {
                 "Existing preview".into(),
             )
             .unwrap();
-        assert!(session_navigation::reuse(&mut browser, &mut view, &key, false).is_some());
+        assert!(session_navigation::reuse(&mut browser, &mut view, &key).is_some());
         assert!(view.session_preview.borrow().terminals.is_empty());
         let id = view.terminals.borrow().active.unwrap();
-        assert!(session_navigation::reuse(&mut browser, &mut view, &key, false).is_some());
+        assert!(session_navigation::reuse(&mut browser, &mut view, &key).is_some());
         assert_eq!(view.terminals.borrow().active, Some(id));
         let mut manager = view.terminals.borrow_mut();
         let reviewed = manager.session_terminals(&key);
         manager.close_session_terminals(&key, &reviewed).unwrap();
         drop(manager);
-        assert!(session_navigation::reuse(&mut browser, &mut view, &key, false).is_some());
+        assert!(session_navigation::reuse(&mut browser, &mut view, &key).is_some());
         assert!(
             view.message
                 .as_deref()
@@ -15067,36 +14882,6 @@ mod cleanup_tests {
         assert!(!drawer_shortcut(KeyEvent::new(
             KeyCode::Char('`'),
             KeyModifiers::NONE
-        )));
-    }
-
-    #[test]
-    fn attention_shortcut_recognizes_shift_variants_from_modal_views() {
-        let mut browser = Browser::new(vec![]);
-        for (code, modifiers) in [
-            (KeyCode::Char('~'), KeyModifiers::ALT),
-            (KeyCode::Char('~'), KeyModifiers::ALT | KeyModifiers::SHIFT),
-            (KeyCode::Char('`'), KeyModifiers::ALT | KeyModifiers::SHIFT),
-        ] {
-            let key = KeyEvent::new(code, modifiers);
-            assert!(!drawer_shortcut(key));
-            let mut view = View::default();
-            for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
-                handle_key(&mut browser, &mut view, KeyEvent { kind, ..key });
-                assert!(view.attention.deadline().is_none());
-            }
-            view.help = true;
-            handle_key(&mut browser, &mut view, key);
-            assert!(view.help && view.attention.deadline().is_some());
-            view.help = false;
-            handle_key(&mut browser, &mut view, key);
-            assert!(!view.drawer_open);
-            assert!(!view.drawer_reminder.get().learned);
-            assert!(view.attention.deadline().is_some());
-        }
-        assert!(!attention_shortcut(KeyEvent::new(
-            KeyCode::Char('~'),
-            KeyModifiers::SHIFT
         )));
     }
 

@@ -1,138 +1,95 @@
-"""Review an unidentified legacy terminal locally and skip it in shared attention."""
+"""Retired Attention shortcuts leave both live views and local previews in place."""
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
-import shutil
-import socket
-import struct
 import subprocess
 import sys
 import tempfile
-import time
 
-from pty_support import Terminal, fixture_daemon, terminal_runtime
+from pty_support import Terminal
 
+
+PICKER = b'\x1bg'
+OLD_KEYS = (b'\x1b~', b'\x1b[96;4u', b'\x1b[18~')
 F5 = b'\x1b[15~'
-NEXT = b'\x1b~'
 
 
-def git(cwd, *args):
-    subprocess.run(['git', '-C', str(cwd), *args], check=True, capture_output=True)
-
-
-def launch_legacy(fake, home, folder, title):
-    # Simulate a terminal launched before session-ID capture.
-    fd = os.open(Path(terminal_runtime()) / 'tracr', os.O_DIRECTORY)
-    try:
-        with socket.socket(socket.AF_UNIX) as peer, peer.makefile('rb') as replies:
-            peer.settimeout(2)
-            peer.connect(f'/proc/self/fd/{fd}/terminals.sock')
-
-            def request(value):
-                body = json.dumps(value).encode()
-                peer.sendall(struct.pack('>I', len(body)) + body)
-                size, = struct.unpack('>I', replies.read(4))
-                return json.loads(replies.read(size))
-
-            assert request({'Hello': 5}) == 'Ok'
-            encode = lambda value: list(os.fsencode(value))
-            command = dict(executable=encode(fake), cwd=encode(folder),
-                           args=[encode('--cd'), encode(folder)],
-                           env=[(encode('CODEX_HOME'), encode(home)),
-                                (encode('PATH'), encode(os.defpath))])
-            terminal = request({'Launch': dict(command=command, key=None, title=title,
-                                                size=[30, 120], preview=False, only_if_empty=False,
-                                                observe_existing=False)})['Launched']
-            assert terminal['key'] is None and not terminal['tracks_title']
-    finally:
-        os.close(fd)
-
-
-def completed(id, note):
-    return dict(id=id, status='completed',
-                items=[dict(type='agentMessage', phase='final_answer', text=note)])
+def resume(window, thread):
+    window.send(b'/' + thread.encode())
+    window.expect(f'Task {thread}')
+    window.send(b'\r')
+    window.expect(f'COMPOSER {thread}')
 
 
 binary = str(Path(sys.argv[1]).resolve())
-with tempfile.TemporaryDirectory(prefix='tracr-attention-legacy-') as directory:
+with tempfile.TemporaryDirectory(prefix='tracr-retired-attention-') as directory, ExitStack() as cleanup:
     home = Path(directory)
-    main = home / 'main'
-    main.mkdir()
-    git(main, 'init', '-q')
-    (main / '.aiproj').mkdir()
-    (main / '.aiproj/launcher').write_text('command = ["sleep", "60"]\n')
-    git(main, 'add', '.')
-    git(main, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'Preview')
-    folders = {id: home / id for id in ('first', 'second')}
-    for id, path in folders.items():
-        git(main, 'worktree', 'add', '-qb', id, str(path))
-    fake = home / 'fake'
-    shutil.copyfile(Path(__file__).with_name('fake.py'), fake)
-    fake.chmod(0o755)
+    checkout = home / 'listed'
+    checkout.mkdir()
+    subprocess.run(['git', 'init', '-q', str(checkout)], check=True, capture_output=True)
+    (checkout / '.aiproj').mkdir()
+    (checkout / '.aiproj/launcher').write_text(
+        """command = ["/bin/sh", "-c", "echo $$ > preview.next; mv preview.next preview.pid; exec /bin/sleep 60"]\n"""
+    )
+    fake = Path(__file__).with_name('fake.py')
     config = home / 'config.toml'
-    config.write_text('')
-    idle = dict(type='idle')
-    working = dict(type='active', activeFlags=[])
-    waiting = dict(type='active', activeFlags=['waitingOnApproval'])
-    turns = {'first': [completed('old-first', 'Review the first checkout.')]}
+    config.touch()
+    (home / 'fake.json').write_text(json.dumps(dict(
+        read_cwd=str(checkout),
+        scroll_fixture=True,
+        shared_update=True,
+        attention_terminal_marker=True,
+        live_threads=dict(
+            first=dict(type='idle'),
+            second=dict(type='active', activeFlags=['waitingOnApproval']),
+        ),
+    )))
+    command = [binary, '--config', str(config), '--codex-home', str(home),
+               '--codex-bin', str(fake), str(checkout)]
+    first = Terminal(command)
+    cleanup.callback(first.close)
+    resume(first, 'first')
+    second = Terminal(command)
+    cleanup.callback(second.close)
+    resume(second, 'second')
 
-    def settings(first=idle, second=idle, **extra):
-        pending = home / 'fake.next.json'
-        pending.write_text(json.dumps(dict(
-            db_folders={id: str(path) for id, path in folders.items()},
-            live_threads=dict(first=first, second=second),
-            live_metadata={id: dict(cwd=str(path), name=f'Legacy {id}') for id, path in folders.items()},
-            attention_turns=turns,
-            attention_hosted_fixture=True,
-            **extra,
-        )))
-        pending.replace(home / 'fake.json')
+    first.send(PICKER)
+    first.expect('Open sessions')
+    for key in OLD_KEYS:
+        first.send(key)
+    first.expect('Open sessions')
+    first.send(b'\x1b')
+    first.wait(lambda: 'Open sessions' not in first.text())
+    first.expect('COMPOSER first')
+    second.expect('COMPOSER second')
+    assert 'No reachable sessions' not in first.text()
+    assert len(list(home.glob('launch-*.json'))) == 2
 
-    settings()
-    fixture_daemon(home)
-    t = Terminal([binary, '--config', str(config), '--codex-home', str(home),
-                  '--codex-bin', str(fake), str(folders['first'])])
-    try:
-        launch_legacy(fake, home, folders['first'], 'Untitled · first')
-        launch_legacy(fake, home, folders['second'], f'New session · {folders["second"]}')
-        t.send(b'o')
-        t.expect('Open sessions (2)')
-        t.expect('Legacy first')
-        t.expect('Legacy second')
-        t.send(NEXT)
-        t.expect('No reachable sessions need attention')
-        assert 'Open sessions (2)' in t.text()
-        assert 'FAKE CODING SESSION' not in t.text()
+    first.send(F5)
+    first.expect('Launch checkout preview?')
+    first.send(b'\r')
+    first.expect('Preview running')
+    pid_file = checkout / 'preview.pid'
+    first.wait(pid_file.is_file)
+    pid = int(pid_file.read_text())
+    first.send(b'\x1b')
+    first.wait(lambda: 'Preview running' not in first.text())
+    for key in OLD_KEYS:
+        first.send(key)
+    first.send(b'b')
+    first.expect('SHARED-UPDATE-1')
+    second.send(b'b')
+    second.expect('SHARED-UPDATE-1')
+    os.kill(pid, 0)
+    first.send(F5)
+    first.expect('Preview running')
+    assert int(pid_file.read_text()) == pid
+    first.send(F5)
+    first.wait(lambda: 'Preview running' not in first.text() and not Path(f'/proc/{pid}').exists())
 
-        t.send(b'\x1b')
-        t.wait(lambda: 'Open sessions (2)' not in t.text())
-        # The Sessions panel lists the unidentified terminal separately from saved history.
-        t.expect('Legacy first')
-        t.send(b'\x1b[H\x1b[B\r')
-        t.expect('F5 Preview')
-        t.send(F5)
-        t.expect('Launch checkout preview?')
-        t.send(b'\r')
-        t.expect('Preview running')
-        t.send(NEXT)
-        t.expect('No reachable sessions need attention')
-        assert 'Preview running' in t.text()
-        t.send(F5)
-        t.wait(lambda: 'Preview running' not in t.text() and 'Stopping preview' not in t.text())
-        t.expect('Request a revision')
-
-        # New readiness in the detached session and a reply leave the current review visible.
-        settings(first=working, second=waiting)
-        t.send(b'revise\r')
-        deadline = time.monotonic() + 2.4
-        t.wait(lambda: time.monotonic() >= deadline)
-        t.expect('Request a revision')
-
-        t.send(b'\x1b[18~')
-        t.expect('No reachable sessions need attention')
-        t.wait(lambda: 'Exit Attention mode' not in t.text())
-        t.expect('FAKE CODING SESSION')
-
-        print('legacy terminals support explicit local review and require exact identity for shared Attention: passed')
-    finally:
-        t.close()
+    for window in (first, second):
+        window.send(b'x')
+        window.wait(lambda: 'SHARED-UPDATE-1' not in window.text())
+        window.finish()
+print('retired Attention shortcuts, manual sessions, and independent checkout preview: passed')

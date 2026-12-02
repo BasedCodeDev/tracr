@@ -144,14 +144,16 @@ with tempfile.TemporaryDirectory(prefix='tracr-git-sessions-') as tmp:
         t.expect('Input · Task first')
         t.expect_action('Open session')
         assert (home/'git-reads').read_text() == count, (count, (home/'git-reads').read_text())
-        t.send(b'\x1b[15~')  # F5 on the Git row resumes the session and opens preview.
+        t.send(b'\x1b[15~')  # Inspect the checkout preview before opening the session.
         t.expect('Set up preview')
+        t.send(b'\x1b')
+        t.wait(lambda: 'Set up preview' not in t.text())
+        t.send(b'\r')
         t.wait(lambda: (home/'launch.json').exists())
         launch = json.loads((home/'launch.json').read_text())
         assert launch['args'] == ['resume', '--cd', str(linked), '-c',
                                   'tui.terminal_title=["session-id"]', '--remote', 'unix://', '--', 'first'], launch
         assert launch['cwd'] == str(linked) and launch['foreground'], launch
-        t.send(b'\x1b[15;2~')  # Shift+F5 exits Attention mode.
         t.expect('FAKE CODING SESSION')
         assert json.loads((home/'launch.json').read_text())['pid'] == launch['pid']
         # The running terminal stays alive behind full-screen Git.
