@@ -64,7 +64,7 @@ with tempfile.TemporaryDirectory(prefix="tracr-bindings-") as directory:
         terminal.wait(lambda: 'Open sessions (' not in terminal.text())
 
         terminal.workspace_tab("Search")
-        terminal.send(b"n")
+        terminal.create_session()
         terminal.expect("COMPOSER")
         inputs = root / "terminal-input.bin"
         terminal.send(b"g")
@@ -95,7 +95,7 @@ with tempfile.TemporaryDirectory(prefix="tracr-bindings-") as directory:
     remapped_config.write_text('[keybindings]\n"sessions.toggle" = ["Ctrl+g"]\n')
     terminal = Terminal([*command[:2], str(remapped_config), *command[3:]], env=environment)
     try:
-        terminal.send(b"n")
+        terminal.create_session()
         terminal.expect("COMPOSER")
         terminal.send(b"\x1bg")
         terminal.wait(lambda: inputs.read_bytes().endswith(b"\x1bg"))

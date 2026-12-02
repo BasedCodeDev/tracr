@@ -82,7 +82,7 @@ os.execv(os.environ['PROBE_GIT'], [os.environ['PROBE_GIT'], *sys.argv[1:]])
         try:
             if case == 'hidden':
                 term.expect('Task first')
-                term.send(b'n')
+                term.create_session()
                 term.expect('FAKE CODING SESSION')
                 term.send(b'\x02')
             else:

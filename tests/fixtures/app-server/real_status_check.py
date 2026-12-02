@@ -217,7 +217,7 @@ def main():
         terminal = Terminal(launch_command, env)
         terminal.expect('Create new session')
         terminal.workspace_tab('Folders')
-        terminal.send(b'n')
+        terminal.create_session()
         terminal.expect('OpenAI Codex')
         terminal.send(b'Synthetic Tracr launch status test.\r')
         terminal.wait(received.is_set)

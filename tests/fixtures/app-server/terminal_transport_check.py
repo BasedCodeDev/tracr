@@ -176,7 +176,7 @@ class Fixture:
 
     def start_composer(self, terminal):
         self.focus_sessions(terminal)
-        terminal.send(b'n')
+        terminal.create_session()
         terminal.expect('COMPOSER')
         return json.loads((self.root / 'launch.json').read_text())['pid']
 
@@ -234,12 +234,14 @@ def current_host(binary, fixture, proxy):
     fixture.expect_trace(rejected, 'terminal_host_notification_failed')
     fixture.focus_sessions(rejected)
     proxy.reject.set()
-    rejected.send(b'n')
+    rejected.create_session()
     fixture.expect_trace(rejected, 'terminal_host_notification_failed', 'host')
     rejected.expect(NOTIFICATION_ERROR)
     assert 'Terminal host disconnected' not in rejected.text()
     owner.send(b'b')
     owner.expect('SHARED-UPDATE-1')
+    rejected.send(b'\x1b')
+    rejected.wait(lambda: '╭ New session ' not in rejected.text())
     rejected.finish()
 
     fixture.expect_trace(owner, 'startup_settled', count=None)

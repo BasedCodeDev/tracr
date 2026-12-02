@@ -325,6 +325,7 @@ pub struct AreaDialogs {
     pub source_picker: Option<usize>,
     pub creation_folder: Option<std::path::PathBuf>,
     pub automatic_creation: bool,
+    pub new_session_dialog: bool,
     pub worktree_picker: Option<WorktreePicker>,
     pub transcript_dialogs: TranscriptDialogs,
     pub relink: Option<RelinkModal>,
@@ -734,6 +735,7 @@ pub struct View {
     pub creation_folder: Option<std::path::PathBuf>,
     #[doc(hidden)]
     pub automatic_creation: bool,
+    pub new_session_dialog: bool,
     pub worktree_picker: Option<WorktreePicker>,
     pub transcript_dialogs: TranscriptDialogs,
     #[doc(hidden)]
@@ -842,6 +844,7 @@ impl Default for View {
             source_picker: Default::default(),
             creation_folder: Default::default(),
             automatic_creation: false,
+            new_session_dialog: false,
             worktree_picker: Default::default(),
             transcript_dialogs: Default::default(),
             transcript_drafts: Default::default(),
@@ -1090,6 +1093,10 @@ impl View {
         std::mem::swap(
             &mut self.pending_worktree_target,
             &mut dialogs.pending_worktree_target,
+        );
+        std::mem::swap(
+            &mut self.new_session_dialog,
+            &mut dialogs.new_session_dialog,
         );
         std::mem::swap(&mut self.creation_folder, &mut dialogs.creation_folder);
         std::mem::swap(
@@ -3315,8 +3322,33 @@ fn draw_source_picker(
     selected: usize,
     hits: &mut mouse::HitMap,
 ) {
-    let inner = crate::modal::shell(frame, "Choose session configuration", 76, 18);
-    let regions = crate::modal::regions(inner);
+    let title = if view.new_session_dialog {
+        "New session"
+    } else {
+        "Choose session configuration"
+    };
+    let inner = crate::modal::shell(frame, title, 76, 18);
+    let mut regions = crate::modal::regions(inner);
+    if view.new_session_dialog {
+        if let Some(folder) = &view.creation_folder {
+            let path = Paragraph::new(format!(
+                "Folder: {}",
+                safe_text(&folder.display().to_string())
+            ))
+            .wrap(Wrap { trim: false });
+            let height = path.line_count(regions.body.width) as u16;
+            let [header, list] = Layout::vertical([Constraint::Length(height), Constraint::Min(1)])
+                .areas(regions.body);
+            frame.render_widget(path, header);
+            regions.body = list;
+        }
+        if let Some(error) = &view.message {
+            frame.render_widget(
+                Paragraph::new(error.as_str()).wrap(Wrap { trim: false }),
+                regions.status,
+            );
+        }
+    }
     modal_actions(
         frame,
         regions.actions,
@@ -7282,9 +7314,28 @@ fn create_session(browser: &mut Browser, view: &mut View) -> Action {
         view.message = Some(reason);
         return Action::Continue;
     }
-    if view.drawer_open && view.context() == 1 {
-        if let Some(folder) = workspace_folder(browser, view) {
-            return choose_new_session(browser, view, folder, false);
+    if view.drawer_open {
+        let folder = if view.context() == 1 {
+            workspace_folder(browser, view)
+        } else if let FolderFilter::Path(path) = &browser.folder {
+            Some(path.clone())
+        } else {
+            None
+        };
+        if let Some(folder) = folder {
+            view.creation_folder = Some(folder);
+            view.new_session_dialog = true;
+            view.automatic_creation = false;
+            view.source_picker = Some(0);
+            view.source_control = if creation_sources(browser).len() == 1 {
+                2
+            } else {
+                0
+            };
+            view.source_offset.set(0);
+            view.source_page_size.set(0);
+            view.message = None;
+            view.transcript_dialogs.continuation = None;
         }
         return Action::Continue;
     }
@@ -7814,7 +7865,7 @@ fn handle_workspace_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -
         return discard.key(key);
     }
     if drawer_shortcut(key) {
-        if key.kind == KeyEventKind::Press {
+        if !view.new_session_dialog && key.kind == KeyEventKind::Press {
             let mut reminder = view.drawer_reminder.get();
             reminder.learn();
             view.drawer_reminder.set(reminder);
@@ -8159,18 +8210,24 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
             ),
             KeyCode::Enter | KeyCode::Char(' ') if view.source_control == 1 => {
                 view.source_picker = None;
+                view.new_session_dialog = false;
+                view.creation_folder = None;
                 view.transcript_dialogs.continuation = None;
                 view.pending_worktree_target = None;
             }
             KeyCode::Char(' ') if view.source_control == 2 => {
                 let source = sources.get(*selected).copied();
-                view.source_picker = None;
+                if !view.new_session_dialog {
+                    view.source_picker = None;
+                }
                 if let Some(source) = source {
                     return accept_creation_source(view, source);
                 }
             }
             KeyCode::Esc => {
                 view.source_picker = None;
+                view.new_session_dialog = false;
+                view.creation_folder = None;
                 view.transcript_dialogs.continuation = None;
                 view.pending_worktree_target = None;
             }
@@ -8186,7 +8243,9 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
             }
             KeyCode::Enter => {
                 let source = sources.get(*selected).copied();
-                view.source_picker = None;
+                if !view.new_session_dialog {
+                    view.source_picker = None;
+                }
                 if let Some(source) = source {
                     return accept_creation_source(view, source);
                 }
@@ -10653,7 +10712,8 @@ pub async fn run_with_browser_settings(
                         }
                         Action::CreateNew(index) => {
                             let continuation = view.transcript_dialogs.continuation.take();
-                            let Some(path) = view.creation_folder.take() else { continue; };
+                            let folder = if view.new_session_dialog { view.creation_folder.clone() } else { view.creation_folder.take() };
+                            let Some(path) = folder else { continue; };
                             let automatic = std::mem::take(&mut view.automatic_creation);
                             if automatic {
                                 let matching: Vec<_> = view.terminals.borrow().open_terminals()
@@ -10715,6 +10775,9 @@ pub async fn run_with_browser_settings(
                                 let launched = view.terminals.get_mut().launch(&command, None, title);
                                 match launched {
                                     Ok(()) => {
+                                        view.new_session_dialog = false;
+                                        view.source_picker = None;
+                                        view.creation_folder = None;
                                         show_terminal(&mut view);
                                         if let Some(draft) = draft
                                             && let Some(id) = view.terminals.get_mut().active
@@ -10725,8 +10788,6 @@ pub async fn run_with_browser_settings(
                                     }
                                     Err(error) => view.message = Some(format!("Could not start session: {error}")),
                                 }
-                                view.focus = 1;
-                                view.git_focus = false;
                             }
                             if let Some(capture) = &mut transcript_capture {
                                 for terminal in view.terminals.borrow().open_terminals()
@@ -12718,12 +12779,13 @@ mod cleanup_tests {
 
         assert_eq!(
             handle_area_key(&mut browser, &mut view, KeyCode::Char('n').into()),
-            Action::CreateNew(0)
+            Action::Continue
         );
         assert_eq!(
             view.creation_folder.as_deref(),
             Some(Path::new("/tmp/another-checkout"))
         );
+        handle_area_key(&mut browser, &mut view, KeyCode::Esc.into());
         handle_area_key(&mut browser, &mut view, toggle_scope);
         assert!(search_rows(&browser, &view).is_empty());
     }
@@ -13122,27 +13184,32 @@ mod cleanup_tests {
                     &mut view,
                     KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE)
                 ),
-                Action::CreateNew(0)
+                Action::Continue
             );
             assert_eq!(view.context(), 0);
             assert!(view.drawer_open);
             assert!(view.dialog_area);
+            assert_eq!(view.source_control, 2);
+            press(&mut browser, &mut view, KeyCode::Esc);
             assert_eq!(
                 handle_key(
                     &mut browser,
                     &mut view,
                     KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE)
                 ),
-                Action::CreateNew(0)
+                Action::Continue
             );
 
+            press(&mut browser, &mut view, KeyCode::Esc);
             open_help(&browser, &mut view);
             view.help_selected = menu_entries(&browser, &view)
                 .iter()
                 .position(|entry| entry.command == Command::Create)
                 .unwrap();
-            assert_eq!(enter(&mut browser, &mut view), Action::CreateNew(0));
+            assert_eq!(enter(&mut browser, &mut view), Action::Continue);
             assert!(view.drawer_open);
+            assert!(view.new_session_dialog);
+            assert_eq!(enter(&mut browser, &mut view), Action::CreateNew(0));
             assert_eq!(view.context(), 0);
         }
     }
@@ -13361,7 +13428,7 @@ mod cleanup_tests {
         let mut browser = entry_fixture(0, 1);
         assert_eq!(
             execute_command(Command::Create, &mut browser, &mut view),
-            Action::CreateNew(0)
+            Action::Continue
         );
     }
 

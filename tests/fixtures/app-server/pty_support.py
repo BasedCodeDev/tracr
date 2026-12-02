@@ -267,6 +267,11 @@ class Terminal:
         self.wait(lambda: self.text().count(label) >= 2)
         self.send(b'\r')
 
+    def create_session(self):
+        self.send(b'n')
+        self.expect('╭ New session ')
+        self.send(b'\r')
+
     def inspect(self, expected):
         self.expect('╭ Workspace')
         self.wait(lambda: all(marker not in self.text() for marker in ('Loading', 'refreshing', 'Fetching metadata')) and '? Actions' in self.text())

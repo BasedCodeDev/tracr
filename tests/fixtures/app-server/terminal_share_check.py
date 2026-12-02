@@ -84,7 +84,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
             window.wait(window.drawer_focused)
             window.workspace_tab('Search')
         first.inspect('ID: first')
-        first.send(b'n')
+        first.create_session()
         first.expect('COMPOSER')
 
         def launch():
@@ -252,7 +252,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         witness = Terminal([*other_command[:-1], str(root)], start_tab='Folders')
         windows.extend([owner, witness])
         owner.inspect('ID: first')
-        owner.send(b'n')
+        owner.create_session()
         owner.wait(lambda: '╭ Workspace' not in owner.text())
         owner.expect('COMPOSER')
         first_title_pid = launch()['pid']
@@ -266,7 +266,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         owner.expect('Explain the parser')
         witness.expect('Open · Explain the parser')
 
-        owner.send(b'n')
+        owner.create_session()
         owner.wait(lambda: launch()['pid'] != first_title_pid and '╭ Workspace' not in owner.text())
         owner.expect('COMPOSER')
         settings['session_titles'][thread_id(1)]['name'] = 'Parser notes'

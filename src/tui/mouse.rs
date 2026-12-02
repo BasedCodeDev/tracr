@@ -1643,9 +1643,15 @@ mod tests {
             );
             assert_eq!(
                 router.dispatch(up, &mut browser, &mut view),
-                Some(Action::CreateNew(0))
+                Some(Action::Continue)
             );
+            assert!(view.new_session_dialog);
             assert_eq!(view.creation_folder.as_deref(), Some(Path::new("/tmp")));
+            crate::tui::handle_key(
+                &mut browser,
+                &mut view,
+                crossterm::event::KeyCode::Esc.into(),
+            );
             if count > 0 {
                 let key = browser.visible()[0].key.clone();
                 assert!(select_target(

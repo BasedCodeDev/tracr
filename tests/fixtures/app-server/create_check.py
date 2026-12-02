@@ -32,12 +32,13 @@ with tempfile.TemporaryDirectory(prefix='tracr-create-') as directory:
         t.send(b'\x02')
         t.expect('New session in ' + str(project))
         t.send(b'n')
-        t.expect('Choose session configuration')
+        t.expect('╭ New session ')
+        t.expect('Folder: ' + str(project))
         t.send(b'\x1b')
-        t.wait(lambda: 'Choose session configuration' not in t.text())
+        t.wait(lambda: '╭ New session ' not in t.text())
         assert not any((h/'launch.json').exists() for h in homes)
         t.action('Create new session')
-        t.expect('Choose session configuration')
+        t.expect('╭ New session ')
         t.send(b'\x1b[B\r')
         t.expect('FAKE CODING SESSION')
         launch = json.loads((homes[1]/'launch.json').read_text())
@@ -53,9 +54,10 @@ with tempfile.TemporaryDirectory(prefix='tracr-create-') as directory:
         t.send(b'\x02')
         t.expect('New session in ' + str(project))
         t.send(b'n')
-        t.expect('Choose session configuration')
+        t.expect('╭ New session ')
+        t.expect('Folder: ' + str(project))
         t.send(b'\x1b')
-        t.wait(lambda: 'Choose session configuration' not in t.text())
+        t.wait(lambda: '╭ New session ' not in t.text())
         t.finish()
     finally:
         t.close()
@@ -64,7 +66,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-create-') as directory:
     t = Terminal(single+[str(project)], env)
     try:
         t.expect('New session in ' + str(project))
-        t.send(b'n')
+        t.create_session()
         t.expect('FAKE CODING SESSION')
         launch=json.loads((homes[1]/'launch.json').read_text())
         assert launch['args'][:3] == ['--cd', str(project), '--approve-for-me']
@@ -89,10 +91,15 @@ with tempfile.TemporaryDirectory(prefix='tracr-create-') as directory:
         t.expect('New session in ' + str(project))
         fake.chmod(0o644)
         try:
-            t.send(b'n')
+            t.create_session()
             t.expect('Could not start session')
+            t.expect('╭ New session ')
         finally:
             fake.chmod(0o755)
+        t.send(b'\r')
+        t.expect('FAKE CODING SESSION')
+        t.send(b'x')
+        t.expect_focus('Folders')
         t.finish()
     finally:
         t.close()
@@ -101,8 +108,10 @@ with tempfile.TemporaryDirectory(prefix='tracr-create-') as directory:
         try:
             t.expect('New session in ' + str(expected))
             if extra:
-                t.send(b'n')
+                t.create_session()
                 t.expect('Cannot create a session')
+                t.send(b'\x1b')
+                t.wait(lambda: '╭ New session ' not in t.text())
             t.finish()
         finally:
             t.close()

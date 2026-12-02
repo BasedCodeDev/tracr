@@ -235,8 +235,10 @@ directory.
 In Folders or the Search results list, press **n** to start a session, even
 when the folder already contains sessions. The **New session** button in Search
 uses the destination displayed above the search field. Global search keeps that
-creation destination. With one session configuration, Tracr launches directly.
-With several, **Choose session configuration** lets you select one. On success,
+creation destination. The **New session** dialog opens over Workspace and shows
+the destination folder. With one configuration, **Create session** is focused.
+With several, select the configuration to use. Escape or Cancel returns to the
+same Workspace tab. A launch error stays in the dialog so you can retry. On success,
 the menu closes and the new session receives keyboard input. Creation requires
 an existing folder and a source that supports launching sessions.
 
