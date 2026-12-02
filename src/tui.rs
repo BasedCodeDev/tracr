@@ -6614,7 +6614,7 @@ fn selected_saved_row(browser: &Browser, view: &View) -> Option<crate::domain::S
     if view.drawer_open && view.context() == 1 && view.editing {
         let rows = search_rows(browser, view);
         let terminals = workspace_terminals(browser, view, &rows);
-        let index = search_index(view, &rows, &terminals);
+        let index = search_index(view, &rows, &terminals)?;
         return rows.into_iter().nth(index);
     }
     selected_session(browser)
@@ -9727,10 +9727,16 @@ pub async fn run_with_browser_settings(
                     match result {
                         Ok(Discarded::Archived(key)) => {
                             browser.mark_session_archived(&key);
+                            if !browser.include_archived && view.search_selected.as_ref() == Some(&key) {
+                                view.search_selected = None;
+                            }
                             view.message = Some("Codex session archived.".into());
                         }
                         Ok(Discarded::Session(key)) => {
                             browser.remove_session(&key);
+                            if view.search_selected.as_ref() == Some(&key) {
+                                view.search_selected = None;
+                            }
                             view.message = Some("Codex session deleted.".into());
                         }
                         Ok(Discarded::Worktree(main)) => {

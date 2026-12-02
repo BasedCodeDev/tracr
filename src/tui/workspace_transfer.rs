@@ -295,7 +295,7 @@ mod tests {
             source.workspace_folder = Some("/different-folder".into());
             browser.include_archived = true;
             browser.deep_search = true;
-            source.search_query = browser.saved_session(&key).unwrap().title;
+            source.search_query = "Session".into();
             source.search_selected = Some(key.clone());
             handle_key(browser, source, KeyCode::Enter.into());
             assert!(source.drawer_open);
@@ -315,6 +315,7 @@ mod tests {
             let mut dest = View::default();
             *dest.terminals.get_mut() = std::mem::take(owner);
             let mut catalog = super::super::cleanup_tests::entry_fixture(2, 1);
+            catalog.remove_session(&key);
             dest.show_workspace_tab(0);
             dest.workspace_folder = Some("/original".into());
             dest.error_dialog = Some(crate::error_dialog::ErrorDialog::new(
@@ -333,11 +334,11 @@ mod tests {
                 dest.workspace_folder.as_deref(),
                 Some(Path::new("/different-folder"))
             );
-            assert_eq!(
-                dest.search_query,
-                browser.saved_session(&key).unwrap().title
-            );
+            assert_eq!(dest.search_query, "Session");
             assert_eq!(dest.search_selected.as_ref(), Some(&key));
+            assert_eq!(search_rows(&catalog, &dest).len(), 1);
+            assert!(selected_saved_row(&catalog, &dest).is_none());
+            assert_eq!(selected_saved_row(browser, &dest).unwrap().key, key);
             assert!(dest.workflow_modal().is_none());
             assert_eq!(dest.terminals.borrow().active, Some(id));
             handle_key(&mut catalog, &mut dest, KeyCode::Esc.into());
