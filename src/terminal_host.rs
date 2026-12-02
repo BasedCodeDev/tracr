@@ -243,6 +243,9 @@ pub(crate) enum WorkspaceRow {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) struct WorkspaceHandoff {
     pub tab: WorkspaceTab,
+    // Version 7 hosts can still route the handoff to their Sessions view.
+    #[serde(default)]
+    pub active_sessions: bool,
     #[serde(default)]
     pub row: WorkspaceRow,
     pub selected: SessionKey,
@@ -1669,6 +1672,7 @@ pub(crate) mod tests {
         WorkspaceHandoff {
             row: WorkspaceRow::Session,
             tab: WorkspaceTab::Sessions,
+            active_sessions: false,
             selected,
             search_query: "match this".into(),
             global_search: true,
@@ -1676,6 +1680,17 @@ pub(crate) mod tests {
             deep_search: true,
             include_archived: true,
         }
+    }
+
+    #[test]
+    fn existing_workspace_handoffs_default_to_search() {
+        let expected = workspace_handoff(session_key("older-client"));
+        let mut wire = serde_json::to_value(&expected).unwrap();
+        wire.as_object_mut().unwrap().remove("active_sessions");
+        assert_eq!(
+            serde_json::from_value::<WorkspaceHandoff>(wire).unwrap(),
+            expected
+        );
     }
 
     fn send_workspace(

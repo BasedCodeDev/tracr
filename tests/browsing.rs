@@ -172,7 +172,8 @@ async fn layouts_render_normal_narrow_and_tiny_and_search_keys_are_text() {
         &mut view,
         KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
     );
-    assert!(!view.editing);
+    assert!(view.drawer_open && view.editing);
+    assert_eq!(view.search_query, "q");
     assert!(browser.query.is_empty());
     assert!(tracr::browser::safe_text("\x1b[31m").starts_with("\\u{1b}"));
 }
@@ -394,8 +395,10 @@ async fn enter_respects_focus_search_and_pending_preparation() {
     handle_key(
         &mut browser,
         &mut view,
-        KeyEvent::new(KeyCode::Char('`'), KeyModifiers::ALT),
+        KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
     );
+    view.workspace_global_search = true;
+    view.search_selected = browser.selected.clone();
     assert_eq!(
         handle_key(&mut browser, &mut view, enter),
         Action::ResumeSelected
@@ -604,6 +607,7 @@ fn escape_closes_drawer_and_closes_help_and_cancels_resume() {
                     editing,
                     ..View::default()
                 };
+                view.terminals.get_mut().active = Some(7);
                 assert_eq!(
                     handle_key(
                         &mut browser,
@@ -648,6 +652,7 @@ async fn workspace_search_resumes_the_selected_global_result() {
         ..View::default()
     };
     browser.open_folder("/unrelated".into());
+    view.terminals.get_mut().active = Some(7);
     let original_folder = browser.folder.clone();
     let original_selection = browser.selected.clone();
     let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
@@ -1069,8 +1074,10 @@ async fn information_modal_is_requested_pinned_scrollable_and_blocks_browser_act
     handle_key(
         &mut browser,
         &mut view,
-        KeyEvent::new(KeyCode::Char('`'), KeyModifiers::ALT),
+        KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
     );
+    view.workspace_global_search = true;
+    view.search_selected = browser.selected.clone();
     handle_key(&mut browser, &mut view, key(KeyCode::Char('i')));
     assert!(view.info.is_some());
     let folder = browser.folder.clone();
@@ -1105,6 +1112,7 @@ async fn information_modal_is_requested_pinned_scrollable_and_blocks_browser_act
         Action::CopyInformation
     );
     browser.selected = None;
+    view.search_query = "no matching row".into();
     browser
         .details
         .insert(session.key.clone(), Err("Metadata unavailable".into()));
@@ -1127,6 +1135,7 @@ async fn information_modal_is_requested_pinned_scrollable_and_blocks_browser_act
     handle_key(&mut browser, &mut view, key(KeyCode::Char('i')));
     assert!(view.info.is_none());
     browser.selected = selected;
+    view.search_query.clear();
     for close in [KeyCode::Esc, KeyCode::Char('i')] {
         handle_key(&mut browser, &mut view, key(KeyCode::Char('i')));
         assert_eq!(
@@ -1906,7 +1915,7 @@ async fn worktree_labels_and_scope_titles_use_repository_identity() {
             .iter()
             .map(|cell| cell.symbol())
             .collect();
-        assert!(text.contains("Sessions"));
+        assert!(text.contains("┏Search"));
     }
     let rows = browser.folder_rows();
     assert_eq!(
@@ -2259,6 +2268,7 @@ async fn focused_folder_ui_shows_scope_and_blocks_navigation_above_root() {
     handle_key(&mut browser, &mut view, zoom);
     assert_eq!(view.search_query, "z");
     assert!(browser.focus_root.is_some()); // Dialog input must not toggle focus.
+    view.terminals.get_mut().active = Some(7);
     handle_key(
         &mut browser,
         &mut view,

@@ -728,8 +728,12 @@ fn dialog_control(target: &Target, browser: &mut Browser, view: &mut View) -> Op
     match owner {
         SessionJumpFailure => view.session_jump_failure.as_mut()?.focus = i,
         OpenSessions | Worktrees => {
+            if *owner == OpenSessions {
+                view.open_sessions.as_mut()?.control = i + 1;
+            }
             key = match control {
                 Button(_, "Close") => crossterm::event::KeyCode::Esc,
+                Button(_, "New session") => crossterm::event::KeyCode::Char('n'),
                 Button(_, "Info") => crossterm::event::KeyCode::Char('i'),
                 Button(_, "Stop") => crossterm::event::KeyCode::Delete,
                 Button(_, "Open") => crossterm::event::KeyCode::Enter,
@@ -990,6 +994,7 @@ fn select_target(target: &Target, browser: &mut Browser, view: &mut View) -> boo
             let Some(p) = view.open_sessions.as_mut() else {
                 return false;
             };
+            p.control = 0;
             p.selected = Some(key.clone());
         }
         Target::Worktree(path) => {
