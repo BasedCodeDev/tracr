@@ -10,23 +10,6 @@ import time
 from pty_support import Terminal, fixture_daemon
 
 binary = str(Path(sys.argv[1]).resolve())
-def select_git(terminal):
-    deadline = time.monotonic() + 15
-    while time.monotonic() < deadline:
-        terminal.expect('Active sessions Folders Search Git')
-        lines = [''.join(terminal.cells.get((y, x), ' ') for x in range(terminal.dimensions[1]))
-                 for y in range(terminal.dimensions[0])]
-        for y, line in enumerate(lines):
-            if 'Folders' in line and 'Search' in line and ' Git ' in line:
-                col = line.index(' Git ') + 2
-                terminal.send(f'\x1b[<0;{col};{y+1}M\x1b[<0;{col};{y+1}m'.encode())
-                break
-        try:
-            terminal.wait(lambda: '┏Git' in terminal.text(), timeout=.5)
-            return
-        except AssertionError:
-            pass
-    raise AssertionError(terminal.text())
 
 def open_worktree(terminal, expected='Starting commit:', menu=False):
     # Discovery can invalidate ownership between a rendered shortcut and a key.
@@ -107,7 +90,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-create-worktree-') as directory:
         # New worktree is selected in Folders, and its HEAD is followed.
         t.resize(60, 100)
         t.expect_focus('Folders')
-        select_git(t)
+        t.workspace_tab('Git')
         t.expect('Second creation commit')
         # The old commit text remains visible during navigation. Wait
         # for the destination's HEAD label before interacting with its history.
@@ -121,7 +104,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-create-worktree-') as directory:
         t.wait(lambda: history.exists() and json.loads((home / 'launch.json').read_text())['cwd'] == str(history))
         t.wait(lambda: '╭ Workspace' not in t.text())
         t.send(b'\x1b`')
-        select_git(t)
+        t.workspace_tab('Git')
         assert json.loads((home / 'launch.json').read_text())['cwd'] == str(history)
         assert git(history, 'rev-parse', 'HEAD') == first
         assert not (created / '.worktrees').exists()

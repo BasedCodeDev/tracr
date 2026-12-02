@@ -59,7 +59,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-pointer-') as directory:
                   '--codex-bin', str(fake), str(project)], env, start_tab='Folders')
     try:
         t.expect_focus('Folders')
-        click(t, ' Git ')
+        t.workspace_tab('Git')
         click(t, 'Mouse fixture commit', button=2)
         click(t, 'Commit information')
         t.expect('No extended commit message.')
@@ -100,9 +100,9 @@ with tempfile.TemporaryDirectory(prefix='tracr-pointer-') as directory:
         t.expect('Folder search')
         click(t, '? Actions')
         t.expect('Actions & shortcuts')
-        t.send(b'focused')
-        t.expect('Search: focused')
-        click(t, 'Search within focused folder')
+        t.send(b'search sess')
+        t.expect('Search: search sess')
+        click(t, 'Search sessions')
         t.expect('Folder search')
         t.send(b'Task')
         t.expect('Task first')
@@ -115,10 +115,13 @@ with tempfile.TemporaryDirectory(prefix='tracr-pointer-') as directory:
         t.wait(lambda: 'COMPOSER' in t.text() and '╭ Workspace' not in t.text())
         assert len(list(home.glob('launch-*.json'))) == 1
         t.send(b'x')
-        t.expect('Folder search')
+        t.expect('Task exited: Success')
+        t.workspace_tab('Search')
         inputs = home / 'terminal-input.bin'
         t.wait(lambda: inputs.exists() and inputs.read_bytes() == b'x')
         inputs.unlink()
+        t.send(b'\x02')
+        t.expect('Task second')
         click(t, 'Task second', button=2)
         t.expect('Actions & shortcuts')
         click(t, 'Session information')
@@ -153,7 +156,8 @@ with tempfile.TemporaryDirectory(prefix='tracr-pointer-') as directory:
         click(t, '[ Cancel ]')
         t.wait(lambda: 'Set up preview' not in t.text())
         t.send(b'x')
-        t.expect('Folder search')
+        t.expect('Task exited: Success')
+        t.workspace_tab('Search')
         t.finish()
         # finish can observe process exit before reading its final terminal reset.
         while select.select([t.master], [], [], 0)[0]:

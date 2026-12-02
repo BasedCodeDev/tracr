@@ -228,6 +228,7 @@ os.execv(os.environ['GIT_TEST_REAL'], [os.environ['GIT_TEST_REAL'], *args])
                     git('worktree', 'prune', '--expire', 'now')
                 terminal.send(b'\x1b`x')
                 terminal.expect('Task exited: Success')
+                terminal.workspace_tab('Search')
                 terminal.expect('Task first')
                 if action == 'walkthrough':
                     terminal.workspace_tab('Folders')

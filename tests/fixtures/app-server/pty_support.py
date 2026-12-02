@@ -224,25 +224,30 @@ class Terminal:
 
         self.wait(lambda: any(title in row for row in items()))
         self.send(b'\x1b[H')
-        self.wait(lambda: any('> ' in row for row in items()))
-        rows = items()
-        selected = next(i for i, row in enumerate(rows) if '> ' in row)
-        offset = next(i for i, row in enumerate(rows) if title in row) - selected
-        assert offset >= 0, rows
+        self.wait(lambda: any('> ' in row for row in items()[:1]))
+        offset = next(i for i, row in enumerate(items()) if title in row)
         self.send(b'\x1b[B' * offset)
         self.wait(lambda: any('> ' in row and title in row for row in items()))
     def workspace_tab(self, tab):
         self.expect('╭ Workspace')
-        def locate():
-            for row in range(self.dimensions[0]):
-                line = self.line(row)
-                if ' Folders ' in line and ' Search ' in line and f' {tab} ' in line:
-                    return row + 1, line.index(f' {tab} ') + 2
-            return None
-        self.wait(locate)
-        row, col = locate()
-        self.send(f'\x1b[<0;{col};{row}M\x1b[<0;{col};{row}m'.encode())
-        self.expect_focus('Git Worktrees' if tab == 'Git' else tab)
+        pane = 'Git Worktrees' if tab == 'Git' else tab
+        retry_at = 0
+        def select():
+            nonlocal retry_at
+            screen = self.text()
+            if '┏' + pane in screen:
+                return True
+            # Git discovery may enable its fixed tab after the first frame.
+            if time.monotonic() >= retry_at:
+                for row in range(self.dimensions[0]):
+                    line = ''.join(self.cells.get((row, col), ' ') for col in range(self.dimensions[1]))
+                    if ' Folders ' in line and ' Search ' in line and f' {tab} ' in line:
+                        col = line.index(f' {tab} ') + 2
+                        self.send(f'\x1b[<0;{col};{row + 1}M\x1b[<0;{col};{row + 1}m'.encode())
+                        retry_at = time.monotonic() + .3
+                        break
+            return False
+        self.wait(select)
 
     def expect_focus(self, pane):
         self.wait(lambda: '┏' + pane in self.text() and self.output.endswith((b'\x1b[?25l', b'\x1b[?25h')))

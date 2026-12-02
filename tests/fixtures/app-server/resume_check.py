@@ -100,6 +100,7 @@ for action in ('normal', 'nonzero', 'ctrl-c', 'sigterm', 'kill-timeout', 'reload
                 if action == 'normal':
                     # The terminal belongs to its actual resume directory, whose
                     # listing is empty in this intentionally stale-inventory fixture.
+                    os.write(master, b'\x02')
                     wait(lambda: 'Folder search' in screen.text())
                 os.write(master, b'q')
             wait(lambda: child.poll() is not None)

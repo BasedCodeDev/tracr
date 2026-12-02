@@ -59,7 +59,18 @@ os.execv(os.environ['PROBE_GIT'], [os.environ['PROBE_GIT'], *sys.argv[1:]])
 ''')
         wrapper.chmod(0o755)
         env.update(PATH=str(bindir)+os.pathsep+env['PATH'], PROBE_LOG=str(log), PROBE_GIT=real_git)
-        term = Terminal([binary, 'browse', '--fixture', str(fixture), str(selected)], env)
+        if case == 'hidden':
+            # Hiding Workspace requires a real terminal underneath. Use the
+            # disposable Codex host to supply the requested inventory and PTY.
+            (root / 'fake.json').write_text(json.dumps({
+                'read_cwd': str(selected), 'db_cwd': str(selected),
+                'benchmark_folders': [str(selected)] * max(0, args.sessions - 2),
+            }))
+            command = [binary, '--codex-bin', str(Path(__file__).with_name('fake.py').resolve()),
+                       '--codex-home', str(root), str(selected)]
+        else:
+            command = [binary, 'browse', '--fixture', str(fixture), str(selected)]
+        term = Terminal(command, env)
         def pause(seconds):
             end = time.monotonic()+seconds
             term.wait(lambda: time.monotonic() >= end, timeout=seconds+5)
@@ -69,7 +80,13 @@ os.execv(os.environ['PROBE_GIT'], [os.environ['PROBE_GIT'], *sys.argv[1:]])
         def calls():
             return log.read_text().splitlines() if log.exists() else []
         try:
-            term.expect('Build tracr')
+            if case == 'hidden':
+                term.expect('Task first')
+                term.send(b'n')
+                term.expect('FAKE CODING SESSION')
+                term.send(b'\x02')
+            else:
+                term.expect('Build tracr')
             if case != 'plain':
                 term.expect(' Git ')
                 term.workspace_tab('Git')
@@ -90,7 +107,7 @@ os.execv(os.environ['PROBE_GIT'], [os.environ['PROBE_GIT'], *sys.argv[1:]])
             idle_calls = dict(Counter(calls()[start_calls:]))
             mark = len(term.output)
             response_start = time.monotonic()
-            term.send(b'\x1b`')
+            term.send(b'\x1b`' if case == 'hidden' else b'\x1b1')
             term.wait(lambda: len(term.output) > mark)
             response_ms = round(1000*(time.monotonic()-response_start), 2)
             print(json.dumps(dict(binary=binary, case=case, sessions=args.sessions, seconds=round(elapsed,2),
@@ -98,9 +115,7 @@ os.execv(os.environ['PROBE_GIT'], [os.environ['PROBE_GIT'], *sys.argv[1:]])
                 child_cpu_percent=round(100*(after[1]-before[1])/hz/elapsed,3),
                 idle_git_commands=idle_calls,
                 terminal_output_bytes=output_bytes, input_response_ms=response_ms)), flush=True)
-            if '╭ Workspace' not in term.text():
-                term.send(b'\x1b`')
-                term.expect('╭ Workspace')
+            term.expect('╭ Workspace')
             term.finish()
         finally:
             term.close()

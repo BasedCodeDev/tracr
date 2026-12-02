@@ -120,7 +120,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-inline-') as directory:
         for launch in (first, second): os.kill(launch['pid'], 0)
         terminal.select_open_session('Task second')
         terminal.send(b'\r')
-        terminal.expect('FAKE CODING SESSION')
+        terminal.wait(lambda: '╭ Workspace' not in terminal.text() and 'FAKE CODING SESSION' in terminal.text())
         terminal.send(b'x')
         terminal.wait(lambda: not Path(f'/proc/{second["pid"]}').exists())
         terminal.wait(lambda: 'FAKE CODING SESSION' not in terminal.text())
