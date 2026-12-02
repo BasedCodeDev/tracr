@@ -7764,7 +7764,9 @@ fn stop_session_key(key: KeyEvent) -> bool {
 }
 
 pub fn handle_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Action {
-    if view.workspace_input(&Event::Key(key)) {
+    if view.picker_gesture(browser, &Event::Key(key), std::time::Instant::now())
+        || view.workspace_input(&Event::Key(key))
+    {
         return Action::Continue;
     }
     if view.continuation_input(&Event::Key(key)) {
@@ -7816,7 +7818,7 @@ fn handle_workspace_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -
             let mut reminder = view.drawer_reminder.get();
             reminder.learn();
             view.drawer_reminder.set(reminder);
-            view.toggle_drawer();
+            view.toggle_workspace_for_shortcut();
         }
         return Action::Continue;
     }
@@ -9385,6 +9387,7 @@ pub async fn run_with_browser_settings(
     let (mut git_discovery_wait, mut git_preview_wait) = (None, None);
     let outcome: Result<(), Box<dyn std::error::Error>> = async {
         loop {
+            if view.expire_picker_tap(&mut browser, std::time::Instant::now()) { idle.wake(); }
             workspace_transfer::restore_if_closed(&mut browser, &mut view);
             // A snapshot must never survive discovery, scope, or tree changes.
             view.folder_rows_snapshot = None;
@@ -9438,6 +9441,7 @@ pub async fn run_with_browser_settings(
                 folder_rx.push(rx);
             }
             if received || swapped {
+                view.workspace_keyboard.first_backtick = None;
                 pointer.invalidate(&mut view);
                 view.workspace_keyboard.alt_down = 0;
                 // Input queued for the outgoing screen must not reach the new
@@ -10143,6 +10147,7 @@ pub async fn run_with_browser_settings(
                 || view.info.as_ref().is_some_and(|info| info.dialog.copy_task.is_some());
             let mut wait = Duration::from_millis(if busy { 40 } else { 250 });
             if let Some(deadline) = idle.deadline { wait = wait.min(deadline.saturating_duration_since(std::time::Instant::now())); }
+            if let Some(deadline) = view.deferred_close_deadline() { wait = wait.min(deadline.saturating_duration_since(std::time::Instant::now())); }
             if let Some(deadline) = view.folder_navigation.deadline { wait = wait.min(deadline.saturating_duration_since(std::time::Instant::now())); }
             if !git_discovery.pending() && !view.history.loading() {
                 for watcher in [&git_watch, &terminal_git_watch] {
@@ -10160,7 +10165,7 @@ pub async fn run_with_browser_settings(
             else if input_reader.poll_with_display(wait, notification_fd, !backlogged)? {
                 let packet=if view.coalesce_navigation() { input_reader.read_navigation()? } else { input_reader.read()? };
                 let mut incoming = packet.event;
-                if view.workspace_input(&incoming) {
+                if view.picker_gesture(&mut browser, &incoming, std::time::Instant::now()) || view.workspace_input(&incoming) {
                     idle.wake();
                     continue;
                 }

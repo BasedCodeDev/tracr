@@ -123,6 +123,7 @@ impl MenuState {
         view.show_workspace_tab(self.tab);
         view.workspace_keyboard = self.keyboard;
         view.workspace_keyboard.alt_down = 0;
+        view.workspace_keyboard.first_backtick = None;
         view.git_zoomed = self.zoomed;
         view.git_details = self.details;
         view.working_changes = self.changes;
