@@ -9,8 +9,6 @@ pub struct State {
     git_actions: bool,
 }
 
-pub(super) const TABS: [usize; 4] = [3, 0, 1, 2];
-
 impl View {
     fn workspace_has_input(&self) -> bool {
         self.drawer_open && !self.modal_open() && self.checkout_modal().is_none()
@@ -49,11 +47,11 @@ impl View {
             }
             return self.workspace_has_input();
         }
-        if let KeyCode::Char(c @ '1'..='4') = key.code
+        if let KeyCode::Char(c @ '1'..='3') = key.code
             && key.modifiers == KeyModifiers::ALT
             && self.workspace_has_input()
         {
-            let tab = TABS[(c as u8 - b'1') as usize];
+            let tab = (c as u8 - b'1') as usize;
             if key.kind == KeyEventKind::Press && (tab != 2 || self.history.present()) {
                 self.show_workspace_tab(tab);
             }

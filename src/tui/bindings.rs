@@ -43,7 +43,7 @@ fn scope(browser: &Browser, view: &View) -> Scope {
         _ => {}
     }
     match view.workflow_modal() {
-        None if view.active_sessions_tab() => OPEN,
+        Some(Modal::OpenSessions(_)) => OPEN,
         Some(Modal::Search) => SEARCH,
         Some(Modal::CommitInfo(_)) => COMMIT,
         Some(Modal::SessionInfo(_) | Modal::WorkingChanges(_)) => INFO,
@@ -125,12 +125,12 @@ fn catalog() -> Vec<Binding> {
         "Global",
         BROWSE | CODING | OPEN,
         SESSIONS_TOGGLE,
-        "Toggle Active sessions tab",
+        "Toggle Open sessions picker",
         "Alt+g",
     );
     add(
         "Global",
-        BROWSE | CODING | OPEN,
+        BROWSE | CODING,
         "session.background",
         "Open Search results",
         "Ctrl+b",
@@ -158,13 +158,7 @@ fn catalog() -> Vec<Binding> {
         "Open sessions",
         "Shift+o|o|g",
     );
-    add(
-        "Browsing",
-        BROWSE | OPEN,
-        "app.quit",
-        "Quit tracr",
-        "q|Ctrl+c",
-    );
+    add("Browsing", BROWSE, "app.quit", "Quit tracr", "q|Ctrl+c");
     add(
         "Browsing",
         BROWSE,
@@ -450,14 +444,14 @@ fn catalog() -> Vec<Binding> {
         );
     }
     add(
-        "Active sessions",
+        "Open sessions",
         OPEN,
         "open.close",
-        "Close Active sessions",
+        "Close open sessions",
         "Esc|g|o|Shift+o",
     );
     add(
-        "Active sessions",
+        "Open sessions",
         OPEN,
         "open.select",
         "Open selected session",
@@ -997,7 +991,6 @@ impl Bindings {
 }
 fn scope_for_menu(browser: &Browser, v: &View) -> Scope {
     match v.context() {
-        3 => OPEN,
         0 if v.folder_child(browser).is_some() => CHILD,
         0 => FOLDER,
         1 => SESS,
@@ -1646,16 +1639,12 @@ mod tests {
             assert!(view.open_sessions.is_some());
         }
         handle_key(&mut browser, &mut view, shortcut);
-        assert!(view.active_sessions_tab());
-        view.terminals.get_mut().active = Some(7);
-        handle_key(&mut browser, &mut view, shortcut);
         assert!(view.open_sessions.is_none());
         for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
             handle_key(&mut browser, &mut view, KeyEvent { kind, ..shortcut });
             assert!(view.open_sessions.is_none());
         }
 
-        view.show_workspace_tab(0);
         view.bindings = Bindings::from_config(
             "config.toml".into(),
             "[keybindings]\n\"sessions.refresh\" = [\"Alt+g\"]",

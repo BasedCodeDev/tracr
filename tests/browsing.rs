@@ -539,7 +539,7 @@ async fn folder_focus_cycles_within_workspace_until_escape() {
     handle_key(
         &mut browser,
         &mut view,
-        KeyEvent::new(KeyCode::Char('2'), KeyModifiers::ALT),
+        KeyEvent::new(KeyCode::Char('1'), KeyModifiers::ALT),
     );
     browser.folder = FolderFilter::Unlinked;
     let key = |code| KeyEvent::new(code, KeyModifiers::NONE);

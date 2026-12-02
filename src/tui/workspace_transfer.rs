@@ -43,7 +43,6 @@ struct Suspended {
 
 struct MenuState {
     dialogs: AreaDialogs,
-    parked_picker: Option<OpenSessionPicker>,
     tab: usize,
     keyboard: workspace_keyboard::State,
     deep: bool,
@@ -77,7 +76,6 @@ impl MenuState {
         view.swap_area_dialogs(&mut dialogs);
         Self {
             dialogs,
-            parked_picker: view.parked_active_picker.take(),
             tab: view.context(),
             keyboard: std::mem::take(&mut view.workspace_keyboard),
             deep: browser.deep_search,
@@ -135,7 +133,6 @@ impl MenuState {
         view.git_details_tab = self.detail_tab;
         view.mouse_scroll = self.scrolling;
         view.swap_area_dialogs(&mut self.dialogs);
-        view.parked_active_picker = self.parked_picker;
     }
 }
 
@@ -144,7 +141,7 @@ pub(super) fn outgoing(
     view: &View,
     selected: SessionKey,
 ) -> Option<WorkspaceHandoff> {
-    if !view.drawer_open {
+    if !view.drawer_open || view.open_sessions.is_some() {
         return None;
     }
     let row = match view.context() {
@@ -167,7 +164,7 @@ pub(super) fn outgoing(
     };
     Some(WorkspaceHandoff {
         row,
-        active_sessions: view.active_sessions_tab(),
+        active_sessions: false,
         tab: match view.context() {
             0 => WorkspaceTab::Folders,
             2 => WorkspaceTab::Git,
@@ -225,13 +222,7 @@ pub(super) fn receive(browser: &mut Browser, view: &mut View) -> bool {
     view.search_query = state.search_query;
     view.search_selected = Some(state.selected.clone());
     view.selected_session_terminal = None;
-    if state.tab == WorkspaceTab::Sessions && state.active_sessions {
-        view.show_workspace_tab(3);
-        view.open_sessions = Some(OpenSessionPicker {
-            selected: Some(state.selected),
-            ..Default::default()
-        });
-    } else if state.tab != WorkspaceTab::Sessions {
+    if state.tab != WorkspaceTab::Sessions {
         let header = match &state.row {
             WorkspaceRow::Folder(path) => Some(path.path()),
             _ => None,
@@ -323,7 +314,8 @@ mod tests {
                 .register_view(Some(test_adapter::ready_registration()))
                 .unwrap();
             handle_key(browser, source, KeyCode::Enter.into());
-            assert!(source.active_sessions_tab());
+            assert!(source.drawer_open);
+            assert_eq!(source.context(), 0);
             assert!(source.session_jump_failure.is_none());
             assert_eq!(source.terminals.borrow().active, None);
             let mut dest = View::default();
@@ -376,7 +368,8 @@ mod tests {
                 .unwrap();
             source.show_workspace_tab(0);
             handle_key(browser, source, KeyCode::Enter.into());
-            assert!(source.active_sessions_tab());
+            assert!(source.drawer_open);
+            assert_eq!(source.context(), 0);
             let mut dest = View::default();
             *dest.terminals.get_mut() = std::mem::take(owner);
             let mut catalog = super::super::cleanup_tests::entry_fixture(1, 1);
@@ -400,31 +393,22 @@ mod tests {
     }
 
     #[test]
-    fn active_sessions_transfers_selection_and_reopens_fresh_on_a_blank_source() {
+    fn standalone_picker_inside_workspace_does_not_transfer_the_menu() {
         session_navigation::tests::paired_session(|browser, source, owner, _, _, key| {
             owner
                 .register_view(Some(test_adapter::ready_registration()))
                 .unwrap();
-            source.show_workspace_tab(3);
+            source.show_workspace_tab(0);
             source.open_sessions = Some(OpenSessionPicker {
-                selected: Some(key.clone()),
+                selected: Some(key),
                 ..Default::default()
             });
             handle_key(browser, source, KeyCode::Enter.into());
-            assert!(source.active_sessions_tab());
-            assert!(source.open_sessions.as_ref().unwrap().selected.is_none());
+            assert!(source.drawer_open);
             assert!(source.session_jump_failure.is_none());
             owner.wake_display_poll();
             owner.poll();
-            let mut dest = View::default();
-            *dest.terminals.get_mut() = std::mem::take(owner);
-            assert!(receive(browser, &mut dest));
-            assert!(dest.active_sessions_tab());
-            assert_eq!(
-                dest.open_sessions.as_ref().unwrap().selected.as_ref(),
-                Some(&key)
-            );
-            *owner = std::mem::take(dest.terminals.get_mut());
+            assert!(owner.pending_workspace_handoff().is_none());
         });
     }
 }

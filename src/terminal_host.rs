@@ -243,7 +243,7 @@ pub(crate) enum WorkspaceRow {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) struct WorkspaceHandoff {
     pub tab: WorkspaceTab,
-    // Version 7 hosts can still route the handoff to their Sessions view.
+    // Preserve this discriminator when relaying between clients that have an Active sessions tab.
     #[serde(default)]
     pub active_sessions: bool,
     #[serde(default)]

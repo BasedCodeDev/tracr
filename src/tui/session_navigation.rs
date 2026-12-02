@@ -143,7 +143,7 @@ pub(super) fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
         return Vec::new();
     }
     let section = match view.context() {
-        _ if view.open_sessions.is_some() => "Active sessions",
+        _ if view.open_sessions.is_some() => "Open sessions",
         0 => "Folders",
         1 => "Search",
         _ => "Git",
@@ -175,9 +175,7 @@ pub(super) enum OpenOutcome {
 }
 
 pub(super) fn open_local(browser: &mut Browser, view: &mut View) {
-    if !view.active_sessions_tab() {
-        view.open_sessions = None;
-    }
+    view.open_sessions = None;
     view.worktree_picker = None;
     view.editing = false;
     view.folder_navigation.selected_child = None;
@@ -261,8 +259,7 @@ fn open_with_focus(
                             view.toggle_drawer();
                             super::workspace_transfer::restore_if_closed(browser, view);
                         } else {
-                            view.show_workspace_tab(3);
-                            view.open_sessions = Some(OpenSessionPicker::default());
+                            view.show_workspace_tab(0);
                             view.search_query.clear();
                             view.search_selected = None;
                             view.workspace_folder = None;
@@ -369,14 +366,13 @@ pub(super) fn apply_swap(browser: &mut Browser, view: &mut View, swap: SwappedVi
     if active.is_some() {
         open_local(browser, view);
     } else {
+        view.open_sessions = None;
         view.worktree_picker = None;
-        view.show_workspace_tab(3);
+        view.show_workspace_tab(0);
     }
     // Opening the incoming terminal can switch from drawer to main dialogs.
     view.help = false;
-    if !view.active_sessions_tab() {
-        view.open_sessions = None;
-    }
+    view.open_sessions = None;
     if let Some(stop) = swap.stop {
         view.swapped_session_release =
             Some(crate::session_release_ui::Modal::from_confirmation(stop));

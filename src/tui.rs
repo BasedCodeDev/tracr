@@ -651,8 +651,6 @@ pub struct View {
     // Keyboard focus / explicit opening; wide session browsing also pins visibility.
     pub drawer_open: bool,
     pub workspace_sessions: bool,
-    pub workspace_active: bool,
-    pub parked_active_picker: Option<OpenSessionPicker>,
     #[doc(hidden)]
     pub transferred_workspace: workspace_transfer::Layers,
     pub drawer_git: bool,
@@ -771,8 +769,6 @@ impl Default for View {
             drawer_reminder: Default::default(),
             drawer_open: Default::default(),
             workspace_sessions: false,
-            workspace_active: false,
-            parked_active_picker: None,
             transferred_workspace: Default::default(),
             drawer_git: Default::default(),
             dialog_area: Default::default(),
@@ -1159,21 +1155,9 @@ impl View {
         self.drawer_open
     }
 
-    fn active_sessions_tab(&self) -> bool {
-        self.drawer_open && self.workspace_active
-    }
-
     fn show_workspace_tab(&mut self, tab: usize) {
         self.drawer_open = true;
         self.select_dialog_area(true);
-        if tab == 3 {
-            if self.open_sessions.is_none() {
-                self.open_sessions = Some(self.parked_active_picker.take().unwrap_or_default());
-            }
-        } else if self.workspace_active {
-            self.parked_active_picker = self.open_sessions.take();
-        }
-        self.workspace_active = tab == 3;
         self.workspace_sessions = tab == 1;
         self.drawer_git = tab == 2;
         if tab != 2 {
@@ -1185,9 +1169,9 @@ impl View {
 
     fn cycle_workspace_tab(&mut self, forward: bool) {
         let tabs: &[usize] = if self.history.present() {
-            &[3, 0, 1, 2]
+            &[0, 1, 2]
         } else {
-            &[3, 0, 1]
+            &[0, 1]
         };
         let index = tabs
             .iter()
@@ -1215,10 +1199,6 @@ impl View {
         }
         self.drawer_open = !self.drawer_open;
         self.select_dialog_area(self.drawer_open);
-        if self.active_sessions_tab() {
-            self.open_sessions
-                .get_or_insert_with(OpenSessionPicker::default);
-        }
         if self.drawer_open && self.workspace_sessions {
             self.editing = true;
         }
@@ -1276,6 +1256,12 @@ impl View {
             Some(Modal::PreparingResume)
         } else if let Some(failure) = &self.session_jump_failure {
             Some(Modal::SessionJumpFailure(failure))
+        } else if let Some(picker) = &self.open_sessions {
+            if self.help {
+                Some(Modal::Help)
+            } else {
+                Some(Modal::OpenSessions(picker))
+            }
         } else if let Some(modal) = &self.relink {
             Some(Modal::Relink(modal))
         } else if self.editing && !self.drawer_open {
@@ -1302,7 +1288,9 @@ impl View {
     }
 
     fn checkout_modal(&self) -> Option<Modal<'_>> {
-        if self.transferred_workspace.preview_covered || self.workflow_modal().is_some() {
+        if self.transferred_workspace.preview_covered
+            || !matches!(self.workflow_modal(), None | Some(Modal::OpenSessions(_)))
+        {
             return None;
         }
         if self.checkout_preview.checkout_dialog() {
@@ -1318,9 +1306,6 @@ impl View {
         if let Some(modal) = self.checkout_modal().or_else(|| self.workflow_modal()) {
             return modal.control_owner();
         }
-        if self.active_sessions_tab() {
-            return Some(DialogOwner::OpenSessions);
-        }
         (self.drawer_open && self.workspace_sessions && self.editing).then_some(DialogOwner::Search)
     }
 
@@ -1330,7 +1315,7 @@ impl View {
             Some(Modal::Help) => Surface::Menu,
             Some(Modal::Search) => Surface::Search,
             Some(Modal::Harness(_)) => Surface::Source,
-            None if self.active_sessions_tab() => Surface::OpenSessions,
+            Some(Modal::OpenSessions(_)) => Surface::OpenSessions,
             Some(Modal::WorktreePicker(_)) => Surface::Worktrees,
             Some(Modal::ProjectTranscripts(_)) => Surface::ProjectTranscripts,
             Some(Modal::Relink(_) | Modal::FolderMove(_)) => Surface::Paths,
@@ -1368,13 +1353,7 @@ impl View {
     }
 
     fn context(&self) -> usize {
-        if self.active_sessions_tab() {
-            3
-        } else if self.git_focus {
-            2
-        } else {
-            self.focus
-        }
+        if self.git_focus { 2 } else { self.focus }
     }
 }
 
@@ -2175,6 +2154,7 @@ enum Modal<'a> {
     Error(&'a crate::error_dialog::ErrorDialog),
     SessionRelease(&'a crate::session_release_ui::Modal),
     SessionJumpFailure(&'a session_navigation::JumpFailure),
+    OpenSessions(&'a OpenSessionPicker),
     Discard(&'a crate::worktree_discard_ui::Modal),
     WorktreeCreate(&'a crate::worktree_create_ui::Modal),
     FolderMove(&'a crate::folder_move_ui::Modal),
@@ -2213,6 +2193,7 @@ enum DialogOwner {
 impl Modal<'_> {
     fn control_owner(&self) -> Option<DialogOwner> {
         Some(match self {
+            Self::OpenSessions(_) => DialogOwner::OpenSessions,
             Self::SessionJumpFailure(_) => DialogOwner::SessionJumpFailure,
             Self::WorktreePicker(_) => DialogOwner::Worktrees,
             Self::ProjectTranscripts(_) | Self::TranscriptDraft(_) => return None,
@@ -2476,21 +2457,20 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
     let tab_y = inner.y + view.tab_hint_inset(shell);
     let show_hints = view.show_tab_hints();
     let mut x = inner.x;
-    // Keep all four pointer targets visible when the full labels cannot fit.
+    // Keep all three pointer targets visible when the full labels cannot fit.
     let labels = match inner.width {
-        39.. => [" Active sessions ", " Folders ", " Search ", " Git "],
-        30.. => [" Active ", " Folders ", " Search ", " Git "],
-        25.. => ["Active ", "Folders ", "Search ", "Git"],
-        8.. => [" A", " F", " S", " G"],
-        _ => ["A", "F", "S", "G"],
+        22.. => [" Folders ", " Search ", " Git "],
+        18.. => ["Folders ", "Search ", "Git"],
+        6.. => [" F", " S", " G"],
+        _ => ["F", "S", "G"],
     };
-    for (slot, (tab, label)) in workspace_keyboard::TABS.into_iter().zip(labels).enumerate() {
+    for (tab, label) in labels.into_iter().enumerate() {
         let enabled = tab != 2 || view.history.present();
         let width = (label.len() as u16).min(inner.right().saturating_sub(x));
         let field = Rect::new(x, tab_y, width, 1);
         if show_hints && width > 0 && enabled {
             frame.render_widget(
-                Paragraph::new((slot + 1).to_string())
+                Paragraph::new((tab + 1).to_string())
                     .centered()
                     .style(Style::default().fg(Color::Cyan)),
                 Rect::new(x, tab_y - 1, width, 1),
@@ -2515,12 +2495,6 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
         inner.width,
         height.saturating_sub(tab_y - inner.y),
     );
-    if view.active_sessions_tab() {
-        if let Some(picker) = &view.open_sessions {
-            picker.draw(frame, area, browser, view, hits);
-        }
-        return;
-    }
     let (message, footer_height) = browser_footer(area, browser, view);
     let layout = Layout::default()
         .direction(Direction::Vertical)
@@ -2981,6 +2955,13 @@ fn draw_modal(
         }
         Modal::SessionRelease(modal) => modal.draw_with_hints(frame, &hint),
         Modal::SessionJumpFailure(failure) => failure.draw(frame),
+        Modal::OpenSessions(picker) => picker.draw(
+            frame,
+            browser,
+            &view.bindings,
+            view.terminal_background,
+            hits,
+        ),
         Modal::Discard(modal) => modal.draw_with_hints(frame, &hint),
         Modal::WorktreeCreate(modal) => modal.draw_with_hints(frame, &hint),
         Modal::FolderMove(modal) => {
@@ -3013,8 +2994,6 @@ const STOP_SESSION_SHORTCUT: &str = "Del / x / Shift+U";
 #[derive(Default)]
 pub struct OpenSessionPicker {
     offset: std::cell::Cell<usize>,
-    control: usize,
-    visible_buttons: std::cell::Cell<usize>,
     selected: Option<crate::domain::SessionKey>,
     page: std::cell::Cell<usize>,
 }
@@ -3057,66 +3036,30 @@ impl OpenSessionPicker {
             .unwrap_or(0)
     }
 
-    fn buttons(
-        &self,
-        selected: Option<&OpenSessionRow>,
-        browser: &Browser,
-        view: &View,
-    ) -> [crate::modal::Button<KeyCode>; 6] {
-        [
-            (
-                "New session",
-                KeyCode::Char('n'),
-                unavailable(Command::Create, browser, view).is_none(),
-            ),
-            (
-                "Close",
-                KeyCode::Esc,
-                view.terminals.borrow().active.is_some(),
-            ),
-            ("Info", KeyCode::Char('i'), selected.is_some()),
-            (
-                "Stop",
-                KeyCode::Delete,
-                selected.is_some_and(|row| row.is_open),
-            ),
-            ("Actions", KeyCode::Char('?'), true),
-            ("Open", KeyCode::Enter, selected.is_some()),
-        ]
-        .map(|(label, action, enabled)| crate::modal::Button {
-            label,
-            action,
-            enabled,
-            primary: action == KeyCode::Enter,
-        })
-    }
-
     fn draw(
         &self,
         frame: &mut Frame<'_>,
-        area: Rect,
         browser: &Browser,
-        view: &View,
+        bindings: &bindings::Bindings,
+        terminal_background: Option<[u8; 3]>,
         hits: &mut mouse::HitMap,
     ) {
         let rows = Self::rows(browser);
         let selected = self.selection(&rows);
         let open_count = rows.iter().filter(|row| row.is_open).count();
-        let block =
-            workspace_block(self.control == 0).title(format!("Active sessions ({open_count})"));
-        let body = block.inner(area);
-        frame.render_widget(block, area);
-        draw_action_hint(frame, Rect { height: 1, ..area }, false, false, view);
-        hits.add(view.actions_hit.get(), mouse::Target::Actions);
-        let bindings = &view.bindings;
-        let hints = Paragraph::new(view.message.clone().unwrap_or_else(|| format!(
-            "{} → Open  │  n → New session  │  {} → Stop  │  {} → Info  │  ? → Actions  │  {} → Close",
+        let size = u16::try_from(rows.len())
+            .unwrap_or(u16::MAX)
+            .saturating_add(5);
+        let title = format!("Open sessions ({open_count})");
+        let body = crate::modal::shell(frame, &title, 78, size.clamp(5, 100));
+        let hints = Paragraph::new(format!(
+            "{} → Open  │  {} → Stop  │  {} → Info  │  ? → Actions  │  {} → Close",
             bindings.hint("open.select", "Enter"),
             bindings.hint("session.stop", STOP_SESSION_SHORTCUT),
             bindings.hint("session.info", "i"),
             bindings.open_sessions_close_hint()
-        ))).wrap(Wrap { trim: true });
-        let terminal_background = view.terminal_background;
+        ))
+        .wrap(Wrap { trim: true });
         let footer = hints
             .line_count(body.width)
             .min(usize::from(body.height.saturating_sub(1))) as u16;
@@ -3179,32 +3122,25 @@ impl OpenSessionPicker {
                 }
             }
         }
-        let buttons = self.buttons(rows.get(selected), browser, view);
-        let mut count = buttons.len();
-        while count > 0 {
-            let width = buttons[..count]
-                .iter()
-                .map(|b| b.width(false))
-                .sum::<usize>()
-                + 2 * (count - 1)
-                + 1;
-            if width <= usize::from(body.width) && actions > 0 {
-                break;
-            }
-            count -= 1;
-        }
-        self.visible_buttons.set(count);
-        if count > 0 {
+        if actions > 0 {
             let row = Rect::new(body.x, body.bottom() - footer - 1, body.width, 1);
-            let controls = crate::modal::collect_controls(|| {
-                crate::modal::buttons(frame, row, &buttons[..count], self.control.checked_sub(1));
-            });
-            for (rect, control) in controls {
-                hits.add(
-                    rect,
-                    mouse::Target::Dialog(DialogOwner::OpenSessions, control, 0),
-                );
-            }
+            let actions =
+                ["Close", "Info", "Stop", "Actions", "Open"].map(|label| crate::modal::Button {
+                    action: (),
+                    label,
+                    enabled: match label {
+                        "Close" => true,
+                        "Stop" => rows.get(selected).is_some_and(|row| row.is_open),
+                        _ => !rows.is_empty(),
+                    },
+                    primary: label == "Open",
+                });
+            let buttons = if row.width >= 50 {
+                &actions[..]
+            } else {
+                &actions[..1]
+            };
+            crate::modal::buttons(frame, row, buttons, None);
         }
         if footer > 0 {
             frame.render_widget(
@@ -4077,30 +4013,8 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
     }
     use Command::*;
     let navigation_entries = session_navigation::menu_entries(browser, view);
-    if view.active_sessions_tab() {
-        let mut entries = navigation_entries;
-        for (command, section, shortcut, label) in [
-            (Info, "Active sessions", "i", "Session information"),
-            (
-                ReleaseSession,
-                "Active sessions",
-                STOP_SESSION_SHORTCUT,
-                "Stop session…",
-            ),
-            (Create, "Active sessions", "n", "New session"),
-            (Search, "Global", "/", "Search sessions"),
-            (Quit, "Global", "q", "Quit tracr"),
-        ] {
-            entries.push(MenuEntry {
-                command,
-                section,
-                group: section,
-                destination: None,
-                shortcut: view.bindings.menu_hint(browser, view, shortcut),
-                label,
-            });
-        }
-        return entries;
+    if view.open_sessions.is_some() {
+        return navigation_entries.into_iter().collect();
     }
     let stop_session = |section| {
         (
@@ -4479,7 +4393,7 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
         .iter()
         .any(|spec| matches!(spec, crate::browser::SourceSpec::Codex { .. }));
     if has_codex || !browser.open_sessions().is_empty() {
-        entries.push((OpenSessions, "Active sessions", "", "Active sessions"));
+        entries.push((OpenSessions, "Sessions", "", "Open sessions"));
     }
     if view.context() == 0 {
         let index = entries
@@ -4775,11 +4689,11 @@ fn unavailable(command: Command, browser: &Browser, view: &View) -> Option<Strin
         }
         Command::MoveFolder => crate::folder_move_ui::unavailable(browser),
         Command::Create => {
-            if browser.loading() && !(view.drawer_open && matches!(view.context(), 1 | 3)) {
+            if browser.loading() && !(view.drawer_open && view.workspace_sessions) {
                 Some("Wait for discovery to finish.".into())
             } else if creation_sources(browser).is_empty() {
                 Some("Fixture data is browse-only.".into())
-            } else if view.drawer_open && matches!(view.context(), 1 | 3) {
+            } else if view.drawer_open && view.context() == 1 {
                 workspace_folder(browser, view)
                     .is_none()
                     .then(|| "Select a concrete folder first.".into())
@@ -6846,13 +6760,6 @@ fn panel_session_key(
     view: &View,
 ) -> Result<Option<crate::domain::SessionKey>, String> {
     Ok(match view.context() {
-        3 => {
-            let rows = OpenSessionPicker::rows(browser);
-            view.open_sessions
-                .as_ref()
-                .and_then(|picker| rows.get(picker.selection(&rows)))
-                .map(|row| row.session.key.clone())
-        }
         0 if matches!(
             view.folder_child(browser),
             Some(FolderChild::OpenTerminals(_))
@@ -7084,6 +6991,7 @@ fn open_conversation(
     }
     let Some(session) = browser.saved_session(&key) else {
         view.editing = false;
+        view.open_sessions = None;
         view.folder_navigation.selected_child = None;
         if view.git_focus
             && let Some(annotation) =
@@ -7145,7 +7053,9 @@ fn open_conversation(
 
 fn preview_shortcut(browser: &Browser, view: &mut View, edit: bool) -> Action {
     view.transferred_workspace.preview_covered = false;
-    if view.checkout_preview.has_dialog() || view.workflow_modal().is_some() {
+    if view.checkout_preview.has_dialog()
+        || !matches!(view.workflow_modal(), None | Some(Modal::OpenSessions(_)))
+    {
         return Action::Continue;
     }
     if view.checkout_preview.show_running_checkout() {
@@ -7372,7 +7282,7 @@ fn create_session(browser: &mut Browser, view: &mut View) -> Action {
         view.message = Some(reason);
         return Action::Continue;
     }
-    if view.drawer_open && matches!(view.context(), 1 | 3) {
+    if view.drawer_open && view.context() == 1 {
         if let Some(folder) = workspace_folder(browser, view) {
             return choose_new_session(browser, view, folder, false);
         }
@@ -7833,18 +7743,13 @@ fn drawer_shortcut(key: KeyEvent) -> bool {
 fn open_sessions_shortcut(view: &View, key: KeyEvent) -> bool {
     key.code == KeyCode::Char('g')
         && key.modifiers == KeyModifiers::ALT
-        && !view.modal_open()
         && view.checkout_modal().is_none()
+        && matches!(view.workflow_modal(), None | Some(Modal::OpenSessions(_)))
 }
 
 fn toggle_open_sessions(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Action {
-    if key.kind == KeyEventKind::Press {
-        if view.active_sessions_tab() {
-            view.toggle_drawer();
-            workspace_transfer::restore_if_closed(browser, view);
-        } else {
-            return execute_command(Command::OpenSessions, browser, view);
-        }
+    if key.kind == KeyEventKind::Press && view.open_sessions.take().is_none() {
+        return execute_command(Command::OpenSessions, browser, view);
     }
     Action::Continue
 }
@@ -7856,107 +7761,6 @@ fn stop_session_key(key: KeyEvent) -> bool {
             KeyModifiers::SHIFT => matches!(key.code, KeyCode::Char('u' | 'U')),
             _ => false,
         }
-}
-
-fn handle_active_sessions_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Action {
-    let rows = OpenSessionPicker::rows(browser);
-    let picker = view.open_sessions.as_ref().expect("active session picker");
-    let index = picker.selection(&rows);
-    let selected = rows.get(index);
-    let buttons = picker.buttons(selected, browser, view);
-    let controls = &buttons[..picker.visible_buttons.get().min(buttons.len())];
-    let picker = view.open_sessions.as_mut().expect("active session picker");
-    if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
-        let enabled: Vec<_> = std::iter::once(true)
-            .chain(controls.iter().map(|button| button.enabled))
-            .collect();
-        crate::modal::cycle(
-            &mut picker.control,
-            &enabled,
-            key.code == KeyCode::BackTab || key.modifiers.contains(KeyModifiers::SHIFT),
-        );
-        return Action::Continue;
-    }
-    let code = if matches!(key.code, KeyCode::Enter | KeyCode::Char(' ')) && picker.control > 0 {
-        if key.kind != KeyEventKind::Press {
-            return Action::Continue;
-        }
-        controls
-            .get(picker.control - 1)
-            .filter(|button| button.enabled)
-            .map(|button| button.action)
-    } else {
-        Some(key.code)
-    };
-    let Some(code) = code else {
-        return Action::Continue;
-    };
-    match code {
-        KeyCode::Esc | KeyCode::Char('g' | 'o' | 'O') if key.kind == KeyEventKind::Press => {
-            view.toggle_drawer();
-            return Action::Continue;
-        }
-        KeyCode::Char('q') | KeyCode::Char('c')
-            if code == KeyCode::Char('q') || key.modifiers == KeyModifiers::CONTROL =>
-        {
-            return Action::Quit;
-        }
-        KeyCode::Char('/') => {
-            return execute_command(Command::Search, browser, view);
-        }
-        KeyCode::Char('n') if key.kind == KeyEventKind::Press => {
-            return create_session(browser, view);
-        }
-        KeyCode::Enter if key.kind == KeyEventKind::Press => {
-            if let Some(row) = selected {
-                return open_conversation(browser, view, row.session.key.clone());
-            }
-        }
-        KeyCode::Char('?') if key.kind == KeyEventKind::Press => {
-            open_help(browser, view);
-            return Action::Continue;
-        }
-        _ if stop_session_key(KeyEvent { code, ..key }) => {
-            if let Some(row) = selected.filter(|row| row.is_open) {
-                picker.selected = Some(row.session.key.clone());
-                match stop_target(browser, row.session.clone()) {
-                    Ok((state, target)) => {
-                        view.session_release = Some(crate::session_release_ui::Modal::new(
-                            state.to_path_buf(),
-                            vec![target],
-                            false,
-                        ));
-                    }
-                    Err(reason) => view.message = Some(reason),
-                }
-            }
-        }
-        KeyCode::Char('i') if key.kind == KeyEventKind::Press && key.modifiers.is_empty() => {
-            if let Some(row) = selected {
-                picker.selected = Some(row.session.key.clone());
-                view.info = Some(InfoModal::new(browser, row.session.clone()));
-            }
-        }
-        code @ (KeyCode::Up
-        | KeyCode::Down
-        | KeyCode::PageUp
-        | KeyCode::PageDown
-        | KeyCode::End
-        | KeyCode::Home
-        | KeyCode::Char('j' | 'k')) => {
-            let code = match code {
-                KeyCode::Char('j') => KeyCode::Down,
-                KeyCode::Char('k') => KeyCode::Up,
-                code => code,
-            };
-            picker.control = 0;
-            picker.selected = rows
-                .get(list_index(code, index, rows.len(), picker.page.get()))
-                .map(|row| row.session.key.clone());
-        }
-        _ => {}
-    }
-    Action::Continue
 }
 
 pub fn handle_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Action {
@@ -8197,8 +8001,59 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
         session_navigation::handle_jump_failure(browser, view, key);
         return Action::Continue;
     }
-    if !view.modal_open() && view.open_sessions.is_some() {
-        return handle_active_sessions_key(browser, view, key);
+    if !view.help
+        && let Some(mut picker) = view.open_sessions.take()
+    {
+        let rows = OpenSessionPicker::rows(browser);
+        let index = picker.selection(&rows);
+        let selected = rows.get(index);
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('g' | 'o' | 'O') => return Action::Continue,
+            KeyCode::Enter if key.kind == KeyEventKind::Press => {
+                if let Some(row) = selected {
+                    view.open_sessions = Some(picker);
+                    return open_conversation(browser, view, row.session.key.clone());
+                }
+            }
+            KeyCode::Char('?') if key.kind == KeyEventKind::Press => {
+                view.open_sessions = Some(picker);
+                open_help(browser, view);
+                return Action::Continue;
+            }
+            _ if stop_session_key(key) => {
+                if let Some(row) = selected.filter(|row| row.is_open) {
+                    picker.selected = Some(row.session.key.clone());
+                    match stop_target(browser, row.session.clone()) {
+                        Ok((state, target)) => {
+                            view.session_release = Some(crate::session_release_ui::Modal::new(
+                                state.to_path_buf(),
+                                vec![target],
+                                false,
+                            ));
+                        }
+                        Err(reason) => view.message = Some(reason),
+                    }
+                }
+            }
+            KeyCode::Char('i') if key.kind == KeyEventKind::Press && key.modifiers.is_empty() => {
+                if let Some(row) = selected {
+                    picker.selected = Some(row.session.key.clone());
+                    view.info = Some(InfoModal::new(browser, row.session.clone()));
+                }
+            }
+            code => {
+                let code = match code {
+                    KeyCode::Char('j') => KeyCode::Down,
+                    KeyCode::Char('k') => KeyCode::Up,
+                    code => code,
+                };
+                picker.selected = rows
+                    .get(list_index(code, index, rows.len(), picker.page.get()))
+                    .map(|row| row.session.key.clone());
+            }
+        }
+        view.open_sessions = Some(picker);
+        return Action::Continue;
     }
     if let Some(modal) = view.folder_move.as_mut() {
         return modal.key(key);
@@ -9113,13 +8968,12 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
                     .filter(|key| rows.iter().any(|row| &row.session.key == key))
                     .or_else(|| browser.selected.clone()),
             };
-            view.show_workspace_tab(3);
-            let picker = view.open_sessions.as_mut().expect("active sessions picker");
-            if picker.selected.is_none() {
-                picker.selected = current
+            view.open_sessions = Some(OpenSessionPicker {
+                selected: current
                     .filter(|key| rows.iter().any(|row| &row.session.key == key))
-                    .or_else(|| rows.first().map(|row| row.session.key.clone()));
-            }
+                    .or_else(|| rows.first().map(|row| row.session.key.clone())),
+                ..OpenSessionPicker::default()
+            });
         }
         Command::OpenFolderSession => {
             match view.folder_child(browser).cloned() {
@@ -9417,7 +9271,7 @@ pub async fn run_with_browser_settings(
         },
         ..View::default()
     };
-    view.show_workspace_tab(3);
+    view.show_workspace_tab(0);
     view.message = browser.state_warning.take();
     if let Some(settings) = settings {
         view.bindings = settings.bindings;
@@ -9619,7 +9473,7 @@ pub async fn run_with_browser_settings(
                 for notice in &terminal_exits {
                     view.transcript_drafts.remove(notice.id);
                 }
-                if view.terminals.borrow().active.is_none() && !view.drawer_open { view.show_workspace_tab(3); }
+                if view.terminals.borrow().active.is_none() && !view.drawer_open { view.show_workspace_tab(0); }
                 view.message = Some(terminal_exits.iter().map(|notice| notice.message.as_str()).collect::<Vec<_>>().join("; "));
                 if let Some(notice) = unexpected_terminal_failure {
                     view.error_dialog = Some(crate::error_dialog::ErrorDialog::new("Session exited", "The session remains available to resume.", notice.message.clone()));
@@ -9628,13 +9482,13 @@ pub async fn run_with_browser_settings(
                 discovery.refresh(&mut browser);
             }
             view.select_dialog_area(view.drawer_open);
-            // The setup prompt belongs to the initial Active sessions view. If the user
+            // The setup prompt belongs to the initial Folders view. If the user
             // starts navigating before discovery finishes, do not interrupt a
             // later return to the menu with the delayed startup prompt.
-            if !view.active_sessions_tab() || view.terminals.borrow().active.is_some() {
+            if !view.drawer_open || view.context() != 0 || view.terminals.borrow().active.is_some() {
                 project_startup_folder = None;
             }
-            if view.workflow_modal().is_none() && view.checkout_modal().is_none()
+            if view.workflow_modal().is_none() && view.dialog_owner().is_none()
                 && let Some(outcome) = project_startup_folder.as_ref()
                     .and_then(|folder| browser.ownership.get(folder))
                     .and_then(|ownership| ownership.outcome.as_ref())
@@ -11197,7 +11051,7 @@ mod cleanup_tests {
             (Color::Indexed(1), Color::Indexed(4))
         );
 
-        view.show_workspace_tab(3);
+        view.open_sessions = Some(OpenSessionPicker::default());
         let mut assert_overlay = |view: &View, title| {
             terminal.set_cursor_position((1, 1)).unwrap();
             terminal.draw(|frame| draw(frame, &browser, view)).unwrap();
@@ -11217,8 +11071,8 @@ mod cleanup_tests {
             assert_eq!(buffer[(0, 0)].bg, Color::Reset);
             assert!(buffer.content.iter().any(|cell| cell.fg == Color::Cyan));
         };
-        assert_overlay(&view, "Active sessions");
-        view.toggle_drawer();
+        assert_overlay(&view, "Open sessions");
+        view.open_sessions = None;
         terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
         assert_eq!(terminal.backend().buffer()[(0, 0)], original);
         terminal.backend_mut().assert_cursor_position((14, 0));
@@ -12211,9 +12065,9 @@ mod cleanup_tests {
             .draw(|frame| {
                 picker.draw(
                     frame,
-                    frame.area(),
                     &browser,
-                    &view,
+                    &Default::default(),
+                    None,
                     &mut mouse::HitMap::default(),
                 )
             })
@@ -14482,7 +14336,7 @@ mod cleanup_tests {
         assert_eq!(picker_view.info.as_ref().unwrap().session.key, child);
         press(&mut browser, &mut picker_view, KeyCode::Esc);
 
-        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(90, 22)).unwrap();
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 14)).unwrap();
         let mut hits = mouse::HitMap::default();
         terminal
             .draw(|frame| draw_frame(frame, &browser, &picker_view, &mut hits))
@@ -14496,7 +14350,7 @@ mod cleanup_tests {
         assert!(
             rendered
                 .iter()
-                .any(|line| line.contains("Active sessions (4)"))
+                .any(|line| line.contains("Open sessions (4)"))
         );
         let parent_y = rendered
             .iter()
@@ -15583,27 +15437,6 @@ mod cleanup_tests {
         )));
     }
 
-    #[test]
-    fn empty_active_sessions_keeps_workspace_open_and_offers_new_session() {
-        let mut browser = entry_fixture(0, 1);
-        let mut view = View::default();
-        let toggle = KeyEvent::new(KeyCode::Char('g'), KeyModifiers::ALT);
-        handle_key(&mut browser, &mut view, toggle);
-        let mut display = Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
-        display.draw(|frame| draw(frame, &browser, &view)).unwrap();
-        press(&mut browser, &mut view, KeyCode::Esc);
-        handle_key(&mut browser, &mut view, toggle);
-        assert!(view.active_sessions_tab());
-        press(&mut browser, &mut view, KeyCode::Tab);
-        assert_eq!(view.open_sessions.as_ref().unwrap().control, 1);
-        assert_eq!(enter(&mut browser, &mut view), Action::CreateNew(0));
-        assert!(view.active_sessions_tab());
-        assert_eq!(
-            handle_key(&mut browser, &mut view, KeyCode::Char('q').into()),
-            Action::Quit
-        );
-    }
-
     #[tokio::test]
     async fn drawer_navigation_stays_inside_and_restores_git_selection() {
         let mut browser = Browser::new(vec![]);
@@ -15613,7 +15446,7 @@ mod cleanup_tests {
             .await;
         view.history.selected = 7;
         view.terminals.get_mut().active = Some(7);
-        for tab in [1, 2, 3, 0] {
+        for tab in [1, 2, 0] {
             handle_key(
                 &mut browser,
                 &mut view,
@@ -15638,10 +15471,10 @@ mod cleanup_tests {
         press(&mut browser, &mut view, KeyCode::Enter);
         assert!(view.help);
         let alt = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT);
-        handle_key(&mut browser, &mut view, alt('3'));
+        handle_key(&mut browser, &mut view, alt('2'));
         assert_eq!(view.context(), 0);
         press(&mut browser, &mut view, KeyCode::Esc);
-        handle_key(&mut browser, &mut view, alt('3'));
+        handle_key(&mut browser, &mut view, alt('2'));
         assert_eq!(view.context(), 1);
         assert_eq!(view.search_control, 4);
         press(&mut browser, &mut view, KeyCode::Tab);
@@ -15649,9 +15482,9 @@ mod cleanup_tests {
         press(&mut browser, &mut view, KeyCode::BackTab);
         press(&mut browser, &mut view, KeyCode::Char('/'));
         press(&mut browser, &mut view, KeyCode::Char('x'));
-        handle_key(&mut browser, &mut view, alt('4'));
+        handle_key(&mut browser, &mut view, alt('3'));
         assert_eq!(view.context(), 1);
-        handle_key(&mut browser, &mut view, alt('2'));
+        handle_key(&mut browser, &mut view, alt('1'));
         assert!(view.workspace_actions_focused());
         press(&mut browser, &mut view, KeyCode::BackTab);
         assert!(!view.workspace_actions_focused());
@@ -15675,9 +15508,9 @@ mod cleanup_tests {
         view.git_details_focused = true;
         view.git_details_tab = 2;
         let alt = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT);
-        handle_key(&mut browser, &mut view, alt('3'));
+        handle_key(&mut browser, &mut view, alt('2'));
         assert!(!view.git_details_focused);
-        handle_key(&mut browser, &mut view, alt('4'));
+        handle_key(&mut browser, &mut view, alt('3'));
         assert!(view.git_zoomed && view.git_details_focused);
         assert_eq!(view.git_details_tab, 2);
 
@@ -15711,7 +15544,7 @@ mod cleanup_tests {
                     .unwrap()
                     + 3;
                 assert_eq!(
-                    screen[tab_line - 1].chars().nth(column) == Some('2'),
+                    screen[tab_line - 1].chars().nth(column) == Some('1'),
                     visible
                 );
             }
@@ -15780,7 +15613,7 @@ mod cleanup_tests {
         handle_key(
             &mut browser,
             &mut view,
-            KeyEvent::new(KeyCode::Char('4'), KeyModifiers::ALT),
+            KeyEvent::new(KeyCode::Char('3'), KeyModifiers::ALT),
         );
         let zoom = KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE);
         handle_key(
@@ -15931,6 +15764,7 @@ mod cleanup_tests {
             ..View::default()
         };
         view.terminals.get_mut().active = Some(7);
+        view.open_sessions = Some(OpenSessionPicker::default());
         view.toggle_drawer();
         assert!(!view.modal_open());
         assert!(view.open_sessions.is_none());
@@ -15939,6 +15773,7 @@ mod cleanup_tests {
         view.search_control = 1;
         view.toggle_drawer();
         assert_eq!(view.search_query, "main draft");
+        assert!(view.open_sessions.is_some());
         // Simulate a hidden operation delivering its error to its owner.
         view.select_dialog_area(true);
         view.error_dialog = Some(crate::error_dialog::ErrorDialog::information(
