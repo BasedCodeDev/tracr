@@ -49,10 +49,10 @@ for action in ('normal', 'nonzero', 'ctrl-c', 'sigterm', 'kill-timeout', 'reload
                 if select.select([master], [], [], .05)[0]:
                     output.extend(os.read(master, 65536))
         try:
-            wait(lambda: b'Task first' in output)
+            wait(lambda: '╭ Workspace' in screen.text())
             # Leave the startup drawer and focus Sessions before inspecting a session.
-            os.write(master, b'\x1b[C')
-            wait(lambda: not screen.drawer_focused())
+            os.write(master, b'\x02')
+            wait(lambda: 'Task first' in screen.text())
             # Wait for discovery and detail readiness before resuming.
             wait(lambda: (home / 'requests.jsonl').exists() and 'thread/read' in (home / 'requests.jsonl').read_text())
             os.write(master,b'i')
@@ -100,7 +100,7 @@ for action in ('normal', 'nonzero', 'ctrl-c', 'sigterm', 'kill-timeout', 'reload
                 if action == 'normal':
                     # The terminal belongs to its actual resume directory, whose
                     # listing is empty in this intentionally stale-inventory fixture.
-                    wait(lambda: 'No sessions currently shown' in screen.text())
+                    wait(lambda: 'Folder search' in screen.text())
                 os.write(master, b'q')
             wait(lambda: child.poll() is not None)
             assert child.returncode == (75 if action == 'reload' else 0), bytes(output)

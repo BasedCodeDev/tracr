@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 import os
+import select
 import shutil
 import subprocess
 import sys
@@ -58,7 +59,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-pointer-') as directory:
                   '--codex-bin', str(fake), str(project)], env, start_in_sessions=False)
     try:
         t.expect_focus('Folders')
-        click(t, '> listed')
+        click(t, ' Git ')
         click(t, 'Mouse fixture commit', button=2)
         click(t, 'Commit information')
         t.expect('No extended commit message.')
@@ -95,30 +96,28 @@ with tempfile.TemporaryDirectory(prefix='tracr-pointer-') as directory:
         t.wait(lambda: clipboard.exists() and clipboard.read_text() == oid)
         t.send(b'z')
         t.wait(lambda: 'z Exit zoom' not in t.text())
-        click(t, '[Drawer]')
-        t.expect_focus('Sessions')
+        click(t, ' Sessions ')
+        t.expect('Folder search')
         click(t, '? Actions')
         t.expect('Actions & shortcuts')
         t.send(b'focused')
         t.expect('Search: focused')
         click(t, 'Search within focused folder')
-        t.expect('Search within folder')
+        t.expect('Folder search')
         t.send(b'Task')
-        t.expect('┃Task')
-        t.expect('↑/↓ results · Enter or click opens · Esc cancels')
-        t.expect('> Task first')
-        click(t, 'Task second')
-        t.expect('COMPOSER')
+        t.expect('Task first')
+        click(t, 'Task second', count=2)
+        t.wait(lambda: 'COMPOSER' in t.text() and '╭ Workspace' not in t.text())
         assert json.loads((home / 'launch.json').read_text())['args'][-1] == 'second'
         t.send(b'\x02')
-        t.expect('Open here')
-        t.send(b'/second\r')
-        t.expect('COMPOSER')
+        t.expect('Folder search')
+        t.send(b'/\x15second\r')
+        t.wait(lambda: 'COMPOSER' in t.text() and '╭ Workspace' not in t.text())
         assert len(list(home.glob('launch-*.json'))) == 1
         t.send(b'x')
-        t.expect_focus('Sessions')
+        t.expect('Folder search')
         inputs = home / 'terminal-input.bin'
-        assert inputs.read_bytes() == b'x'
+        t.wait(lambda: inputs.exists() and inputs.read_bytes() == b'x')
         inputs.unlink()
         click(t, 'Task second', button=2)
         t.expect('Actions & shortcuts')
@@ -129,43 +128,36 @@ with tempfile.TemporaryDirectory(prefix='tracr-pointer-') as directory:
         t.expect('Session ID second')
         click(t, '[ Close ]')
         t.wait(lambda: 'Session information' not in t.text())
+        t.send(b'/\x15\x02')
         click(t, 'Task first', count=2)
-        t.expect('COMPOSER')
-        click(t, '[Drawer]')
-        t.wait(t.drawer_focused)
+        t.wait(lambda: 'COMPOSER' in t.text() and '╭ Workspace' not in t.text())
+        click(t, '[Workspace]')
+        t.expect('╭ Workspace')
         size = home / 'terminal-size.json'
-        t.wait(lambda: json.loads(size.read_text())['columns'] == 179)
-        # Drag the drawer's right border, then check the child sees its new size.
-        report(t, 0, 60, 2)
-        report(t, 32, 90, 2)
-        report(t, 0, 90, 2, 'm')
-        t.wait(lambda: json.loads(size.read_text())['columns'] == 149)
-        # Focus loss cancels a captured divider before later motion arrives.
-        report(t, 0, 90, 2)
-        t.send(b'\x1b[O\x1b[I')
-        report(t, 32, 110, 2)
-        report(t, 0, 110, 2, 'm')
+        t.wait(lambda: json.loads(size.read_text())['columns'] == t.dimensions[1])
+        # A click outside the Workspace menu belongs to the overlay.
+        before = inputs.read_bytes() if inputs.exists() else b''
+        report(t, 0, 2, 5)
+        report(t, 0, 2, 5, 'm')
+        t.send(b'\x1b`')
+        t.wait(lambda: '╭ Workspace' not in t.text())
+        assert (inputs.read_bytes() if inputs.exists() else b'') == before
+        # The full-size child receives mouse coordinates after dismissal.
         report(t, 0, 94, 5)
-        report(t, 0, 5, 5, 'm')
+        report(t, 0, 94, 5, 'm')
         report(t, 64, 94, 5)
-        expected = b'\x1b[<0;3;4M\x1b[<0;1;4m\x1b[<64;3;4M'
+        expected = b'\x1b[<0;94;5M\x1b[<0;94;5m\x1b[<64;94;5M'
         t.wait(lambda: inputs.exists() and expected in inputs.read_bytes())
-        # Shift takes local selection ownership even while the child requests reports.
-        report(t, 4, 94, 5)
-        report(t, 36, 100, 5)
-        report(t, 4, 100, 5, 'm')
-        report(t, 65, 94, 5)
-        t.wait(lambda: inputs.read_bytes().endswith(b'\x1b[<65;3;4M'))
-        assert inputs.read_bytes() == expected + b'\x1b[<65;3;4M'
-        assert t.drawer_focused()
-        click(t, '[Drawer]')
         click(t, 'Shift+F5 Edit')
         t.expect('Set up preview')
         click(t, '[ Cancel ]')
         t.wait(lambda: 'Set up preview' not in t.text())
         t.send(b'x')
-        t.expect_focus('Sessions')
+        t.expect('Folder search')
         t.finish()
+        # finish can observe process exit before reading its final terminal reset.
+        while select.select([t.master], [], [], 0)[0]:
+            t.output.extend(os.read(t.master, 65536))
         assert b'\x1b[?1006l' in t.output
     finally:
         t.close()

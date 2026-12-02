@@ -51,14 +51,19 @@ with tempfile.TemporaryDirectory(prefix='tracr-folder-') as tmp:
         screen.output = output
         try:
             deadline = time.monotonic() + 20
-            marker = 'DIRECTMATCH' if path == '.' else 'No sessions currently shown'
-            while marker not in screen.text():
+            marker = 'DIRECTMATCH' if path == '.' else 'No matching sessions'
+            opened_sessions = False
+            while marker not in screen.text() or not opened_sessions or 'Folder search' not in screen.text():
+                if not opened_sessions and '╭ Workspace' in screen.text():
+                    os.write(master, b'\x02')
+                    opened_sessions = True
                 assert child.poll() is None, screen.text()[-1500:]
                 assert time.monotonic() < deadline, screen.text()[-1500:]
                 if select.select([master], [], [], .1)[0]:
                     output.extend(os.read(master, 65536))
-            assert b'SIBLINGEXCLUDED' not in output
-            assert b'CHILDMATCH' not in output
+            assert 'SIBLINGEXCLUDED' not in screen.text()
+            if path == '.':
+                assert 'CHILDMATCH' in screen.text()
             if path == '.':
                 assert b'DIRECTMATCH' in output
             # Enter on fixtures must display the browse-only reason, proving session focus.

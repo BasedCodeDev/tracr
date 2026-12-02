@@ -227,27 +227,18 @@ or reservation; activity can change immediately after it is read.
 `tracr browse --fixture tests/fixtures/sessions/catalog.json` for synthetic data.
 A terminal is required on stdin and stdout; use `tracr list` in pipelines.
 
-Use `tracr .`, `tracr ~/Work/Seb.SysAdmin`, or `tracr browse PATH` to select a
-folder immediately, showing only sessions recorded directly there. The Tracr
-Workspace menu opens with Folders focused: press Enter to open the folder’s
-sessions. Without a path, tracr restores the last visited folder; the first launch
-starts in your current directory. You can navigate to other folders or search
-globally.
+Use `tracr .`, `tracr ~/Work/Seb.SysAdmin`, or `tracr browse PATH` to open
+the Workspace menu with Folders focused on that directory. Without a path,
+Tracr restores the last visited folder. The first launch starts in the current
+directory.
 
-In Folders or Sessions, press **n** or choose **Create new session** from `?` to
-start a new session in the selected folder, including folders with existing
-sessions. Starting creation focuses Sessions immediately;
-any harness picker or launch error appears there. The new coding session fills
-the screen and receives keyboard input.
-In a populated Sessions list, press **End** to highlight **Create new session**,
-then press **Enter** to activate it.
-When no sessions are shown, **Enter** also creates a session. With an existing
-session highlighted, **Enter** resumes it.
-This opens Codex interactively in that folder and returns to tracr when you exit.
-A single configured creation source launches directly. With multiple sources,
-**Choose session configuration** lets you select the configuration to use before launch.
-The folder must already exist. Hidden archives can be shown with `a`; fixture data
-and the Unlinked/Unknown aggregate views cannot create sessions.
+In Folders or the Sessions results list, press **n** to start a session, even
+when the folder already contains sessions. The **New session** button in Sessions
+uses the destination displayed above the search field. Global search keeps that
+creation destination. With one session configuration, Tracr launches directly.
+With several, **Choose session configuration** lets you select one. On success,
+the menu closes and the new session receives keyboard input. Creation requires
+an existing folder and a source that supports launching sessions.
 
 The last concrete folder is saved in `$XDG_STATE_HOME/tracr/browser-state.json`
 (default `~/.local/state/tracr/browser-state.json`). Explicit paths override this
@@ -313,7 +304,7 @@ The Workspace menu contains Folders, Git, and Sessions. Git appears for reposito
   appear there while Codex is still saving it. Enter starts a new session
   automatically after discovery confirms the folder is empty. Press **n**
   to start another session.
-- Drawer selection and scroll positions survive toggles and terminal resizes.
+- Workspace tab selections and scroll positions survive toggles and terminal resizes.
   Dialogs belong to the area that opened them: toggling preserves unfinished
   forms in both areas. Background operations continue and their results return
   to the originating area.
@@ -337,8 +328,7 @@ The Workspace menu contains Folders, Git, and Sessions. Git appears for reposito
   Home / End select the first / last loaded item. Approaching the end loads more
   history. Left or `h` scrolls left; `l` scrolls right. Manual movement stops HEAD
   following; `f` resumes it. Selecting another worktree or its checkout
-  root follows HEAD automatically. Escape focuses Sessions; reopening the menu
-  restores the selected tab.
+  root follows HEAD automatically. Escape closes the menu. Reopening it restores the selected tab.
   The top-right `↑` border marker indicates rows above the preview; the
   bottom-right `↓` indicates rows below it or more history available to load.
 - With Git focused, `z` opens Git history on the left and a compact commit
@@ -374,8 +364,7 @@ The Workspace menu contains Folders, Git, and Sessions. Git appears for reposito
   offering a chooser when multiple worktrees match, then applies the same
   zero/one/many-session behavior as Enter in Folders. Session rows appear as their
   HEAD commits become available in loaded history.
-- Enter in Sessions: resume a session, relink one whose folder is missing, or
-  create a session when the selected folder has none and creation is available.
+- Enter on a Sessions result resumes it or offers relinking when its folder is missing.
 - `n` in Sessions: create a new session in the selected folder.
 - `w` (shown and enabled only when the selection supports creation) in Folders or expanded Git history: create a new worktree from checkout HEAD
   or the selected commit, respectively.
@@ -392,13 +381,11 @@ The Workspace menu contains Folders, Git, and Sessions. Git appears for reposito
   automatically. You can retry even if you already closed the client.
 - `u`: inspect/recover an unfinished relocation or folder move. Only shown and enabled
   when unfinished work exists. Recovery never recreates the old folder.
-- `/`: open the search modal. Type to filter results; each result shows its title
-  and path. Use Up/Down to highlight a result, then press Enter to open the session.
-  You can also click a result to open it. Escape cancels the search.
-  Ctrl-U clears the modal input. Empty input lists all sessions allowed by the
-  archive toggle.
-- Escape outside the modal selects Folders, closes help, or cancels
-  pending resume preparation.
+- `/` focuses the search field in Sessions. Type to filter by title, ID, path,
+  provider, or branch. Up and Down move into the results list. Enter or a
+  double-click opens the selected result. Ctrl+U clears the query. An empty
+  query shows recent sessions within the active scope and archive setting.
+- Escape dismisses the active dialog or the Workspace menu.
 - `i` in Sessions: open session information; `c` copies it, and Enter/Esc/`i` closes it.
 - `a`: include archived sessions; `r`: refresh.
 - `?`: open the grouped action menu. Up/Down or `j/k` selects a command; Enter
@@ -407,9 +394,11 @@ The Workspace menu contains Folders, Git, and Sessions. Git appears for reposito
   one page in the menu. Home / End select the first / last command.
 - `q` or Ctrl-C: quit. While editing search, `q` is text.
 
-By default, search requires every whitespace-separated term to match a metadata field:
-title, native ID, path, provider, or Git branch. Search respects folder focus.
-With folder focus cleared, it searches globally.
+Every search term must match. Folder search includes sessions recorded in
+the selected folder and its subdirectories. It defaults to the background
+session’s folder, or to the startup folder when the terminal is empty.
+Choose **Scope** or press **Ctrl+G** to switch between folder and Global search.
+Global search includes all available folders.
 
 **Deep search**
 
@@ -420,12 +409,8 @@ your messages, proposed plans, and final Codex replies, alongside the usual titl
 Tool output, reasoning, and progress updates are excluded. Older completed turns
 without final-answer markers use their last unmarked agent reply.
 
-Focus a folder first to limit the search to its descendants and displayed
-worktrees—for example, focus sysadmin and search for `AltTab Ninja`. Every
-space-separated term must occur somewhere in the session; matching ignores case.
-Results show a matching excerpt. Enter opens the selected session.
-The search dialog expands with your terminal, with spacing between results and
-compact controls to leave more room for matches.
+Deep search uses the same folder or Global scope. Matching ignores case.
+Results show a matching excerpt. Press Enter to open the selected session.
 
 Content loads in the background only for a nonempty deep-search query. Progress
 and unavailable-history warnings appear above the results. Content is cached
@@ -547,8 +532,7 @@ Enter opens the selected session from the list or the **Open sessions** picker.
 when coding owns input. Tracr dialogs retain their own Tab navigation.
 In Folders, `z` zooms into the selected folder as the tree root, hiding ancestors
 and unrelated branches. Its descendants and displayed worktrees remain navigable,
-including worktrees outside that directory. Search is restricted to this context;
-the search dialog and Folders title show the focused path. Press `z` in Folders
+including worktrees outside that directory. The Folders title shows the focused path. Press `z` in Folders
 again to clear focus without changing the current selection. Navigation outside
 the context through another panel clears focus with a notice.
 
@@ -560,8 +544,8 @@ the full tree. Clearing focus is remembered too.
 Click a session, folder, or Git history row to focus its pane and select the item.
 Double-click the same row to run its Enter action. Click ▸ or ▾ beside a folder
 to expand or collapse it. Right-click a row to open its Actions menu, then click
-a command. Click a search result to open the session. Double-click a picker row
-to activate it. Click a commit tab to switch between Overview, Files, and Details.
+a command. In Sessions, click a search result to select it and double-click to
+open it. Double-click a picker row to activate it. Click a commit tab to switch between Overview, Files, and Details.
 
 Click **[Workspace]** to open the menu. The coding terminal reserves one bottom row for Workspace and preview controls.
 
