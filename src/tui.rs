@@ -8990,8 +8990,13 @@ pub async fn run_with_browser_settings(
                 discovery.refresh(&mut browser);
             }
             view.select_dialog_area(view.drawer_open);
-            // Reuse the cancellable directory discovery without interrupting active work.
-            if view.drawer_open && view.dialog_owner().is_none() && view.terminals.borrow().active.is_none()
+            // The setup prompt belongs to the initial Folders view. If the user
+            // starts navigating before discovery finishes, do not interrupt a
+            // later return to the menu with the delayed startup prompt.
+            if !view.drawer_open || view.context() != 0 || view.terminals.borrow().active.is_some() {
+                project_startup_folder = None;
+            }
+            if view.workflow_modal().is_none() && view.dialog_owner().is_none()
                 && let Some(outcome) = project_startup_folder.as_ref()
                     .and_then(|folder| browser.ownership.get(folder))
                     .and_then(|ownership| ownership.outcome.as_ref())

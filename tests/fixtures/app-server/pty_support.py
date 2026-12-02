@@ -176,8 +176,12 @@ class Terminal:
                         return
                     raise RuntimeError('terminal EOF before expected state')
                 self.output.extend(data)
-                if (self._startup_frame_pending or self._auto_dismiss_project_prompt
-                        or self._dismissing_project_prompt) and data.endswith((b'\x1b[?25l', b'\x1b[?25h')):
+                # A visible child cursor can be repositioned after the visibility
+                # sequence. Once Escape is sent, inspect subsequent screen updates
+                # until the prompt actually disappears.
+                if self._dismissing_project_prompt or (
+                        (self._startup_frame_pending or self._auto_dismiss_project_prompt)
+                        and data.endswith((b'\x1b[?25l', b'\x1b[?25h'))):
                     screen = self.text()
                     if self._startup_frame_pending and 'Folders' in screen:
                         self._startup_frame_pending = False

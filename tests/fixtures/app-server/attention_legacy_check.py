@@ -90,6 +90,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-retired-attention-') as directory
 
     for window in (first, second):
         window.send(b'x')
-        window.wait(lambda: 'SHARED-UPDATE-1' not in window.text())
+        window.expect('Task exited: Success')
+        window.expect('╭ Workspace')
         window.finish()
 print('retired Attention shortcuts, manual sessions, and independent checkout preview: passed')
