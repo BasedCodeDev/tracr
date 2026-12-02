@@ -103,8 +103,7 @@ os.execv(os.environ['GIT_TEST_REAL'], [os.environ['GIT_TEST_REAL'], *args])
                 terminal.wait(lambda: 'Create agent project?' not in terminal.text())
             # Starting without a session leaves Workspace over an empty terminal.
             terminal.send(b'\x1b')
-            terminal.expect_focus('Active sessions')
-            terminal.workspace_tab('Folders')
+            terminal.expect_focus('Folders')
             if operation != 'directory':
                 terminal.workspace_tab('Git')
             if action == 'presentation':

@@ -76,7 +76,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-menu-') as tmp:
         assert json.loads((home/'launch.json').read_text())['args'][-1] == 'first'
         t.send(b'x')
         t.wait(lambda: 'FAKE CODING SESSION' not in t.text())
-        t.expect_focus('Active sessions')
+        t.expect_focus('Folders')
         t.action('Quit tracr')
         t.wait(lambda: t.child.poll() is not None)
         assert t.child.returncode == 0

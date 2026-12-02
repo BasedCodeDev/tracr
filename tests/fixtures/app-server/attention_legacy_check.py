@@ -55,12 +55,12 @@ with tempfile.TemporaryDirectory(prefix='tracr-retired-attention-') as directory
     resume(second, 'second')
 
     first.send(PICKER)
-    first.expect('Active sessions (')
+    first.expect('Open sessions (')
     for key in OLD_KEYS:
         first.send(key)
-    first.expect('Active sessions (')
+    first.expect('Open sessions (')
     first.send(b'\x1b')
-    first.wait(lambda: 'Active sessions (' not in first.text())
+    first.wait(lambda: 'Open sessions (' not in first.text())
     first.expect('COMPOSER first')
     second.expect('COMPOSER second')
     assert 'No reachable sessions' not in first.text()

@@ -1,4 +1,4 @@
-"""Standalone idle release through Active sessions, Search, Folders, and Git."""
+"""Standalone idle release through Open sessions, Search, Folders, and Git."""
 import json
 import os
 from pathlib import Path
@@ -121,9 +121,9 @@ with tempfile.TemporaryDirectory(prefix='tracr-picker-stop-') as tmp:
         t.expect('Idle')
         saved = snapshots([home])
         t.send(b'O')
-        t.expect('Active sessions (1)')
+        t.expect('Open sessions (1)')
         t.inspect('ID: session')
-        t.expect('Active sessions (1)')
+        t.expect('Open sessions (1)')
         t.send(b'\x1b[3~')
         t.expect('Stop the selected Codex sessions?')
         t.send(b'\t\r')

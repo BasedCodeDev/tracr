@@ -37,7 +37,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-startup-trace-') as tmp:
                      if item['stage'] == stage and item['event'] == event), None)
 
     try:
-        terminal.expect_focus('Active sessions')
+        terminal.expect_focus('Folders')
         terminal.workspace_tab('Search')
         terminal.expect('Searching…')
         terminal.wait(lambda: find('codex_initialize', 'start') is not None)

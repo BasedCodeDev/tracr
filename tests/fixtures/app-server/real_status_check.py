@@ -229,7 +229,7 @@ def main():
         for window in (terminal, observer):
             window.expect('Running')
             window.send(b'O')
-            window.expect('Active sessions (')
+            window.expect('Open sessions (')
             window.expect('Running ·')
         ids = owner.call('thread/loaded/list', {'limit': 100})['data']
         loaded = [
@@ -265,6 +265,8 @@ def main():
 
         expect_row(terminal, 'Synthetic Tracr launch status test.', 'Running')
         expect_row(observer, 'Synthetic Tracr launch status test.', 'Running')
+        observer.send(b'\x1b')
+        observer.wait(lambda: 'Open sessions (' not in observer.text())
         observer.workspace_tab('Folders')
         expect_row(observer, 'Synthetic Tracr launch status test.', None)
         expect_row(observer, 'Synthetic Tracr launch status test.', 'Running')
@@ -317,7 +319,7 @@ def main():
         terminal.expect('Enter Open')
         assert 'Open here · Enter Open' not in terminal.text()
         terminal.send(b'g')
-        terminal.expect('Active sessions (1)')
+        terminal.expect('Open sessions (1)')
         expect_row(terminal, 'Switched Codex conversation.', 'Running')
         assert f'Running · {name}' not in terminal.text()
         results.append('resumed terminal title and activity follow an in-terminal switch')

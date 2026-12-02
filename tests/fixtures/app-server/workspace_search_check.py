@@ -23,10 +23,10 @@ with tempfile.TemporaryDirectory(prefix="tracr-workspace-search-") as directory:
     try:
         t.expect_focus("Folders")
         # A legacy Alt+number works without an Alt-only event. With no Git
-        # repository the fourth slot stays unavailable even in enhanced input.
-        t.send(b"\x1b4")
+        # repository the third slot stays unavailable even in enhanced input.
+        t.send(b"\x1b3")
         t.expect_focus("Folders")
-        labels = ("Active sessions", "Folders", "Search", "Git")
+        labels = ("Folders", "Search", "Git")
         def hints():
             t.text()
             rows, cols = t.dimensions
@@ -37,15 +37,15 @@ with tempfile.TemporaryDirectory(prefix="tracr-workspace-search-") as directory:
                     return [lines[y - 1][line.index(label):line.index(label) + len(label)].strip()
                             for label in labels]
             return []
-        assert hints() == ["", "", "", ""]
+        assert hints() == ["", "", ""]
         t.send(b"\x1b[57443;3:1u")
-        t.wait(lambda: hints() == ["1", "2", "3", ""])
+        t.wait(lambda: hints() == ["1", "2", ""])
         t.send(b"\x1b[57443;1:3u")
-        t.wait(lambda: hints() == ["", "", "", ""])
+        t.wait(lambda: hints() == ["", "", ""])
         t.send(b"\x1b[57443;3:1u")
-        t.wait(lambda: hints() == ["1", "2", "3", ""])
+        t.wait(lambda: hints() == ["1", "2", ""])
         t.send(b"\x1b[O")
-        t.wait(lambda: hints() == ["", "", "", ""])
+        t.wait(lambda: hints() == ["", "", ""])
         t.send(b"\x1b[I")
         t.send(b"\r")
         t.expect("New session in " + str(first))
@@ -55,9 +55,9 @@ with tempfile.TemporaryDirectory(prefix="tracr-workspace-search-") as directory:
         t.send(b"/Alpha")
         t.wait(lambda: "Second local" not in t.text() and "Alpha local" in t.text())
         # Keep keyboard focus in the query across a visit to Folders.
-        t.send(b"\x1b2")
+        t.send(b"\x1b1")
         t.expect_focus("Folders")
-        t.send(b"\x1b3")
+        t.send(b"\x1b2")
         t.expect("Alpha local")
         t.send(b"unmatched")
         t.expect("No matching sessions")
@@ -68,7 +68,7 @@ with tempfile.TemporaryDirectory(prefix="tracr-workspace-search-") as directory:
         t.send(b"\x02\x1b[H")
         t.send(b"i")
         t.expect("Session information")
-        t.send(b"\x1b2")
+        t.send(b"\x1b1")
         t.expect("Session information")
         t.expect("Alpha elsewhere")
         t.send(b"\x1b[F")

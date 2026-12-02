@@ -95,7 +95,7 @@ class Terminal:
             if start_tab == 'Search':
                 self.send(b'\x02')
             elif start_tab == 'Folders':
-                self.send(b'\x1b2')
+                self.send(b'\x1b1')
             else:
                 raise ValueError(start_tab)
             self.expect_focus(start_tab)
@@ -211,12 +211,12 @@ class Terminal:
             rows, cols = self.dimensions
             lines = [''.join(self.cells.get((y, x), ' ') for x in range(cols)) for y in range(rows)]
             for y, line in enumerate(lines):
-                left = line.find('┏Active sessions (')
-                right = line.find('┓', left + 1)
+                left = line.find('╭ Open sessions (')
+                right = line.find('╮', left + 1)
                 if left >= 0 and right > left:
                     visible = []
                     for row in lines[y + 1:]:
-                        if row[left] != '┃':
+                        if row[left] != '│':
                             break
                         visible.append(row[left + 1:right])
                     return visible

@@ -28,17 +28,21 @@ with tempfile.TemporaryDirectory(prefix='tracr-drawer-') as directory:
                   '--codex-home', str(root), str(project)], start_tab=None)
     toggle = b'\x1b`'
     try:
-        t.expect_focus('Active sessions')
-        for key in (toggle, b'\x1b', b'\x1bg'):
-            t.send(key)
-            t.expect_focus('Active sessions')
-        t.send(b'\x1b2')
+        t.expect_focus('Folders')
+        t.send(toggle + toggle)
+        t.expect('╭ Open sessions (0)')
+        t.expect('No open sessions')
+        t.send(b'\x1b')
+        t.wait(lambda: '╭ Open sessions' not in t.text())
+        t.expect_focus('Folders')
+        t.send(toggle)
+        t.send(b'\x1b')
         t.expect_focus('Folders')
         t.send(b'\t\x1b[Z')
         t.expect_focus('Folders')
         t.expect('╭ Workspace')
         t.expect(' Git ')
-        t.send(b'\x1b4')
+        t.send(b'\x1b3')
         t.expect('Workspace fixture commit')
         t.send(b'z')
         t.expect('Commit information')
@@ -58,7 +62,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-drawer-') as directory:
         t.expect('Starting commit:')
         t.send(b'\x1b')
         t.resize(80, 240)
-        t.send(b'\x1b2')
+        t.send(b'\x1b1')
         t.expect_focus('Folders')
         t.send(b'n')
         t.wait(lambda: (root / 'launch.json').exists())
@@ -68,16 +72,27 @@ with tempfile.TemporaryDirectory(prefix='tracr-drawer-') as directory:
         def size():
             return json.loads((root / 'terminal-size.json').read_text())
         inputs = root / 'terminal-input.bin'
+        t.send(toggle + toggle)  # Keep Alt held for both taps.
+        t.expect('╭ Open sessions')
+        assert '╭ Workspace' not in t.text()
+        t.send(b'\x1b')
+        t.wait(lambda: '╭ Open sessions' not in t.text())
+        t.expect('COMPOSER')
+        t.send(b'a')
+        t.wait(lambda: inputs.exists() and inputs.read_bytes() == b'a')
         for rows, cols in [(80, 240), (30, 100), (16, 40)]:
             t.resize(rows, cols)
             t.wait(lambda: size()['columns'] == cols and size()['rows'] == rows - 1)
             previous = inputs.read_bytes() if inputs.exists() else b''
             t.send(toggle)
             t.expect('╭ Workspace')
-            t.send(b'\x1b2j')
-            t.send(b'\x1bg')
-            t.expect('┏Active sessions')
-            t.send(b'\x1bg')
+            t.send(b'\x1b1j')
+            t.send(toggle + b'`')  # Release Alt before the second tap.
+            t.expect('╭ Open sessions')
+            t.send(b'\x1b')
+            t.wait(lambda: '╭ Open sessions' not in t.text())
+            t.expect_focus('Folders')
+            t.send(toggle)
             t.wait(lambda: '╭ Workspace' not in t.text())
             assert size()['pid'] == launch['pid']
             assert size()['columns'] == cols and size()['rows'] == rows - 1

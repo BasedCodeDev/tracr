@@ -100,9 +100,9 @@ def return_to_browser(terminal):
     terminal.send(b'\x02')
     terminal.expect('Open here')
     terminal.send(b'g')
-    terminal.expect('Active sessions (1)')
+    terminal.expect('Open sessions (1)')
     terminal.send(b'\r')
-    terminal.wait(lambda: 'Active sessions (' not in terminal.text() and 'Open here' not in terminal.text())
+    terminal.wait(lambda: 'Open sessions (' not in terminal.text() and 'Open here' not in terminal.text())
     exit_session(terminal)
 
 
@@ -313,7 +313,7 @@ def run_new_case(binary, codex, home):
         terminal.send(b'g')
         terminal.expect('No open sessions')
         terminal.send(b'\x1b')
-        terminal.expect_focus('Active sessions')
+        terminal.wait(lambda: 'Open sessions (' not in terminal.text())
         terminal.expect('Folders')
         terminal.finish()
         result['status'] = 'passed'

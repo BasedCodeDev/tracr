@@ -49,7 +49,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-create-') as directory:
         saved = state/'tracr/browser-state.json'
         assert json.loads(saved.read_text())['folder'] == str(project)
         t.send(b'x')
-        t.expect_focus('Active sessions')
+        t.expect_focus('Folders')
         t.send(b'\x02')
         t.expect('New session in ' + str(project))
         t.send(b'n')
@@ -70,7 +70,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-create-') as directory:
         assert launch['args'][:3] == ['--cd', str(project), '--approve-for-me']
         assert launch['cwd'] == str(project)
         t.send(b'x')
-        t.expect_focus('Active sessions')
+        t.expect_focus('Folders')
         t.send(b'\x02')
         t.expect('New session in ' + str(project))
         (homes[1]/'launch.json').unlink()
@@ -84,7 +84,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-create-') as directory:
         assert 'resume' in json.loads((homes[1]/'launch.json').read_text())['args']
         t.expect('FAKE CODING SESSION')
         t.send(b'x')
-        t.expect_focus('Active sessions')
+        t.expect_focus('Folders')
         t.send(b'\x02')
         t.expect('New session in ' + str(project))
         fake.chmod(0o644)
