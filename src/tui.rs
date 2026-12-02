@@ -2463,17 +2463,16 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
     };
     let tab_y = inner.y + view.tab_hint_inset(shell);
     let show_hints = view.show_tab_hints();
-    let mut x = inner.x;
-    // Keep all three pointer targets visible when the full labels cannot fit.
-    let labels = match inner.width {
-        22.. => [" Folders ", " Search ", " Git "],
-        18.. => ["Folders ", "Search ", "Git"],
-        6.. => [" F", " S", " G"],
-        _ => ["F", "S", "G"],
+    let width = inner.width / 3;
+    let inset = (inner.width % 3) / 2;
+    let labels = if width >= 7 {
+        ["Folders", "Search", "Git"]
+    } else {
+        ["F", "S", "G"]
     };
     for (tab, label) in labels.into_iter().enumerate() {
         let enabled = tab != 2 || view.history.present();
-        let width = (label.len() as u16).min(inner.right().saturating_sub(x));
+        let x = inner.x + inset + tab as u16 * width;
         let field = Rect::new(x, tab_y, width, 1);
         if show_hints && width > 0 && enabled {
             frame.render_widget(
@@ -2490,11 +2489,10 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
         } else {
             Style::default().fg(Color::Cyan)
         };
-        frame.render_widget(Paragraph::new(label).style(style), field);
+        frame.render_widget(Paragraph::new(label).centered().style(style), field);
         if enabled {
             hits.add(field, mouse::Target::WorkspaceTab(tab));
         }
-        x += width;
     }
     let area = Rect::new(
         inner.x,

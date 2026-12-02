@@ -34,6 +34,11 @@ with tempfile.TemporaryDirectory(prefix="tracr-workspace-search-") as directory:
                      for y in range(rows)]
             for y, line in enumerate(lines):
                 if all(label in line for label in labels):
+                    left, right = line.index("│") + 1, line.rindex("│")
+                    for slot, label in enumerate(labels):
+                        center = line.index(label) + len(label) / 2
+                        expected = left + (slot + .5) * (right - left) / 3
+                        assert abs(center - expected) <= 3, (label, center, expected)
                     return [lines[y - 1][line.index(label):line.index(label) + len(label)].strip()
                             for label in labels]
             return []
