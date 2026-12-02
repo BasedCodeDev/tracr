@@ -816,6 +816,9 @@ def check_fake(root, binary):
     record['approved']['checkout'].pop('nested_repositories')
     journal.write_text(json.dumps(record))
     git('branch', 'feature', 'HEAD')
+    # Keep the restart focused on the recovery report when Git discovery finishes.
+    (main / '.aiproj').mkdir(exist_ok=True)
+    (main / '.aiproj' / 'project').write_text('version = 1\n')
     t = launch(main)
     try:
         t.expect('Unfinished discard')
