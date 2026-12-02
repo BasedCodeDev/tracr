@@ -878,7 +878,7 @@ impl Bindings {
         key: KeyEvent,
     ) -> Option<KeyEvent> {
         if self.overrides.is_empty() {
-            return Some(key);
+            return Some(view.default_workspace_key(key));
         }
         let Some(label) = name(key) else {
             return Some(key);
@@ -897,7 +897,7 @@ impl Bindings {
                 released |= row.defaults.contains(&label);
             }
         }
-        (!released).then_some(key)
+        (!released).then(|| view.default_workspace_key(key))
     }
     pub(super) fn hint(&self, id: &str, fallback: &str) -> String {
         self.overrides
@@ -1200,7 +1200,10 @@ impl Editor {
         };
         self.mouse_top = None;
         self.message.clear();
-        if key.code == KeyCode::Esc {
+        let backtick_back = key.code == KeyCode::Char('`')
+            && key.modifiers.is_empty()
+            && matches!(self.screen, Screen::Choose(_) | Screen::Conflict(..));
+        if key.code == KeyCode::Esc || backtick_back {
             match self.screen {
                 Screen::Browse if self.query.is_empty() => return true,
                 Screen::Browse => {

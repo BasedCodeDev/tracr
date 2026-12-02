@@ -20,6 +20,43 @@ pub(super) struct FirstTap {
 const DOUBLE_TAP: Duration = Duration::from_millis(400);
 
 impl View {
+    pub(super) fn default_workspace_key(&self, key: KeyEvent) -> KeyEvent {
+        if key.code != KeyCode::Char('`') || !key.modifiers.is_empty() {
+            return key;
+        }
+        let exits = match self.checkout_modal().or_else(|| self.workflow_modal()) {
+            Some(Modal::Search) => self.search_control != 0,
+            Some(Modal::Help) => self.help_control != 0,
+            Some(Modal::TranscriptDraft(_) | Modal::Bindings(_)) => false,
+            Some(Modal::CheckoutSetup) => !self.checkout_preview.command_field_focused(),
+            Some(Modal::WorktreeCreate(dialog)) => !dialog.text_field_focused(),
+            Some(Modal::Discard(dialog)) => !dialog.text_field_focused(),
+            Some(Modal::FolderMove(dialog)) => {
+                dialog.busy
+                    || dialog.plan.is_some()
+                    || !dialog.picker.as_ref().is_some_and(|p| p.focus == 0)
+            }
+            Some(Modal::Relink(dialog)) => {
+                dialog.busy
+                    || dialog.reviewing()
+                    || dialog.picker.as_ref().is_some_and(|p| p.focus != 0)
+            }
+            Some(_) => true,
+            None => {
+                self.drawer_open
+                    && !(self.workspace_sessions && self.editing && self.search_control == 0)
+            }
+        };
+        if exits {
+            KeyEvent {
+                code: KeyCode::Esc,
+                ..key
+            }
+        } else {
+            key
+        }
+    }
+
     fn workspace_has_input(&self) -> bool {
         self.drawer_open && !self.modal_open() && self.checkout_modal().is_none()
     }

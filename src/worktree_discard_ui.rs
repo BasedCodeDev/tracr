@@ -1189,6 +1189,16 @@ impl Modal {
         Action::Continue
     }
 
+    pub(crate) fn text_field_focused(&self) -> bool {
+        self.review.is_some()
+            && self.focus == 0
+            && self.fits.get()
+            && self.local.is_none()
+            && self.blocked.is_none()
+            && self.archive_feedback.is_none()
+            && !self.executing()
+    }
+
     pub(crate) fn paste(&mut self, value: &str) {
         if self.review.is_some() && self.focus == 0 && self.fits.get() {
             let filtered: String = value.chars().filter(|c| !c.is_control()).collect();

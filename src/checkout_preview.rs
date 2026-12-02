@@ -194,6 +194,10 @@ impl Controller {
         self.state.is_some() || self.completion.is_some()
     }
 
+    pub(crate) fn command_field_focused(&self) -> bool {
+        matches!(&self.state, Some(State::Dialog(_, Dialog::Edit(editor))) if editor.command_field_focused())
+    }
+
     pub(crate) fn has_dialog(&self) -> bool {
         matches!(self.state, Some(State::Dialog(..) | State::Saving(..)))
     }

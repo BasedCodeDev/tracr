@@ -32,7 +32,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-drawer-') as directory:
         t.send(toggle + toggle)
         t.expect('╭ Open sessions (0)')
         t.expect('No open sessions')
-        t.send(b'\x1b')
+        t.send(b'`')
         t.wait(lambda: '╭ Open sessions' not in t.text())
         t.expect_focus('Folders')
         t.send(toggle)
@@ -63,6 +63,8 @@ with tempfile.TemporaryDirectory(prefix='tracr-drawer-') as directory:
             except AssertionError:
                 pass
         t.expect('Starting commit:')
+        t.send(b'`')  # The branch field accepts a literal backtick.
+        t.expect('`')
         t.send(b'\x1b')
         t.resize(80, 240)
         t.send(b'\x1b1')
@@ -81,8 +83,8 @@ with tempfile.TemporaryDirectory(prefix='tracr-drawer-') as directory:
         t.send(b'\x1b')
         t.wait(lambda: '╭ Open sessions' not in t.text())
         t.expect('COMPOSER')
-        t.send(b'a')
-        t.wait(lambda: inputs.exists() and inputs.read_bytes() == b'a')
+        t.send(b'a`')
+        t.wait(lambda: inputs.exists() and inputs.read_bytes() == b'a`')
         for rows, cols in [(80, 240), (30, 100), (16, 40)]:
             t.resize(rows, cols)
             t.wait(lambda: size()['columns'] == cols and size()['rows'] == rows - 1)
@@ -95,7 +97,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-drawer-') as directory:
             t.send(b'\x1b')
             t.wait(lambda: '╭ Open sessions' not in t.text())
             t.expect_focus('Folders')
-            t.send(toggle)
+            t.send(b'`')
             t.wait(lambda: '╭ Workspace' not in t.text())
             assert size()['pid'] == launch['pid']
             assert size()['columns'] == cols and size()['rows'] == rows - 1

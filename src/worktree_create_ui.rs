@@ -107,6 +107,10 @@ impl Modal {
             self.edited_destination = true;
         }
     }
+    pub(crate) fn text_field_focused(&self) -> bool {
+        self.task.is_none() && self.context.is_some() && self.focus < 2
+    }
+
     pub fn paste(&mut self, text: &str) {
         if self.task.is_some() || self.focus > 1 {
             return;

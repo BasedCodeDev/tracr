@@ -157,6 +157,10 @@ enum EditButton {
 }
 
 impl Editor {
+    pub(super) fn command_field_focused(&self) -> bool {
+        !self.clear && self.focus == 0 && self.fits.get()
+    }
+
     const COPY_FOCUS: usize = 1;
     const SCOPE_FOCUS: usize = 2;
     const FOOTER_FOCUS: usize = 3;

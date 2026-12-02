@@ -306,7 +306,7 @@ An open dialog handles its own keyboard input.
   it selected. Press Right again to focus Search. On a leaf or an aggregate
   row such as Unlinked folders, Right focuses Search immediately. In Git
   Worktrees, Right focuses Search, or commit details in expanded Git history.
-- **Escape** dismisses a child dialog. With a terminal underneath, Escape or **Alt+backtick** closes Workspace and restores terminal input. Reopening Workspace restores the last tab and row.
+- A plain **backtick** performs the **Escape** action in Workspace and its dialogs. It types a literal backtick in text fields and in the coding terminal. Escape dismisses a child dialog. With a terminal underneath, Escape or **Alt+backtick** closes Workspace and restores terminal input. Reopening Workspace restores the last tab and row.
 
 - In Folders, Up / Down or `k/j` visits every visible folder and open session.
   Left / `h` selects the owning folder from a session. On a
@@ -597,7 +597,7 @@ Codex. **Alt+backtick** toggles the Workspace menu, and keyboard input follows f
 To switch sessions from the terminal or Workspace, hold **Alt** and tap the
 **backtick** key twice quickly. You can release Alt before the second tap.
 The **Open sessions** picker lists running sessions. Use the arrow keys or
-**j/k** to select one and **Enter** to open it. **Esc** returns to the terminal
+**j/k** to select one and **Enter** to open it. **Esc** or a plain **backtick** returns to the terminal
 or Workspace tab where you started. **Alt+G** also toggles the picker, and
 **O**, **o**, or **g** opens it while browsing.
 
