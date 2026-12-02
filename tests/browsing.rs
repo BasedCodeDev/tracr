@@ -632,7 +632,7 @@ fn escape_closes_drawer_and_closes_help_and_cancels_resume() {
 }
 
 #[tokio::test]
-async fn search_modal_resumes_the_selected_session_directly() {
+async fn workspace_search_resumes_the_selected_global_result() {
     use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
     use tracr::tui::{Action, View, handle_key};
     let mut browser = loaded().await;
@@ -645,6 +645,15 @@ async fn search_modal_resumes_the_selected_session_directly() {
     let original_selection = browser.selected.clone();
     let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
     handle_key(&mut browser, &mut view, key(KeyCode::Char('/')));
+    let enter = key(KeyCode::Enter);
+    assert_eq!(handle_key(&mut browser, &mut view, enter), Action::Continue);
+    assert!(view.resume_selection.is_none());
+    handle_key(
+        &mut browser,
+        &mut view,
+        KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+    );
+    assert!(view.workspace_global_search);
     for c in "café".chars() {
         handle_key(&mut browser, &mut view, key(KeyCode::Char(c)));
     }
@@ -667,6 +676,7 @@ async fn search_modal_resumes_the_selected_session_directly() {
         view.search_selected.as_ref(),
         Some(&browser.search_results("")[0].key)
     );
+    handle_key(&mut browser, &mut view, key(KeyCode::Char('/')));
     for c in "Build tracr".chars() {
         handle_key(&mut browser, &mut view, key(KeyCode::Char(c)));
     }
@@ -709,11 +719,11 @@ async fn search_modal_resumes_the_selected_session_directly() {
 }
 
 #[tokio::test]
-async fn modal_search_handles_missing_unknown_and_archived_folders() {
+async fn global_search_handles_missing_unknown_and_archived_folders() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use tracr::tui::{Action, View, handle_key};
     let mut browser = loaded().await;
-    let mut view = View::default();
+
     let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
     assert!(browser.search_results("Archived task").is_empty());
     browser.include_archived = true;
@@ -722,7 +732,14 @@ async fn modal_search_handles_missing_unknown_and_archived_folders() {
         ("No folder recorded", Action::ResumeSelected),
         ("Archived task", Action::OpenRelink),
     ] {
+        let mut view = View::default();
         handle_key(&mut browser, &mut view, key(KeyCode::Char('/')));
+        handle_key(
+            &mut browser,
+            &mut view,
+            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+        );
+        assert!(view.workspace_global_search);
         view.search_query = query.into();
         let target = browser.search_results(query)[0].clone();
         assert_eq!(
@@ -2231,7 +2248,7 @@ async fn focused_folder_ui_shows_scope_and_blocks_navigation_above_root() {
     );
     terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
     assert!(view.workspace_sessions);
-    assert!(text(&terminal).contains("Sessions"));
+    assert!(text(&terminal).contains("Folder search · New session in /focused/project"));
     handle_key(&mut browser, &mut view, zoom);
     assert_eq!(view.search_query, "z");
     assert!(browser.focus_root.is_some()); // Dialog input must not toggle focus.
@@ -2240,20 +2257,18 @@ async fn focused_folder_ui_shows_scope_and_blocks_navigation_above_root() {
         &mut view,
         KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
     );
-    if !view.drawer_open {
-        handle_key(
-            &mut browser,
-            &mut view,
-            KeyEvent::new(KeyCode::Char('`'), KeyModifiers::ALT),
-        );
-    }
-    if view.workspace_sessions {
-        handle_key(
-            &mut browser,
-            &mut view,
-            KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE),
-        );
-    }
+    assert!(!view.drawer_open);
+    handle_key(
+        &mut browser,
+        &mut view,
+        KeyEvent::new(KeyCode::Char('`'), KeyModifiers::ALT),
+    );
+    handle_key(
+        &mut browser,
+        &mut view,
+        KeyEvent::new(KeyCode::Left, KeyModifiers::ALT),
+    );
+    assert_eq!(view.focus, 0);
     handle_key(&mut browser, &mut view, zoom);
     assert!(browser.focus_root.is_none());
     terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
