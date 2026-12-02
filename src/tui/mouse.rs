@@ -487,11 +487,11 @@ impl Router {
                         }
                         if let Target::Search(key) = armed {
                             if view.dialog_owner() == Some(super::DialogOwner::Search)
-                                && browser
-                                    .search_results(&view.search_query)
+                                && super::search_rows(browser, view)
                                     .iter()
                                     .any(|session| session.key == key)
                             {
+                                view.search_selected = Some(key.clone());
                                 return Some(super::open_conversation(browser, view, key));
                             }
                             return Some(Action::Continue);
@@ -744,7 +744,9 @@ fn dialog_control(target: &Target, browser: &mut Browser, view: &mut View) -> Op
         }
         Help => view.help_control = if button { i + 1 } else { 0 },
         Search => {
-            if matches!(control, DeepSearch) {
+            if view.drawer_open && view.context() == 1 && button {
+                view.search_control = i + 5;
+            } else if matches!(control, DeepSearch) {
                 browser.deep_search = !browser.deep_search;
                 view.search_selected = None;
                 view.search_control = 3;
@@ -915,7 +917,19 @@ fn select_target(target: &Target, browser: &mut Browser, view: &mut View) -> boo
             view.selected_session_terminal = None;
             view.session_create_folder = Some(folder.clone());
         }
-        Target::Session(key) if browser.visible().iter().any(|s| s.key == *key) => {
+        Target::Session(key)
+            if if view.drawer_open && view.workspace_sessions {
+                super::search_rows(browser, view)
+                    .iter()
+                    .any(|s| s.key == *key)
+            } else {
+                browser.visible().iter().any(|s| s.key == *key)
+            } =>
+        {
+            if view.drawer_open && view.workspace_sessions {
+                view.search_control = 4;
+                view.search_selected = Some(key.clone());
+            }
             view.session_create_folder = None;
             browser.selected = Some(key.clone());
             view.selected_session_terminal = None;
@@ -1056,7 +1070,7 @@ mod tests {
         view.show_workspace_tab(1);
         let selected = browser.selected.clone();
         let original_focus = view.context();
-        let mut display = Terminal::new(TestBackend::new(90, 24)).unwrap();
+        let mut display = Terminal::new(TestBackend::new(90, 46)).unwrap();
         let mut router = Router::default();
         router.publish(render(&mut display, &browser, &view), &mut view);
         let metrics = |router: &Router| {
@@ -1425,7 +1439,7 @@ mod tests {
         let id = launch_folder_terminal(&view, Path::new("/tmp"), "Only terminal");
         view.terminals.get_mut().active = None;
         view.selected_session_terminal = Some(id);
-        let mut display = Terminal::new(TestBackend::new(90, 15)).unwrap();
+        let mut display = Terminal::new(TestBackend::new(90, 32)).unwrap();
         let mut pointer = Router::default();
         let hits = render(&mut display, &browser, &view);
         let terminal_row = hits
@@ -1434,15 +1448,23 @@ mod tests {
             .find(|(_, t)| t == &Target::TerminalRow(id))
             .unwrap()
             .0;
-        let last = browser.visible().last().unwrap().key.clone();
+        let (saved_area, last) = hits
+            .targets
+            .iter()
+            .rev()
+            .find_map(|(area, target)| match target {
+                Target::Session(key) => Some((*area, key.clone())),
+                _ => None,
+            })
+            .unwrap();
         let row = event(
             Kind::Down(MouseButton::Left),
-            terminal_row.x + 1,
-            terminal_row.y - 1,
+            saved_area.x + 1,
+            saved_area.y,
         );
         assert_eq!(hits.hit(row), Some(&Target::Session(last.clone())));
         assert_eq!(
-            hits.hit(event(row.kind, terminal_row.x, terminal_row.y + 2)),
+            hits.hit(event(row.kind, terminal_row.x, terminal_row.y)),
             Some(&Target::TerminalRow(id))
         );
         for x in [terminal_row.x - 1, terminal_row.right()] {
@@ -1575,7 +1597,7 @@ mod tests {
     }
 
     #[test]
-    fn create_target_uses_the_rendered_folder_and_activates_on_double_click() {
+    fn new_session_button_uses_the_displayed_folder_on_click() {
         for count in [0, 2, 30] {
             let mut browser = entry_fixture(count, 1);
             let mut view = View::default();
@@ -1583,7 +1605,7 @@ mod tests {
             if count == 30 {
                 view.mouse_scroll.set(Surface::Sessions, usize::MAX);
             }
-            let mut display = Terminal::new(TestBackend::new(80, 18)).unwrap();
+            let mut display = Terminal::new(TestBackend::new(100, 30)).unwrap();
             let mut router = Router::default();
             router.publish(render(&mut display, &browser, &view), &mut view);
             let folder = browser.folder.clone();
@@ -1591,7 +1613,16 @@ mod tests {
                 .hits
                 .targets
                 .iter()
-                .find(|(_, t)| *t == Target::CreateSession(folder.clone()))
+                .find(|(_, t)| {
+                    matches!(
+                        t,
+                        Target::Dialog(
+                            super::super::DialogOwner::Search,
+                            crate::modal::Control::Button(_, "New session"),
+                            _
+                        )
+                    )
+                })
                 .unwrap()
                 .0;
             let down = event(Kind::Down(MouseButton::Left), row.x + 1, row.y);
@@ -1600,13 +1631,11 @@ mod tests {
                 router.dispatch(down, &mut browser, &mut view),
                 Some(Action::Continue)
             );
-            assert!(view.session_create_selected(&browser));
-            router.dispatch(up, &mut browser, &mut view);
-            router.publish(render(&mut display, &browser, &view), &mut view);
             assert_eq!(
-                router.dispatch(down, &mut browser, &mut view),
+                router.dispatch(up, &mut browser, &mut view),
                 Some(Action::CreateNew(0))
             );
+            assert_eq!(view.creation_folder.as_deref(), Some(Path::new("/tmp")));
             if count > 0 {
                 let key = browser.visible()[0].key.clone();
                 assert!(select_target(

@@ -245,7 +245,7 @@ When no sessions are shown, **Enter** also creates a session. With an existing
 session highlighted, **Enter** resumes it.
 This opens Codex interactively in that folder and returns to tracr when you exit.
 A single configured creation source launches directly. With multiple sources,
-**Choose harness** lets you select the configuration to use before launch.
+**Choose session configuration** lets you select the configuration to use before launch.
 The folder must already exist. Hidden archives can be shown with `a`; fixture data
 and the Unlinked/Unknown aggregate views cannot create sessions.
 
@@ -949,8 +949,7 @@ Escape cancels before creation starts. Creation itself cannot be cancelled throu
 
 Opening the dialog fixes the starting commit: later HEAD changes do not silently alter
 it. The new checkout contains committed content; uncommitted changes remain in
-the source checkout. After success, tracr selects the new worktree in Folders.
-Switch to Sessions and use the existing New session action when ready.
+the source checkout. After creation, Tracr selects the checkout and starts a session there. With multiple session configurations, choose one before creating the worktree. If the session launch fails, **Retry session** launches it in the existing checkout.
 
 Git 2.48 or newer with relative-worktree support is required for creation.
 Relative links enable Git's `extensions.relativeWorktrees` repository extension;

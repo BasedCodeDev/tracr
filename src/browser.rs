@@ -1274,7 +1274,12 @@ impl Browser {
 
     pub fn visible(&self) -> Vec<SessionSummary> {
         if self.cache.is_none() {
-            return self.matching_sessions(&self.query, !self.query.trim().is_empty(), false);
+            return self.matching_sessions(
+                &self.query,
+                !self.query.trim().is_empty(),
+                false,
+                crate::search::Scope::BrowserFocus,
+            );
         }
         self.visible_rows().as_ref().clone()
     }
@@ -1293,8 +1298,12 @@ impl Browser {
         {
             return rows.clone();
         }
-        let rows =
-            Arc::new(self.matching_sessions(&self.query, !self.query.trim().is_empty(), false));
+        let rows = Arc::new(self.matching_sessions(
+            &self.query,
+            !self.query.trim().is_empty(),
+            false,
+            crate::search::Scope::BrowserFocus,
+        ));
         cache.borrow_mut().visible = Some((scope, rows.clone()));
         rows
     }
@@ -1304,20 +1313,43 @@ impl Browser {
             .any(|session| !session.archived && self.matches_folder(session, folder))
     }
     pub fn search_results(&self, query: &str) -> Vec<SessionSummary> {
-        self.matching_sessions(query, true, self.deep_search)
+        self.search_results_in(query, crate::search::Scope::BrowserFocus)
     }
-    fn matching_sessions(&self, query: &str, searching: bool, deep: bool) -> Vec<SessionSummary> {
+
+    pub(crate) fn search_results_in(
+        &self,
+        query: &str,
+        scope: crate::search::Scope<'_>,
+    ) -> Vec<SessionSummary> {
+        self.matching_sessions(query, true, self.deep_search, scope)
+    }
+
+    fn matching_sessions(
+        &self,
+        query: &str,
+        searching: bool,
+        deep: bool,
+        scope: crate::search::Scope<'_>,
+    ) -> Vec<SessionSummary> {
         let terms: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
         let mut sessions: Vec<_> = self
             .catalog()
             .iter()
             .filter(|s| {
                 (self.include_archived || !s.archived)
-                    && self.focus_root.as_ref().is_none_or(|root| {
-                        s.cwd
-                            .as_ref()
-                            .is_some_and(|cwd| self.path_in_subtree(cwd, root))
-                    })
+                    && match scope {
+                        crate::search::Scope::BrowserFocus => {
+                            self.focus_root.as_ref().is_none_or(|root| {
+                                s.cwd
+                                    .as_ref()
+                                    .is_some_and(|cwd| self.path_in_subtree(cwd, root))
+                            })
+                        }
+                        crate::search::Scope::Folder(root) => root.is_some_and(|root| {
+                            s.cwd.as_deref().is_some_and(|cwd| cwd.starts_with(root))
+                        }),
+                        crate::search::Scope::AllFolders => true,
+                    }
                     && if searching {
                         let text = format!(
                             "{} {} {} {} {}",

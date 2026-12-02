@@ -16,6 +16,7 @@ enum ResultStage {
     Created(PathBuf),
 }
 pub struct Modal {
+    pub(crate) session_source: Option<usize>,
     pub context: Option<Context>,
     pub branch: String,
     pub destination: String,
@@ -38,6 +39,7 @@ impl Drop for Modal {
 impl Modal {
     pub fn new(origin: PathBuf, commit: Option<String>) -> Self {
         Self {
+            session_source: None,
             context: None,
             branch: String::new(),
             destination: String::new(),
