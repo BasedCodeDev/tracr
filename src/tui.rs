@@ -33,6 +33,7 @@ pub(crate) mod mouse;
 mod project_transcripts;
 mod session_navigation;
 mod working_changes;
+mod workspace_transfer;
 
 pub struct RelinkModal {
     pub session: crate::domain::SessionSummary,
@@ -649,6 +650,8 @@ pub struct View {
     // Keyboard focus / explicit opening; wide session browsing also pins visibility.
     pub drawer_open: bool,
     pub workspace_sessions: bool,
+    #[doc(hidden)]
+    pub transferred_workspace: workspace_transfer::Layers,
     pub drawer_git: bool,
     /// Area whose dialog fields are currently loaded: false = main, true = drawer.
     /// Background completion polling can temporarily select the hidden area.
@@ -763,6 +766,7 @@ impl Default for View {
             drawer_reminder: Default::default(),
             drawer_open: Default::default(),
             workspace_sessions: false,
+            transferred_workspace: Default::default(),
             drawer_git: Default::default(),
             dialog_area: Default::default(),
             hidden_dialogs: Default::default(),
@@ -1034,101 +1038,70 @@ impl View {
         if self.dialog_area == drawer {
             return;
         }
-        std::mem::swap(
-            &mut self.terminal_recovery,
-            &mut self.hidden_dialogs.terminal_recovery,
-        );
-        std::mem::swap(
-            &mut self.open_sessions,
-            &mut self.hidden_dialogs.open_sessions,
-        );
-        std::mem::swap(&mut self.editing, &mut self.hidden_dialogs.editing);
-        std::mem::swap(
-            &mut self.search_query,
-            &mut self.hidden_dialogs.search_query,
-        );
-        std::mem::swap(
-            &mut self.search_selected,
-            &mut self.hidden_dialogs.search_selected,
-        );
-        std::mem::swap(&mut self.help, &mut self.hidden_dialogs.help);
-        std::mem::swap(&mut self.help_query, &mut self.hidden_dialogs.help_query);
-        std::mem::swap(
-            &mut self.help_selected,
-            &mut self.hidden_dialogs.help_selected,
-        );
-        std::mem::swap(
-            &mut self.help_entries,
-            &mut self.hidden_dialogs.help_entries,
-        );
-        std::mem::swap(
-            &mut self.help_control,
-            &mut self.hidden_dialogs.help_control,
-        );
-        std::mem::swap(
-            &mut self.search_control,
-            &mut self.hidden_dialogs.search_control,
-        );
-        std::mem::swap(
-            &mut self.source_control,
-            &mut self.hidden_dialogs.source_control,
-        );
-        std::mem::swap(&mut self.relink_back, &mut self.hidden_dialogs.relink_back);
-        std::mem::swap(
-            &mut self.relink_scroll,
-            &mut self.hidden_dialogs.relink_scroll,
-        );
-        std::mem::swap(
-            &mut self.relink_scroll_limit,
-            &mut self.hidden_dialogs.relink_scroll_limit,
-        );
-        std::mem::swap(&mut self.info, &mut self.hidden_dialogs.info);
-        std::mem::swap(&mut self.commit_info, &mut self.hidden_dialogs.commit_info);
-        std::mem::swap(
-            &mut self.working_changes_dialog,
-            &mut self.hidden_dialogs.working_changes_dialog,
-        );
-        std::mem::swap(&mut self.message, &mut self.hidden_dialogs.message);
-        std::mem::swap(&mut self.preparing, &mut self.hidden_dialogs.preparing);
-        std::mem::swap(
-            &mut self.source_picker,
-            &mut self.hidden_dialogs.source_picker,
-        );
-        std::mem::swap(
-            &mut self.pending_worktree_target,
-            &mut self.hidden_dialogs.pending_worktree_target,
-        );
-        std::mem::swap(
-            &mut self.creation_folder,
-            &mut self.hidden_dialogs.creation_folder,
-        );
-        std::mem::swap(
-            &mut self.automatic_creation,
-            &mut self.hidden_dialogs.automatic_creation,
-        );
-        std::mem::swap(
-            &mut self.worktree_picker,
-            &mut self.hidden_dialogs.worktree_picker,
-        );
-        std::mem::swap(
-            &mut self.transcript_dialogs,
-            &mut self.hidden_dialogs.transcript_dialogs,
-        );
-        std::mem::swap(&mut self.relink, &mut self.hidden_dialogs.relink);
-        std::mem::swap(&mut self.folder_move, &mut self.hidden_dialogs.folder_move);
-        std::mem::swap(
-            &mut self.worktree_create,
-            &mut self.hidden_dialogs.worktree_create,
-        );
-        std::mem::swap(
-            &mut self.error_dialog,
-            &mut self.hidden_dialogs.error_dialog,
-        );
+        let mut dialogs = std::mem::take(&mut self.hidden_dialogs);
+        self.swap_area_dialogs(&mut dialogs);
+        self.hidden_dialogs = dialogs;
         self.dialog_area = drawer;
     }
 
+    fn task_area(&self) -> usize {
+        if self.dialog_area {
+            self.transferred_workspace.depth() + 1
+        } else {
+            0
+        }
+    }
+
+    fn swap_area_dialogs(&mut self, dialogs: &mut AreaDialogs) {
+        std::mem::swap(&mut self.terminal_recovery, &mut dialogs.terminal_recovery);
+        std::mem::swap(&mut self.open_sessions, &mut dialogs.open_sessions);
+        std::mem::swap(&mut self.editing, &mut dialogs.editing);
+        std::mem::swap(&mut self.search_query, &mut dialogs.search_query);
+        std::mem::swap(&mut self.search_selected, &mut dialogs.search_selected);
+        std::mem::swap(&mut self.help, &mut dialogs.help);
+        std::mem::swap(&mut self.help_query, &mut dialogs.help_query);
+        std::mem::swap(&mut self.help_selected, &mut dialogs.help_selected);
+        std::mem::swap(&mut self.help_entries, &mut dialogs.help_entries);
+        std::mem::swap(&mut self.help_control, &mut dialogs.help_control);
+        std::mem::swap(&mut self.search_control, &mut dialogs.search_control);
+        std::mem::swap(&mut self.source_control, &mut dialogs.source_control);
+        std::mem::swap(&mut self.relink_back, &mut dialogs.relink_back);
+        std::mem::swap(&mut self.relink_scroll, &mut dialogs.relink_scroll);
+        std::mem::swap(
+            &mut self.relink_scroll_limit,
+            &mut dialogs.relink_scroll_limit,
+        );
+        std::mem::swap(&mut self.info, &mut dialogs.info);
+        std::mem::swap(&mut self.commit_info, &mut dialogs.commit_info);
+        std::mem::swap(
+            &mut self.working_changes_dialog,
+            &mut dialogs.working_changes_dialog,
+        );
+        std::mem::swap(&mut self.message, &mut dialogs.message);
+        std::mem::swap(&mut self.preparing, &mut dialogs.preparing);
+        std::mem::swap(&mut self.source_picker, &mut dialogs.source_picker);
+        std::mem::swap(
+            &mut self.pending_worktree_target,
+            &mut dialogs.pending_worktree_target,
+        );
+        std::mem::swap(&mut self.creation_folder, &mut dialogs.creation_folder);
+        std::mem::swap(
+            &mut self.automatic_creation,
+            &mut dialogs.automatic_creation,
+        );
+        std::mem::swap(&mut self.worktree_picker, &mut dialogs.worktree_picker);
+        std::mem::swap(
+            &mut self.transcript_dialogs,
+            &mut dialogs.transcript_dialogs,
+        );
+        std::mem::swap(&mut self.relink, &mut dialogs.relink);
+        std::mem::swap(&mut self.folder_move, &mut dialogs.folder_move);
+        std::mem::swap(&mut self.worktree_create, &mut dialogs.worktree_create);
+        std::mem::swap(&mut self.error_dialog, &mut dialogs.error_dialog);
+    }
+
     fn normalize_focus(&mut self) {
-        if !self.history.present() {
+        if !self.history.present() && self.transferred_workspace.git_row.is_none() {
             self.drawer_git = false;
         }
         self.git_focus = self.drawer_open && self.drawer_git;
@@ -1163,6 +1136,9 @@ impl View {
         self.select_dialog_area(true);
         self.workspace_sessions = tab == 1;
         self.drawer_git = tab == 2;
+        if tab != 2 {
+            self.transferred_workspace.git_row = None;
+        }
         self.editing = self.workspace_sessions;
         if self.workspace_sessions {
             self.search_control = 4;
@@ -1185,6 +1161,18 @@ impl View {
     }
 
     fn toggle_drawer(&mut self) {
+        // Keep an active operation attached to its menu until it returns.
+        if self.drawer_open
+            && self.transferred_workspace.depth() > 0
+            && (self.preparing
+                || self.folder_move.as_ref().is_some_and(|m| m.busy)
+                || self.relink.as_ref().is_some_and(|m| m.busy)
+                || self.worktree_create.as_ref().is_some_and(|m| m.executing)
+                || self.discard.as_ref().is_some_and(|m| m.executing())
+                || self.session_release.as_ref().is_some_and(|m| m.executing()))
+        {
+            return;
+        }
         self.drawer_open = !self.drawer_open;
         self.select_dialog_area(self.drawer_open);
         if self.drawer_open && self.workspace_sessions {
@@ -1276,7 +1264,9 @@ impl View {
     }
 
     fn checkout_modal(&self) -> Option<Modal<'_>> {
-        if !matches!(self.workflow_modal(), None | Some(Modal::OpenSessions(_))) {
+        if self.transferred_workspace.preview_covered
+            || !matches!(self.workflow_modal(), None | Some(Modal::OpenSessions(_)))
+        {
             return None;
         }
         if self.checkout_preview.checkout_dialog() {
@@ -5089,7 +5079,7 @@ fn search_index(
     view: &View,
     results: &[crate::domain::SessionSummary],
     terminals: &[SessionTerminalRow],
-) -> usize {
+) -> Option<usize> {
     terminals
         .iter()
         .position(|t| Some(t.id) == view.selected_session_terminal)
@@ -5099,7 +5089,10 @@ fn search_index(
                 .iter()
                 .position(|s| Some(&s.key) == view.search_selected.as_ref())
         })
-        .unwrap_or(0)
+        .or_else(|| {
+            (view.search_selected.is_none() && view.selected_session_terminal.is_none())
+                .then_some(0)
+        })
 }
 
 fn search_rows(browser: &Browser, view: &View) -> Vec<crate::domain::SessionSummary> {
@@ -5431,7 +5424,7 @@ fn draw_search_body(
     let lines = scrollbar::ListLines::new(&items);
     let mut state = ListState::default()
         .with_offset(view.search_offset.get())
-        .with_selected(Some(index));
+        .with_selected(index);
     view.search_page
         .borrow_mut()
         .set_items(result_height, &items);
@@ -5445,7 +5438,7 @@ fn draw_search_body(
         frame,
         mouse::ListViewport::new(body, track, surface),
         &items,
-        Some(index),
+        index,
         selection_style(
             matches!(view.search_control, 0 | 4),
             view.terminal_background,
@@ -7022,6 +7015,7 @@ fn open_conversation(
 }
 
 fn preview_shortcut(browser: &Browser, view: &mut View, edit: bool) -> Action {
+    view.transferred_workspace.preview_covered = false;
     if view.checkout_preview.has_dialog()
         || !matches!(view.workflow_modal(), None | Some(Modal::OpenSessions(_)))
     {
@@ -7745,6 +7739,11 @@ pub fn handle_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Acti
     }
 }
 fn handle_mapped_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Action {
+    let action = handle_workspace_key(browser, view, key);
+    workspace_transfer::restore_if_closed(browser, view);
+    action
+}
+fn handle_workspace_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Action {
     if open_sessions_shortcut(view, key) {
         return toggle_open_sessions(browser, view, key);
     }
@@ -8349,7 +8348,7 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
             | KeyCode::End => {
                 let next = view.search_page.borrow().select(
                     key.code,
-                    index,
+                    index.unwrap_or(0),
                     results.len() + terminals.len(),
                 );
                 view.selected_session_terminal = next
@@ -8362,6 +8361,9 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
                 if key.kind == KeyEventKind::Press
                     && (key.code == KeyCode::Enter || view.search_control == 2) =>
             {
+                let Some(index) = index else {
+                    return Action::Continue;
+                };
                 if let Some(terminal) = index
                     .checked_sub(results.len())
                     .and_then(|i| terminals.get(i))
@@ -9255,14 +9257,15 @@ pub async fn run_with_browser_settings(
     let signals = ShutdownSignals::new()?;
     let mut dev_reload = crate::dev_reload::DevReload::new()?;
     let mut reloading = false;
-    // Task slots use the same main/drawer index as dialog_area.
-    let mut pending: [Option<PendingResume>; 2] = [None, None];
-    let mut relink_task: [Option<tokio::task::JoinHandle<RelinkResult>>; 2] = [None, None];
-    let mut folder_task: [Option<tokio::task::JoinHandle<FolderMoveResult>>; 2] = [None, None];
-    let (relink_tx, mut relink_rx): (Vec<_>, Vec<_>) = (0..2)
+    // Slot zero owns terminal workflows. Each stacked Workspace menu gets its
+    // own tasks and progress channels until it returns to the underlying menu.
+    let mut pending: Vec<Option<PendingResume>> = vec![None, None];
+    let mut relink_task: Vec<Option<tokio::task::JoinHandle<RelinkResult>>> = vec![None, None];
+    let mut folder_task: Vec<Option<tokio::task::JoinHandle<FolderMoveResult>>> = vec![None, None];
+    let (mut relink_tx, mut relink_rx): (Vec<_>, Vec<_>) = (0..2)
         .map(|_| tokio::sync::mpsc::unbounded_channel::<String>())
         .unzip();
-    let (folder_tx, mut folder_rx): (Vec<_>, Vec<_>) = (0..2)
+    let (mut folder_tx, mut folder_rx): (Vec<_>, Vec<_>) = (0..2)
         .map(|_| tokio::sync::mpsc::unbounded_channel::<String>())
         .unzip();
     let mut folder_relocated: Option<(std::path::PathBuf, Option<crate::domain::SessionKey>)> =
@@ -9316,6 +9319,7 @@ pub async fn run_with_browser_settings(
     let (mut git_discovery_wait, mut git_preview_wait) = (None, None);
     let outcome: Result<(), Box<dyn std::error::Error>> = async {
         loop {
+            workspace_transfer::restore_if_closed(&mut browser, &mut view);
             // A snapshot must never survive discovery, scope, or tree changes.
             view.folder_rows_snapshot = None;
             if view.activity_animation.set_palette(input_reader.activity_palette()) { idle.wake(); }
@@ -9350,8 +9354,24 @@ pub async fn run_with_browser_settings(
             }
             if view.session_preview.borrow_mut().tick(None, &browser) { idle.wake(); }
             let (terminal_changed, terminal_exits) = view.terminals.borrow_mut().poll();
-            if let Some(swap) = view.terminals.get_mut().take_swap() {
+            let swap = view.terminals.get_mut().take_swap();
+            let swapped = swap.is_some();
+            if let Some(swap) = swap {
                 session_navigation::apply_swap(&mut browser, &mut view, *swap);
+            }
+            let received = workspace_transfer::receive(&mut browser, &mut view);
+            if received && view.task_area() == pending.len() {
+                pending.push(None);
+                relink_task.push(None);
+                folder_task.push(None);
+                let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                relink_tx.push(tx);
+                relink_rx.push(rx);
+                let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                folder_tx.push(tx);
+                folder_rx.push(rx);
+            }
+            if received || swapped {
                 pointer.invalidate(&mut view);
                 // Input queued for the outgoing screen must not reach the new
                 // terminal or confirm its transferred dialog.
@@ -9364,6 +9384,7 @@ pub async fn run_with_browser_settings(
                 }
                 idle.wake();
             }
+            view.select_dialog_area(false);
             session_navigation::show_swapped_stop(&mut view);
             candidates_dirty |= view.sync_terminal_folders(&mut browser);
             let unexpected_terminal_failure = terminal_exits.iter().find(|notice| {
@@ -9558,9 +9579,9 @@ pub async fn run_with_browser_settings(
             if hidden_tick { modal_deadline = now + Duration::from_millis(100); }
             let activity = view.session_release.as_ref().is_some_and(|modal| modal.ready()) || view.discard.as_ref().is_some_and(|modal| modal.ready()) || view.folder_navigation.ready(now, input_waiting) || hidden_tick || view.commit_info.as_ref().is_some_and(|info| info.ready()) || view.git_details.as_ref().is_some_and(|info| info.ready()) || view.working_changes.as_ref().is_some_and(|pane| pane.ready(&browser)) || reload_requested || view.worktree_create.as_ref().is_some_and(|modal| modal.ready()) || resized || (!defer_git && (candidates_dirty || git_discovery.needs_poll() || view.history.needs_poll())) || copy_ready || picker_ready || modal_timer
                 || view.working_changes_dialog.as_ref().is_some_and(|changes| changes.ready(&browser))
-                || pending[usize::from(view.dialog_area)].as_ref().is_some_and(|p| p.task.is_finished())
-                || relink_task[usize::from(view.dialog_area)].as_ref().is_some_and(|task| task.is_finished()) || folder_task[usize::from(view.dialog_area)].as_ref().is_some_and(|task| task.is_finished())
-                || !relink_rx[usize::from(view.dialog_area)].is_empty() || !folder_rx[usize::from(view.dialog_area)].is_empty()
+                || pending[view.task_area()].as_ref().is_some_and(|p| p.task.is_finished())
+                || relink_task[view.task_area()].as_ref().is_some_and(|task| task.is_finished()) || folder_task[view.task_area()].as_ref().is_some_and(|task| task.is_finished())
+                || !relink_rx[view.task_area()].is_empty() || !folder_rx[view.task_area()].is_empty()
                 || signals.terminate.load(std::sync::atomic::Ordering::Relaxed) || signals.interrupt.load(std::sync::atomic::Ordering::Relaxed);
             if idle.ready(now, activity) {
             if !defer_git {
@@ -9635,18 +9656,35 @@ pub async fn run_with_browser_settings(
             let displayed_repository = view.history.repository();
             view.history.set_worktrees(displayed_repository.as_ref().and_then(|id| browser.repositories.get(id)));
             view.history.set_status(displayed_repository.as_ref().and_then(|id| browser.repositories.get(id)), &browser.worktree_status);
-            if !view.history.present() { view.drawer_git = false; }
+            if !view.history.present() && view.transferred_workspace.git_row.is_none() { view.drawer_git = false; }
             view.normalize_focus();
             {
                 let mut presentation = view.git_sessions.borrow_mut();
                 presentation.sync(&browser, &view.history);
                 presentation.sync_history_anchor(&mut view.history);
+                if let Some(key) = &view.transferred_workspace.git_row
+                    && presentation.select_key(key, &mut view.history) {
+                    view.transferred_workspace.git_row = None;
+                }
             }
             view.folder_navigation.finish();
             git_preview.finish("ok", None);
             if trace.enabled() {
                 track_startup_wait(&trace, &mut git_preview_wait, "git_preview_wait", view.history.loading() || git_preview_pending(&browser, &view));
             }
+            }
+            if (signals.terminate.load(std::sync::atomic::Ordering::Relaxed)
+                || signals.interrupt.load(std::sync::atomic::Ordering::Relaxed))
+                && view.transferred_workspace.depth() > 0
+                && pending[view.task_area()].is_none()
+                && folder_task[view.task_area()].is_none() && relink_task[view.task_area()].is_none()
+                && !view.session_release.as_ref().is_some_and(|m| m.executing())
+                && !view.discard.as_ref().is_some_and(|m| m.executing())
+                && !view.worktree_create.as_ref().is_some_and(|m| m.executing) {
+                view.drawer_open = false;
+                view.select_dialog_area(false);
+                workspace_transfer::restore_if_closed(&mut browser, &mut view);
+                continue;
             }
             // Finish the bounded operation and archive restoration before exiting.
             if (signals.terminate.load(std::sync::atomic::Ordering::Relaxed)
@@ -9760,16 +9798,16 @@ pub async fn run_with_browser_settings(
                     Err(error) => view.error_dialog = Some(crate::error_dialog::ErrorDialog::new("Couldn't create worktree", "Inspect creation state before retrying", error)),
                 }
             }
-            while let Ok(message)=relink_rx[usize::from(view.dialog_area)].try_recv() {
+            while let Ok(message)=relink_rx[view.task_area()].try_recv() {
                 if let Some(dialog)=view.terminal_recovery.as_mut(){dialog.progress=message.clone();}
                 if let Some(modal)=view.relink.as_mut(){modal.error=Some(message);}
             }
-            while let Ok(message)=folder_rx[usize::from(view.dialog_area)].try_recv() {
+            while let Ok(message)=folder_rx[view.task_area()].try_recv() {
                 if let Some(modal)=view.folder_move.as_mut(){modal.message=Some(message);}
             }
             if let Some(modal)=view.folder_move.as_mut(){modal.tick();}
-            if folder_task[usize::from(view.dialog_area)].as_ref().is_some_and(|t|t.is_finished()) {
-                let result=folder_task[usize::from(view.dialog_area)].take().expect("finished folder move").await;
+            if folder_task[view.task_area()].as_ref().is_some_and(|t|t.is_finished()) {
+                let result=folder_task[view.task_area()].take().expect("finished folder move").await;
                 while view.dialog_area == view.drawer_open && input_reader.poll(Duration::ZERO)?{let _=input_reader.read()?;}
                 match result {
                     Ok(FolderMoveResult::Preview(Ok(plan)))=>{
@@ -9806,8 +9844,8 @@ pub async fn run_with_browser_settings(
             if let Some(changes) = view.working_changes_dialog.as_mut() { changes.tick(&browser).await; }
             if let Some(dialog)=view.error_dialog.as_mut(){dialog.tick().await;}
             if let Some(info)=view.info.as_mut(){info.refresh(&browser);info.dialog.tick().await;}
-            if relink_task[usize::from(view.dialog_area)].as_ref().is_some_and(|t|t.is_finished()) {
-                let task=relink_task[usize::from(view.dialog_area)].take().expect("finished relocation");
+            if relink_task[view.task_area()].as_ref().is_some_and(|t|t.is_finished()) {
+                let task=relink_task[view.task_area()].take().expect("finished relocation");
                 while view.dialog_area == view.drawer_open && input_reader.poll(Duration::ZERO)?{let _=input_reader.read()?;}
                 match task.await {
                     Ok(RelinkResult::Forked(result)) => {
@@ -9891,8 +9929,8 @@ pub async fn run_with_browser_settings(
                     discovery.detail(&browser);
                 }
             }
-            if pending[usize::from(view.dialog_area)].as_ref().is_some_and(|p| p.task.is_finished()) {
-                let mut ready = pending[usize::from(view.dialog_area)].take().expect("finished preparation");
+            if pending[view.task_area()].as_ref().is_some_and(|p| p.task.is_finished()) {
+                let mut ready = pending[view.task_area()].take().expect("finished preparation");
                 view.preparing = false;
                 // An Enter queued during preparation must not approve a changed folder.
                 while view.dialog_area == view.drawer_open && input_reader.poll(Duration::ZERO)? {
@@ -10044,7 +10082,7 @@ pub async fn run_with_browser_settings(
                     idle.wake();
                     continue;
                 }
-                let mutation_running = relink_task.iter().any(Option::is_some) || folder_task.iter().any(Option::is_some)
+                let mutation_running = view.transferred_workspace.mutation_running() || relink_task.iter().any(Option::is_some) || folder_task.iter().any(Option::is_some)
                     || view.session_release.as_ref().is_some_and(|m| m.executing())
                     || view.discard.as_ref().is_some_and(|m| m.executing())
                     || view.worktree_create.as_ref().is_some_and(|m| m.executing)
@@ -10180,6 +10218,7 @@ pub async fn run_with_browser_settings(
                         action
                     } else { continue; }
                 };
+                    let task_area = view.task_area();
                     match action {
                         Action::OpenSessionRelease => {
                             match release_targets(&browser, &view) {
@@ -10329,7 +10368,7 @@ pub async fn run_with_browser_settings(
                         },
                         Action::CloseFolderMove=>{
                             if let Some(modal)=view.folder_move.as_mut(){modal.stop_release().await;}
-                            if let Some(task)=folder_task[usize::from(view.dialog_area)].take(){task.abort();}
+                            if let Some(task)=folder_task[task_area].take(){task.abort();}
                             view.folder_move=None;
                         },
                         Action::PreviewFolderMove=>{
@@ -10342,7 +10381,7 @@ pub async fn run_with_browser_settings(
                             let sources=crate::folder_move_ui::sources(&browser);
                             let old=modal.old.clone();modal.busy=true;
                             modal.message=Some("Checking all configured Codex sources…".into());
-                            folder_task[usize::from(view.dialog_area)]=Some(tokio::spawn(async move{
+                            folder_task[task_area]=Some(tokio::spawn(async move{
                                 FolderMoveResult::Preview(crate::folder_move::preview(sources,old,target,&state).await)
                             }));
                         },
@@ -10353,8 +10392,8 @@ pub async fn run_with_browser_settings(
                             let Some(state)=relocation_state.clone() else {continue};
                             let sources=crate::folder_move_ui::sources(&browser);
                             let recovery=modal.recovery;modal.busy=true;modal.executing=true;
-                            let tx=folder_tx[usize::from(view.dialog_area)].clone();
-                            folder_task[usize::from(view.dialog_area)]=Some(tokio::spawn(async move{
+                            let tx=folder_tx[task_area].clone();
+                            folder_task[task_area]=Some(tokio::spawn(async move{
                                 FolderMoveResult::Applied(crate::folder_move::execute(plan,state,sources,recovery,tx).await)
                             }));
                         },
@@ -10368,7 +10407,7 @@ pub async fn run_with_browser_settings(
                             if let Some(dialog)=view.error_dialog.as_mut(){dialog.start_copy();}
                         }
                         Action::CancelRelink => {
-                            if let Some(task)=relink_task[usize::from(view.dialog_area)].take(){task.abort();}
+                            if let Some(task)=relink_task[task_area].take(){task.abort();}
                             view.relink=None;
                         }
                         Action::OpenRelink | Action::OpenFork => {
@@ -10420,8 +10459,8 @@ pub async fn run_with_browser_settings(
                             let Some(state)=relocation_state.clone() else {continue};
                             if action==Action::StopTerminals && reviewed.is_none() {continue;}
                             dialog.busy=true;modal.busy=true;modal.executing=true;
-                            let tx=relink_tx[usize::from(view.dialog_area)].clone();
-                            relink_task[usize::from(view.dialog_area)]=Some(tokio::spawn(async move {
+                            let tx=relink_tx[task_area].clone();
+                            relink_task[task_area]=Some(tokio::spawn(async move {
                                 if action==Action::RefreshTerminals {
                                     RelinkResult::Terminals(crate::providers::codex_terminals::inspect(&binary,&source,&p).await)
                                 } else {
@@ -10447,7 +10486,7 @@ pub async fn run_with_browser_settings(
                                     let target = PathBuf::from(&modal.input);
                                     modal.busy = true;
                                     modal.executing = true;
-                                    relink_task[usize::from(view.dialog_area)] = Some(tokio::spawn(async move {
+                                    relink_task[task_area] = Some(tokio::spawn(async move {
                                         RelinkResult::Forked(crate::providers::codex::fork_into_checkout(&binary, &source, &parent, &target).await)
                                     }));
                                 }
@@ -10460,7 +10499,7 @@ pub async fn run_with_browser_settings(
                                 if branches_only && worktree.is_none() { continue; }
                                 let Some(state)=relocation_state.clone() else{continue};
                                 let session=modal.session.clone();modal.busy=true;modal.error=None;
-                                relink_task[usize::from(view.dialog_area)]=Some(tokio::spawn(async move {
+                                relink_task[task_area]=Some(tokio::spawn(async move {
                                     if let Some((origin, target)) = worktree {
                                         let result = if branches_only {
                                             crate::worktrees::validate_branch(&origin, &target).await
@@ -10480,10 +10519,10 @@ pub async fn run_with_browser_settings(
                                 let Some(p)=modal.preview.clone() else{continue};
                                 let Some(state)=relocation_state.clone() else{continue};
                                 let recovery=modal.recovery;modal.busy=true;modal.executing=true;modal.error=None;
-                                let tx=relink_tx[usize::from(view.dialog_area)].clone();
+                                let tx=relink_tx[task_area].clone();
                                 let origin = modal.picker.as_ref().filter(|picker| picker.branches_only)
                                     .and(modal.session.cwd.clone());
-                                relink_task[usize::from(view.dialog_area)] = Some(tokio::spawn(async move {
+                                relink_task[task_area] = Some(tokio::spawn(async move {
                                     if let Some(origin) = origin
                                         && let Err(error) = crate::worktrees::validate_branch(&origin, &p.target).await
                                     {
@@ -10503,7 +10542,7 @@ pub async fn run_with_browser_settings(
                             browser.invalidate_git(); discovery.refresh(&mut browser);
                         }
                         Action::CancelResume => {
-                            pending[usize::from(view.dialog_area)].take();
+                            pending[task_area].take();
                             view.preparing = false;
                             view.message = Some("Resume cancelled.".into());
                             // Cancellation may interrupt an RPC frame. Reconnect rather than reuse it.
@@ -10639,7 +10678,7 @@ pub async fn run_with_browser_settings(
                                             .unwrap_or_else(|| session.cwd.clone());
                                         view.preparing = true;
                                         view.message = None;
-                                        pending[usize::from(view.dialog_area)] = Some(PendingResume {
+                                        pending[task_area] = Some(PendingResume {
                                             origin: browser.folder.clone(),
                                             observed_cwd,
                                             task: tokio::spawn(async move {

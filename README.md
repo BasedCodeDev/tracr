@@ -605,10 +605,12 @@ press **m** to move its conversation to a branch checkout in the same repository
 
 Opening a session from Folders, Sessions, Git Worktrees, search, or
 **Open sessions** uses the same rule. If another eligible Tracr view displays
-and controls it, opening the session focuses that view. The source keeps its
-list, selection, and scroll position. An open dialog in
-the destination stays in place. If the session is already under your control,
-you stay there. If the previous view switched away or closed, opening the
+and controls it, opening the session focuses that view. When you choose a session
+in the Workspace menu, the menu moves to the destination after focus succeeds. It opens above any existing menu or confirmation, with the
+same tab, selected row, folder, query, and search options. Dismissing it
+returns to the destination’s previous workflow. If the move fails, the source
+keeps its menu and offers **Retry**. Alt+G continues to use the Open sessions
+picker. If the session is already under your control, you stay there. If the previous view switched away or closed, opening the
 session locally reuses its running terminal and scrollback.
 
 For a session controlled by another eligible view, open its Actions menu to

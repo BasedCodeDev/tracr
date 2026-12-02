@@ -109,6 +109,12 @@ pub(super) fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
             .and_then(|row| terminals.hosted_session_id(&row.session.key))
     } else {
         match view.context() {
+            1 if view.drawer_open => view.selected_session_terminal.or_else(|| {
+                super::panel_session_key(browser, view)
+                    .ok()
+                    .flatten()
+                    .and_then(|key| terminals.hosted_session_id(&key))
+            }),
             1 => {
                 if terminals.visible {
                     terminals.active
@@ -227,17 +233,44 @@ fn open_with_focus(
             open_local(browser, view);
             OpenOutcome::Opened
         }
-        Ok(Some(destination)) => match focus(&view.terminals.borrow(), &destination) {
-            Ok(()) => OpenOutcome::Jumped,
-            Err(error) => {
-                view.session_jump_failure = Some(JumpFailure {
-                    target: destination.navigation_target(),
-                    error,
-                    focus: 0,
-                });
-                OpenOutcome::Failed
+        Ok(Some(destination)) => {
+            let handoff = destination
+                .key
+                .clone()
+                .and_then(|selected| super::workspace_transfer::outgoing(browser, view, selected));
+            let transfer = handoff.is_some();
+            let result = {
+                let terminals = view.terminals.borrow();
+                focus(&terminals, &destination).and_then(|()| {
+                    if let Some(state) = handoff
+                        && !terminals
+                            .send_workspace_handoff(destination.clone(), state)
+                            .map_err(|_| FocusError::Platform)?
+                    {
+                        return Err(FocusError::Stale);
+                    }
+                    Ok(())
+                })
+            };
+            match result {
+                Ok(()) => {
+                    if transfer {
+                        view.toggle_drawer();
+                        super::workspace_transfer::restore_if_closed(browser, view);
+                    }
+                    OpenOutcome::Jumped
+                }
+                Err(error) => {
+                    view.session_jump_failure = Some(JumpFailure {
+                        target: destination.navigation_target(),
+                        error,
+                        retry: transfer,
+                        focus: usize::from(transfer),
+                    });
+                    OpenOutcome::Failed
+                }
             }
-        },
+        }
         Err(error) => open_error(view, error),
     }
 }
@@ -398,24 +431,50 @@ pub(super) fn reuse(
 pub struct JumpFailure {
     target: NavigationTarget,
     error: FocusError,
+    retry: bool,
     pub(super) focus: usize,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum JumpAction {
+    Close,
+    Retry,
+    ViewHere,
+}
+
 impl JumpFailure {
-    const BUTTONS: [modal::Button<bool>; 2] = [
-        modal::Button {
-            action: false,
-            label: "Close",
-            enabled: true,
-            primary: false,
-        },
-        modal::Button {
-            action: true,
-            label: "View here",
-            enabled: true,
-            primary: true,
-        },
-    ];
+    const CLOSE: modal::Button<JumpAction> = modal::Button {
+        action: JumpAction::Close,
+        label: "Close",
+        enabled: true,
+        primary: false,
+    };
+    const RETRY: modal::Button<JumpAction> = modal::Button {
+        action: JumpAction::Retry,
+        label: "Retry",
+        enabled: true,
+        primary: true,
+    };
+    const VIEW: modal::Button<JumpAction> = modal::Button {
+        action: JumpAction::ViewHere,
+        label: "View here",
+        enabled: true,
+        primary: false,
+    };
+
+    fn buttons(&self) -> &'static [modal::Button<JumpAction>] {
+        if self.retry {
+            &[Self::CLOSE, Self::RETRY, Self::VIEW]
+        } else {
+            &[
+                Self::CLOSE,
+                modal::Button {
+                    primary: true,
+                    ..Self::VIEW
+                },
+            ]
+        }
+    }
 
     pub(super) fn draw(&self, frame: &mut Frame<'_>) {
         let body = modal::shell(frame, "Could not move to session", 56, 7);
@@ -424,7 +483,7 @@ impl JumpFailure {
             modal::buttons(
                 frame,
                 Rect::new(body.x, body.bottom() - 1, body.width, 1),
-                &Self::BUTTONS,
+                self.buttons(),
                 Some(self.focus),
             );
         }
@@ -441,14 +500,18 @@ pub(super) fn handle_jump_failure(browser: &mut Browser, view: &mut View, key: K
         KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right
             if key.kind == KeyEventKind::Press =>
         {
-            failure.focus = 1 - failure.focus
+            let count = failure.buttons().len();
+            let backward = matches!(key.code, KeyCode::BackTab | KeyCode::Left);
+            failure.focus = (failure.focus + if backward { count - 1 } else { 1 }) % count;
         }
         _ => {
-            let Some(view_here) = modal::activate(key, &JumpFailure::BUTTONS, failure.focus) else {
+            let Some(action) = modal::activate(key, failure.buttons(), failure.focus) else {
                 return;
             };
             let failure = view.session_jump_failure.take().expect("open move dialog");
-            if view_here {
+            if action == JumpAction::Retry {
+                open_target(browser, view, failure.target);
+            } else if action == JumpAction::ViewHere {
                 let opened = view
                     .terminals
                     .borrow_mut()

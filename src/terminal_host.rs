@@ -232,9 +232,19 @@ pub(crate) enum WorkspaceTab {
     Sessions,
 }
 
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) enum WorkspaceRow {
+    #[default]
+    Session,
+    Folder(OsPath),
+    Commit(String),
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) struct WorkspaceHandoff {
     pub tab: WorkspaceTab,
+    #[serde(default)]
+    pub row: WorkspaceRow,
     pub selected: SessionKey,
     pub search_query: String,
     pub global_search: bool,
@@ -1657,6 +1667,7 @@ pub(crate) mod tests {
 
     fn workspace_handoff(selected: SessionKey) -> WorkspaceHandoff {
         WorkspaceHandoff {
+            row: WorkspaceRow::Session,
             tab: WorkspaceTab::Sessions,
             selected,
             search_query: "match this".into(),
