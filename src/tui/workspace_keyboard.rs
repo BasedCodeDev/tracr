@@ -9,14 +9,7 @@ pub struct State {
     git_actions: bool,
 }
 
-const TABS: [usize; 4] = [3, 0, 1, 2];
-
-pub(super) fn digit(tab: usize) -> String {
-    TABS.iter()
-        .position(|id| *id == tab)
-        .map(|i| (i + 1).to_string())
-        .unwrap_or_default()
-}
+pub(super) const TABS: [usize; 4] = [3, 0, 1, 2];
 
 impl View {
     fn workspace_has_input(&self) -> bool {

@@ -2476,18 +2476,21 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
     let tab_y = inner.y + view.tab_hint_inset(shell);
     let show_hints = view.show_tab_hints();
     let mut x = inner.x;
-    for (tab, label) in [
-        (3, " Active sessions "),
-        (0, " Folders "),
-        (1, " Search "),
-        (2, " Git "),
-    ] {
+    // Keep all four pointer targets visible when the full labels cannot fit.
+    let labels = match inner.width {
+        39.. => [" Active sessions ", " Folders ", " Search ", " Git "],
+        30.. => [" Active ", " Folders ", " Search ", " Git "],
+        25.. => ["Active ", "Folders ", "Search ", "Git"],
+        8.. => [" A", " F", " S", " G"],
+        _ => ["A", "F", "S", "G"],
+    };
+    for (slot, (tab, label)) in workspace_keyboard::TABS.into_iter().zip(labels).enumerate() {
         let enabled = tab != 2 || view.history.present();
         let width = (label.len() as u16).min(inner.right().saturating_sub(x));
         let field = Rect::new(x, tab_y, width, 1);
         if show_hints && width > 0 && enabled {
             frame.render_widget(
-                Paragraph::new(workspace_keyboard::digit(tab))
+                Paragraph::new((slot + 1).to_string())
                     .centered()
                     .style(Style::default().fg(Color::Cyan)),
                 Rect::new(x, tab_y - 1, width, 1),
@@ -4120,16 +4123,7 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
     let mut entries = vec![
         (Help, "General", "?", "Help / actions"),
         (Quit, "General", "q / Ctrl-C", "Quit tracr"),
-        (
-            Search,
-            "General",
-            "/",
-            if browser.focus_root.is_some() {
-                "Search within focused folder"
-            } else {
-                "Search all sessions"
-            },
-        ),
+        (Search, "General", "/", "Search sessions"),
         (Refresh, "General", "r", "Refresh sessions"),
         (
             Archives,
@@ -6387,14 +6381,7 @@ fn draw_empty_sessions(
             if !browser.include_archived {
                 lines.push(Line::styled("a  Show archived sessions", muted));
             }
-            lines.push(Line::styled(
-                if browser.focus_root.is_some() {
-                    "/  Search within focused folder"
-                } else {
-                    "/  Search all sessions"
-                },
-                muted,
-            ));
+            lines.push(Line::styled("/  Search sessions", muted));
         }
         let paragraph = Paragraph::new(lines)
             .alignment(ratatui::layout::Alignment::Center)
@@ -15694,7 +15681,7 @@ mod cleanup_tests {
         assert!(view.git_zoomed && view.git_details_focused);
         assert_eq!(view.git_details_tab, 2);
 
-        for (width, height) in [(100, 30), (55, 15)] {
+        for (width, height) in [(100, 30), (55, 15), (40, 15)] {
             let mut terminal =
                 Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
             for (kind, visible) in [(KeyEventKind::Press, true), (KeyEventKind::Release, false)] {
@@ -16711,12 +16698,12 @@ mod empty_sessions_tests {
         assert!(
             render(&browser, 60, 6)
                 .join("\n")
-                .contains("Search all sessions")
+                .contains("Search sessions")
         );
         let short = render(&browser, 60, 5).join("\n");
         assert!(short.contains("No sessions currently shown"));
         assert!(short.contains("Press Enter or n"));
-        assert!(!short.contains("Search all sessions"));
+        assert!(!short.contains("Search sessions"));
         assert!(
             render(&browser, 60, 4)
                 .join("\n")

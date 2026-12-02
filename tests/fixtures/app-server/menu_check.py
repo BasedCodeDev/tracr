@@ -63,8 +63,8 @@ with tempfile.TemporaryDirectory(prefix='tracr-menu-') as tmp:
         t.resize(40, 160)
         t.send(b'?')
         t.expect('Actions & shortcuts')
-        t.send(b'Search')
-        t.expect('Search: Search')
+        t.send(b'Search sessions')
+        t.expect('Search: Search sessions')
         t.send(b'\r\r')  # Search: queued Enter must not select a result.
         t.expect('Folder search')
         t.send(b'second')
@@ -76,7 +76,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-menu-') as tmp:
         assert json.loads((home/'launch.json').read_text())['args'][-1] == 'first'
         t.send(b'x')
         t.wait(lambda: 'FAKE CODING SESSION' not in t.text())
-        t.expect('Folder search')
+        t.expect_focus('Active sessions')
         t.action('Quit tracr')
         t.wait(lambda: t.child.poll() is not None)
         assert t.child.returncode == 0

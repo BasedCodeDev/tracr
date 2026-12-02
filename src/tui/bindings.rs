@@ -190,7 +190,7 @@ fn catalog() -> Vec<Binding> {
         "Browsing",
         FOLDERS | SESS,
         "search.open",
-        "Search all sessions",
+        "Search sessions",
         "/",
     );
     add(
