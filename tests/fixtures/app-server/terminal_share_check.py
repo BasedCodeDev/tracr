@@ -20,17 +20,20 @@ def exited(pid):
 
 
 def picker(window):
-    window.send(b'g')
+    window.send(b'\x1bg')
     window.expect('Open sessions')
 
 
 def exit_selected(window, pid, title):
     window.select_open_session(title)
     window.send(b'\r')
+    window.wait(lambda: 'Open sessions' not in window.text() and '╭ Workspace' not in window.text())
     window.expect('COMPOSER')
     window.send(b'x')
     window.wait(lambda: exited(pid))
-    window.expect('Folders')
+    window.wait(lambda: 'COMPOSER' not in window.text())
+    window.send(b'\x02')
+    window.expect_focus('Sessions')
 
 
 binary = str(Path(sys.argv[1]).resolve())
@@ -79,8 +82,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         windows.append(second)
         for window in windows:
             window.wait(window.drawer_focused)
-            window.send(b'\x1b')
-            window.wait(lambda: not window.drawer_focused())
+            window.workspace_tab('Sessions')
         first.inspect('ID: first')
         first.send(b'n')
         first.expect('COMPOSER')
@@ -178,7 +180,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         assert not exited(new_pid) and not exited(independent_pid)
 
         reopened = Terminal(command)
-        # A drawer focused on the common parent shows folders from both profiles.
+        # Folders at the common parent shows sessions from both profiles.
         observer = Terminal([*command[:-1], str(root)], start_in_sessions=False)
         windows.extend([reopened, observer])
         picker(reopened)
@@ -195,9 +197,9 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         observer.send(b'\x1b[H')
         def folder_selection():
             observer.text()
-            selected = next((row for row in range(observer.dimensions[0])
-                             if observer.cells.get((row, 1)) == '>'), None)
-            return ''.join(observer.cells.get((selected, col), ' ') for col in range(60))
+            rows, cols = observer.dimensions
+            lines = (''.join(observer.cells.get((y, x), ' ') for x in range(cols)) for y in range(rows))
+            return next((line for line in lines if line.partition('┃')[2].startswith('>')), '')
         observer.wait(lambda: 'tracr-share-' in folder_selection())
         for _ in range(3):
             selected = folder_selection()
@@ -225,7 +227,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         exit_selected(reopened, independent_pid, 'Open · Task')
         picker(reopened)
         reopened.expect('No open sessions')
-        reopened.send(b'g')
+        reopened.send(b'\x1bg')
         reopened.wait(lambda: 'Open sessions' not in reopened.text())
         reopened.finish()
         observer.finish()
@@ -251,7 +253,9 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         windows.extend([owner, witness])
         owner.inspect('ID: first')
         owner.send(b'n')
+        owner.wait(lambda: '╭ Workspace' not in owner.text())
         owner.expect('COMPOSER')
+        first_title_pid = launch()['pid']
         owner.send(b'?1')
         owner.send(b'\x02')
         owner.expect('Untitled · listed')
@@ -263,6 +267,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         witness.expect('Open · Explain the parser')
 
         owner.send(b'n')
+        owner.wait(lambda: launch()['pid'] != first_title_pid and '╭ Workspace' not in owner.text())
         owner.expect('COMPOSER')
         settings['session_titles'][thread_id(1)]['name'] = 'Parser notes'
         settings['session_titles'][thread_id(2)] = {
@@ -288,6 +293,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         owner.wait(lambda: thread_id(2) in requests.read_text()[offset:])
         owner.select_open_session(r'Documentation\u{1b}')
         owner.send(b'\r')
+        owner.wait(lambda: 'Open sessions' not in owner.text() and '╭ Workspace' not in owner.text())
         owner.expect('COMPOSER')
         owner.send(b'3\x02')
         owner.expect('Untitled · listed')
@@ -310,7 +316,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
             exit_selected(owner, pid, title)
             picker(owner)
         owner.expect('No open sessions')
-        owner.send(b'g')
+        owner.send(b'\x1bg')
         owner.wait(lambda: 'Open sessions' not in owner.text())
         owner.finish()
         witness.finish()
@@ -326,7 +332,9 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         windows.extend(race)
         for window in race:
             window.expect_focus('Folders')
-            window.expect('No sessions currently shown')
+            window.workspace_tab('Sessions')
+            window.expect('No matching sessions')
+            window.workspace_tab('Folders')
         for window in race:
             window.send(b'\r')
         for window in race:
@@ -340,7 +348,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         exit_selected(race[1], created[0]['pid'], 'Untitled · empty')
         picker(race[1])
         race[1].expect('No open sessions')
-        race[1].send(b'g')
+        race[1].send(b'\x1bg')
         race[1].wait(lambda: 'Open sessions' not in race[1].text())
         race[0].wait(lambda: 'COMPOSER' not in race[0].text())
         for window in race:

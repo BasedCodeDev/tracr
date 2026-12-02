@@ -23,7 +23,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-scroll-') as directory:
         t.expect('COMPOSER')
         t.expect('HISTORY-0199')
         t.wait(lambda: b'\x1b[?1006h' in t.output)
-        # With the drawer closed, the wheel belongs to the coding terminal.
+        # With the menu closed, the wheel belongs to the coding terminal.
         t.send(b'\x1b[<64;200;10M' * 20)
         t.expect('60 lines')
         t.expect('HISTORY-0100')
@@ -35,13 +35,14 @@ with tempfile.TemporaryDirectory(prefix='tracr-scroll-') as directory:
         t.send(b'\x1b[<64;200;10M' * 5)
         t.send(b'\x1b')
         t.wait(lambda: 'Actions & shortcuts' not in t.text())
-        # The wide drawer and live terminal are both visible. Only a wheel
-        # over the terminal changes its scrollback.
+        # Wheel events outside the menu still belong to the modal.
         t.send(b'\x1b[<64;2;10M\x1b[<64;200;10M')
+        t.send(b'\x1b')
+        t.wait(lambda: '╭ Workspace' not in t.text())
+        t.expect('60 lines')
+        t.send(b'\x1b[<64;200;10M')
         t.expect('63 lines')
         t.send(b'\x1b[<65;200;10M')
-        t.expect('60 lines')
-        t.send(b'\x1b`')
         t.expect('60 lines')
         t.resize(80, 180)
         t.expect('60 lines')
@@ -55,6 +56,8 @@ with tempfile.TemporaryDirectory(prefix='tracr-scroll-') as directory:
         t.send(b'\x1b[<65;160;10M')
         t.wait(lambda: '3 lines' not in t.text())
         t.send(b'x')
+        t.wait(lambda: 'COMPOSER' not in t.text())
+        t.send(b'\x02')
         t.expect_focus('Sessions')
         t.finish()
         t.wait(lambda: b'\x1b[?1006l' in t.output)

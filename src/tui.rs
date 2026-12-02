@@ -5346,6 +5346,9 @@ fn draw_search_body(
     };
     let body = result_block.inner(sections[3]);
     let result_height = usize::from(body.height);
+    if workspace && !results.is_empty() && body.width > 0 && result_height > 0 {
+        view.session_rows_drawn.set(true);
+    }
     let title_width = body
         .width
         .saturating_sub(2 + if show_age { AGE_WIDTH + 1 } else { 0 });

@@ -34,8 +34,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-reload-move-') as directory:
                         {**os.environ, 'TRACR_DEV_CONTROL': str(control), 'XDG_STATE_HOME': str(root / 'state')})
     try:
         terminal.inspect('ID: session')
-        terminal.send(b'\x1b`')
-        terminal.expect_focus('Folders')
+        terminal.workspace_tab('Folders')
         terminal.send(b'm')
         terminal.expect('Destination folder')
         terminal.send(b'\x1b[Z\x15' + str(destination).encode() + b'\r')
