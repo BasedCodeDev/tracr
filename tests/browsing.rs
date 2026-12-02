@@ -522,15 +522,21 @@ async fn initial_folder_shows_direct_sessions_and_survives_empty_refresh() {
 }
 
 #[tokio::test]
-async fn folder_navigation_and_tab_cycle_stay_inside_workspace_until_escape() {
+async fn folder_focus_cycles_within_workspace_until_escape() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use tracr::tui::{View, handle_key};
     let mut browser = loaded().await;
     let mut view = View::default();
+    view.terminals.borrow_mut().active = Some(1);
     handle_key(
         &mut browser,
         &mut view,
         KeyEvent::new(KeyCode::Char('`'), KeyModifiers::ALT),
+    );
+    handle_key(
+        &mut browser,
+        &mut view,
+        KeyEvent::new(KeyCode::Char('2'), KeyModifiers::ALT),
     );
     browser.folder = FolderFilter::Unlinked;
     let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
@@ -541,9 +547,10 @@ async fn folder_navigation_and_tab_cycle_stay_inside_workspace_until_escape() {
     handle_key(&mut browser, &mut view, key(KeyCode::Enter));
     assert!(view.drawer_open);
     assert_eq!(view.focus, 0);
-    for (code, expected) in [(KeyCode::Tab, 1), (KeyCode::BackTab, 0)] {
+    for code in [KeyCode::Tab, KeyCode::BackTab] {
         handle_key(&mut browser, &mut view, key(code));
-        assert_eq!(view.focus, expected); // Outside a repository, cycle Folders and Sessions.
+        assert_eq!(view.focus, 0);
+        assert_eq!(browser.folder, FolderFilter::Unlinked);
     }
     handle_key(&mut browser, &mut view, key(KeyCode::Esc));
     assert!(!view.drawer_open);

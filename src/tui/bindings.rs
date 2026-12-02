@@ -166,12 +166,18 @@ fn catalog() -> Vec<Binding> {
         "Refresh sessions",
         "r",
     );
-    add("Browsing", BROWSE, "panel.next", "Focus next panel", "Tab");
+    add(
+        "Browsing",
+        BROWSE,
+        "panel.next",
+        "Focus next control",
+        "Tab",
+    );
     add(
         "Browsing",
         BROWSE,
         "panel.previous",
-        "Focus previous panel",
+        "Focus previous control",
         "Shift+Tab",
     );
     add(

@@ -44,6 +44,7 @@ struct Suspended {
 struct MenuState {
     dialogs: AreaDialogs,
     tab: usize,
+    keyboard: workspace_keyboard::State,
     deep: bool,
     archived: bool,
     global: bool,
@@ -76,6 +77,7 @@ impl MenuState {
         Self {
             dialogs,
             tab: view.context(),
+            keyboard: std::mem::take(&mut view.workspace_keyboard),
             deep: browser.deep_search,
             archived: browser.include_archived,
             global: view.workspace_global_search,
@@ -119,6 +121,8 @@ impl MenuState {
         view.history = self.history;
         view.transferred_workspace.git_row = self.pending_git;
         view.show_workspace_tab(self.tab);
+        view.workspace_keyboard = self.keyboard;
+        view.workspace_keyboard.alt_down = 0;
         view.git_zoomed = self.zoomed;
         view.git_details = self.details;
         view.working_changes = self.changes;
@@ -209,7 +213,7 @@ pub(super) fn receive(browser: &mut Browser, view: &mut View) -> bool {
     };
     view.transferred_workspace.suspended.push(suspended);
     view.transferred_workspace.preview_covered = cover_preview;
-    view.show_workspace_tab(1);
+    view.focus_search_results();
     browser.deep_search = state.deep_search;
     browser.include_archived = state.include_archived;
     view.workspace_global_search = state.global_search;

@@ -631,6 +631,13 @@ impl Router {
                 Some(Action::Continue)
             }
             Some(Target::Actions) if event.kind == Kind::Down(MouseButton::Left) => {
+                if view.drawer_open {
+                    if view.context() == 1 {
+                        view.search_control = 8;
+                    } else if let Some(focus) = view.actions_focus_mut() {
+                        *focus = true;
+                    }
+                }
                 super::open_help(browser, view);
                 Some(Action::Continue)
             }
@@ -902,6 +909,9 @@ fn select_target(target: &Target, browser: &mut Browser, view: &mut View) -> boo
             });
         } else if view.drawer_open && !view.workspace_sessions {
             view.show_workspace_tab(1);
+        }
+        if let Some(focus) = view.actions_focus_mut() {
+            *focus = false;
         }
         view.git_details_focused = false;
         view.normalize_focus();
