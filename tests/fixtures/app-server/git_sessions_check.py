@@ -161,7 +161,10 @@ with tempfile.TemporaryDirectory(prefix='tracr-git-sessions-') as tmp:
         t.send(b'\x1b`')
         t.expect('Git Worktrees')
         t.expect('╭ Workspace')
+        t.send(b'\x1b3')
+        t.expect_focus('Git Worktrees')
         t.send(b'\x1b`')
+        t.wait(lambda: '╭ Workspace' not in t.text())
         t.expect('FAKE CODING SESSION')
         assert json.loads((home/'launch.json').read_text())['pid'] == launch['pid']
         t.send(b'x')

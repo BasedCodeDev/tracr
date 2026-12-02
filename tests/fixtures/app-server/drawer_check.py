@@ -41,7 +41,10 @@ with tempfile.TemporaryDirectory(prefix='tracr-drawer-') as directory:
         t.send(b'\t\x1b[Z')
         t.expect_focus('Folders')
         t.expect('╭ Workspace')
-        t.expect(' Git ')
+        # Wait for discovery to enable Git before testing its numbered shortcut.
+        t.workspace_tab('Git')
+        t.send(b'\x1b1')
+        t.expect_focus('Folders')
         t.send(b'\x1b3')
         t.expect('Workspace fixture commit')
         t.send(b'z')

@@ -5,6 +5,7 @@ from pathlib import Path
 import shutil
 import sys
 import tempfile
+import time
 from pty_support import Terminal
 
 binary = str(Path(sys.argv[1]).resolve())
@@ -47,6 +48,8 @@ with tempfile.TemporaryDirectory(prefix='tracr-reminder-') as directory:
                 assert 'Alt+`' not in t.text()
                 marker = state/'tracr/drawer-shortcut-learned'
                 t.wait(marker.exists)
+                # These are two independent Workspace toggles.
+                time.sleep(.55)
                 t.send(b'\x1b`')
                 t.wait(lambda: '╭ Workspace' not in t.text())
                 assert 'Alt+`' not in t.text()
