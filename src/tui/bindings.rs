@@ -118,7 +118,7 @@ fn catalog() -> Vec<Binding> {
         "Global",
         ALL,
         "drawer.toggle",
-        "Toggle Tracr drawer",
+        "Toggle Workspace menu",
         "Alt+`",
     );
     add(

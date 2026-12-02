@@ -229,7 +229,7 @@ A terminal is required on stdin and stdout; use `tracr list` in pipelines.
 
 Use `tracr .`, `tracr ~/Work/Seb.SysAdmin`, or `tracr browse PATH` to select a
 folder immediately, showing only sessions recorded directly there. The Tracr
-drawer starts expanded with Folders focused: press Enter to open the folder’s
+Workspace menu opens with Folders focused: press Enter to open the folder’s
 sessions. Without a path, tracr restores the last visited folder; the first launch
 starts in your current directory. You can navigate to other folders or search
 globally.
@@ -290,39 +290,20 @@ are hidden unless independently referenced by ordinary history or a checkout.
 Stash rows are read-only: Enter describes the stash, and worktree creation is
 unavailable. Creating or removing stashes refreshes the history automatically.
 
-Sessions is the main workspace. Tracr starts with the drawer expanded and Folders
-focused so the current location is visible. In normal mode, press
-**Alt+backtick** (the key below Escape, no Shift needed) to toggle the drawer.
-The drawer shortcut works while coding and over dialogs.
+The active Codex terminal fills the coding area. **Alt+backtick** or the **[Workspace]** button opens the Workspace menu above it. Tracr starts on Folders when there is no active session.
 
 Press **F5** to launch the checkout preview. With the Workspace menu open, F5
 uses the background session’s checkout. Closing the preview returns to the same
 tab and row. **Shift+F5** edits the launcher command.
 
-At 120 columns and 12 rows or larger, the drawer opens on the left and the coding
-area resizes beside it. While browsing sessions, the drawer stays visible and
-Alt+backtick switches keyboard focus between Sessions and the remembered drawer
-panel. Starting a coding session hides the drawer; returning to the session list
-restores it. The drawer uses 40% of the width, capped at 60 columns.
-Smaller terminals show the drawer full-screen. Opening and closing is immediate.
-Folders appears above the existing Git Worktrees graph, which is available only
-in a repository. When both panels are visible, Folders fits its visible rows up to
-one-third of the drawer height, and Git Worktrees uses the remaining space.
-With fewer than 12 content rows, only the focused drawer panel is shown.
+The Workspace menu contains Folders, Git, and Sessions. Git appears for repository folders. Select a tab with the mouse or cycle tabs with **Alt+Left / Alt+Right**. **Tab / Shift+Tab** also cycle tabs from the folder tree and Git graph. Expanded Git history uses Tab to focus commit details. In Sessions, Tab moves between search controls.
 
-- Input belongs to the focused area. **Tab / Shift+Tab** switch between
-  Folders and Git; Alt+Up/Left selects Folders and Alt+Down/Right selects Git.
-  From Sessions with no active terminal, Tab / Shift+Tab returns to the remembered
-  drawer panel, then cycles only between Folders and Git. Outside a repository,
-  focus stays on Folders. Active terminals receive Tab normally.
 - In Folders, **Right Arrow** expands a collapsed folder with children and keeps
   it selected. Press Right again to focus Sessions. On a leaf or an aggregate
   row such as Unlinked folders, Right focuses Sessions immediately. In Git
   Worktrees, Right focuses Sessions, or commit details in expanded Git history.
-- **Left Arrow** from Sessions returns to the remembered drawer panel when no
-  Codex terminal is active. Inside Codex or a dialog, arrow keys retain their usual behavior.
-- **Escape** closes a dialog or search first, then focuses Sessions. The drawer stays
-  visible beside the session list on wide screens.
+- **Escape** dismisses the current dialog. **Alt+backtick** toggles the Workspace menu and restores the last tab and row when reopened.
+
 - In Folders, Up / Down or `k/j` visits every visible folder and open session.
   Left / `h` selects the owning folder from a session. On a
   folder header, Left collapses it or selects its parent, and `l` expands it.
@@ -356,8 +337,8 @@ With fewer than 12 content rows, only the focused drawer panel is shown.
   Home / End select the first / last loaded item. Approaching the end loads more
   history. Left or `h` scrolls left; `l` scrolls right. Manual movement stops HEAD
   following; `f` resumes it. Selecting another worktree or its checkout
-  root follows HEAD automatically. Escape focuses Sessions; returning to the drawer
-  restores the selected drawer panel.
+  root follows HEAD automatically. Escape focuses Sessions; reopening the menu
+  restores the selected tab.
   The top-right `↑` border marker indicates rows above the preview; the
   bottom-right `↓` indicates rows below it or more history available to load.
 - With Git focused, `z` opens Git history on the left and a compact commit
@@ -386,14 +367,8 @@ With fewer than 12 content rows, only the focused drawer panel is shown.
   status, with worktree labels when several worktrees share a commit. Waiting
   sessions appear first, followed by errors, running, and idle sessions. Newer
   sessions come first within each status. Activity updates without reloading Git.
-- Highlighting a Git session previews its Codex UI in the Sessions panel.
-  Input stays in Git while browsing. Enter or clicking the preview makes the
-  session interactive. Leaving the row dismisses the preview and keeps the
-  session running.
-  Returning to an external session reopens its UI after a short selection delay.
-  If a preview is unavailable, the session stays highlighted in its folder's list.
-  Moving to a commit or leaving Git restores the original folder, search, and
-  session selection.
+- Highlighting a Git session keeps the background terminal visible beneath the menu. Activate the row to switch sessions.
+
 - Enter on a Git session row selects its folder and resumes the session,
   or offers relinking if its folder is missing. Enter on a commit selects its worktree folder,
   offering a chooser when multiple worktrees match, then applies the same
@@ -497,7 +472,7 @@ folder to see its sessions. Archive visibility affects search.
 
 Refresh retains old results while new pages load; failed sources remain visibly
 incomplete. A successful refresh removes records no longer listed by that source.
-Folders and Git history have their own actions inside the drawer; Sessions has
+Folders and Git history have their own actions inside the Workspace menu; Sessions has
 its actions in the main workspace. The focused panel’s border shows **? Actions**
 (or **?** when narrow), opening its actions and shortcuts. Current-tab actions come
 first, including item navigation, with available actions above dimmed unavailable
@@ -508,7 +483,7 @@ Ctrl+U clears it. Use arrows, Page Up/Down, or Home/End to select an action.
 Enter runs an available action. Escape clears the filter when it contains text
 and closes the menu when it is empty. Press **?** to close the menu at any time.
 Unavailable actions explain why they cannot run. Each opening starts unfiltered,
-and the drawer preserves its own search state when you switch areas.
+and the Workspace menu preserves its own search state when you switch areas.
 
 Choose **Keyboard shortcuts** from Actions to edit bindings. Type to filter by
 description, context, or key. Select a row and press Enter or click **Change**.
@@ -518,7 +493,7 @@ command uses the key in the same context, **Move key** transfers it.
 
 Each edit saves immediately in the active Tracr config, normally
 `~/.config/tracr/config.toml`. For example, these bindings let either
-Alt+backtick or Ctrl+Space open the drawer, including while coding:
+Alt+backtick or Ctrl+Space open the Workspace menu, including while coding:
 
 ```toml
 [keybindings]
@@ -529,9 +504,7 @@ The first key is primary. An empty list unbinds the command. **Restore defaults*
 removes its override and restores the shipped bindings.
 
 Normal browsing reserves no shortcut footer rows. Feedback, diagnostics, and
-focused-folder status use one row when needed. Full-screen coding retains the drawer
-reminder. Open the drawer’s action menu to find **Background session (Ctrl+B)**.
-The drawer shortcut and navigation behavior are unchanged.
+focused-folder status use one row when needed. Press **Ctrl+B** to open Sessions.
 
 Press **i** on a session in Folders, Git, Sessions, or the **Open sessions** picker
 to view its information. The panel action menus also offer **Session information**.
@@ -568,15 +541,8 @@ Escape cancels preparation. Archived sessions and fixtures remain browse-only.
 
 Codex receives the selected source's `CODEX_HOME` and an explicit working directory.
 Enter opens the selected session from the list or the **Open sessions** picker.
-With the drawer closed, coding fills the screen
-without Tracr borders or a footer. Until you use the drawer shortcut, a borderless
-**Alt+backtick** reminder appears for two seconds on the first coding screen of each launch,
-two rows down and four columns from the left. Using Alt+backtick retires this
-reminder across future launches. Opening the drawer shows the coding pane
-beside it on wide terminals, or just the drawer on smaller terminals.
-**Ctrl+B** backgrounds the displayed session without stopping it. From the drawer,
-this keeps the drawer open and preserves its focus; from coding, it returns to
-the session list. Dialogs retain input priority.
+**Ctrl+B** opens the Sessions tab. The background terminal keeps its dimensions and scroll position while browsing.
+
 **Alt+F**, **Tab / Shift+Tab**, **Alt+arrow keys**, and **Alt+Enter** reach Codex
 when coding owns input. Tracr dialogs retain their own Tab navigation.
 In Folders, `z` zooms into the selected folder as the tree root, hiding ancestors
@@ -597,8 +563,7 @@ to expand or collapse it. Right-click a row to open its Actions menu, then click
 a command. Click a search result to open the session. Double-click a picker row
 to activate it. Click a commit tab to switch between Overview, Files, and Details.
 
-Click **[Drawer]** to switch between the drawer and Sessions. A fullscreen coding
-terminal reserves one bottom row for the drawer and checkout preview controls.
+Click **[Workspace]** to open the menu. The coding terminal reserves one bottom row for Workspace and preview controls.
 
 Click a dialog field to edit it, or press and release on a button to activate it.
 Clicking outside a confirmation keeps it open. Scroll the list or report under the
@@ -606,13 +571,7 @@ pointer with the wheel. Click the scrollbar above or below its thumb to move one
 page, or drag the thumb to a position. Scrolling preserves the selected row and
 keyboard focus.
 
-Drag the border between the drawer and the main pane to change their widths.
-When Folders and Git are stacked, drag their horizontal border to change their
-heights. In expanded Git, drag the border between history and commit details.
-Tracr remembers each proportion for the current run and resizes the live terminal
-as you drag. Mouse input reaches the terminal beside the drawer, and a drag
-that starts inside the terminal stays with it until release. Click a session’s
-read-only terminal preview to open it.
+In expanded Git history, drag the divider to resize the graph and commit details. The terminal keeps its size underneath.
 
 Up to 2,000 lines are kept per terminal. New output
 keeps your reading position; typing or pasting returns to the live screen. An
@@ -639,7 +598,7 @@ Each folder remembers its Sessions panel for the current Tracr run. Returning
 to that folder restores its session list or the session you last displayed.
 Parent folders and worktrees have independent views. **Ctrl+B** returns to
 the folder’s history and keeps the session open. **Ctrl+C** still interrupts
-Codex. **Alt+backtick** toggles the drawer, and keyboard input follows focus.
+Codex. **Alt+backtick** toggles the Workspace menu, and keyboard input follows focus.
 
 Press **Alt+G** to open **Open sessions** while browsing or using an agent. **O**, **o**, and **g** also open the picker
 while browsing. Folders groups open sessions by location, and Git shows them

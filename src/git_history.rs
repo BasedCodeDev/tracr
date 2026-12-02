@@ -2665,7 +2665,8 @@ mod tests {
         for (width, height, focused) in [(160, 40, false), (100, 18, true), (40, 18, false)] {
             terminal.backend_mut().resize(width, height);
             terminal.resize(Rect::new(0, 0, width, height)).unwrap();
-            view.git_focus = focused;
+            view.git_focus = true;
+            view.git_details_focused = !focused;
             for selected in [40, 0, 79] {
                 view.history.selected = selected;
                 view.history.top.set(selected.saturating_sub(2));
@@ -2687,11 +2688,7 @@ mod tests {
                     " 0 ".into()
                 };
                 let expected_width = expected_counter.chars().count();
-                let right = if width >= 120 {
-                    (width * 2 / 5).min(60)
-                } else {
-                    width
-                };
+                let right = crate::tui::workspace_content(Rect::new(0, 0, width, height)).right();
                 let counter_found = (0..height).any(|y| {
                     let text: String = (right - 1 - expected_width as u16..right - 1)
                         .map(|x| buffer[(x, y)].symbol())

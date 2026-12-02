@@ -1129,7 +1129,7 @@ pub(super) mod tests {
                 .draw(|frame| super::super::draw(frame, browser, view))
                 .unwrap();
             assert_eq!(view.terminals.borrow().active, Some(id));
-            assert_eq!(manager_display(view), None);
+            assert_eq!(manager_display(view), Some(id));
         });
     }
 }

@@ -93,7 +93,7 @@ class Terminal:
         # out so it can verify the real initial drawer and its focus explicitly.
         if start_in_sessions:
             self.wait(lambda: self.drawer_focused())
-            self.send(b'\x1b')
+            self.send(b'\x02')
             self.wait(lambda: not self.drawer_focused())
     def resize(self, rows, cols):
         changed = getattr(self, 'dimensions', None) != (rows, cols)
