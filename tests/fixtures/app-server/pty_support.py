@@ -224,6 +224,19 @@ class Terminal:
         offset = next(i for i, row in enumerate(items()) if title in row)
         self.send(b'\x1b[B' * offset)
         self.wait(lambda: any('> ' in row and title in row for row in items()))
+    def workspace_tab(self, tab):
+        self.expect('╭ Workspace')
+        def locate():
+            for row in range(self.dimensions[0]):
+                line = self.line(row)
+                if ' Folders ' in line and ' Sessions ' in line and f' {tab} ' in line:
+                    return row + 1, line.index(f' {tab} ') + 2
+            return None
+        self.wait(locate)
+        row, col = locate()
+        self.send(f'\x1b[<0;{col};{row}M\x1b[<0;{col};{row}m'.encode())
+        self.expect_focus('Git Worktrees' if tab == 'Git' else tab)
+
     def expect_focus(self, pane):
         self.wait(lambda: '┏' + pane in self.text() and self.output.endswith((b'\x1b[?25l', b'\x1b[?25h')))
     def expect_action(self, label, present=True):
