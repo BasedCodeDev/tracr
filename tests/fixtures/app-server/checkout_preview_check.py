@@ -206,8 +206,12 @@ while True:
         assert setup['args'] == ['雪 and spaces', '']
         assert not (home / 'launch.json').exists()
         assert 'command = ["python3", "./preview.py", "setup", "雪 and spaces", ""]' in command_path.read_text()
+        # The preview process writes its record before Tracr draws its modal.
+        # Wait for both transitions before activating the row underneath it.
+        terminal.expect('Preview running')
         terminal.send(b'\x1b')
-        terminal.expect('Open sessions (1)')
+        terminal.wait(lambda: 'Preview running' not in terminal.text())
+        terminal.select_open_session('Task first')
         assert running(setup['leader'])
         terminal.send(b'\r')
         terminal.wait((home / 'launch.json').exists)
