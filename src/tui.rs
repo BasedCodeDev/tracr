@@ -6613,10 +6613,9 @@ fn selected_session(browser: &Browser) -> Option<crate::domain::SessionSummary> 
 fn selected_saved_row(browser: &Browser, view: &View) -> Option<crate::domain::SessionSummary> {
     if view.drawer_open && view.context() == 1 && view.editing {
         let rows = search_rows(browser, view);
-        return match &view.search_selected {
-            Some(key) => rows.into_iter().find(|s| &s.key == key),
-            None => rows.into_iter().next(),
-        };
+        let terminals = workspace_terminals(browser, view, &rows);
+        let index = search_index(view, &rows, &terminals);
+        return rows.into_iter().nth(index);
     }
     selected_session(browser)
 }
@@ -6741,10 +6740,7 @@ fn panel_session_key(
             .folder_child(browser)
             .and_then(FolderChild::key)
             .cloned(),
-        1 if view.drawer_open && view.editing => view
-            .search_selected
-            .clone()
-            .or_else(|| search_rows(browser, view).first().map(|s| s.key.clone())),
+        1 if view.drawer_open && view.editing => selected_saved_row(browser, view).map(|s| s.key),
         1 => {
             let id = view
                 .terminals
@@ -7004,8 +7000,18 @@ fn open_conversation(
         } else {
             browser.select_folder(FolderFilter::Unknown);
         }
+        if view.drawer_open {
+            view.show_workspace_tab(1);
+            view.search_selected = Some(key.clone());
+            if !view.workspace_global_search
+                && let FolderFilter::Path(path) = &browser.folder
+            {
+                view.workspace_folder = Some(path.clone());
+            }
+        } else {
+            show_terminal(view);
+        }
         browser.selected = Some(key);
-        show_terminal(view);
         view.selected_session_terminal = None;
         Action::OpenRelink
     } else {
@@ -9881,6 +9887,11 @@ pub async fn run_with_browser_settings(
                     },
                     Ok(RelinkResult::Applied(crate::relocation::Outcome::Verified(p)))=>{
                         view.terminal_recovery=None;view.relink=None;view.git_focus=false;view.focus=1;if p.archived {browser.include_archived=true;}browser.open_folder(p.target.clone());
+                        if view.dialog_area {
+                            view.workspace_folder = Some(p.target.clone());
+                            view.search_query.clear();
+                            view.search_selected = Some(p.key.clone());
+                        }
                         browser.selected=Some(p.key.clone());relocated=Some(p);
                         let mut message = "Session relinked and verified.".to_owned();
                         if let Some(notice) = browser.focus_notice.take() {
@@ -10320,7 +10331,7 @@ pub async fn run_with_browser_settings(
                                 && Some(journal.root()) != selected
                             {
                                 view.message = Some(format!(
-                                    "Unfinished discard for {}. Press D to review it.",
+                                    "Press D to review the unfinished discard for {}.",
                                     crate::browser::safe_text(&journal.root().display().to_string())
                                 ));
                                 continue;
@@ -12406,7 +12417,7 @@ mod cleanup_tests {
         assert_eq!(enter(&mut browser, &mut view), Action::OpenRelink);
         assert_eq!(browser.selected.as_ref(), Some(selected));
 
-        view.toggle_drawer();
+        view.show_workspace_tab(0);
         browser.select_folder(parent.clone());
         press(&mut browser, &mut view, KeyCode::Down);
         assert_eq!(
@@ -13858,7 +13869,7 @@ mod cleanup_tests {
             Action::OpenRelink
         ));
         assert_eq!(view.context(), 1);
-        assert!(!view.drawer_open);
+        assert!(view.drawer_open && view.workspace_sessions);
         assert_eq!(browser.folder, FolderFilter::Path("/worktree/src".into()));
         assert_eq!(browser.selected, Some(key));
         assert!(browser.query.is_empty());

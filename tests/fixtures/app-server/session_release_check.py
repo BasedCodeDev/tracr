@@ -163,10 +163,9 @@ with tempfile.TemporaryDirectory(prefix='tracr-session-release-') as tmp:
         t.wait(lambda: 'Stop the selected Codex sessions?' not in t.text())
         assert resumes(home) == 0
 
-        t.send(b'\x1b`')
+        t.workspace_tab('Git')
         t.expect('Idle · Selected idle conversation')
         t.expect('[HEAD] Idle release fixture')
-        t.send(b'\x1b[1;3C')
         t.expect_focus('Git Worktrees')
         t.expect_action('Select worktree folder')
         t.send(b'\x1b[B')
@@ -182,7 +181,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-session-release-') as tmp:
         t.expect('Stopped.')
         t.send(b'\r')
         t.wait(lambda: 'Stop results' not in t.text())
-        t.send(b'\x1b')
+        t.workspace_tab('Sessions')
         t.expect('Unloaded')
         assert not state(home)['loaded'] and resumes(home) == 1
         verify_conversations(saved, {home: project})
@@ -218,8 +217,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-folder-release-') as tmp:
     t = terminal(root, project, locations)
     try:
         t.inspect('ID: session')
-        t.send(b'\x1b`')
-        t.send(b'\x1b[1;3D')
+        t.workspace_tab('Folders')
         t.expect_focus('Folders')
         t.expect('◇ feature')
         saved = snapshots(locations)
@@ -281,7 +279,7 @@ def check_managed_close(keep_side_loaded, individual=False):
                 t.expect('Managed side chat')
             else:
                 t.send(b'\x1b`')
-                t.send(b'\x1b[1;3D')
+                t.workspace_tab('Folders')
                 t.expect_focus('Folders')
             saved = snapshots([home])
             saved_side = (home / 'sessions/side-fixture.jsonl').read_bytes()

@@ -753,7 +753,7 @@ async fn global_search_handles_missing_unknown_and_archived_folders() {
             handle_key(&mut browser, &mut view, key(KeyCode::Esc));
         } else {
             assert_eq!(browser.selected, Some(target.key));
-            assert!(!view.editing);
+            assert!(view.workspace_sessions && view.drawer_open);
             assert_eq!(browser.folder, FolderFilter::Path(target.cwd.unwrap()));
         }
     }
