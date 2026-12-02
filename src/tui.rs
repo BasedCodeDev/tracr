@@ -9424,18 +9424,14 @@ pub async fn run_with_browser_settings(
     discovery.refresh(&mut browser);
     browser.enable_view_cache();
     let mut view = View {
-        drawer_open: true,
-        workspace_active: true,
-        open_sessions: Some(OpenSessionPicker::default()),
-        dialog_area: true,
-        focus: 0,
         workspace_startup_folder: match &browser.folder {
             FolderFilter::Path(path) => Some(path.clone()),
             _ => browser.launch_folder.clone(),
         },
-        message: browser.state_warning.take(),
         ..View::default()
     };
+    view.show_workspace_tab(3);
+    view.message = browser.state_warning.take();
     if let Some(settings) = settings {
         view.bindings = settings.bindings;
         view.error_dialog = settings.notice.map(|message| {
