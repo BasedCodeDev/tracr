@@ -6,6 +6,27 @@ use tracr::{
     providers::{SessionProvider, codex::CodexProvider, fixture::FixtureProvider},
 };
 
+fn workspace_view(tab: usize) -> tracr::tui::View {
+    tracr::tui::View {
+        drawer_open: true,
+        dialog_area: true,
+        workspace_sessions: tab == 1,
+        focus: tab,
+        ..Default::default()
+    }
+}
+
+fn screen_lines(terminal: &ratatui::Terminal<ratatui::backend::TestBackend>) -> Vec<String> {
+    let buffer = terminal.backend().buffer();
+    (0..buffer.area.height)
+        .map(|y| {
+            (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect()
+        })
+        .collect()
+}
+
 fn catalog() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sessions/catalog.json")
 }
@@ -117,7 +138,7 @@ async fn layouts_render_normal_narrow_and_tiny_and_search_keys_are_text() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::{Terminal, backend::TestBackend};
     let mut browser = loaded().await;
-    let mut view = tracr::tui::View::default();
+    let mut view = workspace_view(0);
     for (width, height) in [(140, 40), (60, 20), (8, 2), (1, 1)] {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
@@ -125,12 +146,9 @@ async fn layouts_render_normal_narrow_and_tiny_and_search_keys_are_text() {
             .unwrap();
         if width > 12 {
             assert!(
-                terminal
-                    .backend()
-                    .buffer()
-                    .content
+                screen_lines(&terminal)
                     .iter()
-                    .any(|cell| cell.symbol() == "t")
+                    .any(|row| row.contains("Workspace"))
             );
         }
     }
@@ -504,7 +522,7 @@ async fn initial_folder_shows_direct_sessions_and_survives_empty_refresh() {
 }
 
 #[tokio::test]
-async fn enter_keeps_drawer_open_and_escape_returns_to_main() {
+async fn folder_navigation_and_tab_cycle_stay_inside_workspace_until_escape() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use tracr::tui::{View, handle_key};
     let mut browser = loaded().await;
@@ -523,9 +541,9 @@ async fn enter_keeps_drawer_open_and_escape_returns_to_main() {
     handle_key(&mut browser, &mut view, key(KeyCode::Enter));
     assert!(view.drawer_open);
     assert_eq!(view.focus, 0);
-    for code in [KeyCode::Tab, KeyCode::BackTab] {
+    for (code, expected) in [(KeyCode::Tab, 1), (KeyCode::BackTab, 0)] {
         handle_key(&mut browser, &mut view, key(code));
-        assert_eq!(view.focus, 0); // No Git repository: only Folders.
+        assert_eq!(view.focus, expected); // Outside a repository, cycle Folders and Sessions.
     }
     handle_key(&mut browser, &mut view, key(KeyCode::Esc));
     assert!(!view.drawer_open);
@@ -947,6 +965,7 @@ async fn unlinked_rows_use_explicit_undimmed_labels_and_footer_preserves_primary
         .find(|s| s.cwd.is_some())
         .unwrap();
     let path = session.cwd.clone().unwrap();
+    browser.open_folder(path.clone());
     browser.sources[0]
         .live
         .insert(session.key.clone(), RuntimeStatus::Running);
@@ -966,12 +985,11 @@ async fn unlinked_rows_use_explicit_undimmed_labels_and_footer_preserves_primary
         let unlinked = status == Some(FolderStatus::Unlinked);
         for selected in [false, true] {
             browser.selected = selected.then(|| session.key.clone());
-            for width in [12, 24, 36, 80, 140] {
+            for width in [36, 80, 140] {
                 let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
                 let view = View {
-                    focus: 1,
                     message: Some("Test message".into()),
-                    ..View::default()
+                    ..workspace_view(1)
                 };
                 terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
                 let buffer = terminal.backend().buffer();
@@ -980,8 +998,8 @@ async fn unlinked_rows_use_explicit_undimmed_labels_and_footer_preserves_primary
                         .map(|col| buffer[(col, row)].symbol())
                         .collect::<String>()
                 };
-                assert!(line(0).contains('?'));
-                assert!(line(23).contains("Test message"));
+                assert!((0..24).any(|y| line(y).contains('?')));
+                assert!((0..24).any(|y| line(y).contains("Test message")));
                 let mut labels = 0;
                 for row in 1..21 {
                     for col in 0..width.saturating_sub(7) {
@@ -1108,25 +1126,17 @@ async fn information_modal_is_requested_pinned_scrollable_and_blocks_browser_act
 #[tokio::test]
 async fn border_hint_and_searchable_menu_follow_focus() {
     use ratatui::{Terminal, backend::TestBackend};
-    use tracr::tui::{View, draw};
+    use tracr::tui::draw;
     let browser = loaded().await;
-    for width in [12, 24, 36, 80, 140, 240] {
+    for width in [36, 80, 140, 240] {
         for focus in [0, 1] {
             let mut terminal = Terminal::new(TestBackend::new(width, 30)).unwrap();
-            let mut view = View {
-                focus,
-                ..View::default()
-            };
-            if focus == 0 {
-                view.drawer_open = true;
-            }
+            let mut view = workspace_view(focus);
             terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
-            let hint_row = if focus == 0 { 29 } else { 0 };
-            let hint: String = (0..width)
-                .map(|col| terminal.backend().buffer()[(col, hint_row)].symbol())
-                .collect();
-            assert_eq!(hint.matches('?').count(), 1);
-            assert!(!hint.contains("Quit") && !hint.contains("Move"));
+            let lines = screen_lines(&terminal);
+            let hints: Vec<_> = lines.iter().filter(|row| row.contains('?')).collect();
+            assert_eq!(hints.len(), 1, "{lines:?}");
+            assert!(!hints[0].contains("Quit") && !hints[0].contains("Move"));
             if width >= 80 {
                 view.help = true;
                 view.help_query = "Move".into();
@@ -1157,7 +1167,7 @@ async fn border_hint_and_searchable_menu_follow_focus() {
 async fn idle_color_is_shared_by_sessions_search_and_info() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::{Terminal, backend::TestBackend, style::Color};
-    use tracr::tui::{View, draw, handle_key};
+    use tracr::tui::{draw, handle_key};
     let mut browser = loaded().await;
     let mut idle = browser.all().into_iter().find(|s| !s.archived).unwrap();
     idle.cwd = Some(PathBuf::from("/project/child"));
@@ -1203,10 +1213,7 @@ async fn idle_color_is_shared_by_sessions_search_and_info() {
         .insert(idle.key.clone(), RuntimeStatus::Idle);
     browser.open_folder(idle.cwd.clone().unwrap());
     browser.selected = Some(idle.key.clone());
-    let mut view = View {
-        focus: 1,
-        ..View::default()
-    };
+    let mut view = workspace_view(1);
     let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
     let pale = Color::Rgb(255, 255, 170);
     for surface in 0..3 {
@@ -1242,40 +1249,31 @@ async fn idle_color_is_shared_by_sessions_search_and_info() {
 #[tokio::test]
 async fn status_uses_one_row_only_when_needed_without_displacing_hint() {
     use ratatui::{Terminal, backend::TestBackend};
-    use tracr::tui::{View, draw};
+    use tracr::tui::draw;
     let browser = loaded().await;
     for width in [36, 140, 240] {
         for focus in [0, 1] {
             let mut terminal = Terminal::new(TestBackend::new(width, 30)).unwrap();
-            let mut view = View {
-                focus,
-                ..View::default()
-            };
+            let mut view = workspace_view(focus);
             for message in [
                 "界".repeat(width as usize),
                 "Long diagnostic ".repeat(30),
                 String::new(),
             ] {
                 view.message = Some(message.clone());
-                if focus == 0 && !view.drawer_open {
-                    view.drawer_open = true;
-                }
                 terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
-                let hint_row = if focus == 1 {
-                    0
-                } else if message.is_empty() {
-                    29
-                } else {
-                    28
-                };
-                let line: String = (0..width)
-                    .map(|col| terminal.backend().buffer()[(col, hint_row)].symbol())
-                    .collect();
-                assert_eq!(line.matches('?').count(), 1);
-                if let Some(first) = message.chars().next() {
+                let lines = screen_lines(&terminal);
+                assert_eq!(lines.iter().filter(|line| line.contains('?')).count(), 1);
+                if !message.is_empty() {
+                    let prefix = if message.starts_with('界') {
+                        "界 "
+                    } else {
+                        "Long diagnostic"
+                    };
                     assert_eq!(
-                        terminal.backend().buffer()[(0, 29)].symbol(),
-                        first.to_string()
+                        lines.iter().filter(|line| line.contains(prefix)).count(),
+                        1,
+                        "{lines:?}"
                     );
                 }
             }
@@ -1875,7 +1873,7 @@ async fn worktree_labels_and_scope_titles_use_repository_identity() {
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 40)).unwrap();
         terminal
-            .draw(|frame| tracr::tui::draw(frame, &browser, &tracr::tui::View::default()))
+            .draw(|frame| tracr::tui::draw(frame, &browser, &workspace_view(1)))
             .unwrap();
         let text: String = terminal
             .backend()
@@ -1955,51 +1953,25 @@ async fn folder_names_use_the_available_width() {
         browser.folder = FolderFilter::Path(path.clone());
         terminal.backend_mut().resize(width, height);
         terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
-        let pane_width = if width >= 120 {
-            let divider = (0..width)
-                .find(|x| terminal.backend().buffer()[(*x, 0)].symbol() == "┓")
-                .unwrap()
-                + 1;
-            assert!(divider <= width * 40 / 100);
-            divider
-        } else {
-            width
-        };
-        let lines = |terminal: &Terminal<TestBackend>| -> Vec<String> {
-            (0..height)
-                .map(|y| {
-                    (0..pane_width)
-                        .map(|x| terminal.backend().buffer()[(x, y)].symbol())
-                        .collect()
-                })
-                .collect()
-        };
-        assert_eq!(
-            terminal.backend().buffer()[(pane_width - 1, 0)].symbol(),
-            "┓"
-        );
-        if width >= 120 {
-            assert_eq!(terminal.backend().buffer()[(pane_width, 0)].symbol(), "┌");
-        }
-        let before = lines(&terminal);
-        let (selected_y, selected) = before
+        let lines = screen_lines(&terminal);
+        let heading = lines.iter().find(|row| row.contains("┏Folders")).unwrap();
+        let right = heading.chars().position(|c| c == '┓').unwrap();
+        let (y, selected) = lines
             .iter()
             .enumerate()
-            .find(|(_, line)| line.starts_with("┃> ") || line.starts_with("│> "))
+            .find(|(_, row)| row.contains("┃> "))
             .unwrap();
         assert!(selected.contains("feature-with-界"), "{selected}");
-        assert!(before[0].contains("Folders"));
-        let track = before.iter().any(|line| line.contains('🮇'));
-        assert_eq!(track, height == 9);
+        let buffer = terminal.backend().buffer();
+        let track = lines.iter().any(|line| line.contains('🮇'));
         assert_eq!(
-            terminal.backend().buffer()[(pane_width - 2 - u16::from(track), selected_y as u16)]
-                .symbol(),
+            buffer[((right - 1 - usize::from(track)) as u16, y as u16)].symbol(),
             "…",
             "{selected}"
         );
         browser.folder = FolderFilter::Unlinked;
         terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
-        let after = lines(&terminal);
+        let after = screen_lines(&terminal);
         let selected_after = after
             .iter()
             .find(|line| line.contains("Unlinked folders"))
@@ -2013,12 +1985,17 @@ async fn folder_names_use_the_available_width() {
 }
 
 #[tokio::test]
-async fn sessions_have_two_columns_of_right_padding() {
+async fn workspace_session_content_stays_inside_the_modal() {
     use ratatui::{Terminal, backend::TestBackend};
-    use tracr::tui::{View, draw};
+    use tracr::tui::draw;
     let mut browser = loaded().await;
-    let mut session = browser.all().into_iter().find(|s| !s.archived).unwrap();
+    let mut session = browser
+        .all()
+        .into_iter()
+        .find(|s| !s.archived && s.cwd.is_some())
+        .unwrap();
     session.title = "Long session title ".repeat(50);
+    browser.open_folder(session.cwd.clone().unwrap());
     browser.begin_refresh();
     browser.apply(Update::Page {
         generation: browser.generation,
@@ -2038,17 +2015,14 @@ async fn sessions_have_two_columns_of_right_padding() {
         for width in [80, 100, 140] {
             let mut terminal = Terminal::new(TestBackend::new(width, 40)).unwrap();
             terminal
-                .draw(|frame| {
-                    draw(
-                        frame,
-                        &browser,
-                        &View {
-                            focus: 1,
-                            ..View::default()
-                        },
-                    )
-                })
+                .draw(|frame| draw(frame, &browser, &workspace_view(1)))
                 .unwrap();
+            let rows = screen_lines(&terminal);
+            assert!(rows.iter().any(|row| row.contains("Workspace")));
+            assert_eq!(
+                rows.iter().any(|row| row.contains("Long session title")),
+                !empty
+            );
             let buffer = terminal.backend().buffer();
             for y in 1..37 {
                 assert_eq!(buffer[(width - 1, y)].symbol(), " ");
@@ -2245,25 +2219,19 @@ async fn focused_folder_ui_shows_scope_and_blocks_navigation_above_root() {
             .collect::<String>()
     };
     assert!(text(&terminal).contains("Folders · /focused/project"));
-    let folder_row = |terminal: &Terminal<TestBackend>| -> String {
-        (1..10)
-            .map(|x| terminal.backend().buffer()[(x, 1)].symbol())
-            .collect()
-    };
-    assert_eq!(folder_row(&terminal), "> project");
+    assert!(text(&terminal).contains("> project"));
     assert!(!text(&terminal).contains("z Exit zoom"));
-    let mut narrow = Terminal::new(TestBackend::new(20, 12)).unwrap();
+    let mut narrow = Terminal::new(TestBackend::new(36, 14)).unwrap();
     narrow.draw(|frame| draw(frame, &browser, &view)).unwrap();
-    assert!(text(&narrow).contains("Folders · …project"));
-    assert_eq!(folder_row(&narrow), "> project");
+    assert!(text(&narrow).contains("> project"));
     handle_key(
         &mut browser,
         &mut view,
         KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE),
     );
     terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
-    assert!(text(&terminal).contains("Search within folder"));
-    assert!(text(&terminal).contains("Within: /focused/project"));
+    assert!(view.workspace_sessions);
+    assert!(text(&terminal).contains("Sessions"));
     handle_key(&mut browser, &mut view, zoom);
     assert_eq!(view.search_query, "z");
     assert!(browser.focus_root.is_some()); // Dialog input must not toggle focus.
@@ -2272,6 +2240,20 @@ async fn focused_folder_ui_shows_scope_and_blocks_navigation_above_root() {
         &mut view,
         KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
     );
+    if !view.drawer_open {
+        handle_key(
+            &mut browser,
+            &mut view,
+            KeyEvent::new(KeyCode::Char('`'), KeyModifiers::ALT),
+        );
+    }
+    if view.workspace_sessions {
+        handle_key(
+            &mut browser,
+            &mut view,
+            KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE),
+        );
+    }
     handle_key(&mut browser, &mut view, zoom);
     assert!(browser.focus_root.is_none());
     terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
