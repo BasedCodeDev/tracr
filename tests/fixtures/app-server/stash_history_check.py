@@ -28,7 +28,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-stash-history-') as directory:
     fixture.write_text(json.dumps({'sessions': [session]}))
     terminal = Terminal([binary, 'browse', '--fixture', str(fixture), str(project)], env)
     try:
-        terminal.expect('Sessions')
+        terminal.expect('Search')
         terminal.resize(80, 119)  # Keep complete stash labels visible.
         terminal.workspace_tab('Git')
         terminal.expect('Stash fixture base')

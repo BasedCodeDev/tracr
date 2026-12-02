@@ -73,7 +73,7 @@ def stop_terminal_host():
 
 
 class Terminal:
-    def __init__(self, command, env=None, *, start_in_sessions=True, keep_project_prompt=False,
+    def __init__(self, command, env=None, *, start_tab='Search', keep_project_prompt=False,
                  size=(80, 240)):
         self.state = tempfile.TemporaryDirectory(prefix='tracr-pty-state-')
         self.master, self.slave = pty.openpty()
@@ -89,12 +89,16 @@ class Terminal:
         self._startup_frame_pending = not keep_project_prompt
         self._auto_dismiss_project_prompt = not keep_project_prompt
         self._dismissing_project_prompt = False
-        # Most interaction fixtures exercise Sessions first. Startup coverage opts
-        # out so it can verify the real initial drawer and its focus explicitly.
-        if start_in_sessions:
-            self.wait(lambda: self.drawer_focused())
-            self.send(b'\x02')
-            self.wait(lambda: not self.drawer_focused())
+        # Fixtures select their starting pane through the UI. Startup tests use None.
+        if start_tab:
+            self.expect('╭ Workspace')
+            if start_tab == 'Search':
+                self.send(b'\x02')
+            elif start_tab == 'Folders':
+                self.send(b'\x1b2')
+            else:
+                raise ValueError(start_tab)
+            self.expect_focus(start_tab)
     def resize(self, rows, cols):
         changed = getattr(self, 'dimensions', None) != (rows, cols)
         self.dimensions = (rows, cols)
@@ -207,12 +211,12 @@ class Terminal:
             rows, cols = self.dimensions
             lines = [''.join(self.cells.get((y, x), ' ') for x in range(cols)) for y in range(rows)]
             for y, line in enumerate(lines):
-                left = line.find('╭ Open sessions (')
-                right = line.find('╮', left + 1)
+                left = line.find('┏Active sessions (')
+                right = line.find('┓', left + 1)
                 if left >= 0 and right > left:
                     visible = []
                     for row in lines[y + 1:]:
-                        if row[left] != '│':
+                        if row[left] != '┃':
                             break
                         visible.append(row[left + 1:right])
                     return visible
@@ -220,8 +224,11 @@ class Terminal:
 
         self.wait(lambda: any(title in row for row in items()))
         self.send(b'\x1b[H')
-        self.wait(lambda: any('> ' in row for row in items()[:1]))
-        offset = next(i for i, row in enumerate(items()) if title in row)
+        self.wait(lambda: any('> ' in row for row in items()))
+        rows = items()
+        selected = next(i for i, row in enumerate(rows) if '> ' in row)
+        offset = next(i for i, row in enumerate(rows) if title in row) - selected
+        assert offset >= 0, rows
         self.send(b'\x1b[B' * offset)
         self.wait(lambda: any('> ' in row and title in row for row in items()))
     def workspace_tab(self, tab):
@@ -229,7 +236,7 @@ class Terminal:
         def locate():
             for row in range(self.dimensions[0]):
                 line = self.line(row)
-                if ' Folders ' in line and ' Sessions ' in line and f' {tab} ' in line:
+                if ' Folders ' in line and ' Search ' in line and f' {tab} ' in line:
                     return row + 1, line.index(f' {tab} ') + 2
             return None
         self.wait(locate)
@@ -256,7 +263,7 @@ class Terminal:
         self.send(b'\r')
 
     def inspect(self, expected):
-        self.expect('Sessions')
+        self.expect('╭ Workspace')
         self.wait(lambda: all(marker not in self.text() for marker in ('Loading', 'refreshing', 'Fetching metadata')) and '? Actions' in self.text())
         self.send(b'i')
         self.expect('Session information')

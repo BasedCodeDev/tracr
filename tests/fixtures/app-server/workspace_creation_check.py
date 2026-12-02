@@ -45,7 +45,7 @@ with tempfile.TemporaryDirectory(prefix="tracr-workspace-create-") as directory:
         fixture_daemon(home)
         (home / "fake.json").write_text(json.dumps({"read_cwd": str(repo)}))
         args += ["--codex-home", str(home)]
-    t = Terminal([*args, str(repo)], start_in_sessions=False)
+    t = Terminal([*args, str(repo)], start_tab='Folders')
     try:
         t.expect("Folders")
         open_form(t, "Choose session configuration")

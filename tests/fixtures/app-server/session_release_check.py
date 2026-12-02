@@ -1,4 +1,4 @@
-"""Standalone idle release through Open sessions, Sessions, Folders, and Git."""
+"""Standalone idle release through Active sessions, Search, Folders, and Git."""
 import json
 import os
 from pathlib import Path
@@ -121,9 +121,9 @@ with tempfile.TemporaryDirectory(prefix='tracr-picker-stop-') as tmp:
         t.expect('Idle')
         saved = snapshots([home])
         t.send(b'O')
-        t.expect('Open sessions (1)')
+        t.expect('Active sessions (1)')
         t.inspect('ID: session')
-        t.expect('Open sessions (1)')
+        t.expect('Active sessions (1)')
         t.send(b'\x1b[3~')
         t.expect('Stop the selected Codex sessions?')
         t.send(b'\t\r')
@@ -135,7 +135,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-picker-stop-') as tmp:
         t.wait(lambda: 'Stop results' not in t.text())
         t.expect('No open sessions')
         t.send(b'\x1b')
-        t.wait(lambda: 'Open sessions' not in t.text())
+        t.workspace_tab('Search')
         t.expect('Unloaded')
         t.send(b'\x1b[3~')
         t.expect('This session is already stopped.')
@@ -181,7 +181,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-session-release-') as tmp:
         t.expect('Stopped.')
         t.send(b'\r')
         t.wait(lambda: 'Stop results' not in t.text())
-        t.workspace_tab('Sessions')
+        t.workspace_tab('Search')
         t.expect('Unloaded')
         assert not state(home)['loaded'] and resumes(home) == 1
         verify_conversations(saved, {home: project})

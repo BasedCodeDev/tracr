@@ -92,9 +92,9 @@ os.execv(os.environ['GIT_TEST_REAL'], [os.environ['GIT_TEST_REAL'], *args])
                    GIT_TEST_BLOCK=operation or '')
         size = (48, 119) if action in ('presentation', 'follow', 'progressive', 'expansion-quit') else (80, 240)
         terminal = Terminal([binary, '--codex-home', str(home), '--codex-bin', str(executable), str(linked)],
-                            env, start_in_sessions=False, keep_project_prompt=True, size=size)
+                            env, start_tab=None, keep_project_prompt=True, size=size)
         try:
-            terminal.wait(terminal.drawer_focused)
+            terminal.expect('╭ Workspace')
             if operation != 'directory':
                 # Only the directory fault blocks the project check. Complete the setup
                 # interaction before testing unrelated shortcuts in the other cases.
@@ -103,9 +103,8 @@ os.execv(os.environ['GIT_TEST_REAL'], [os.environ['GIT_TEST_REAL'], *args])
                 terminal.wait(lambda: 'Create agent project?' not in terminal.text())
             # Starting without a session leaves Workspace over an empty terminal.
             terminal.send(b'\x1b')
-            terminal.wait(lambda: '╭ Workspace' not in terminal.text())
-            terminal.send(b'\x1b`')
-            terminal.expect_focus('Folders')
+            terminal.expect_focus('Active sessions')
+            terminal.workspace_tab('Folders')
             if operation != 'directory':
                 terminal.workspace_tab('Git')
             if action == 'presentation':
@@ -189,7 +188,7 @@ os.execv(os.environ['GIT_TEST_REAL'], [os.environ['GIT_TEST_REAL'], *args])
                 terminal.expect('◇ feature')
                 terminal.expect('Lifecy')
                 terminal.expect_action('Commit information')
-                terminal.workspace_tab('Sessions')
+                terminal.workspace_tab('Search')
                 terminal.send(b'?')
                 terminal.expect('Open session')
                 terminal.send(b'?')

@@ -46,7 +46,7 @@ os.execv(os.environ['WATCH_GIT'], [os.environ['WATCH_GIT'], *sys.argv[1:]])
     # Status checks are independent of graph/metadata discovery reads.
     def read_calls(): return [line for line in calls.read_text().splitlines() if ' status ' not in ' '+line+' ']
     try:
-        t.expect('Sessions')
+        t.expect('Search')
         t.workspace_tab('Git')
         commit('Watch beside Sessions'); t.expect('Watch beside Sessions')
         t.resize(80, 119)  # The graph still refreshes at a narrower menu width.
@@ -68,7 +68,7 @@ os.execv(os.environ['WATCH_GIT'], [os.environ['WATCH_GIT'], *sys.argv[1:]])
         t.send(b'f'); t.expect('[HEAD]')
         git('checkout', '--detach', '-q'); settle(); t.expect('[HEAD]')
         git('checkout', '-q', 'main'); t.expect('[HEAD]')
-        t.workspace_tab('Sessions'); settle()
+        t.workspace_tab('Search'); settle()
         mark = len(read_calls())
         linked = root/'elsewhere'
         git('worktree', 'add', '-qb', 'watch-linked', str(linked))

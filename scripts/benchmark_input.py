@@ -31,7 +31,7 @@ FRAME = re.compile(rb'\x1b\[\?25[lh]')
 class BenchmarkWindow(Terminal):
     def __init__(self, command, env, size):
         self.size = size
-        super().__init__(command, env, start_in_sessions=False)
+        super().__init__(command, env, start_tab=None)
 
     def resize(self, rows, cols):
         # Set the requested dimensions before spawning, so timed tests need no resize.
@@ -210,9 +210,9 @@ def browser(args, directory, env):
     command = [args.binary, 'browse', str(folder), '--fixture', str(fixture)]
     window = BenchmarkWindow(command, env, args.size)
     try:
-        window.expect_focus('Folders')
+        window.workspace_tab('Folders')
         window.send(b'\x1b[C')
-        window.expect_focus('Sessions')
+        window.expect_focus('Search')
         window.expect(f'Bench session {args.folders:05d}')
         time.sleep(1.0)
         first = selected(0)
@@ -343,9 +343,10 @@ def embedded(args, directory, env):
     ]
     window = BenchmarkWindow(command, env, args.size)
     try:
+        window.workspace_tab('Folders')
         window.expect('Task first')
         window.send(b'\x1b[C')
-        window.expect_focus('Sessions')
+        window.expect_focus('Search')
 
         def read_requested():
             requests = directory / 'requests.jsonl'
@@ -373,7 +374,7 @@ def embedded(args, directory, env):
         if args.discovery == 'active' and discovery.settled():
             raise RuntimeError('Git discovery settled before the embedded samples finished')
         window.send(b'!')
-        window.expect('Sessions')
+        window.expect('Search')
         window.finish()
         timings = {'end_to_end': [], 'key_to_child': [], 'echo_to_pty': []}
         records = echo_log.read_text().splitlines()
@@ -486,9 +487,10 @@ def real_composer(args, directory):
         window = BenchmarkWindow(command, env, size)
         try:
             if mode == 'embedded':
+                window.workspace_tab('Folders')
                 window.expect('Create new session')
                 window.send(b'\x1b[C')
-                window.expect_focus('Sessions')
+                window.expect_focus('Search')
                 window.send(b'\r')
             def composer_ready():
                 text = window.text()

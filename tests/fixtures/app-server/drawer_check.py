@@ -25,14 +25,20 @@ with tempfile.TemporaryDirectory(prefix='tracr-drawer-') as directory:
         'report_size': True, 'scroll_fixture': True, 'read_cwd': str(project),
     }))
     t = Terminal([binary, '--config', str(config), '--codex-bin', str(fake),
-                  '--codex-home', str(root), str(project)], start_in_sessions=False)
+                  '--codex-home', str(root), str(project)], start_tab=None)
     toggle = b'\x1b`'
     try:
-        t.wait(lambda: t.drawer_focused())
+        t.expect_focus('Active sessions')
+        for key in (toggle, b'\x1b', b'\x1bg'):
+            t.send(key)
+            t.expect_focus('Active sessions')
+        t.send(b'\x1b2')
+        t.expect_focus('Folders')
+        t.send(b'\t\x1b[Z')
         t.expect_focus('Folders')
         t.expect('╭ Workspace')
         t.expect(' Git ')
-        t.send(b'\t')
+        t.send(b'\x1b4')
         t.expect('Workspace fixture commit')
         t.send(b'z')
         t.expect('Commit information')
@@ -52,7 +58,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-drawer-') as directory:
         t.expect('Starting commit:')
         t.send(b'\x1b')
         t.resize(80, 240)
-        t.send(b'\x1b[Z')
+        t.send(b'\x1b2')
         t.expect_focus('Folders')
         t.send(b'n')
         t.wait(lambda: (root / 'launch.json').exists())
@@ -68,15 +74,13 @@ with tempfile.TemporaryDirectory(prefix='tracr-drawer-') as directory:
             previous = inputs.read_bytes() if inputs.exists() else b''
             t.send(toggle)
             t.expect('╭ Workspace')
-            t.send(b'j')
+            t.send(b'\x1b2j')
             t.send(b'\x1bg')
-            t.expect('╭ Open sessions')
-            t.send(b'\x1b')
-            t.wait(lambda: '╭ Open sessions' not in t.text())
+            t.expect('┏Active sessions')
+            t.send(b'\x1bg')
+            t.wait(lambda: '╭ Workspace' not in t.text())
             assert size()['pid'] == launch['pid']
             assert size()['columns'] == cols and size()['rows'] == rows - 1
-            t.send(toggle)
-            t.wait(lambda: '╭ Workspace' not in t.text())
             t.send(b'a')
             t.wait(lambda: inputs.exists() and inputs.read_bytes() == previous + b'a')
         # Click the terminal footer. Input is now owned by the menu.

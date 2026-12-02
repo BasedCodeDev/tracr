@@ -37,13 +37,13 @@ with tempfile.TemporaryDirectory(prefix='tracr-reminder-') as directory:
                 # No input or child output is needed to remove the reminder.
                 t.wait(lambda: 'Alt+`' not in t.text(), timeout=4)
                 t.send(b'\x02')
-                t.expect_focus('Sessions')
+                t.expect_focus('Search')
                 t.send(b'\r')
                 t.expect('FAKE CODING SESSION')
                 assert 'Alt+`' not in t.text()
             if launch == 1:
                 t.send(b'\x1b`')
-                t.expect_focus('Sessions')
+                t.expect_focus('Search')
                 assert 'Alt+`' not in t.text()
                 marker = state/'tracr/drawer-shortcut-learned'
                 t.wait(marker.exists)
@@ -51,13 +51,13 @@ with tempfile.TemporaryDirectory(prefix='tracr-reminder-') as directory:
                 t.wait(lambda: '╭ Workspace' not in t.text())
                 assert 'Alt+`' not in t.text()
             t.send(b'\x02')
-            t.expect_focus('Sessions')
+            t.expect_focus('Search')
             t.send(b'\r')
             t.wait(lambda: '╭ Workspace' not in t.text())
             t.send(b'x')
             t.wait(lambda: 'FAKE CODING SESSION' not in t.text())
             t.send(b'\x02')
-            t.expect_focus('Sessions')
+            t.expect_focus('Search')
             t.send(b'q')
             t.wait(lambda: t.child.poll() is not None)
             assert t.child.returncode == 0

@@ -62,7 +62,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-git-sessions-') as tmp:
                     raise
 
     try:
-        t.expect('Sessions')
+        t.expect('Search')
         t.resize(40, 119)
         t.workspace_tab('Git')
         t.expect('Running · Task first')
@@ -166,7 +166,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-git-sessions-') as tmp:
         assert json.loads((home/'launch.json').read_text())['pid'] == launch['pid']
         t.send(b'x')
         t.expect('Task exited: Success')
-        t.workspace_tab('Sessions')
+        t.workspace_tab('Search')
         t.inspect('ID: first')
         t.workspace_tab('Git')
         select_session_anchor()

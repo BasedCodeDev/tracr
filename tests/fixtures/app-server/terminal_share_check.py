@@ -21,19 +21,19 @@ def exited(pid):
 
 def picker(window):
     window.send(b'\x1bg')
-    window.expect('Open sessions')
+    window.expect('Active sessions (')
 
 
 def exit_selected(window, pid, title):
     window.select_open_session(title)
     window.send(b'\r')
-    window.wait(lambda: 'Open sessions' not in window.text() and '╭ Workspace' not in window.text())
+    window.wait(lambda: 'Active sessions (' not in window.text() and '╭ Workspace' not in window.text())
     window.expect('COMPOSER')
     window.send(b'x')
     window.wait(lambda: exited(pid))
     window.wait(lambda: 'COMPOSER' not in window.text())
     window.send(b'\x02')
-    window.expect_focus('Sessions')
+    window.expect_focus('Search')
 
 
 binary = str(Path(sys.argv[1]).resolve())
@@ -75,14 +75,14 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
                                    'PATH': str(root) + os.pathsep + os.environ['PATH'],
                                    'WAYLAND_DISPLAY': 'test-clipboard',
                                    'TRACR_FIXTURE_CLIPBOARD': str(clipboard)},
-                         start_in_sessions=False)
+                         start_tab='Folders')
         windows.append(first)
         second = Terminal(other_command, {**os.environ, 'TRACR_FIXTURE_LAUNCH_TOKEN': 'second'},
-                          start_in_sessions=False)
+                          start_tab='Folders')
         windows.append(second)
         for window in windows:
             window.wait(window.drawer_focused)
-            window.workspace_tab('Sessions')
+            window.workspace_tab('Search')
         first.inspect('ID: first')
         first.send(b'n')
         first.expect('COMPOSER')
@@ -181,10 +181,10 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
 
         reopened = Terminal(command)
         # Folders at the common parent shows sessions from both profiles.
-        observer = Terminal([*command[:-1], str(root)], start_in_sessions=False)
+        observer = Terminal([*command[:-1], str(root)], start_tab='Folders')
         windows.extend([reopened, observer])
         picker(reopened)
-        reopened.expect('Open sessions (2)')
+        reopened.expect('Active sessions (2)')
         reopened.expect('Open · Untitled · listed')
         reopened.select_open_session('Untitled · listed')
         reopened.send(b'\r')
@@ -223,12 +223,12 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         observer.wait(lambda: 'Open · Untitled · listed' not in observer.text())
         reopened.wait(lambda: 'HISTORY-0199' not in reopened.text())
         picker(reopened)
-        reopened.expect('Open sessions (1)')
+        reopened.expect('Active sessions (1)')
         exit_selected(reopened, independent_pid, 'Open · Task')
         picker(reopened)
         reopened.expect('No open sessions')
         reopened.send(b'\x1bg')
-        reopened.wait(lambda: 'Open sessions' not in reopened.text())
+        reopened.expect_focus('Active sessions')
         reopened.finish()
         observer.finish()
 
@@ -249,7 +249,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         save_titles()
         (root / 'created.json').unlink(missing_ok=True)
         owner = Terminal(command)
-        witness = Terminal([*other_command[:-1], str(root)], start_in_sessions=False)
+        witness = Terminal([*other_command[:-1], str(root)], start_tab='Folders')
         windows.extend([owner, witness])
         owner.inspect('ID: first')
         owner.send(b'n')
@@ -280,7 +280,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         witness.expect('Open · Parser notes')
         witness.expect(r'Open · Documentation\u{1b}')
         picker(owner)
-        owner.expect('Open sessions (2)')
+        owner.expect('Active sessions (2)')
         owner.expect('Open · Parser notes')
         owner.expect(r'Open · Documentation\u{1b}')
 
@@ -293,7 +293,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         owner.wait(lambda: thread_id(2) in requests.read_text()[offset:])
         owner.select_open_session(r'Documentation\u{1b}')
         owner.send(b'\r')
-        owner.wait(lambda: 'Open sessions' not in owner.text() and '╭ Workspace' not in owner.text())
+        owner.wait(lambda: 'Active sessions (' not in owner.text() and '╭ Workspace' not in owner.text())
         owner.expect('COMPOSER')
         owner.send(b'3\x02')
         owner.expect('Untitled · listed')
@@ -317,7 +317,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
             picker(owner)
         owner.expect('No open sessions')
         owner.send(b'\x1bg')
-        owner.wait(lambda: 'Open sessions' not in owner.text())
+        owner.expect_focus('Active sessions')
         owner.finish()
         witness.finish()
 
@@ -328,11 +328,11 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         empty = root / 'empty'
         empty.mkdir()
         race_command = [*command[:-1], str(empty)]
-        race = [Terminal(race_command, start_in_sessions=False) for _ in range(2)]
+        race = [Terminal(race_command, start_tab='Folders') for _ in range(2)]
         windows.extend(race)
         for window in race:
             window.expect_focus('Folders')
-            window.workspace_tab('Sessions')
+            window.workspace_tab('Search')
             window.expect('No matching sessions')
             window.workspace_tab('Folders')
         for window in race:
@@ -344,12 +344,12 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         assert len(created) == 1, created
         race[1].send(b'\x02')
         picker(race[1])
-        race[1].expect('Open sessions (1)')
+        race[1].expect('Active sessions (1)')
         exit_selected(race[1], created[0]['pid'], 'Untitled · empty')
         picker(race[1])
         race[1].expect('No open sessions')
         race[1].send(b'\x1bg')
-        race[1].wait(lambda: 'Open sessions' not in race[1].text())
+        race[1].expect_focus('Active sessions')
         race[0].wait(lambda: 'COMPOSER' not in race[0].text())
         for window in race:
             window.finish()

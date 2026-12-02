@@ -50,7 +50,7 @@ for action in ('normal', 'nonzero', 'ctrl-c', 'sigterm', 'kill-timeout', 'reload
                     output.extend(os.read(master, 65536))
         try:
             wait(lambda: '╭ Workspace' in screen.text())
-            # Leave the startup drawer and focus Sessions before inspecting a session.
+            # Open Search before inspecting a session.
             os.write(master, b'\x02')
             wait(lambda: 'Task first' in screen.text())
             # Wait for discovery and detail readiness before resuming.
@@ -96,7 +96,7 @@ for action in ('normal', 'nonzero', 'ctrl-c', 'sigterm', 'kill-timeout', 'reload
                     wait(lambda: 'Session exited' not in screen.text())
                 wait(lambda: os.tcgetpgrp(master) == child.pid)
                 # Wait for refreshed browser before quitting.
-                wait(lambda: b'Sessions' in output[return_mark:])
+                wait(lambda: b'Search' in output[return_mark:])
                 if action == 'normal':
                     # The terminal belongs to its actual resume directory, whose
                     # listing is empty in this intentionally stale-inventory fixture.
@@ -112,7 +112,7 @@ for action in ('normal', 'nonzero', 'ctrl-c', 'sigterm', 'kill-timeout', 'reload
                 reopened = Terminal(command)
                 try:
                     reopened.send(b'g')
-                    reopened.expect('Open sessions')
+                    reopened.expect('Active sessions (')
                     reopened.expect('Task')
                     reopened.send(b'\r')
                     reopened.expect('FAKE CODING SESSION')
@@ -122,7 +122,7 @@ for action in ('normal', 'nonzero', 'ctrl-c', 'sigterm', 'kill-timeout', 'reload
                     reopened.send(b'g')
                     reopened.expect('No open sessions')
                     reopened.send(b'g')
-                    reopened.wait(lambda: 'Open sessions' not in reopened.text())
+                    reopened.expect_focus('Active sessions')
                     reopened.finish()
                 finally:
                     reopened.close()

@@ -350,7 +350,7 @@ def check_writer_recovery(root, binary, scenario):
 
     def launch(folder=worktree):
         return Terminal([binary, '--codex-home', str(home), '--codex-bin',
-                         str(Path(__file__).resolve()), str(folder)], env, start_in_sessions=False)
+                         str(Path(__file__).resolve()), str(folder)], env, start_tab='Folders')
 
     def expect_tip_review(before, after):
         t.expect('Type the branch name')
@@ -533,7 +533,7 @@ def check_fake(root, binary):
 
     def launch(folder):
         return Terminal([binary, '--codex-home', str(home), '--codex-bin',
-                         str(Path(__file__).resolve()), str(folder)], env, start_in_sessions=False)
+                         str(Path(__file__).resolve()), str(folder)], env, start_tab='Folders')
 
     t = launch(worktree)
     try:
@@ -1278,7 +1278,7 @@ def check_native(root, binary, codex):
         server.close()
 
     t = Terminal([binary, '--codex-home', env['CODEX_HOME'], '--codex-bin', codex, str(worktree)],
-                 env, start_in_sessions=False)
+                 env, start_tab='Folders')
     try:
         t.expect('> ◇ feature *')
         t.expect_action('Discard worktree')

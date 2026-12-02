@@ -154,7 +154,7 @@ class Fixture:
                    '--codex-bin', str(self.fake), str(self.project)]
         terminal = Terminal(command, {**env, 'TRACR_STARTUP_TRACE_DIR': str(trace),
                                       'GIT_CEILING_DIRECTORIES': str(self.root)},
-                            start_in_sessions=False)
+                            start_tab='Folders')
         terminal.trace = trace
         self.windows.append(terminal)
         return terminal
@@ -171,7 +171,7 @@ class Fixture:
     def focus_sessions(self, terminal):
         terminal.wait(terminal.drawer_focused)
         terminal.send(b'\x1b[C')
-        terminal.expect_focus('Sessions')
+        terminal.expect_focus('Search')
         terminal.expect('Task first')
 
     def start_composer(self, terminal):
@@ -183,7 +183,7 @@ class Fixture:
     def attach(self, terminal):
         terminal.expect('Untitled · listed')
         terminal.send(b'g')
-        terminal.expect('Open sessions (1)')
+        terminal.expect('Active sessions (1)')
         terminal.send(b'\r')
         terminal.expect('COMPOSER')
 

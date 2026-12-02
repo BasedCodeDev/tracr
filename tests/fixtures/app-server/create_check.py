@@ -26,7 +26,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-create-') as directory:
     for home in homes:
         args += ['--codex-home', str(home)]
     env = {**os.environ, 'XDG_STATE_HOME': str(state)}
-    t = Terminal(args+[str(project)], env, start_in_sessions=False)
+    t = Terminal(args+[str(project)], env, start_tab='Folders')
     try:
         t.expect_focus('Folders')
         t.send(b'\x02')
@@ -106,7 +106,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-create-') as directory:
             saved.unlink()
         else:
             saved.write_text(content)
-        t = Terminal(args, env, start_in_sessions=False)
+        t = Terminal(args, env, start_tab='Folders')
         try:
             t.expect_focus('Folders')
             if content:

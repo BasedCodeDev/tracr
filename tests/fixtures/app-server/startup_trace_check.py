@@ -20,7 +20,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-startup-trace-') as tmp:
     cmd = [binary, '--config', str(home / 'config.toml'), '--codex-home', tmp,
            '--codex-bin', str(fake), str(folder)]
     env = {key: value for key, value in os.environ.items() if key != 'TRACR_DEV_CONTROL'}
-    terminal = Terminal(cmd, {**env, 'TRACR_STARTUP_TRACE_DIR': tmp}, start_in_sessions=False)
+    terminal = Terminal(cmd, {**env, 'TRACR_STARTUP_TRACE_DIR': tmp}, start_tab=None)
 
     def events():
         files = list(home.glob('tracr-startup-*.jsonl'))
@@ -37,8 +37,8 @@ with tempfile.TemporaryDirectory(prefix='tracr-startup-trace-') as tmp:
                      if item['stage'] == stage and item['event'] == event), None)
 
     try:
-        terminal.expect_focus('Folders')
-        terminal.workspace_tab('Sessions')
+        terminal.expect_focus('Active sessions')
+        terminal.workspace_tab('Search')
         terminal.expect('Searching…')
         terminal.wait(lambda: find('codex_initialize', 'start') is not None)
         assert find('codex_initialize', 'ok') is None

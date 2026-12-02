@@ -58,7 +58,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-scroll-') as directory:
         t.send(b'x')
         t.wait(lambda: 'COMPOSER' not in t.text())
         t.send(b'\x02')
-        t.expect_focus('Sessions')
+        t.expect_focus('Search')
         t.finish()
         t.wait(lambda: b'\x1b[?1006l' in t.output)
     finally:

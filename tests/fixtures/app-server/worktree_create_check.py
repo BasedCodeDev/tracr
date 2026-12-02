@@ -13,11 +13,11 @@ binary = str(Path(sys.argv[1]).resolve())
 def select_git(terminal):
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
-        terminal.expect('Folders Git Sessions')
+        terminal.expect('Active sessions Folders Search Git')
         lines = [''.join(terminal.cells.get((y, x), ' ') for x in range(terminal.dimensions[1]))
                  for y in range(terminal.dimensions[0])]
         for y, line in enumerate(lines):
-            if 'Folders' in line and 'Sessions' in line and ' Git ' in line:
+            if 'Folders' in line and 'Search' in line and ' Git ' in line:
                 col = line.index(' Git ') + 2
                 terminal.send(f'\x1b[<0;{col};{y+1}M\x1b[<0;{col};{y+1}m'.encode())
                 break
@@ -75,9 +75,9 @@ with tempfile.TemporaryDirectory(prefix='tracr-create-worktree-') as directory:
     fake.chmod(0o755)
     fixture_daemon(home)
     (home / 'fake.json').write_text(json.dumps({'read_cwd': str(project)}))
-    t = Terminal([binary, '--codex-home', str(home), '--codex-bin', str(fake), str(project)], env, start_in_sessions=False)
+    t = Terminal([binary, '--codex-home', str(home), '--codex-bin', str(fake), str(project)], env, start_tab='Folders')
     try:
-        t.expect('Sessions')
+        t.expect('Search')
         t.resize(80, 119)  # Full-width graph keeps commit subjects visible.
         t.expect_focus('Folders')
         # Folders menu and keyboard use the same action; escape before execution is inert.
@@ -145,9 +145,9 @@ with tempfile.TemporaryDirectory(prefix='tracr-create-worktree-') as directory:
     wrapper.write_text('#!/usr/bin/env python3\nimport os, sys\nif "--version" in sys.argv:\n print("git version 2.47.0")\nelse:\n os.execv(' + repr(real_git) + ', [' + repr(real_git) + '] + sys.argv[1:])\n')
     wrapper.chmod(0o755)
     old_env = {**env, 'PATH': str(bindir) + os.pathsep + env['PATH']}
-    t = Terminal([binary, '--codex-home', str(home), '--codex-bin', str(fake), str(project)], old_env, start_in_sessions=False)
+    t = Terminal([binary, '--codex-home', str(home), '--codex-bin', str(fake), str(project)], old_env, start_tab='Folders')
     try:
-        t.expect('Sessions')
+        t.expect('Search')
         t.resize(80, 119)
         t.expect_focus('Folders')
         # The menu snapshots availability while Git discovery is still updating.

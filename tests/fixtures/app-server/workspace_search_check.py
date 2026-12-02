@@ -19,9 +19,34 @@ with tempfile.TemporaryDirectory(prefix="tracr-workspace-search-") as directory:
     catalog = root / "catalog.json"
     catalog.write_text(json.dumps({"sessions": [
         session(1, first, "Alpha local"), session(2, first, "Second local"), session(3, other, "Alpha elsewhere")]}))
-    t = Terminal([binary, "browse", "--fixture", str(catalog), str(first)], start_in_sessions=False)
+    t = Terminal([binary, "browse", "--fixture", str(catalog), str(first)], start_tab='Folders')
     try:
         t.expect_focus("Folders")
+        # A legacy Alt+number works without an Alt-only event. With no Git
+        # repository the fourth slot stays unavailable even in enhanced input.
+        t.send(b"\x1b4")
+        t.expect_focus("Folders")
+        labels = ("Active sessions", "Folders", "Search", "Git")
+        def hints():
+            t.text()
+            rows, cols = t.dimensions
+            lines = ["".join(t.cells.get((y, x), " ") for x in range(cols))
+                     for y in range(rows)]
+            for y, line in enumerate(lines):
+                if all(label in line for label in labels):
+                    return [lines[y - 1][line.index(label):line.index(label) + len(label)].strip()
+                            for label in labels]
+            return []
+        assert hints() == ["", "", "", ""]
+        t.send(b"\x1b[57443;3:1u")
+        t.wait(lambda: hints() == ["1", "2", "3", ""])
+        t.send(b"\x1b[57443;1:3u")
+        t.wait(lambda: hints() == ["", "", "", ""])
+        t.send(b"\x1b[57443;3:1u")
+        t.wait(lambda: hints() == ["1", "2", "3", ""])
+        t.send(b"\x1b[O")
+        t.wait(lambda: hints() == ["", "", "", ""])
+        t.send(b"\x1b[I")
         t.send(b"\r")
         t.expect("New session in " + str(first))
         t.expect("Alpha local")
@@ -29,12 +54,21 @@ with tempfile.TemporaryDirectory(prefix="tracr-workspace-search-") as directory:
         assert "Alpha elsewhere" not in t.text()
         t.send(b"/Alpha")
         t.wait(lambda: "Second local" not in t.text() and "Alpha local" in t.text())
-        t.send(b"\x07")
+        # Keep keyboard focus in the query across a visit to Folders.
+        t.send(b"\x1b2")
+        t.expect_focus("Folders")
+        t.send(b"\x1b3")
+        t.expect("Alpha local")
+        t.send(b"unmatched")
+        t.expect("No matching sessions")
+        t.send(b"\x15Alpha\x07")
         t.expect("Alpha elsewhere")
         t.expect("Global search")
         t.expect("New session in " + str(first))
         t.send(b"\x02\x1b[H")
         t.send(b"i")
+        t.expect("Session information")
+        t.send(b"\x1b2")
         t.expect("Session information")
         t.expect("Alpha elsewhere")
         t.send(b"\x1b[F")

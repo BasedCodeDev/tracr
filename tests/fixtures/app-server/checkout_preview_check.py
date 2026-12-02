@@ -182,14 +182,14 @@ while True:
         'PATH': str(home) + os.pathsep + os.environ['PATH'],
         'WAYLAND_DISPLAY': 'test-clipboard',
         'TRACR_FIXTURE_CLIPBOARD': str(clipboard),
-    }, start_in_sessions=False)
+    }, start_tab='Folders')
     try:
         terminal.expect_focus('Folders')
         terminal.expect('Task first')
         assert not (home / 'launch.json').exists()
         command_path.unlink()
         terminal.send(b'o')
-        terminal.expect('Open sessions (1)')
+        terminal.expect('Active sessions (1)')
         terminal.send(F5)
         terminal.expect('Set up preview')
         terminal.expect('Shared project')
@@ -448,7 +448,7 @@ while True:
         # A running preview survives a local session switch in the same Tracr.
         settings()
         terminal.send(b'\x02')
-        terminal.expect('Sessions')
+        terminal.expect('Search')
         terminal.send(b'/second')
         terminal.expect('Task second')
         terminal.send(b'\r')
@@ -498,7 +498,7 @@ while True:
     git(main, 'worktree', 'add', '-q', str(checkout), 'feature')
     terminal = Terminal(args)
     try:
-        terminal.expect_focus('Sessions')
+        terminal.expect_focus('Search')
         terminal.expect('Task first')
         terminal.send(F5)
         terminal.expect('Launch checkout preview?')

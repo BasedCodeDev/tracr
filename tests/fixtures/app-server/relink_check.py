@@ -57,7 +57,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-relink-ui-') as tmp:
         reopened.send(b'r');reopened.expect_action('Inspect/recover relocation')
         data['phase']='complete';journal.write_text(json.dumps(data))
         reopened.send(b'u');reopened.expect_action('Inspect/recover relocation', False)
-        reopened.expect_focus('Sessions')
+        reopened.expect_focus('Search')
         assert 'Inspect/recover relocation' not in reopened.text()
         assert 'No unfinished relocations' not in reopened.text()
         data['phase']='rejected';journal.write_text(json.dumps(data))
@@ -69,7 +69,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-relink-ui-') as tmp:
     journals=list((state/'tracr/relocations').glob('*.json'));assert len(journals)==1
     data=json.loads(journals[0].read_text());data['phase']='verifying';journals[0].write_text(json.dumps(data))
     command[-1]=str(new)
-    t=Terminal(command,env,start_in_sessions=False)
+    t=Terminal(command,env,start_tab='Folders')
     try:
         t.expect('unfinished relocation')
         t.send(b'u');t.expect('Inspect/recover relocation')
@@ -152,7 +152,7 @@ for uncertain in (False, True):
         requests=(home/'requests.jsonl').read_text()
         if not uncertain:assert 'thread/settings/update' not in requests
         # A rejected attempt is terminal, not unfinished recovery on restart.
-        t=Terminal(command,env,start_in_sessions=not uncertain)
+        t=Terminal(command,env,start_tab='Folders' if uncertain else 'Search')
         try:
             t.inspect('ID: session') if not uncertain else t.expect('unfinished relocation')
             if not uncertain:assert 'unfinished relocation' not in t.text()

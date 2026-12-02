@@ -7,7 +7,7 @@ for mode in ['error', 'panic']:
     # This child exits before rendering, so disable the startup prompt check.
     terminal = Terminal([sys.argv[1], '--ignored', '--exact', 'tui::cleanup_tests::guard_child', '--nocapture'],
                         {**os.environ, 'TRACR_TEST_CLEANUP': mode},
-                        start_in_sessions=False, keep_project_prompt=True)
+                        start_tab=None, keep_project_prompt=True)
     try:
         terminal.wait(lambda: terminal.child.poll() is not None)
         assert terminal.child.returncode == 0, terminal.text()

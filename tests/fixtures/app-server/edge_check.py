@@ -48,7 +48,7 @@ for scenario in ['changed', 'cancel', 'missing', 'direct', 'launch']:
                 assert json.loads((home/'launch.json').read_text())['cwd'] == str(home/'changed')
                 return_mark=len(terminal.output)
                 terminal.send(b'x')
-                terminal.wait(lambda: b'Sessions' in terminal.output[return_mark:])
+                terminal.wait(lambda: b'Search' in terminal.output[return_mark:])
             elif scenario == 'cancel':
                 terminal.expect('Preparing resume')
                 terminal.send(b'\x1b')
