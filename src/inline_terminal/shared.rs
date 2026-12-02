@@ -318,6 +318,31 @@ impl Manager {
         }
     }
 
+    pub(crate) fn send_workspace_handoff(
+        &self,
+        destination: host::Destination,
+        handoff: host::WorkspaceHandoff,
+    ) -> io::Result<bool> {
+        match self
+            .command_connection()?
+            .borrow_mut()
+            .call(Request::HandoffWorkspace {
+                destination,
+                handoff: Box::new(handoff),
+            })? {
+            Reply::Validated(valid) => Ok(valid),
+            _ => Err(io::Error::other("Unexpected Workspace menu handoff reply")),
+        }
+    }
+
+    pub(crate) fn pending_workspace_handoff(&self) -> Option<&host::WorkspaceHandoff> {
+        self.incoming_workspace.as_deref()
+    }
+
+    pub(crate) fn take_workspace_handoff(&mut self) -> Option<host::WorkspaceHandoff> {
+        self.incoming_workspace.take().map(|handoff| *handoff)
+    }
+
     pub(crate) fn is_hosted(&self) -> bool {
         self.remote.is_some()
     }
@@ -554,14 +579,15 @@ impl Manager {
         };
         let client = client.clone();
         let reply = client.borrow_mut().call(request);
-        let (terminals, display, exits, exit_cursor, swap) = match reply {
+        let (terminals, display, exits, exit_cursor, swap, workspace) = match reply {
             Ok(Reply::Poll {
                 terminals,
                 display,
                 exits,
                 exit_cursor,
                 swap,
-            }) => (terminals, display, exits, exit_cursor, swap),
+                workspace,
+            }) => (terminals, display, exits, exit_cursor, swap, workspace),
             Err(error) => {
                 self.input_error = Some(error.to_string());
                 self.clear_remote();
@@ -580,6 +606,10 @@ impl Manager {
                 self.adopt_remote(client.clone(), terminal, false);
             }
             self.incoming_swap = Some(swap);
+            changed = true;
+        }
+        if let Some(workspace) = workspace {
+            self.incoming_workspace = Some(workspace);
             changed = true;
         }
         let active = self.active;

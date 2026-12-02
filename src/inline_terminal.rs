@@ -427,6 +427,7 @@ pub struct Manager {
     swap_epoch: u64,
     published_view: Option<(host::ViewDisplay, u64)>,
     incoming_swap: Option<Box<host::SwappedView>>,
+    incoming_workspace: Option<Box<host::WorkspaceHandoff>>,
     pub(crate) output_wake: Option<host::OutputWake>,
     exit_cursor: u64,
     titles: titles::Controller,

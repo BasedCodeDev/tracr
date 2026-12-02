@@ -15,7 +15,7 @@ import time
 from pty_support import Terminal, terminal_runtime
 
 
-PROTOCOL = 6
+PROTOCOL = 7
 UPGRADE_MESSAGE = 'Tracr host version mismatch. Finish sessions, close old windows, then retry.'
 NOTIFICATION_ERROR = 'Terminal notifications are unavailable. Try opening the session again.'
 

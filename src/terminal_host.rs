@@ -33,7 +33,7 @@ use std::{
 
 pub(crate) use crate::session_focus::PlatformRegistration;
 
-pub(crate) const VERSION: u16 = 6;
+pub(crate) const VERSION: u16 = 7;
 const UPGRADE_MESSAGE: &str =
     "Tracr host version mismatch. Finish sessions, close old windows, then retry.";
 const DISCONNECTED: &str = "Terminal host disconnected. Reopen Tracr to reconnect.";
@@ -225,6 +225,24 @@ pub(crate) enum DestinationLookup {
     Elsewhere(Destination),
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) enum WorkspaceTab {
+    Folders,
+    Git,
+    Sessions,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct WorkspaceHandoff {
+    pub tab: WorkspaceTab,
+    pub selected: SessionKey,
+    pub search_query: String,
+    pub global_search: bool,
+    pub selected_folder: Option<OsPath>,
+    pub deep_search: bool,
+    pub include_archived: bool,
+}
+
 /// The reviewed target and dialog position travel together. The receiver resumes
 /// the ordinary Stop workflow against this snapshot.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -276,6 +294,10 @@ pub(crate) enum Request {
     },
     LookupDestination(u64),
     RevalidateDestination(Destination),
+    HandoffWorkspace {
+        destination: Destination,
+        handoff: Box<WorkspaceHandoff>,
+    },
     OpenExisting {
         target: NavigationTarget,
         fallback: bool,
@@ -321,6 +343,8 @@ pub(crate) enum Reply {
         exits: Vec<ExitNotice>,
         exit_cursor: u64,
         swap: Option<Box<SwappedView>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<Box<WorkspaceHandoff>>,
     },
     Launched(Box<Terminal>),
     Existing(u64),
@@ -852,6 +876,7 @@ async fn serve(listener: UnixListener) -> io::Result<()> {
 struct DisplayWatch {
     panels: [Option<WatchedDisplay>; 2],
     swap_epoch: u64,
+    workspace_notified: bool,
 }
 
 struct WatchedDisplay {
@@ -877,6 +902,7 @@ struct RegisteredView {
     display: ViewDisplay,
     generation: u64,
     pending_swap: Option<OutgoingView>,
+    pending_workspace: Option<(Destination, Box<WorkspaceHandoff>)>,
 }
 
 struct OutgoingView {
@@ -937,10 +963,14 @@ impl Host {
                 .clients
                 .get(client)
                 .and_then(|state| state.view.as_ref())
-                && watch.swap_epoch != view.display.swap_epoch
+                && (watch.swap_epoch != view.display.swap_epoch
+                    || (view.pending_workspace.is_some() && !watch.workspace_notified))
             {
                 match notify(&channel.stream) {
-                    Ok(()) => watch.swap_epoch = view.display.swap_epoch,
+                    Ok(()) => {
+                        watch.swap_epoch = view.display.swap_epoch;
+                        watch.workspace_notified = view.pending_workspace.is_some();
+                    }
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => (),
                     Err(_) => return false,
                 }
@@ -1019,6 +1049,50 @@ impl Host {
                 control,
             },
         )
+    }
+
+    fn handoff_workspace(
+        &mut self,
+        client: u64,
+        destination: Destination,
+        handoff: Box<WorkspaceHandoff>,
+    ) -> bool {
+        if destination.view == client
+            || destination.platform.is_none()
+            || self.destination(destination.terminal).as_ref() != Some(&destination)
+        {
+            return false;
+        }
+        let target = NavigationTarget {
+            key: Some(handoff.selected.clone()),
+            ..destination.navigation_target()
+        };
+        if self.manager.host_check_navigation_target(&target).is_err() {
+            return false;
+        }
+        let view = self
+            .registered_view(destination.view)
+            .expect("validated terminal view");
+        if view.pending_workspace.is_some() {
+            return false;
+        }
+        view.pending_workspace = Some((destination, handoff));
+        true
+    }
+
+    fn take_workspace_handoff(
+        &mut self,
+        client: u64,
+        active: Option<u64>,
+    ) -> Option<Box<WorkspaceHandoff>> {
+        let (destination, handoff) = self
+            .registered_view(client)
+            .ok()?
+            .pending_workspace
+            .take()?;
+        (active == Some(destination.terminal)
+            && self.destination(destination.terminal).as_ref() == Some(&destination))
+        .then_some(handoff)
     }
 
     fn registered_view(&mut self, client: u64) -> io::Result<&mut RegisteredView> {
@@ -1217,6 +1291,14 @@ impl Host {
             Request::RevalidateDestination(destination) => Ok(Reply::Validated(
                 self.destination(destination.terminal).as_ref() == Some(&destination),
             )),
+            Request::HandoffWorkspace {
+                destination,
+                handoff,
+            } => Ok(Reply::Validated(self.handoff_workspace(
+                client,
+                destination,
+                handoff,
+            ))),
             Request::OpenExisting { target, fallback } => {
                 let id = target.id;
                 if self.swap_in_progress(id) {
@@ -1257,6 +1339,12 @@ impl Host {
                 exits,
                 swap_epoch,
             } => {
+                let workspace = if preview {
+                    None
+                } else {
+                    self.take_workspace_handoff(client, active)
+                };
+                let manager = &mut self.manager;
                 let swap = (!preview)
                     .then(|| self.clients[&client].view.as_ref())
                     .flatten()
@@ -1285,6 +1373,7 @@ impl Host {
                     {
                         if !preview {
                             watch.swap_epoch = swap.as_ref().map_or(swap_epoch, |swap| swap.epoch);
+                            watch.workspace_notified = false;
                         }
                         watch.panels[usize::from(preview)] = active.map(|id| WatchedDisplay {
                             id,
@@ -1313,6 +1402,7 @@ impl Host {
                         .collect(),
                     exit_cursor: self.exit_cursor,
                     swap,
+                    workspace,
                 })
             }
             Request::Launch {
@@ -1554,6 +1644,75 @@ pub(crate) mod tests {
         }
     }
 
+    fn watch_view(host: &mut Host, client: u64, channel: u64) -> UnixStream {
+        let (writer, reader) = UnixStream::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        let (reply, received) = mpsc::channel();
+        host.event(Event::NotificationChannel(channel, writer, reply));
+        received.recv().unwrap();
+        host.request(client, Request::WatchDisplays(channel))
+            .unwrap();
+        reader
+    }
+
+    fn workspace_handoff(selected: SessionKey) -> WorkspaceHandoff {
+        WorkspaceHandoff {
+            tab: WorkspaceTab::Sessions,
+            selected,
+            search_query: "match this".into(),
+            global_search: true,
+            selected_folder: Some(Path::new(std::ffi::OsStr::from_bytes(b"/folder/\xff")).into()),
+            deep_search: true,
+            include_archived: true,
+        }
+    }
+
+    fn send_workspace(
+        host: &mut Host,
+        source: u64,
+        destination: &Destination,
+        handoff: &WorkspaceHandoff,
+    ) -> bool {
+        let request = Request::HandoffWorkspace {
+            destination: destination.clone(),
+            handoff: Box::new(handoff.clone()),
+        };
+        let wire = serde_json::to_vec(&request).unwrap();
+        let Reply::Validated(result) = host
+            .request(source, serde_json::from_slice(&wire).unwrap())
+            .unwrap()
+        else {
+            panic!("unexpected workspace handoff reply");
+        };
+        result
+    }
+
+    fn poll_workspace(
+        host: &mut Host,
+        client: u64,
+        active: Option<u64>,
+        preview: bool,
+    ) -> Option<WorkspaceHandoff> {
+        let reply = host
+            .request(
+                client,
+                Request::Poll {
+                    preview,
+                    active,
+                    cursor: None,
+                    rows: Vec::new(),
+                    exits: 0,
+                    swap_epoch: 0,
+                },
+            )
+            .unwrap();
+        let wire = serde_json::to_vec(&reply).unwrap();
+        let Reply::Poll { workspace, .. } = serde_json::from_slice(&wire).unwrap() else {
+            panic!("unexpected workspace poll reply");
+        };
+        workspace.map(|handoff| *handoff)
+    }
+
     fn size(host: &Host, client: u64, id: u64) -> (u16, u16) {
         let display = host
             .manager
@@ -1726,6 +1885,17 @@ pub(crate) mod tests {
             };
             assert_eq!(destination.view, first_view);
             assert!(second.revalidate_destination(destination.clone()).unwrap());
+            let handoff = workspace_handoff(session_key("wire"));
+            assert!(
+                second
+                    .send_workspace_handoff(destination.clone(), handoff.clone())
+                    .unwrap()
+            );
+            first.poll();
+            assert_eq!(first.pending_workspace_handoff(), Some(&handoff));
+            first.poll();
+            assert_eq!(first.take_workspace_handoff(), Some(handoff));
+            assert_eq!(first.take_workspace_handoff(), None);
             drop(first);
             first_worker.join().unwrap();
             assert_eq!(
@@ -1923,6 +2093,78 @@ pub(crate) mod tests {
             host.request(2, Request::PublishDisplay(Box::default()))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn workspace_handoff_wakes_only_the_controlling_view_and_delivers_once() {
+        let mut host = host_with_clients();
+        register(&mut host, 1, "{}");
+        register(&mut host, 2, "{}");
+        let selected = session_key("selected");
+        let terminal =
+            launch_with_policy(&mut host, 2, false, Some(selected.clone()), false).unwrap();
+        publish(&mut host, 2, Some(terminal.id));
+        let mut source_notice = watch_view(&mut host, 1, 3);
+        let mut destination_notice = watch_view(&mut host, 2, 4);
+        let destination = host.destination(terminal.id).unwrap();
+        let handoff = workspace_handoff(selected);
+
+        assert!(send_workspace(&mut host, 1, &destination, &handoff));
+        assert!(!send_workspace(&mut host, 1, &destination, &handoff));
+        host.notify_displays();
+        let mut bytes = [0; 2];
+        assert_eq!(destination_notice.read(&mut bytes).unwrap(), 1);
+        assert_eq!(
+            source_notice.read(&mut bytes).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(poll_workspace(&mut host, 1, None, false), None);
+        assert_eq!(poll_workspace(&mut host, 2, None, true), None);
+        host.notify_displays();
+        assert_eq!(
+            destination_notice.read(&mut bytes).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            poll_workspace(&mut host, 2, Some(terminal.id), false),
+            Some(handoff.clone())
+        );
+        assert_eq!(poll_workspace(&mut host, 2, Some(terminal.id), false), None);
+
+        assert!(send_workspace(&mut host, 1, &destination, &handoff));
+        host.notify_displays();
+        assert_eq!(destination_notice.read(&mut bytes).unwrap(), 1);
+        assert_eq!(host.destination(terminal.id), Some(destination));
+    }
+
+    #[test]
+    fn workspace_handoff_rejects_wrong_session_and_stale_display_or_control() {
+        let mut host = host_with_clients();
+        register(&mut host, 1, "{}");
+        register(&mut host, 2, "{}");
+        let selected = session_key("selected");
+        let terminal =
+            launch_with_policy(&mut host, 2, false, Some(selected.clone()), false).unwrap();
+        publish(&mut host, 2, Some(terminal.id));
+        let original = host.destination(terminal.id).unwrap();
+        let handoff = workspace_handoff(selected);
+        let wrong_session = workspace_handoff(session_key("other-session"));
+
+        assert!(!send_workspace(&mut host, 1, &original, &wrong_session));
+        assert!(!send_workspace(&mut host, 2, &original, &handoff));
+        assert!(send_workspace(&mut host, 1, &original, &handoff));
+        publish(&mut host, 2, None);
+        publish(&mut host, 2, Some(terminal.id));
+        assert_eq!(poll_workspace(&mut host, 2, Some(terminal.id), false), None);
+        assert!(!send_workspace(&mut host, 1, &original, &handoff));
+
+        let fresh = host.destination(terminal.id).unwrap();
+        assert!(send_workspace(&mut host, 1, &fresh, &handoff));
+        let Reply::Attached(_) = host.request(1, Request::Attach(terminal.id)).unwrap() else {
+            panic!("control transfer failed");
+        };
+        assert_eq!(poll_workspace(&mut host, 2, Some(terminal.id), false), None);
+        assert!(!send_workspace(&mut host, 1, &fresh, &handoff));
     }
 
     #[test]
