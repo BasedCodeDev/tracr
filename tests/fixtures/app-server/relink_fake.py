@@ -30,6 +30,8 @@ for line in sys.stdin:
     write_metadata(metadata, json.dumps({'type':'session_meta','payload':{'id':session_id}})+'\n'+json.dumps({'type':'turn_context','payload':{'active_permission_profile':recorded}})+'\n')
     thread=dict(path=str(metadata),id=session_id,name=state.get('title', 'Relink fixture'),preview='',cwd=state['cwd'],createdAt=100,updatedAt=state.get('updated_at', 200),source='cli',historyMode='legacy',model='probe',modelProvider='probe',canAcceptDirectInput=True)
     if 'attached_to' in state:thread['attachedToThreadId']=state['attached_to']
+    if state.get('spawned'):
+        thread['source'] = {'subAgent': {'threadSpawn': {'parentThreadId': 'parent', 'agentPath': '/root/picker'}}}
     side = metadata.with_name('side-fixture.jsonl')
     if state.get('managed'):
         write_metadata(side, json.dumps({'type':'session_meta','payload':{'id':'side-fixture'}})+'\n')
@@ -47,6 +49,9 @@ for line in sys.stdin:
         if method=='initialize':result={}
         elif method=='thread/list':
             included = params.get('archived', False) == state.get('archived', False)
+            if state.get('spawned'):
+                included &= 'subAgentThreadSpawn' in params.get('sourceKinds', [])
+                included &= not params.get('useStateDbOnly') or params.get('parentThreadId') == 'parent'
             if 'attached_to' in state: included &= params.get('attachedToThreadId') == state['attached_to']
             rows = [thread] if included else []
             if not params.get('archived'):
@@ -70,6 +75,8 @@ for line in sys.stdin:
                 thread['cwd'] = state['read_cwd']
             result={'thread':thread}
         elif method=='thread/resume':
+            if state.get('requires_parent'):
+                raise RuntimeError('cannot resume an unloaded multi-agent v2 sub-agent through its parent; resume the parent first, or use thread/read to inspect it')
             writer_error=f"thread {params['threadId']} already has an active writer"
             if state.get('loaded') or state.get('reattach'):raise RuntimeError(writer_error)
             if state.get('archived'):raise RuntimeError('session is archived')

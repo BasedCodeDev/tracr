@@ -188,23 +188,49 @@ pub(crate) async fn listed_with_parent(
     id: &str,
     parent: Option<(&str, &str)>,
 ) -> Result<(Value, bool), String> {
+    let mut filters = json!({"sourceKinds": crate::providers::codex::SOURCE_KINDS});
+    if let Some((field, parent_id)) = parent {
+        filters = json!({(field): parent_id});
+    }
+    if let Some(found) = find_listed(rpc, id, &filters).await? {
+        return Ok(found);
+    }
+    // Codex can omit spawned threads from the general inventory, even with
+    // every source kind selected. Use the native spawn lineage for lookup.
+    if parent.is_none() {
+        let detail = read(rpc, id).await?;
+        if let Some(parent) = crate::providers::codex::subagent(&detail).and_then(|s| s.parent_id) {
+            filters["parentThreadId"] = json!(parent);
+            if let Some(found) = find_listed(rpc, id, &filters).await? {
+                return Ok(found);
+            }
+        }
+    }
+    Err("Codex did not return this session in its native database listing. Refresh the session list and retry.".into())
+}
+
+async fn find_listed(
+    rpc: &mut Rpc,
+    id: &str,
+    filters: &Value,
+) -> Result<Option<(Value, bool)>, String> {
     for archived in [false, true] {
         let mut cursor = Value::Null;
         let mut seen = std::collections::BTreeSet::new();
         loop {
-            let mut params = json!({"useStateDbOnly":true,"limit":100,"archived":archived,"cursor":cursor,"modelProviders":[]});
-            if let Some((field, id)) = parent {
-                params[field] = json!(id);
-            } else {
-                params["sourceKinds"] = json!([]);
-            }
+            let mut params = filters.clone();
+            params["useStateDbOnly"] = json!(true);
+            params["limit"] = json!(100);
+            params["modelProviders"] = json!([]);
+            params["archived"] = json!(archived);
+            params["cursor"] = cursor;
             let page = rpc.call("thread/list", params).await.map_err(err)?;
             for thread in page["data"]
                 .as_array()
                 .ok_or("Invalid directory inventory")?
             {
                 if thread["id"].as_str() == Some(id) {
-                    return Ok((thread.clone(), archived));
+                    return Ok(Some((thread.clone(), archived)));
                 }
             }
             cursor = page["nextCursor"].clone();
@@ -216,7 +242,7 @@ pub(crate) async fn listed_with_parent(
             }
         }
     }
-    Err("Session no longer appears in native database listing.".into())
+    Ok(None)
 }
 pub(crate) fn matches_thread(thread: &Value, p: &Preview) -> bool {
     thread["id"].as_str() == Some(&p.key.native_id)
@@ -418,11 +444,25 @@ pub(crate) fn simple_permissions(
     }
 }
 pub(crate) async fn resume(rpc: &mut Rpc, id: &str) -> Result<Value, String> {
+    resume_with_parent_hint(rpc, id, None).await
+}
+
+async fn resume_with_parent_hint(
+    rpc: &mut Rpc,
+    id: &str,
+    parent: Option<String>,
+) -> Result<Value, String> {
     rpc.call("thread/resume", json!({"threadId":id,"excludeTurns":true}))
         .await
         .map_err(|error| {
             if error.is_active_writer(id) {
                 "Another Codex client has an active writer for this session. Close the session in that client and retry.".into()
+            } else if let crate::providers::ProviderError::CodexRpc { packet, .. } = &error
+                && packet["code"] == -32600
+                && packet["message"].as_str().is_some_and(|m| m.starts_with("cannot resume an unloaded multi-agent v2 sub-agent"))
+            {
+                let parent = parent.map_or_else(|| "its parent conversation".into(), |id| format!("parent conversation {id}"));
+                format!("Codex requires the parent to resume this subagent. Open {parent} to continue working with it.")
             } else {
                 err(error)
             }
@@ -653,7 +693,8 @@ async fn execute_inner(
         j.phase = "acquiring-writer".into();
         persist(&path, &j)?;
         // No cwd override here: competing writers are rejected BEFORE any directory mutation.
-        let before = resume(&mut rpc, &p.key.native_id).await?;
+        let parent = crate::providers::codex::subagent(&detail).and_then(|agent| agent.parent_id);
+        let before = resume_with_parent_hint(&mut rpc, &p.key.native_id, parent).await?;
         if !matches_thread(&before["thread"], &p) {
             return Err("Writer acquisition returned a different session identity".into());
         }

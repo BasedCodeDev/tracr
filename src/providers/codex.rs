@@ -51,7 +51,7 @@ pub(super) fn context_title(thread: &Value) -> Option<&str> {
     })
 }
 
-fn subagent(thread: &Value) -> Option<Subagent> {
+pub(crate) fn subagent(thread: &Value) -> Option<Subagent> {
     if !thread["forkedFromId"].is_null() || !thread["attachedToThreadId"].is_null() {
         return None;
     }
