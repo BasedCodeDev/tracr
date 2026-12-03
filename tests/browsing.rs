@@ -2349,3 +2349,104 @@ test "$*" = "app-server daemon start" && ln -s ../../ready "$CODEX_HOME/app-serv
         );
     }
 }
+
+#[tokio::test]
+async fn nested_worktrees_share_projected_ancestry_for_rows_counts_and_search() {
+    let mut browser = loaded().await;
+    let mut record = browser.all()[0].clone();
+    record.cwd = Some("/elsewhere/inner/src".into());
+    record.archived = false;
+    browser.begin_refresh();
+    browser.apply(Update::Page {
+        generation: browser.generation,
+        source: 0,
+        sessions: vec![record],
+        warnings: vec![],
+    });
+    browser.apply(Update::Finished {
+        generation: browser.generation,
+        source: 0,
+        error: None,
+    });
+
+    install_linked_checkout(&mut browser, "/project", "/external/outer", "outer");
+    install_linked_checkout(
+        &mut browser,
+        "/external/outer/nested",
+        "/elsewhere/inner",
+        "inner",
+    );
+    browser.open_folder("/elsewhere/inner/src".into());
+    let rows = browser.folder_rows();
+    let ancestry = [
+        "/",
+        "/project",
+        "/external/outer",
+        "/external/outer/nested",
+        "/elsewhere/inner",
+        "/elsewhere/inner/src",
+    ];
+    for (depth, path) in ancestry.iter().enumerate() {
+        let matching: Vec<_> = rows
+            .iter()
+            .filter(|row| row.filter == FolderFilter::Path((*path).into()))
+            .collect();
+        assert_eq!(matching.len(), 1, "{path}");
+        let row = matching[0];
+        assert_eq!((row.depth, row.count), (depth, 1));
+        assert_eq!(row.has_children, depth + 1 < ancestry.len());
+        assert_eq!(row.label.starts_with("◇ "), matches!(depth, 2 | 4));
+        browser.select_folder(row.filter.clone());
+        assert_eq!(browser.search_results("").len(), 1, "{path}");
+    }
+    for physical in ["/external", "/elsewhere"] {
+        assert!(!browser.path_in_subtree(Path::new(ancestry[5]), Path::new(physical)));
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row.filter == FolderFilter::Path(physical.into()))
+        );
+    }
+    browser.select_folder(FolderFilter::Path(ancestry[2].into()));
+    browser.toggle_folder_focus();
+    assert_eq!(browser.folder_rows().len(), 4);
+    browser.expanded.remove(Path::new(ancestry[3]));
+    assert_eq!(browser.folder_rows().len(), 2);
+    assert_eq!(browser.search_results("").len(), 1);
+}
+
+fn install_linked_checkout(browser: &mut Browser, main: &str, linked: &str, name: &str) {
+    let wt = |path: &str, branch: &str| tracr::git::Worktree {
+        path: path.into(),
+        head: None,
+        branch: Some(format!("refs/heads/{branch}")),
+        bare: false,
+        locked: false,
+        prunable: false,
+    };
+    browser.install_repository(tracr::git::Repository {
+        common_dir: Path::new(main).join(".git"),
+        git_dir: Path::new(main).join(".git"),
+        worktrees: vec![wt(main, "main"), wt(linked, name)],
+    });
+}
+
+#[test]
+fn mutually_nested_projects_keep_each_checkout_reachable_once() {
+    let mut browser = Browser::new(vec![]);
+    install_linked_checkout(&mut browser, "/a/main", "/b", "b");
+    install_linked_checkout(&mut browser, "/b/main", "/a", "a");
+    browser.open_folder("/b/main".into());
+    let paths: Vec<_> = browser
+        .folder_rows()
+        .into_iter()
+        .filter_map(|row| match row.filter {
+            FolderFilter::Path(path) => Some(path),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        paths,
+        ["/", "/a", "/a/main", "/b", "/b/main"].map(PathBuf::from)
+    );
+}
