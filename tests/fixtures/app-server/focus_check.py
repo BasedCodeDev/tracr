@@ -60,15 +60,15 @@ with tempfile.TemporaryDirectory(prefix='tracr-folder-focus-') as directory:
     # Tree zoom is stored per launch folder, independently of the selected Search result.
     terminal = Terminal(args + [str(outside)], env, start_tab='Folders')
     try:
-        terminal.expect_focus('Folders · ')
+        terminal.expect_focus('Folders━')
         terminal.send(b'z')
-        terminal.wait(lambda: '┏Folders━' in terminal.text())
+        terminal.expect_focus('Folders · ')
         terminal.finish()
     finally:
         terminal.close()
 
     for explicit in [True, False]:
-        for path, zoomed in [(listed, True), (outside, False), (listed, True)]:
+        for path, zoomed in [(listed, False), (outside, True), (listed, False)]:
             with chdir(path):
                 terminal = Terminal(args + ([str(path)] if explicit else []), env,
                                     start_tab='Folders')

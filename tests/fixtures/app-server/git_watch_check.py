@@ -51,10 +51,6 @@ os.execv(os.environ['WATCH_GIT'], [os.environ['WATCH_GIT'], *sys.argv[1:]])
         commit('Watch beside Sessions'); t.expect('Watch beside Sessions')
         t.resize(80, 119)  # The graph still refreshes at a narrower menu width.
         t.expect('Watch second'); t.expect('[HEAD]'); settle()
-        # Clear folder focus so both repositories are available in Folders.
-        t.workspace_tab('Folders')
-        t.send(b'z')
-        t.workspace_tab('Git')
         commit('Watch external'); t.expect('Watch external'); t.expect('[HEAD]')
         git('tag', 'watch-tag'); t.expect('tag: watch-tag')
         git('branch', 'watch-branch'); t.expect('[watch-branch]')
