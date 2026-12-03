@@ -154,7 +154,7 @@ def main():
         turns = owner.call('thread/read', {'threadId': tid, 'includeTurns': True})['thread']['turns']
         assert len(turns) == 5
         result['checks'].append('Enter takes control before a second Enter resolves the approval')
-        joining.send(b'\x02g')
+        joining.send(b'\x02\x1b~')
         joining.expect('Open sessions (1)')
         joining.send(b'\x1b[3~')
         stop_selected_session(joining)

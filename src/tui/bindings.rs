@@ -34,6 +34,7 @@ const GIT_HISTORY: Scope = GIT | GIT_ZOOM;
 const FOLDERS: Scope = FOLDER | CHILD;
 const BROWSE: Scope = FOLDERS | SESS | GIT_HISTORY | DETAILS;
 const ALL: Scope = !0;
+const PICKER_KEY: &str = "Alt+Shift+`";
 const SESSIONS_TOGGLE: &str = "sessions.toggle";
 
 fn scope(browser: &Browser, view: &View) -> Scope {
@@ -133,7 +134,7 @@ fn catalog() -> Vec<Binding> {
         BROWSE | CODING | OPEN,
         SESSIONS_TOGGLE,
         "Toggle Open sessions picker",
-        "Alt+g",
+        PICKER_KEY,
     );
     add(
         "Global",
@@ -158,13 +159,6 @@ fn catalog() -> Vec<Binding> {
         "Alt+c|Ctrl+Shift+c",
     );
     add("Browsing", BROWSE, "actions.open", "Help / actions", "?");
-    add(
-        "Browsing",
-        BROWSE,
-        "sessions.open",
-        "Open sessions",
-        "Shift+o|o|g",
-    );
     add("Browsing", BROWSE, "app.quit", "Quit tracr", "q|Ctrl+c");
     add(
         "Browsing",
@@ -455,7 +449,7 @@ fn catalog() -> Vec<Binding> {
         OPEN,
         "open.close",
         "Close open sessions",
-        "Esc|g|o|Shift+o",
+        "Esc",
     );
     add(
         "Open sessions",
@@ -644,6 +638,15 @@ fn catalog() -> Vec<Binding> {
         "Select worktree list",
         "Right",
     );
+    // Keep existing browse-only overrides usable without a shipped shortcut.
+    rows.push(Binding {
+        id: "sessions.open",
+        group: "Browsing",
+        label: "Open sessions",
+        scope: BROWSE,
+        defaults: vec![],
+        target: parse(PICKER_KEY).unwrap(),
+    });
     rows.sort_by_key(|r| (r.group != "Global", r.group));
     rows
 }
@@ -701,17 +704,22 @@ fn parse(s: &str) -> Option<KeyEvent> {
     Some(KeyEvent::new(code, mods))
 }
 
+pub(super) fn sessions_toggle_key(key: KeyEvent) -> bool {
+    let shifted_alt = KeyModifiers::ALT | KeyModifiers::SHIFT;
+    match key.code {
+        KeyCode::Char('~') => key.modifiers == KeyModifiers::ALT || key.modifiers == shifted_alt,
+        KeyCode::Char('`') => key.modifiers == shifted_alt,
+        _ => false,
+    }
+}
+
 fn name(key: KeyEvent) -> Option<String> {
     let mut mods = key.modifiers;
     let base = match key.code {
         KeyCode::Char(' ') => "Space".into(),
         KeyCode::Char('~') if mods.contains(KeyModifiers::ALT) => {
-            mods.remove(KeyModifiers::SHIFT);
-            "~".into()
-        }
-        KeyCode::Char('`') if mods.contains(KeyModifiers::ALT | KeyModifiers::SHIFT) => {
-            mods.remove(KeyModifiers::SHIFT);
-            "~".into()
+            mods.insert(KeyModifiers::SHIFT);
+            "`".into()
         }
         KeyCode::Char(c) if c.is_ascii_alphabetic() => {
             if c.is_ascii_uppercase() {
@@ -923,7 +931,7 @@ impl Bindings {
         effective(&self.overrides, row).join(" / ")
     }
     pub(super) fn open_sessions_menu_hint(&self, browser: &Browser, view: &View) -> String {
-        let browse = self.hint("sessions.open", "O / o / g");
+        let browse = self.hint("sessions.open", "");
         let toggle = self.sessions_toggle_hint(scope_for_menu(browser, view));
         join_shortcuts(browse, toggle)
     }
@@ -1637,11 +1645,52 @@ mod tests {
         assert_eq!(name(parse("Ctrl+B").unwrap()).unwrap(), "Ctrl+b");
     }
 
+    #[test]
+    fn picker_defaults_respect_origin_and_foreground_dialogs() {
+        let mut browser = Browser::new(vec![]);
+        let shortcuts = [
+            KeyEvent::new(KeyCode::Char('~'), KeyModifiers::ALT),
+            KeyEvent::new(KeyCode::Char('~'), KeyModifiers::ALT | KeyModifiers::SHIFT),
+            parse(PICKER_KEY).unwrap(),
+        ];
+        for shortcut in shortcuts {
+            assert_eq!(name(shortcut).as_deref(), Some(PICKER_KEY));
+            for tab in [None, Some(0), Some(1), Some(2)] {
+                let mut view = View::default();
+                view.terminals.get_mut().active = Some(1);
+                if let Some(tab) = tab {
+                    view.show_workspace_tab(tab);
+                }
+                let origin = (view.drawer_open, view.context(), view.focus);
+                let old_keys = ["g", "o", "Shift+o", "Alt+g"];
+                for key in old_keys {
+                    handle_key(&mut browser, &mut view, parse(key).unwrap());
+                    assert!(view.open_sessions.is_none());
+                }
+                for close in [shortcut, KeyCode::Esc.into(), KeyCode::Char('`').into()] {
+                    handle_key(&mut browser, &mut view, shortcut);
+                    assert!(view.open_sessions.is_some());
+                    for key in old_keys {
+                        handle_key(&mut browser, &mut view, parse(key).unwrap());
+                        assert!(view.open_sessions.is_some());
+                    }
+                    handle_key(&mut browser, &mut view, close);
+                    assert!(view.open_sessions.is_none());
+                    assert_eq!((view.drawer_open, view.context(), view.focus), origin);
+                    assert_eq!(view.terminals.borrow().active, Some(1));
+                }
+                view.help = true;
+                handle_key(&mut browser, &mut view, shortcut);
+                assert!(view.help && view.open_sessions.is_none());
+            }
+        }
+    }
+
     #[tokio::test]
     async fn open_sessions_shortcut_respects_event_kind_and_existing_bindings() {
         let (mut browser, _) = crate::git_sessions::tests::fixture().await;
         let mut view = View::default();
-        let shortcut = parse("Alt+g").unwrap();
+        let shortcut = parse(PICKER_KEY).unwrap();
         handle_key(&mut browser, &mut view, shortcut);
         assert!(view.open_sessions.is_some());
         for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
@@ -1657,7 +1706,7 @@ mod tests {
 
         view.bindings = Bindings::from_config(
             "config.toml".into(),
-            "[keybindings]\n\"sessions.refresh\" = [\"Alt+g\"]",
+            "[keybindings]\n\"sessions.refresh\" = [\"Alt+~\"]\n\"sessions.open\" = [\"g\"]",
         )
         .unwrap();
         assert_eq!(
@@ -1668,7 +1717,7 @@ mod tests {
             !view
                 .bindings
                 .open_sessions_menu_hint(&browser, &view)
-                .contains("Alt+g")
+                .contains(PICKER_KEY)
         );
         handle_key(&mut browser, &mut view, parse("g").unwrap());
         assert!(view.open_sessions.is_some());

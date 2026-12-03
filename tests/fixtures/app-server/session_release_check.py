@@ -120,7 +120,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-picker-stop-') as tmp:
         t.inspect('ID: session')
         t.expect('Idle')
         saved = snapshots([home])
-        t.send(b'O')
+        t.send(b'\x1b~')
         t.expect('Open sessions (1)')
         t.inspect('ID: session')
         t.expect('Open sessions (1)')

@@ -188,7 +188,7 @@ while True:
         terminal.expect('Task first')
         assert not (home / 'launch.json').exists()
         command_path.unlink()
-        terminal.send(b'o')
+        terminal.send(b'\x1b~')
         terminal.expect('Open sessions (1)')
         terminal.send(F5)
         terminal.expect('Set up preview')

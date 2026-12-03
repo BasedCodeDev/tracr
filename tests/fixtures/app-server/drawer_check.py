@@ -32,7 +32,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-drawer-') as directory:
     toggle = b'\x1b`'
     try:
         t.expect_focus('Folders')
-        t.send(toggle + toggle)
+        t.send(b'\x1b~')
         t.expect('╭ Open sessions (0)')
         t.expect('No open sessions')
         t.send(b'`')
@@ -81,7 +81,9 @@ with tempfile.TemporaryDirectory(prefix='tracr-drawer-') as directory:
         def size():
             return json.loads((root / 'terminal-size.json').read_text())
         inputs = root / 'terminal-input.bin'
-        t.send(toggle + toggle)  # Keep Alt held for both taps.
+        t.send(toggle + toggle + b'v')
+        t.wait(lambda: inputs.exists() and inputs.read_bytes() == b'v')
+        t.send(b'\x1b[96;4u')
         t.expect('╭ Open sessions')
         assert '╭ Workspace' not in t.text()
         t.send(b'\x1b')
@@ -100,7 +102,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-drawer-') as directory:
         t.send(b'`')
         t.wait(lambda: '╭ Workspace' not in t.text())
         t.send(b'a`')
-        t.wait(lambda: inputs.exists() and inputs.read_bytes() == b'a`')
+        t.wait(lambda: inputs.exists() and inputs.read_bytes() == b'va`')
         for rows, cols in [(80, 240), (30, 100), (16, 40)]:
             t.resize(rows, cols)
             t.wait(lambda: size()['columns'] == cols and size()['rows'] == rows - 1)
@@ -108,7 +110,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-drawer-') as directory:
             t.send(toggle)
             t.expect('╭ Workspace')
             t.send(b'\x1b1j')
-            t.send(toggle + b'`')  # Release Alt before the second tap.
+            t.send(b'\x1b~')
             t.expect('╭ Open sessions')
             t.send(b'\x1b')
             t.wait(lambda: '╭ Open sessions' not in t.text())

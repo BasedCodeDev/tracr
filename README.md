@@ -604,12 +604,10 @@ Parent folders and worktrees have independent views. **Ctrl+B** returns to
 the folder’s history and keeps the session open. **Ctrl+C** still interrupts
 Codex. **Alt+backtick** toggles the Workspace menu, and keyboard input follows focus.
 
-To switch sessions from the terminal or Workspace, hold **Alt** and tap the
-**backtick** key twice quickly. You can release Alt before the second tap.
-The **Open sessions** picker lists running sessions. Use the arrow keys or
-**j/k** to select one and **Enter** to open it. **Esc** or a plain **backtick** returns to the terminal
-or Workspace tab where you started. **Alt+G** also toggles the picker, and
-**O**, **o**, or **g** opens it while browsing.
+Press **Alt+Shift+backtick** in the terminal or Workspace to open the **Open sessions**
+picker. Use the arrow keys or **j/k** to select a running session and **Enter** to open it.
+Press **Alt+Shift+backtick** again, **Esc**, or a plain **backtick** to return to the
+terminal or Workspace tab where you started.
 
 Folders groups open sessions by location. Git shows them below each displayed
 worktree’s HEAD. A new session joins these lists as soon as Tracr verifies its identity.

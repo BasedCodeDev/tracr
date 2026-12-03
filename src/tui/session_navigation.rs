@@ -768,9 +768,7 @@ pub(super) mod tests {
             let remote = view.terminals.borrow().destination(id).unwrap();
             assert!(matches!(remote, DestinationLookup::Elsewhere(_)));
             for (code, modifiers) in [
-                (KeyCode::Char('~'), KeyModifiers::ALT),
-                (KeyCode::Char('~'), KeyModifiers::ALT | KeyModifiers::SHIFT),
-                (KeyCode::Char('`'), KeyModifiers::ALT | KeyModifiers::SHIFT),
+                (KeyCode::Char('g'), KeyModifiers::ALT),
                 (KeyCode::F(7), KeyModifiers::NONE),
             ] {
                 assert!(matches!(

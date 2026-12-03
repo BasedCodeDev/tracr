@@ -7906,8 +7906,7 @@ fn drawer_shortcut(key: KeyEvent) -> bool {
 }
 
 fn open_sessions_shortcut(view: &View, key: KeyEvent) -> bool {
-    key.code == KeyCode::Char('g')
-        && key.modifiers == KeyModifiers::ALT
+    bindings::sessions_toggle_key(key)
         && view.checkout_modal().is_none()
         && matches!(view.workflow_modal(), None | Some(Modal::OpenSessions(_)))
 }
@@ -7929,9 +7928,7 @@ fn stop_session_key(key: KeyEvent) -> bool {
 }
 
 pub fn handle_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Action {
-    if view.picker_gesture(browser, &Event::Key(key), std::time::Instant::now())
-        || view.workspace_input(browser, &Event::Key(key))
-    {
+    if view.workspace_input(browser, &Event::Key(key)) {
         return Action::Continue;
     }
     if view.continuation_input(&Event::Key(key)) {
@@ -7983,7 +7980,7 @@ fn handle_workspace_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -
             let mut reminder = view.drawer_reminder.get();
             reminder.learn();
             view.drawer_reminder.set(reminder);
-            view.toggle_workspace_for_shortcut();
+            view.toggle_drawer();
         }
         return Action::Continue;
     }
@@ -8175,7 +8172,7 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
         let index = picker.selection(&rows);
         let selected = rows.get(index);
         match key.code {
-            KeyCode::Esc | KeyCode::Char('g' | 'o' | 'O') => return Action::Continue,
+            KeyCode::Esc => return Action::Continue,
             KeyCode::Enter if key.kind == KeyEventKind::Press => {
                 if let Some(row) = selected {
                     view.open_sessions = Some(picker);
@@ -8773,7 +8770,6 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
         let command = match key.code {
             KeyCode::Char('b') => Command::GitToggle,
             KeyCode::Esc => Command::GitReturn,
-            KeyCode::Char('g' | 'o' | 'O') => Command::OpenSessions,
             KeyCode::Char('q') => Command::Quit,
             KeyCode::Char('r') => Command::Refresh,
             KeyCode::Char('?') => Command::Help,
@@ -8804,7 +8800,6 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
             open_help(browser, view);
             return Action::Continue;
         }
-        KeyCode::Char('g' | 'o' | 'O') => Command::OpenSessions,
         KeyCode::Char('q') => Command::Quit,
         KeyCode::Char('/') => Command::Search,
         KeyCode::Char('r') => Command::Refresh,
@@ -9579,7 +9574,6 @@ pub async fn run_with_browser_settings(
     let (mut git_discovery_wait, mut git_preview_wait) = (None, None);
     let outcome: Result<(), Box<dyn std::error::Error>> = async {
         loop {
-            if view.expire_picker_tap(&mut browser, std::time::Instant::now()) { idle.wake(); }
             workspace_transfer::restore_if_closed(&mut browser, &mut view);
             // A snapshot must never survive discovery, scope, or tree changes.
             view.folder_rows_snapshot = None;
@@ -9633,7 +9627,6 @@ pub async fn run_with_browser_settings(
                 folder_rx.push(rx);
             }
             if received || swapped {
-                view.workspace_keyboard.first_backtick = None;
                 pointer.invalidate(&mut view);
                 view.workspace_keyboard.alt_down = 0;
                 // Input queued for the outgoing screen must not reach the new
@@ -10340,7 +10333,6 @@ pub async fn run_with_browser_settings(
                 || view.info.as_ref().is_some_and(|info| info.dialog.copy_task.is_some());
             let mut wait = Duration::from_millis(if busy { 40 } else { 250 });
             if let Some(deadline) = idle.deadline { wait = wait.min(deadline.saturating_duration_since(std::time::Instant::now())); }
-            if let Some(deadline) = view.deferred_close_deadline() { wait = wait.min(deadline.saturating_duration_since(std::time::Instant::now())); }
             if let Some(deadline) = view.folder_navigation.deadline { wait = wait.min(deadline.saturating_duration_since(std::time::Instant::now())); }
             if !git_discovery.pending() && !view.history.loading() {
                 for watcher in [&git_watch, &terminal_git_watch] {
@@ -10358,7 +10350,7 @@ pub async fn run_with_browser_settings(
             else if input_reader.poll_with_display(wait, notification_fd, !backlogged)? {
                 let packet=if view.coalesce_navigation() { input_reader.read_navigation()? } else { input_reader.read()? };
                 let mut incoming = packet.event;
-                if view.picker_gesture(&mut browser, &incoming, std::time::Instant::now()) || view.workspace_input(&browser, &incoming) {
+                if view.workspace_input(&browser, &incoming) {
                     idle.wake();
                     continue;
                 }
@@ -12276,7 +12268,11 @@ mod cleanup_tests {
             [(&key, waiting), (&other, RuntimeStatus::Idle)]
         );
 
-        press(&mut browser, &mut view, KeyCode::Char('O'));
+        handle_key(
+            &mut browser,
+            &mut view,
+            KeyEvent::new(KeyCode::Char('~'), KeyModifiers::ALT),
+        );
         let picker = view.open_sessions.as_ref().unwrap();
         assert_eq!(picker.selected.as_ref(), Some(&key));
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 12)).unwrap();
@@ -12421,7 +12417,11 @@ mod cleanup_tests {
         }
 
         browser.selected = Some(other.clone());
-        press(&mut browser, &mut sessions, KeyCode::Char('O'));
+        handle_key(
+            &mut browser,
+            &mut sessions,
+            KeyEvent::new(KeyCode::Char('~'), KeyModifiers::ALT),
+        );
         browser.sources[0]
             .live
             .insert(other.clone(), RuntimeStatus::Unloaded);
@@ -14592,7 +14592,11 @@ mod cleanup_tests {
             focus: 1,
             ..View::default()
         };
-        press(&mut browser, &mut picker_view, KeyCode::Char('O'));
+        handle_key(
+            &mut browser,
+            &mut picker_view,
+            KeyEvent::new(KeyCode::Char('~'), KeyModifiers::ALT),
+        );
         let selection = |view: &View| view.open_sessions.as_ref().unwrap().selected.clone();
         assert_eq!(selection(&picker_view), Some(parent.clone()));
         press(&mut browser, &mut picker_view, KeyCode::Down);

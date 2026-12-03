@@ -20,7 +20,7 @@ def exited(pid):
 
 
 def picker(window):
-    window.send(b'\x1bg')
+    window.send(b'\x1b~')
     window.expect('Open sessions (')
 
 
@@ -229,7 +229,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         exit_selected(reopened, independent_pid, 'Open · Task')
         picker(reopened)
         reopened.expect('No open sessions')
-        reopened.send(b'\x1bg')
+        reopened.send(b'\x1b~')
         reopened.wait(lambda: 'Open sessions (' not in reopened.text())
         reopened.finish()
         observer.finish()
@@ -318,7 +318,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
             exit_selected(owner, pid, title)
             picker(owner)
         owner.expect('No open sessions')
-        owner.send(b'\x1bg')
+        owner.send(b'\x1b~')
         owner.wait(lambda: 'Open sessions (' not in owner.text())
         owner.finish()
         witness.finish()
@@ -350,7 +350,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         exit_selected(race[1], created[0]['pid'], 'Untitled · empty')
         picker(race[1])
         race[1].expect('No open sessions')
-        race[1].send(b'\x1bg')
+        race[1].send(b'\x1b~')
         race[1].wait(lambda: 'Open sessions (' not in race[1].text())
         race[0].wait(lambda: 'COMPOSER' not in race[0].text())
         for window in race:

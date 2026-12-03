@@ -10,8 +10,8 @@ import tempfile
 from pty_support import Terminal
 
 
-PICKER = b'\x1bg'
-OLD_KEYS = (b'\x1b~', b'\x1b[96;4u', b'\x1b[18~')
+PICKER = b'\x1b~'
+OLD_KEYS = (b'\x1bg', b'\x1b[18~')
 F5 = b'\x1b[15~'
 
 

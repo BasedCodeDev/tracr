@@ -228,7 +228,7 @@ def main():
                              '--codex-bin', codex, str(launch_project)], env)
         for window in (terminal, observer):
             window.expect('Running')
-            window.send(b'O')
+            window.send(b'\x1b~')
             window.expect('Open sessions (')
             window.expect('Running ·')
         ids = owner.call('thread/loaded/list', {'limit': 100})['data']
@@ -283,7 +283,7 @@ def main():
         terminal.send(b'\x1b[3~')
         stop_selected_session(terminal)
         terminal.expect('No open sessions')
-        terminal.send(b'g')
+        terminal.send(b'\x1b~')
         terminal.workspace_tab('Search')
         terminal.inspect(f"ID: {launched['id']}")
         terminal.send(b'\r')
@@ -318,7 +318,7 @@ def main():
         terminal.send(b'\x02')
         terminal.expect('Enter Open')
         assert 'Open here · Enter Open' not in terminal.text()
-        terminal.send(b'g')
+        terminal.send(b'\x1b~')
         terminal.expect('Open sessions (1)')
         expect_row(terminal, 'Switched Codex conversation.', 'Running')
         assert f'Running · {name}' not in terminal.text()

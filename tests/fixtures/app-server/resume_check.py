@@ -112,7 +112,7 @@ for action in ('normal', 'nonzero', 'ctrl-c', 'sigterm', 'kill-timeout', 'reload
                 os.kill(launch['pid'], 0)
                 reopened = Terminal(command)
                 try:
-                    reopened.send(b'g')
+                    reopened.send(b'\x1b~')
                     reopened.expect('Open sessions (')
                     reopened.expect('Task')
                     reopened.send(b'\r')
@@ -120,9 +120,9 @@ for action in ('normal', 'nonzero', 'ctrl-c', 'sigterm', 'kill-timeout', 'reload
                     reopened.send(b'x')
                     reopened.wait(lambda: not Path(f"/proc/{launch['pid']}").exists())
                     reopened.expect('Folders')
-                    reopened.send(b'g')
+                    reopened.send(b'\x1b~')
                     reopened.expect('No open sessions')
-                    reopened.send(b'g')
+                    reopened.send(b'\x1b~')
                     reopened.wait(lambda: 'Open sessions (' not in reopened.text())
                     reopened.finish()
                 finally:
