@@ -117,6 +117,10 @@ if sys.argv[1:]==['app-server','proxy']:
                 result = {'thread':dict(id=settings.get('session_id','session'), createdAt=100, cwd=settings['cwd'], path=str(home/'sessions/fixture.jsonl'), status=settings.get('status',{'type':'idle'}))}
                 result['thread'].update(name=settings.get('title', 'Relink fixture'),
                                         updatedAt=settings.get('updated_at', 200))
+                if settings.get('managed_spawn'):
+                    result['thread'].update(parentThreadId='parent', canAcceptDirectInput=False)
+                    if params['threadId'] == 'parent':
+                        result = {'thread': {'id': 'parent', 'name': 'Activity Menu Shortcut'}}
                 if 'attached_to' in settings:
                     result['thread']['attachedToThreadId'] = settings['attached_to']
                 if params.get('threadId') == 'side-fixture':

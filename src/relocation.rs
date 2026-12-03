@@ -356,6 +356,9 @@ pub async fn preview(
         if !matches!(thread["historyMode"].as_str(), Some("legacy" | "paginated")) {
             return Err("This history format is not verified for relinking.".into());
         }
+        if crate::providers::codex::subagent(&detail).is_some() {
+            crate::providers::codex_release::check_spawned_relink(binary, source, session).await?;
+        }
         if thread["canAcceptDirectInput"] == false || crate::providers::codex::is_guardian(&thread)
         {
             return Err("This session cannot be relocated.".into());
