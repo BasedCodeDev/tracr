@@ -20,14 +20,14 @@ class AcceptanceTests(unittest.TestCase):
                 if data == b'\r' and self.state == '› /exit':
                     self.state = 'Folders'
                 else:
-                    self.state = {b'\x02': 'Open here', b'g': 'Open sessions (1)',
+                    self.state = {b'\x02': 'Open here', b'\x1b~': 'Open sessions (1)',
                                   b'\r': 'Coding session', b'/exit': '› /exit'}[data]
             def expect(self, text): assert text in self.state
             def text(self): return self.state
             def wait(self, predicate, timeout=15): assert predicate()
         terminal = ExitTerminal()
         live.return_to_browser(terminal)
-        self.assertEqual(terminal.sent, [b'\x02', b'g', b'\r', b'/exit', b'\r'])
+        self.assertEqual(terminal.sent, [b'\x02', b'\x1b~', b'\r', b'/exit', b'\r'])
 
     def test_history_uses_fixture_messages_not_turn_completion_marker(self):
         expected = ['Remember the project.', 'The project is here.']
@@ -139,7 +139,7 @@ class AcceptanceTests(unittest.TestCase):
                 live.verify_inventory({'complete':True, 'sessions':[{**row, **mutation}]}, 'abc', '/tmp/project')
 
     def test_readiness_and_stale_output(self):
-        good = 'Folders Sessions ? Actions ID: abc Folder: /project Resume: Enter'
+        good = 'Folders Search ? Actions ID: abc Folder: /project Resume: Enter'
         self.assertTrue(live.ready(good, 'abc', '/project'))
         self.assertFalse(live.ready(good+' Fetching metadata', 'abc', '/project'))
         terminal = live.Terminal.__new__(live.Terminal)
@@ -160,7 +160,7 @@ class AcceptanceTests(unittest.TestCase):
             self.assertEqual(two['status'], 'failed')
 
     def test_terminal_early_exit_fails_promptly(self):
-        terminal = live.Terminal([sys.executable, '-c', 'pass'], start_in_sessions=False)
+        terminal = live.Terminal([sys.executable, '-c', 'pass'], start_tab=None)
         try:
             with self.assertRaises(RuntimeError):
                 terminal.expect('never emitted')
@@ -180,7 +180,7 @@ class SimulatedFlowTests(unittest.TestCase):
             executable = Path(temp)/'codex'
             executable.write_bytes(b'fake executable fingerprint')
             cwd = str(home/'old')
-            browser = f'Folders · {cwd} Sessions ? Actions ID: abc Folder: {cwd} Resume: Enter > old (1)'
+            browser = f'Folders · {cwd} Search ? Actions ID: abc Folder: {cwd} Resume: Enter > old (1)'
             class FakeTerminal:
                 def __init__(self, *args):
                     self.output = bytearray(browser.encode())
@@ -205,7 +205,7 @@ class SimulatedFlowTests(unittest.TestCase):
                         directory = '/wrong' if scenario == 'wrong-directory' else cwd
                         self.output.extend(f' Session: {identity} Directory: {directory}'.encode())
                     elif data == b'\x02': self.state = browser + ' Open here'
-                    elif data == b'g': self.state = 'Open sessions (1)'
+                    elif data == b'\x1b~': self.state = 'Open sessions (1)'
                     elif data == b'/exit': self.state = '› /exit'
                     elif data == b'r':
                         self.output.extend(b'refreshing')

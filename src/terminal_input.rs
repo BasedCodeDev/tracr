@@ -175,6 +175,8 @@ fn key_code(code: u32) -> KeyCode {
         57425 => KeyCode::Insert,
         57426 => KeyCode::Delete,
         57427 => KeyCode::KeypadBegin,
+        57443 => KeyCode::Modifier(crossterm::event::ModifierKeyCode::LeftAlt),
+        57449 => KeyCode::Modifier(crossterm::event::ModifierKeyCode::RightAlt),
         57344..=63743 => KeyCode::Null,
         _ => char::from_u32(code)
             .map(KeyCode::Char)
@@ -206,6 +208,8 @@ fn codepoint(code: KeyCode) -> u32 {
         KeyCode::Pause => 57362,
         KeyCode::Menu => 57363,
         KeyCode::KeypadBegin => 57427,
+        KeyCode::Modifier(crossterm::event::ModifierKeyCode::LeftAlt) => 57443,
+        KeyCode::Modifier(crossterm::event::ModifierKeyCode::RightAlt) => 57449,
         _ => 0,
     }
 }
@@ -1331,6 +1335,28 @@ mod tests {
         }
         handler.0
     }
+    #[test]
+    fn kitty_alt_modifiers_and_legacy_alt_digits_are_independent() {
+        use crossterm::event::ModifierKeyCode::{LeftAlt, RightAlt};
+        let events = decode(b"\x1b[57443;3u\x1b[57443;1:3u\x1b[57449;3u\x1b[57449;1:3u\x1b3");
+        for (i, side) in [LeftAlt, RightAlt].into_iter().enumerate() {
+            let Event::Key(press) = events[2 * i].event else {
+                panic!("expected Alt press")
+            };
+            let Event::Key(release) = events[2 * i + 1].event else {
+                panic!("expected Alt release")
+            };
+            assert_eq!(press.code, KeyCode::Modifier(side));
+            assert_eq!(release.code, press.code);
+            assert_eq!(press.kind, KeyEventKind::Press);
+            assert_eq!(release.kind, KeyEventKind::Release);
+        }
+        assert_eq!(
+            events[4].event,
+            Event::Key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::ALT))
+        );
+    }
+
     #[test]
     fn fragmented_keys_preserve_modifiers_alternates_text_and_events() {
         let events = decode(b"\x1b[97:65:113;198:2;65:769u\x1b[127;5u\x1b[1;3:3D\x1b[27;5;127~");

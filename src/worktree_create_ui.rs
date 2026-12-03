@@ -16,6 +16,7 @@ enum ResultStage {
     Created(PathBuf),
 }
 pub struct Modal {
+    pub(crate) session_source: Option<usize>,
     pub context: Option<Context>,
     pub branch: String,
     pub destination: String,
@@ -38,6 +39,7 @@ impl Drop for Modal {
 impl Modal {
     pub fn new(origin: PathBuf, commit: Option<String>) -> Self {
         Self {
+            session_source: None,
             context: None,
             branch: String::new(),
             destination: String::new(),
@@ -105,6 +107,10 @@ impl Modal {
             self.edited_destination = true;
         }
     }
+    pub(crate) fn text_field_focused(&self) -> bool {
+        self.task.is_none() && self.context.is_some() && self.focus < 2
+    }
+
     pub fn paste(&mut self, text: &str) {
         if self.task.is_some() || self.focus > 1 {
             return;

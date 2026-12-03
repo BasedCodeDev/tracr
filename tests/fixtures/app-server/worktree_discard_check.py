@@ -4,6 +4,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import signal
@@ -15,6 +16,11 @@ import time
 from uuid import UUID
 
 from pty_support import Terminal, fixture_daemon
+
+
+def expect_selected_worktree(terminal, label):
+    pattern = re.compile(r'┃>[▾▸│ ]*[├└]─ ◇ ' + re.escape(label) + r'(?= )')
+    terminal.wait(lambda: pattern.search(terminal.text()))
 
 
 def save_state(store, state):
@@ -257,9 +263,8 @@ def check_local_terminals(root, binary):
         t.expect('DISPOSABLE CODING TERMINAL')
         pid = int((home / 'terminal-pid').read_text())
         t.send(b'\x02')
-        t.expect('Open here')
-        t.send(b'\x1b`')
-        t.expect_focus('Folders')
+        t.expect('Folder search')
+        t.workspace_tab('Folders')
         t.send(b'\x1b[3~')
         t.expect('1 terminal in Tracr')
         t.expect(title)
@@ -351,7 +356,7 @@ def check_writer_recovery(root, binary, scenario):
 
     def launch(folder=worktree):
         return Terminal([binary, '--codex-home', str(home), '--codex-bin',
-                         str(Path(__file__).resolve()), str(folder)], env, start_in_sessions=False)
+                         str(Path(__file__).resolve()), str(folder)], env, start_tab='Folders')
 
     def expect_tip_review(before, after):
         t.expect('Type the branch name')
@@ -367,7 +372,7 @@ def check_writer_recovery(root, binary, scenario):
     journal = root / 'state' / 'tracr' / 'worktree-discard' / 'current.json'
     t = launch()
     try:
-        t.expect('[◇ feature *]')
+        expect_selected_worktree(t, 'feature *')
         t.expect_focus('Folders')
         t.expect_action('Discard worktree')
         t.send(b'\x1b[3~')
@@ -432,10 +437,10 @@ def check_writer_recovery(root, binary, scenario):
             git('worktree', 'add', '-q', str(other), 'unrelated')
             t = launch(other)
             t.expect('Unfinished discard')
-            t.expect('[◇ unrelated]')
+            expect_selected_worktree(t, 'unrelated')
             t.expect_focus('Folders')
             t.send(b'\x1b[3~')
-            t.expect(f'Unfinished discard for {worktree}. Press D to review it.')
+            t.expect('Press D to review the unfinished discard for ')
             t.send(b'D')
             expect_tip_review(original_tip, refreshed_tip)
             t.send(b'\x1b')
@@ -447,7 +452,7 @@ def check_writer_recovery(root, binary, scenario):
             # Both recovery entry points should reopen the journal at the new tip.
             t = launch()
             t.expect('Unfinished discard')
-            t.expect('[◇ feature *]')
+            expect_selected_worktree(t, 'feature *')
             t.expect_focus('Folders')
             t.expect_action('Discard worktree')
             t.send(b'\x1b[3~')
@@ -534,11 +539,28 @@ def check_fake(root, binary):
 
     def launch(folder):
         return Terminal([binary, '--codex-home', str(home), '--codex-bin',
-                         str(Path(__file__).resolve()), str(folder)], env, start_in_sessions=False)
+                         str(Path(__file__).resolve()), str(folder)], env, start_tab='Folders')
+
+    def dialog_text(title='Discard worktree'):
+        # Read only the modal so a wrapped message excludes the tree behind it.
+        t.text()
+        height, width = t.dimensions
+        lines = [''.join(t.cells.get((y, x), ' ') for x in range(width)) for y in range(height)]
+        for top, line in enumerate(lines):
+            left = line.find(f'╭ {title} ')
+            right = line.find('╮', left + 1)
+            if left >= 0 and right > left:
+                body = []
+                for line in lines[top + 1:]:
+                    if line[left] != '│':
+                        break
+                    body.append(line[left + 1:right].strip())
+                return ' '.join(' '.join(body).split())
+        return ''
 
     t = launch(worktree)
     try:
-        t.expect('[◇ feature *]')
+        expect_selected_worktree(t, 'feature *')
         t.expect_focus('Folders')
         t.expect_action('Discard worktree')
         for scenario, change, expected in [
@@ -555,9 +577,6 @@ def check_fake(root, binary):
                 incident['chats'][side[0]].update(change)
             store.write_text(json.dumps(incident))
             t.send(b'\x1b[3~')
-            # Error paths wrap at different points across checkout locations.
-            def dialog_text():
-                return ' '.join(t.text().replace('│', ' ').split())
             t.wait(lambda: expected in dialog_text())
             t.send(b'\x1b')
             t.wait(lambda: expected not in dialog_text())
@@ -617,7 +636,8 @@ def check_fake(root, binary):
         retry()
         t.expect('Type the branch name')
         t.send(b'\x1b')
-        t.wait(lambda: 'Unsaved Codex conversation' not in t.text())
+        t.wait(lambda: 'Type the branch name' not in t.text()
+               and 'Unsaved Codex conversation' not in t.text())
 
         shared({parent[0]: running, side[0]: waiting, spawned[0]: idle})
         t.send(b'\x1b[3~')
@@ -755,7 +775,7 @@ def check_fake(root, binary):
         changed['chats'][spawned[0]]['parentThreadId'] = unrelated[0]
         save_state(store, changed)
         confirm(t)
-        t.expect('parent_thread_id conflicts')
+        t.wait(lambda: 'parent_thread_id conflicts' in dialog_text('Discard stopped'))
         assert worktree.exists() and not json.loads(store.read_text())['deleted']
         t.send(b'\x1b')
         t.wait(lambda: 'Discard stopped' not in t.text())
@@ -817,6 +837,9 @@ def check_fake(root, binary):
     record['approved']['checkout'].pop('nested_repositories')
     journal.write_text(json.dumps(record))
     git('branch', 'feature', 'HEAD')
+    # Keep the restart focused on the recovery report when Git discovery finishes.
+    (main / '.aiproj').mkdir(exist_ok=True)
+    (main / '.aiproj' / 'project').write_text('version = 1\n')
     t = launch(main)
     try:
         t.expect('Unfinished discard')
@@ -902,7 +925,7 @@ def check_selected_sessions(root, binary):
         t.send(b'\r')
         t.expect('DISPOSABLE CODING TERMINAL')
         t.send(b'\x02')
-        t.expect('Open here')
+        t.expect('Folder search')
         t.send(b'A')
         t.expect('terminal before archiving.')
         assert not json.loads(store.read_text()).get('archive_requests')
@@ -1149,7 +1172,7 @@ def check_archive_recovery(root, binary):
         t.send(b'\r')
         t.expect('DISPOSABLE CODING TERMINAL')
         t.send(b'\x02')
-        t.expect('Open here')
+        t.expect('Folder search')
         t.send(b'A')
         t.expect('Close listed terminals…')
         t.send(b'\x1b[Z\r')
@@ -1279,9 +1302,9 @@ def check_native(root, binary, codex):
         server.close()
 
     t = Terminal([binary, '--codex-home', env['CODEX_HOME'], '--codex-bin', codex, str(worktree)],
-                 env, start_in_sessions=False)
+                 env, start_tab='Folders')
     try:
-        t.expect('[◇ feature *]')
+        expect_selected_worktree(t, 'feature *')
         t.expect_action('Discard worktree')
         t.send(b'\x1b[3~')
         t.expect('3 Codex conversations remaining')

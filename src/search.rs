@@ -1,11 +1,18 @@
 //! On-demand, memory-only conversation search. Provider histories never enter metadata.
 use crate::{browser::Browser, domain::SessionSummary, providers::ProviderError};
 use serde_json::Value;
-use std::{collections::BTreeSet, sync::Arc};
+use std::{collections::BTreeSet, path::Path, sync::Arc};
 use tokio::{
     sync::{Semaphore, mpsc},
     task::JoinHandle,
 };
+
+#[derive(Clone, Copy)]
+pub(crate) enum Scope<'a> {
+    BrowserFocus,
+    Folder(Option<&'a Path>),
+    Group(&'a crate::browser::FolderFilter),
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ContentKind {
@@ -202,8 +209,17 @@ impl Default for Search {
 }
 impl Search {
     pub fn tick(&mut self, browser: &mut Browser, active: bool) -> bool {
+        self.tick_scoped(browser, active, Scope::BrowserFocus)
+    }
+
+    pub(crate) fn tick_scoped(
+        &mut self,
+        browser: &mut Browser,
+        active: bool,
+        scope: Scope<'_>,
+    ) -> bool {
         let candidates = if active && !browser.loading() {
-            browser.search_results("")
+            browser.search_results_in("", scope)
         } else {
             Vec::new()
         };
@@ -297,7 +313,11 @@ impl Drop for Search {
 }
 
 pub fn pending(browser: &Browser) -> bool {
-    browser.search_results("").iter().any(|s| {
+    pending_in(browser, Scope::BrowserFocus)
+}
+
+pub(crate) fn pending_in(browser: &Browser, scope: Scope<'_>) -> bool {
+    browser.search_results_in("", scope).iter().any(|s| {
         browser
             .search_cache
             .get(&s.key)
@@ -306,7 +326,11 @@ pub fn pending(browser: &Browser) -> bool {
 }
 
 pub fn progress(browser: &Browser) -> String {
-    let sessions = browser.search_results("");
+    progress_in(browser, Scope::BrowserFocus)
+}
+
+pub(crate) fn progress_in(browser: &Browser, scope: Scope<'_>) -> String {
+    let sessions = browser.search_results_in("", scope);
     let mut done = 0;
     let mut errors = 0;
     let mut first_error = None;
@@ -491,6 +515,98 @@ mod tests {
         assert!(!snippet.contains('\u{1b}'));
         assert!(snippet.contains("AltTab"));
     }
+    #[tokio::test]
+    async fn scoped_deep_search_schedules_only_sessions_in_its_active_scope() {
+        let exact = session("exact", "/project");
+        let descendant = session("descendant", "/project/src");
+        let external = session("external", "/project-other");
+        let mut browser = browser(vec![exact.clone(), descendant.clone(), external.clone()]);
+        browser.focus_root = Some("/elsewhere".into());
+        let mut search = Search::default();
+
+        let scope = Scope::Folder(Some(Path::new("/project")));
+        assert!(search.tick_scoped(&mut browser, true, scope));
+        let keys = |search: &Search| {
+            search
+                .candidates
+                .iter()
+                .map(|row| row.key.clone())
+                .collect::<BTreeSet<_>>()
+        };
+        assert_eq!(
+            keys(&search),
+            BTreeSet::from([exact.key.clone(), descendant.key.clone()])
+        );
+
+        assert!(search.tick_scoped(&mut browser, true, Scope::Folder(Some(Path::new("/")))));
+        assert_eq!(
+            keys(&search),
+            BTreeSet::from([exact.key, descendant.key, external.key])
+        );
+        assert!(search.tick_scoped(&mut browser, false, Scope::Folder(Some(Path::new("/")))));
+        assert!(search.candidates.is_empty());
+    }
+
+    #[tokio::test]
+    async fn directory_search_tracks_projected_worktrees_and_rejects_late_completions() {
+        let main = session("main", "/projects/app");
+        let checkout = session("linked", "/scratch/feature/src");
+        let other = session("other", "/projects/other");
+        let relative = session("relative", "unknown");
+        let mut missing = session("missing", "");
+        missing.cwd = None;
+        let mut browser = browser(vec![
+            main.clone(),
+            checkout.clone(),
+            other.clone(),
+            relative,
+            missing,
+        ]);
+        let worktree = |path: &str| crate::git::Worktree {
+            path: path.into(),
+            head: None,
+            branch: None,
+            bare: false,
+            locked: false,
+            prunable: false,
+        };
+        browser.install_repository(crate::git::Repository {
+            common_dir: "/projects/app/.git".into(),
+            git_dir: "/projects/app/.git".into(),
+            worktrees: vec![worktree("/projects/app"), worktree("/scratch/feature")],
+        });
+        let mut search = Search::default();
+        for (folder, count) in [
+            ("/", 5),
+            ("/projects/app", 2),
+            ("/scratch/feature", 1),
+            ("/scratch", 0),
+            ("/projects/other", 1),
+        ] {
+            let scope = Scope::Folder(Some(Path::new(folder)));
+            search.tick_scoped(&mut browser, true, scope);
+            for query in ["", "Unrelated"] {
+                assert_eq!(
+                    browser.search_results_in(query, scope).len(),
+                    count,
+                    "{folder}"
+                );
+            }
+            if folder == "/projects/app" {
+                search
+                    .tx
+                    .send(Completion {
+                        epoch: search.epoch,
+                        cached: CachedContent::new(main.clone(), Ok(vec![])),
+                    })
+                    .await
+                    .unwrap();
+            }
+        }
+        assert_eq!(search.candidates, vec![other]);
+        assert!(!browser.search_cache.contains_key(&main.key));
+    }
+
     #[tokio::test]
     async fn cancelled_updates_cannot_repopulate_cache() {
         let a = session("id", "/sysadmin");

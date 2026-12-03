@@ -16,7 +16,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-relink-ui-') as tmp:
     t=Terminal(command,env)
     try:
         t.inspect('ID: session')
-        t.expect('Unlinked · codex')
+        t.expect('Unlinked')
         t.inspect('Folder missing — Enter or m to move session.')
         t.expect_action('Move session');t.expect_action('Inspect/recover relocation', False)
         t.send(b'u?');t.expect('Actions & shortcuts')
@@ -43,21 +43,21 @@ with tempfile.TemporaryDirectory(prefix='tracr-relink-ui-') as tmp:
         t.send(b'\x15\x1b[200~'+str(new).encode()+b'\x1b[201~\r');t.expect('>[ Use this folder ]');t.send(b'\r');t.expect('Enter confirms')
         t.send(b'\r');t.expect('Session relinked and verified.')
         t.inspect('ID: session')
-        t.wait(lambda:'Unlinked · codex' not in t.text())
+        t.wait(lambda:'Unlinked' not in t.text())
         assert json.loads((home/'native.json').read_text())['cwd']==str(new)
         t.finish()
     finally:t.close()
     reopened=Terminal([binary,'--codex-home',str(home),'--codex-bin',fake,str(new)],env)
     try:
         reopened.inspect('ID: session')
-        assert 'Unlinked · codex' not in reopened.text()
+        assert 'Unlinked' not in reopened.text()
         reopened.expect_action('Inspect/recover relocation', False)
         journal=next((state/'tracr/relocations').glob('*.json'))
         data=json.loads(journal.read_text());data['phase']='verifying';journal.write_text(json.dumps(data))
         reopened.send(b'r');reopened.expect_action('Inspect/recover relocation')
         data['phase']='complete';journal.write_text(json.dumps(data))
         reopened.send(b'u');reopened.expect_action('Inspect/recover relocation', False)
-        reopened.expect_focus('Sessions')
+        reopened.expect_focus('Search')
         assert 'Inspect/recover relocation' not in reopened.text()
         assert 'No unfinished relocations' not in reopened.text()
         data['phase']='rejected';journal.write_text(json.dumps(data))
@@ -69,12 +69,12 @@ with tempfile.TemporaryDirectory(prefix='tracr-relink-ui-') as tmp:
     journals=list((state/'tracr/relocations').glob('*.json'));assert len(journals)==1
     data=json.loads(journals[0].read_text());data['phase']='verifying';journals[0].write_text(json.dumps(data))
     command[-1]=str(new)
-    t=Terminal(command,env,start_in_sessions=False)
+    t=Terminal(command,env,start_tab='Folders')
     try:
         t.expect('unfinished relocation')
         t.send(b'u');t.expect('Inspect/recover relocation')
         t.send(b'\r');t.expect('Session relinked and verified.')
-        t.send(b'\x1b[C');t.wait(lambda:not t.drawer_focused())
+        t.send(b'\x02');t.expect('Folder search')
         t.inspect('ID: session');t.expect_action('Inspect/recover relocation', False);t.finish()
     finally:t.close()
     requests=(home/'requests.jsonl').read_text()
@@ -152,7 +152,7 @@ for uncertain in (False, True):
         requests=(home/'requests.jsonl').read_text()
         if not uncertain:assert 'thread/settings/update' not in requests
         # A rejected attempt is terminal, not unfinished recovery on restart.
-        t=Terminal(command,env,start_in_sessions=not uncertain)
+        t=Terminal(command,env,start_tab='Folders' if uncertain else 'Search')
         try:
             t.inspect('ID: session') if not uncertain else t.expect('unfinished relocation')
             if not uncertain:assert 'unfinished relocation' not in t.text()

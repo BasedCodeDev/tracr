@@ -15,7 +15,7 @@ import time
 from pty_support import Terminal, terminal_runtime
 
 
-PROTOCOL = 4
+PROTOCOL = 7
 UPGRADE_MESSAGE = 'Tracr host version mismatch. Finish sessions, close old windows, then retry.'
 NOTIFICATION_ERROR = 'Terminal notifications are unavailable. Try opening the session again.'
 
@@ -154,7 +154,7 @@ class Fixture:
                    '--codex-bin', str(self.fake), str(self.project)]
         terminal = Terminal(command, {**env, 'TRACR_STARTUP_TRACE_DIR': str(trace),
                                       'GIT_CEILING_DIRECTORIES': str(self.root)},
-                            start_in_sessions=False)
+                            start_tab='Folders')
         terminal.trace = trace
         self.windows.append(terminal)
         return terminal
@@ -171,18 +171,18 @@ class Fixture:
     def focus_sessions(self, terminal):
         terminal.wait(terminal.drawer_focused)
         terminal.send(b'\x1b[C')
-        terminal.expect_focus('Sessions')
+        terminal.expect_focus('Search')
         terminal.expect('Task first')
 
     def start_composer(self, terminal):
         self.focus_sessions(terminal)
-        terminal.send(b'n')
+        terminal.create_session()
         terminal.expect('COMPOSER')
         return json.loads((self.root / 'launch.json').read_text())['pid']
 
     def attach(self, terminal):
         terminal.expect('Untitled · listed')
-        terminal.send(b'g')
+        terminal.send(b'\x1b~')
         terminal.expect('Open sessions (1)')
         terminal.send(b'\r')
         terminal.expect('COMPOSER')
@@ -234,12 +234,14 @@ def current_host(binary, fixture, proxy):
     fixture.expect_trace(rejected, 'terminal_host_notification_failed')
     fixture.focus_sessions(rejected)
     proxy.reject.set()
-    rejected.send(b'n')
+    rejected.create_session()
     fixture.expect_trace(rejected, 'terminal_host_notification_failed', 'host')
     rejected.expect(NOTIFICATION_ERROR)
     assert 'Terminal host disconnected' not in rejected.text()
     owner.send(b'b')
     owner.expect('SHARED-UPDATE-1')
+    rejected.send(b'\x1b')
+    rejected.wait(lambda: '╭ New session ' not in rejected.text())
     rejected.finish()
 
     fixture.expect_trace(owner, 'startup_settled', count=None)

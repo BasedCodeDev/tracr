@@ -9,7 +9,7 @@ use serde::Serialize;
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet, HashSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::Instant,
 };
@@ -360,6 +360,40 @@ pub(crate) struct FolderScope {
     archived: bool,
 }
 
+/// Linked checkouts replace their physical parent with their owning project.
+#[derive(Default)]
+struct FolderParents(BTreeMap<PathBuf, PathBuf>);
+
+impl FolderParents {
+    fn parent<'a>(&'a self, path: &'a Path) -> Option<&'a Path> {
+        self.0
+            .get(path)
+            .map(PathBuf::as_path)
+            .or_else(|| path.parent())
+    }
+
+    fn ancestors<'a>(&'a self, path: &'a Path) -> impl Iterator<Item = &'a Path> {
+        std::iter::successors(Some(path), |path| self.parent(path))
+    }
+
+    fn from_inventory(repositories: &BTreeMap<PathBuf, crate::git::Repository>) -> Self {
+        let mut parents = Self::default();
+        for repo in repositories.values() {
+            let Some((main, linked)) = repo.worktrees.split_first() else {
+                continue;
+            };
+            for worktree in linked {
+                // Two repositories may each have a checkout enclosing the other's
+                // project. Keep the physical parent when projection would form a loop.
+                if !parents.ancestors(&main.path).any(|p| p == worktree.path) {
+                    parents.0.insert(worktree.path.clone(), main.path.clone());
+                }
+            }
+        }
+        parents
+    }
+}
+
 pub struct Browser {
     cache: Option<RefCell<BrowserCache>>,
     pub(crate) view_revision: u64,
@@ -371,6 +405,7 @@ pub struct Browser {
     repository_candidates: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
     pub repository_errors: BTreeMap<PathBuf, String>,
     pub repositories: BTreeMap<PathBuf, crate::git::Repository>,
+    folder_parents: FolderParents,
     worktree_order: BTreeMap<PathBuf, (u64, BTreeMap<String, usize>)>,
     pub worktree_status: BTreeMap<PathBuf, crate::worktree_status::Status>,
     pub(crate) worktree_status_revisions: BTreeMap<PathBuf, u64>,
@@ -416,6 +451,7 @@ impl Browser {
             repository_candidates: BTreeMap::new(),
             repository_errors: BTreeMap::new(),
             repositories: BTreeMap::new(),
+            folder_parents: FolderParents::default(),
             worktree_order: BTreeMap::new(),
             worktree_status: BTreeMap::new(),
             worktree_status_revisions: BTreeMap::new(),
@@ -494,13 +530,17 @@ impl Browser {
         self.reconcile(0);
     }
     pub fn install_repository(&mut self, repo: crate::git::Repository) {
-        if !self.repositories.contains_key(&repo.common_dir) {
-            if let Some(main) = repo.worktrees.first() {
-                self.expanded
-                    .extend(main.path.ancestors().map(PathBuf::from));
-            }
-        }
+        let new_project = repo
+            .worktrees
+            .first()
+            .filter(|_| !self.repositories.contains_key(&repo.common_dir))
+            .map(|main| main.path.clone());
         self.repositories.insert(repo.common_dir.clone(), repo);
+        self.folder_parents = FolderParents::from_inventory(&self.repositories);
+        if let Some(main) = new_project {
+            self.expanded
+                .extend(self.folder_parents.ancestors(&main).map(PathBuf::from));
+        }
         self.invalidate_views();
     }
     pub fn apply_inventory(
@@ -640,6 +680,7 @@ impl Browser {
             self.retired_repositories.insert(id.clone());
         }
         if !retired.is_empty() {
+            self.folder_parents = FolderParents::from_inventory(&self.repositories);
             self.invalidate_views();
         }
         retired
@@ -667,7 +708,8 @@ impl Browser {
         let mut rows = self.folder_rows();
         if missing || !rows.iter().any(|r| r.filter == self.folder) {
             if let FolderFilter::Path(path) = &self.folder {
-                self.expanded.extend(path.ancestors().map(PathBuf::from));
+                self.expanded
+                    .extend(self.folder_parents.ancestors(path).map(PathBuf::from));
                 rows = self.folder_rows();
             }
             if missing || !rows.iter().any(|r| r.filter == self.folder) {
@@ -794,22 +836,7 @@ impl Browser {
 
     /// Membership follows the displayed tree, including projected worktrees.
     pub fn path_in_subtree(&self, cwd: &std::path::Path, root: &std::path::Path) -> bool {
-        let linked = self
-            .repositories
-            .values()
-            .flat_map(|repo| repo.worktrees.iter().skip(1).map(move |w| (repo, w)))
-            .filter(|(_, w)| cwd.starts_with(&w.path))
-            .max_by_key(|(_, w)| w.path.components().count());
-        if let Some((repo, worktree)) = linked {
-            if root.starts_with(&worktree.path) {
-                return cwd.starts_with(root);
-            }
-            return repo
-                .worktrees
-                .first()
-                .is_some_and(|main| main.path.starts_with(root));
-        }
-        cwd.starts_with(root)
+        self.folder_parents.ancestors(cwd).any(|path| path == root)
     }
 
     pub fn toggle_folder_focus(&mut self) {
@@ -856,7 +883,8 @@ impl Browser {
 
     /// Select an absolute, lexically normalized folder before discovery begins.
     pub fn open_folder(&mut self, path: PathBuf) {
-        self.expanded.extend(path.ancestors().map(|p| p.to_owned()));
+        self.expanded
+            .extend(self.folder_parents.ancestors(&path).map(PathBuf::from));
         self.select_folder(FolderFilter::Path(path.clone()));
         self.initial_folder = Some(path);
         self.reconcile(0);
@@ -1274,7 +1302,12 @@ impl Browser {
 
     pub fn visible(&self) -> Vec<SessionSummary> {
         if self.cache.is_none() {
-            return self.matching_sessions(&self.query, !self.query.trim().is_empty(), false);
+            return self.matching_sessions(
+                &self.query,
+                !self.query.trim().is_empty(),
+                false,
+                crate::search::Scope::BrowserFocus,
+            );
         }
         self.visible_rows().as_ref().clone()
     }
@@ -1293,8 +1326,12 @@ impl Browser {
         {
             return rows.clone();
         }
-        let rows =
-            Arc::new(self.matching_sessions(&self.query, !self.query.trim().is_empty(), false));
+        let rows = Arc::new(self.matching_sessions(
+            &self.query,
+            !self.query.trim().is_empty(),
+            false,
+            crate::search::Scope::BrowserFocus,
+        ));
         cache.borrow_mut().visible = Some((scope, rows.clone()));
         rows
     }
@@ -1304,20 +1341,46 @@ impl Browser {
             .any(|session| !session.archived && self.matches_folder(session, folder))
     }
     pub fn search_results(&self, query: &str) -> Vec<SessionSummary> {
-        self.matching_sessions(query, true, self.deep_search)
+        self.search_results_in(query, crate::search::Scope::BrowserFocus)
     }
-    fn matching_sessions(&self, query: &str, searching: bool, deep: bool) -> Vec<SessionSummary> {
+
+    pub(crate) fn search_results_in(
+        &self,
+        query: &str,
+        scope: crate::search::Scope<'_>,
+    ) -> Vec<SessionSummary> {
+        self.matching_sessions(query, true, self.deep_search, scope)
+    }
+
+    fn matching_sessions(
+        &self,
+        query: &str,
+        searching: bool,
+        deep: bool,
+        scope: crate::search::Scope<'_>,
+    ) -> Vec<SessionSummary> {
         let terms: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
         let mut sessions: Vec<_> = self
             .catalog()
             .iter()
             .filter(|s| {
                 (self.include_archived || !s.archived)
-                    && self.focus_root.as_ref().is_none_or(|root| {
-                        s.cwd
-                            .as_ref()
-                            .is_some_and(|cwd| self.path_in_subtree(cwd, root))
-                    })
+                    && match scope {
+                        crate::search::Scope::BrowserFocus => {
+                            self.focus_root.as_ref().is_none_or(|root| {
+                                s.cwd
+                                    .as_ref()
+                                    .is_some_and(|cwd| self.path_in_subtree(cwd, root))
+                            })
+                        }
+                        crate::search::Scope::Group(group) => self.matches_folder(s, group),
+                        crate::search::Scope::Folder(root) => root.is_some_and(|root| {
+                            root.has_root() && root.parent().is_none()
+                                || s.cwd.as_deref().is_some_and(|cwd| {
+                                    cwd.is_absolute() && self.path_in_subtree(cwd, root)
+                                })
+                        }),
+                    }
                     && if searching {
                         let text = format!(
                             "{} {} {} {} {}",
@@ -1456,16 +1519,6 @@ impl Browser {
                 .chain(self.unsaved_live_sessions())
                 .filter(|s| self.include_archived || !s.archived)
         };
-        let linked: Vec<_> = self
-            .repositories
-            .values()
-            .flat_map(|repo| {
-                repo.worktrees
-                    .iter()
-                    .skip(1)
-                    .map(move |worktree| (repo, worktree))
-            })
-            .collect();
         let mut directories = BTreeMap::<&PathBuf, FolderStatusCounts>::new();
         let mut unlinked = FolderStatusCounts::default();
         let mut unknown = FolderStatusCounts::default();
@@ -1483,26 +1536,8 @@ impl Browser {
         }
         let mut counts = BTreeMap::<&std::path::Path, FolderStatusCounts>::new();
         for (&cwd, totals) in &directories {
-            let checkout = linked
-                .iter()
-                .filter(|(_, w)| cwd.starts_with(&w.path))
-                .max_by_key(|(_, w)| w.path.components().count());
-            for ancestor in cwd
-                .ancestors()
-                .take_while(|path| checkout.is_none_or(|(_, w)| path.starts_with(&w.path)))
-            {
+            for ancestor in self.folder_parents.ancestors(cwd) {
                 counts.entry(ancestor).or_default().add(totals);
-            }
-            if let Some((repo, worktree)) = checkout
-                && let Some(main) = repo.worktrees.first()
-            {
-                for path in main
-                    .path
-                    .ancestors()
-                    .filter(|path| !path.starts_with(&worktree.path))
-                {
-                    counts.entry(path).or_default().add(totals);
-                }
             }
         }
         let row = |filter, label, depth| {
@@ -1525,188 +1560,119 @@ impl Browser {
             row(FolderFilter::Unlinked, "Unlinked folders".into(), 0),
             row(FolderFilter::Unknown, "Unknown folders".into(), 0),
         ];
+        let mut linked = BTreeMap::new();
+        for repo in self.repositories.values() {
+            for (index, worktree) in repo.worktrees.iter().enumerate().skip(1) {
+                let rank = self
+                    .worktree_order
+                    .get(&repo.common_dir)
+                    .and_then(|(_, ranks)| ranks.get(worktree.head.as_ref()?))
+                    .copied()
+                    .unwrap_or(usize::MAX);
+                linked.insert(worktree.path.as_path(), (repo, worktree, rank, index));
+            }
+        }
         let mut paths = BTreeSet::new();
-        if let Some(path) = &self.initial_folder {
-            paths.extend(path.ancestors().map(|p| p.to_owned()));
-        }
-        if let Some(root) = &self.focus_root {
-            paths.extend(root.ancestors().map(PathBuf::from));
-        }
         for path in directories
             .keys()
             .copied()
+            .chain(self.initial_folder.iter())
+            .chain(self.focus_root.iter())
             .chain(self.terminal_folders())
+            .chain(
+                self.repositories
+                    .values()
+                    .flat_map(|repo| repo.worktrees.iter().map(|w| &w.path)),
+            )
             .filter(|path| path.is_absolute())
         {
-            paths.extend(path.ancestors().map(PathBuf::from));
-        }
-        for repo in self.repositories.values() {
-            if let Some(main) = repo.worktrees.first() {
-                paths.extend(main.path.ancestors().map(PathBuf::from));
-            }
-            for worktree in &repo.worktrees {
-                paths.insert(worktree.path.clone());
+            for ancestor in self.folder_parents.ancestors(path) {
+                if !paths.insert(ancestor) {
+                    break;
+                }
             }
         }
-        let all_paths = paths.clone();
+        let mut children = BTreeMap::<_, Vec<_>>::new();
         for path in paths {
-            if linked.iter().any(|(_, w)| path.starts_with(&w.path)) {
-                continue;
-            }
-            if path
-                .ancestors()
-                .skip(1)
-                .filter(|p| !p.as_os_str().is_empty())
-                .any(|p| !self.tree_expanded(p))
-            {
-                continue;
-            }
-            let status = match self.folders.get(&path) {
-                Some(FolderStatus::Unlinked) => " [unlinked]",
-                Some(FolderStatus::Inaccessible { .. }) => " [inaccessible]",
-                _ => "",
-            };
-            rows.push(row(
-                FolderFilter::Path(path.clone()),
+            children
+                .entry(self.folder_parents.parent(path))
+                .or_default()
+                .push(path);
+        }
+        for siblings in children.values_mut() {
+            // Linked checkouts precede ordinary folders. Tied commit ranks follow
+            // inventory order, and ordinary siblings retain their path order.
+            siblings.sort_by_key(|path| match linked.get(path) {
+                Some((_, _, rank, index)) => (false, *rank, *index),
+                None => (true, 0, 0),
+            });
+        }
+        let mut stack = if let Some(root) = &self.focus_root {
+            rows.clear();
+            vec![(root.as_path(), 0)]
+        } else {
+            children
+                .get(&None)
+                .into_iter()
+                .flatten()
+                .rev()
+                .map(|&path| (path, 0))
+                .collect()
+        };
+        while let Some((path, depth)) = stack.pop() {
+            let mut label = if let Some((repo, worktree, _, _)) = linked.get(path) {
+                let branch = worktree
+                    .branch
+                    .as_deref()
+                    .map(|name| name.trim_start_matches("refs/heads/").to_owned())
+                    .unwrap_or_else(|| match &worktree.head {
+                        Some(head) => {
+                            format!("detached HEAD {}", head.chars().take(7).collect::<String>())
+                        }
+                        None => "detached HEAD".into(),
+                    });
+                let unavailable = matches!(
+                    self.folders.get(path),
+                    Some(FolderStatus::Unlinked | FolderStatus::Inaccessible { .. })
+                );
+                format!(
+                    "{}{branch}{}{}",
+                    crate::git::WORKTREE_MARKER,
+                    if unavailable { " [unavailable]" } else { "" },
+                    if self.repository_errors.contains_key(&repo.common_dir) {
+                        " [stale]"
+                    } else {
+                        ""
+                    }
+                )
+            } else {
+                let status = match self.folders.get(path) {
+                    Some(FolderStatus::Unlinked) => " [unlinked]",
+                    Some(FolderStatus::Inaccessible { .. }) => " [inaccessible]",
+                    _ => "",
+                };
                 format!(
                     "{}{status}",
                     path.file_name()
                         .unwrap_or(path.as_os_str())
                         .to_string_lossy()
-                ),
-                path.components().count().saturating_sub(1),
-            ));
-            for repo in self.repositories.values().filter(|r| {
-                r.worktrees.first().is_some_and(|w| w.path == path) && r.worktrees.len() > 1
-            }) {
-                if !self.tree_expanded(&path) {
-                    continue;
-                }
-                let depth = path.components().count();
-                let mut worktrees: Vec<_> = repo.worktrees.iter().skip(1).collect();
-                if let Some((_, ranks)) = self.worktree_order.get(&repo.common_dir) {
-                    // Stable sorting preserves inventory order for shared or unloaded heads.
-                    worktrees.sort_by_key(|worktree| {
-                        worktree
-                            .head
-                            .as_ref()
-                            .and_then(|head| ranks.get(head))
-                            .copied()
-                            .unwrap_or(usize::MAX)
-                    });
-                }
-                for worktree in worktrees {
-                    rows.push(row(
-                        FolderFilter::Path(worktree.path.clone()),
-                        format!(
-                            "{}{}{}{}",
-                            crate::git::WORKTREE_MARKER,
-                            worktree
-                                .branch
-                                .as_deref()
-                                .map(|branch| branch.trim_start_matches("refs/heads/").to_owned())
-                                .unwrap_or_else(|| {
-                                    worktree
-                                        .head
-                                        .as_ref()
-                                        .map(|head| {
-                                            format!(
-                                                "detached HEAD {}",
-                                                head.chars().take(7).collect::<String>()
-                                            )
-                                        })
-                                        .unwrap_or_else(|| "detached HEAD".into())
-                                }),
-                            if !matches!(
-                                self.folders.get(&worktree.path),
-                                Some(FolderStatus::Unlinked | FolderStatus::Inaccessible { .. })
-                            ) {
-                                ""
-                            } else {
-                                " [unavailable]"
-                            },
-                            if self.repository_errors.contains_key(&repo.common_dir) {
-                                " [stale]"
-                            } else {
-                                ""
-                            }
-                        ),
-                        depth,
-                    ));
-                    if self.tree_expanded(&worktree.path) {
-                        for child in all_paths
-                            .iter()
-                            .filter(|p| **p != worktree.path && p.starts_with(&worktree.path))
-                        {
-                            if child
-                                .ancestors()
-                                .skip(1)
-                                .take_while(|p| *p != worktree.path)
-                                .any(|p| !self.tree_expanded(p))
-                            {
-                                continue;
-                            }
-                            rows.push(row(
-                                FolderFilter::Path(child.clone()),
-                                child
-                                    .file_name()
-                                    .unwrap_or_default()
-                                    .to_string_lossy()
-                                    .into_owned(),
-                                depth
-                                    + child
-                                        .strip_prefix(&worktree.path)
-                                        .unwrap()
-                                        .components()
-                                        .count(),
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-        let parents: BTreeSet<_> = all_paths
-            .iter()
-            .filter(|path| !linked.iter().any(|(_, w)| w.path == **path))
-            .filter_map(|path| path.parent())
-            .chain(
-                self.repositories
-                    .values()
-                    .filter(|r| r.worktrees.len() > 1)
-                    .filter_map(|r| r.worktrees.first().map(|w| w.path.as_path())),
-            )
-            .collect();
-        for row in &mut rows {
-            if let FolderFilter::Path(path) = &row.filter {
-                row.has_children = parents.contains(path.as_path());
-                if self
-                    .worktree_status
-                    .get(path)
-                    .is_some_and(|s| s.as_ref().is_ok_and(|s| s.dirty()))
-                {
-                    row.label.push_str(" *");
-                }
-            }
-        }
-        if let Some(root) = &self.focus_root {
-            if let Some(index) = rows
-                .iter()
-                .position(|row| row.filter == FolderFilter::Path(root.clone()))
+                )
+            };
+            if self
+                .worktree_status
+                .get(path)
+                .is_some_and(|s| s.as_ref().is_ok_and(|s| s.dirty()))
             {
-                let depth = rows[index].depth;
-                let end = rows
-                    .iter()
-                    .enumerate()
-                    .skip(index + 1)
-                    .find(|(_, row)| row.depth <= depth)
-                    .map_or(rows.len(), |(index, _)| index);
-                rows = rows.drain(index..end).collect();
-                for row in &mut rows {
-                    row.depth -= depth;
-                }
-            } else {
-                rows.clear();
+                label.push_str(" *");
             }
+            let mut folder = row(FolderFilter::Path(path.to_owned()), label, depth);
+            if let Some(descendants) = children.get(&Some(path)) {
+                folder.has_children = true;
+                if self.tree_expanded(path) {
+                    stack.extend(descendants.iter().rev().map(|&child| (child, depth + 1)));
+                }
+            }
+            rows.push(folder);
         }
         rows
     }

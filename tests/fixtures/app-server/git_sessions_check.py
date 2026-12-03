@@ -42,8 +42,11 @@ with tempfile.TemporaryDirectory(prefix='tracr-git-sessions-') as tmp:
     t = Terminal([binary, '--codex-home', tmp, '--codex-bin', str(fake), str(linked)], env)
     def details_show_subject(subject):
         cols = t.dimensions[1]
-        start = t.line(0, 0, cols).find('Commit information')
-        return start >= 0 and subject in t.line(2, start, cols)
+        for row in range(t.dimensions[0]):
+            line = t.line(row, 0, cols)
+            if 'Commit information' in line:
+                return subject in t.line(row + 2, line.index('Commit information'), cols)
+        return False
 
     def select_session_anchor():
         # The cached graph can show focus while navigation is still blocked.
@@ -59,17 +62,16 @@ with tempfile.TemporaryDirectory(prefix='tracr-git-sessions-') as tmp:
                     raise
 
     try:
-        t.expect('Sessions')
+        t.expect('Search')
         t.resize(40, 119)
-        t.send(b'\x1b`')
+        t.workspace_tab('Git')
         t.expect('Running · Task first')
         t.expect('Session anchor')
-        t.send(b'\x1b[1;3C')  # Alt+Right focuses Git from Sessions.
         t.expect_action('Select worktree folder')
         # Zoom uses the same graph, dialogs, and navigation in both layouts.
         t.send(b'z')
         t.expect_action('Restore Git panel')
-        assert t.line(0).startswith('┏Git Worktrees')
+        assert '┏Git Worktrees' in t.text()
         assert '┏Folders' not in t.text() and '┌Folders' not in t.text()
         t.expect('Commit information')
         t.expect('Session anchor')
@@ -80,24 +82,24 @@ with tempfile.TemporaryDirectory(prefix='tracr-git-sessions-') as tmp:
         t.expect('No extended commit message.')
         t.resize(26, 63)
         t.wait(lambda: 'Commit information' not in t.text())
-        t.expect('z Exit zoom')
-        assert t.line(0, 0, 63).startswith('┏Git Worktrees')
+        t.expect_action('Restore Git panel')
+        assert '┏Git Worktrees' in t.text()
         assert 'Session anchor' in t.text()
         t.send(b'i')
-        t.wait(lambda: t.line(0, 0, 63).startswith('┏Commit information'))
+        t.wait(lambda: '┏Commit information' in t.text())
         assert 'Git Worktrees' not in t.text()
         t.expect('No extended commit message.')
         t.send(b'\x1b')
-        t.wait(lambda: t.line(0, 0, 63).startswith('┏Git Worktrees'))
+        t.wait(lambda: '┏Git Worktrees' in t.text())
         assert 'Commit information' not in t.text()
         t.send(b'i')
-        t.wait(lambda: t.line(0, 0, 63).startswith('┏Commit information'))
+        t.wait(lambda: '┏Commit information' in t.text())
         t.resize(40, 119)
-        t.wait(lambda: '┌Git Worktrees' in t.line(0) and '┏Commit information' in t.line(0))
+        t.wait(lambda: '┌Git Worktrees' in t.text() and '┏Commit information' in t.text())
         t.send(b'i')
         t.expect_focus('Git Worktrees')
         t.send(b'i')
-        t.wait(lambda: '┏Commit information' in t.line(0))
+        t.wait(lambda: '┏Commit information' in t.text())
         t.send(b'2')
         t.expect('No file changes in this commit.')
         t.send(b'\t\x1b[F')
@@ -108,7 +110,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-git-sessions-') as tmp:
         t.send(b'\t\x1b[H')
         t.wait(lambda: details_show_subject('Session anchor'))
         t.expect('COMMITTER')
-        t.wait(lambda: t.line(0).startswith('┏Git Worktrees'))
+        t.wait(lambda: '┏Git Worktrees' in t.text())
         assert 'Commit information' in t.text()
         t.expect_action('Restore Git panel')
         for rows, cols in [(50, 180), (30, 90), (40, 119)]:
@@ -117,12 +119,11 @@ with tempfile.TemporaryDirectory(prefix='tracr-git-sessions-') as tmp:
             assert '┏Folders' not in t.text() and '┌Folders' not in t.text()
         t.send(b'\x1b[D')  # Left remains graph scrolling.
         t.expect_action('Restore Git panel')
-        for exit_key in [b'z']:
-            t.send(exit_key)
-            t.wait(lambda: not t.line(0).startswith('┏Git Worktrees'))
-            t.expect_action('Select worktree folder')
-            t.send(b'z')
-            t.expect_action('Restore Git panel')
+        t.send(b'z')
+        t.wait(lambda: 'Exit zoom' not in t.text())
+        t.expect_action('Select worktree folder')
+        t.send(b'z')
+        t.expect_action('Restore Git panel')
         t.expect('z Exit zoom')
         t.send(b'\x1b\x7f')
         t.expect('z Exit zoom')
@@ -144,30 +145,33 @@ with tempfile.TemporaryDirectory(prefix='tracr-git-sessions-') as tmp:
         t.expect('Input · Task first')
         t.expect_action('Open session')
         assert (home/'git-reads').read_text() == count, (count, (home/'git-reads').read_text())
-        t.send(b'\x1b[15~')  # F5 on the Git row resumes the session and opens preview.
+        t.send(b'\x1b[15~')  # Inspect the checkout preview before opening the session.
         t.expect('Set up preview')
+        t.send(b'\x1b')
+        t.wait(lambda: 'Set up preview' not in t.text())
+        t.send(b'\r')
         t.wait(lambda: (home/'launch.json').exists())
         launch = json.loads((home/'launch.json').read_text())
         assert launch['args'] == ['resume', '--cd', str(linked), '-c',
                                   'tui.terminal_title=["session-id"]', '--remote', 'unix://', '--', 'first'], launch
         assert launch['cwd'] == str(linked) and launch['foreground'], launch
-        t.send(b'\x1b[15;2~')  # Shift+F5 exits Attention mode.
         t.expect('FAKE CODING SESSION')
         assert json.loads((home/'launch.json').read_text())['pid'] == launch['pid']
-        # The running terminal stays alive behind full-screen Git.
+        # Reopen the Workspace over the same live child and restore terminal input.
         t.send(b'\x1b`')
         t.expect('Git Worktrees')
-        t.send(b'z')
-        t.expect_action('Restore Git panel')
-        assert 'FAKE CODING SESSION' not in t.text()
-        t.send(b'z\x1b[C')
+        t.expect('╭ Workspace')
+        t.send(b'\x1b3')
+        t.expect_focus('Git Worktrees')
+        t.send(b'\x1b`')
+        t.wait(lambda: '╭ Workspace' not in t.text())
         t.expect('FAKE CODING SESSION')
         assert json.loads((home/'launch.json').read_text())['pid'] == launch['pid']
         t.send(b'x')
-        t.expect('? Actions')
+        t.expect('Task exited: Success')
+        t.workspace_tab('Search')
         t.inspect('ID: first')
-        t.send(b'\x1b`')
-        t.expect_focus('Git Worktrees')
+        t.workspace_tab('Git')
         select_session_anchor()
         t.expect_action('Select worktree folder')
         t.send(b'\x1b[B')

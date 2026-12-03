@@ -5,6 +5,7 @@ from pathlib import Path
 import shutil
 import sys
 import tempfile
+import time
 from pty_support import Terminal
 
 binary = str(Path(sys.argv[1]).resolve())
@@ -37,25 +38,29 @@ with tempfile.TemporaryDirectory(prefix='tracr-reminder-') as directory:
                 # No input or child output is needed to remove the reminder.
                 t.wait(lambda: 'Alt+`' not in t.text(), timeout=4)
                 t.send(b'\x02')
-                t.expect('Open here')
+                t.expect_focus('Search')
                 t.send(b'\r')
                 t.expect('FAKE CODING SESSION')
                 assert 'Alt+`' not in t.text()
             if launch == 1:
                 t.send(b'\x1b`')
-                t.expect_action('Background session')
+                t.expect_focus('Search')
                 assert 'Alt+`' not in t.text()
                 marker = state/'tracr/drawer-shortcut-learned'
                 t.wait(marker.exists)
+                # These are two independent Workspace toggles.
+                time.sleep(.55)
                 t.send(b'\x1b`')
-                t.expect('FAKE CODING SESSION')
+                t.wait(lambda: '╭ Workspace' not in t.text())
                 assert 'Alt+`' not in t.text()
             t.send(b'\x02')
-            t.expect('Open here')
+            t.expect_focus('Search')
             t.send(b'\r')
-            t.expect('FAKE CODING SESSION')
+            t.wait(lambda: '╭ Workspace' not in t.text())
             t.send(b'x')
-            t.expect('Folders')
+            t.wait(lambda: 'FAKE CODING SESSION' not in t.text())
+            t.send(b'\x02')
+            t.expect_focus('Search')
             t.send(b'q')
             t.wait(lambda: t.child.poll() is not None)
             assert t.child.returncode == 0

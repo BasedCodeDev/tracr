@@ -6,6 +6,27 @@ use tracr::{
     providers::{SessionProvider, codex::CodexProvider, fixture::FixtureProvider},
 };
 
+fn workspace_view(tab: usize) -> tracr::tui::View {
+    tracr::tui::View {
+        drawer_open: true,
+        dialog_area: true,
+        workspace_sessions: tab == 1,
+        focus: tab,
+        ..Default::default()
+    }
+}
+
+fn screen_lines(terminal: &ratatui::Terminal<ratatui::backend::TestBackend>) -> Vec<String> {
+    let buffer = terminal.backend().buffer();
+    (0..buffer.area.height)
+        .map(|y| {
+            (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect()
+        })
+        .collect()
+}
+
 fn catalog() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sessions/catalog.json")
 }
@@ -117,7 +138,7 @@ async fn layouts_render_normal_narrow_and_tiny_and_search_keys_are_text() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::{Terminal, backend::TestBackend};
     let mut browser = loaded().await;
-    let mut view = tracr::tui::View::default();
+    let mut view = workspace_view(0);
     for (width, height) in [(140, 40), (60, 20), (8, 2), (1, 1)] {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
@@ -125,12 +146,9 @@ async fn layouts_render_normal_narrow_and_tiny_and_search_keys_are_text() {
             .unwrap();
         if width > 12 {
             assert!(
-                terminal
-                    .backend()
-                    .buffer()
-                    .content
+                screen_lines(&terminal)
                     .iter()
-                    .any(|cell| cell.symbol() == "t")
+                    .any(|row| row.contains("Workspace"))
             );
         }
     }
@@ -154,7 +172,8 @@ async fn layouts_render_normal_narrow_and_tiny_and_search_keys_are_text() {
         &mut view,
         KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
     );
-    assert!(!view.editing);
+    assert!(view.drawer_open && view.editing);
+    assert_eq!(view.search_query, "q");
     assert!(browser.query.is_empty());
     assert!(tracr::browser::safe_text("\x1b[31m").starts_with("\\u{1b}"));
 }
@@ -376,8 +395,10 @@ async fn enter_respects_focus_search_and_pending_preparation() {
     handle_key(
         &mut browser,
         &mut view,
-        KeyEvent::new(KeyCode::Char('`'), KeyModifiers::ALT),
+        KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
     );
+    browser.open_folder("/".into());
+    view.search_selected = browser.selected.clone();
     assert_eq!(
         handle_key(&mut browser, &mut view, enter),
         Action::ResumeSelected
@@ -504,15 +525,21 @@ async fn initial_folder_shows_direct_sessions_and_survives_empty_refresh() {
 }
 
 #[tokio::test]
-async fn enter_keeps_drawer_open_and_escape_returns_to_main() {
+async fn folder_focus_cycles_within_workspace_until_escape() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use tracr::tui::{View, handle_key};
     let mut browser = loaded().await;
     let mut view = View::default();
+    view.terminals.borrow_mut().active = Some(1);
     handle_key(
         &mut browser,
         &mut view,
         KeyEvent::new(KeyCode::Char('`'), KeyModifiers::ALT),
+    );
+    handle_key(
+        &mut browser,
+        &mut view,
+        KeyEvent::new(KeyCode::Char('1'), KeyModifiers::ALT),
     );
     browser.folder = FolderFilter::Unlinked;
     let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
@@ -525,8 +552,12 @@ async fn enter_keeps_drawer_open_and_escape_returns_to_main() {
     assert_eq!(view.focus, 0);
     for code in [KeyCode::Tab, KeyCode::BackTab] {
         handle_key(&mut browser, &mut view, key(code));
-        assert_eq!(view.focus, 0); // No Git repository: only Folders.
+        assert_eq!(view.focus, 0);
+        assert_eq!(browser.folder, FolderFilter::Unlinked);
     }
+    handle_key(&mut browser, &mut view, key(KeyCode::Esc));
+    assert!(view.drawer_open && view.workspace_sessions);
+    assert_eq!(browser.folder, FolderFilter::Unlinked);
     handle_key(&mut browser, &mut view, key(KeyCode::Esc));
     assert!(!view.drawer_open);
     assert_eq!(view.focus, 1);
@@ -567,33 +598,26 @@ fn escape_closes_drawer_and_closes_help_and_cancels_resume() {
     use tracr::tui::{Action, View, handle_key};
     let mut browser = Browser::new(vec![]);
     browser.query = "keep filter".into();
-    {
-        let editing = false;
-        for focus in 0..2 {
-            {
-                let code = KeyCode::Esc;
-                let mut view = View {
-                    focus,
-                    drawer_open: focus == 0,
-                    dialog_area: focus == 0,
-                    editing,
-                    ..View::default()
-                };
-                assert_eq!(
-                    handle_key(
-                        &mut browser,
-                        &mut view,
-                        KeyEvent::new(code, KeyModifiers::NONE)
-                    ),
-                    Action::Continue
-                );
-                assert_eq!(view.focus, 1);
-                assert_eq!(view.editing, editing);
-                assert_eq!(browser.query, "keep filter");
-            }
-        }
-    }
     let escape = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+    let mut workspace = View {
+        focus: 0,
+        drawer_open: true,
+        dialog_area: true,
+        ..View::default()
+    };
+    workspace.terminals.get_mut().active = Some(7);
+    assert_eq!(
+        handle_key(&mut browser, &mut workspace, escape),
+        Action::Continue
+    );
+    assert!(workspace.drawer_open && workspace.workspace_sessions && workspace.editing);
+    assert_eq!(workspace.focus, 1);
+    assert_eq!(
+        handle_key(&mut browser, &mut workspace, escape),
+        Action::Continue
+    );
+    assert!(!workspace.drawer_open);
+    assert_eq!(browser.query, "keep filter");
     let mut view = View {
         focus: 1,
         help: true,
@@ -614,7 +638,7 @@ fn escape_closes_drawer_and_closes_help_and_cancels_resume() {
 }
 
 #[tokio::test]
-async fn search_modal_resumes_the_selected_session_directly() {
+async fn workspace_search_resumes_the_selected_global_result() {
     use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
     use tracr::tui::{Action, View, handle_key};
     let mut browser = loaded().await;
@@ -623,10 +647,15 @@ async fn search_modal_resumes_the_selected_session_directly() {
         ..View::default()
     };
     browser.open_folder("/unrelated".into());
-    let original_folder = browser.folder.clone();
-    let original_selection = browser.selected.clone();
+    view.terminals.get_mut().active = Some(7);
     let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
     handle_key(&mut browser, &mut view, key(KeyCode::Char('/')));
+    let enter = key(KeyCode::Enter);
+    assert_eq!(handle_key(&mut browser, &mut view, enter), Action::Continue);
+    assert!(view.resume_selection.is_none());
+    browser.open_folder("/".into());
+    let original_folder = browser.folder.clone();
+    let original_selection = browser.selected.clone();
     for c in "café".chars() {
         handle_key(&mut browser, &mut view, key(KeyCode::Char(c)));
     }
@@ -649,6 +678,7 @@ async fn search_modal_resumes_the_selected_session_directly() {
         view.search_selected.as_ref(),
         Some(&browser.search_results("")[0].key)
     );
+    handle_key(&mut browser, &mut view, key(KeyCode::Char('/')));
     for c in "Build tracr".chars() {
         handle_key(&mut browser, &mut view, key(KeyCode::Char(c)));
     }
@@ -691,11 +721,11 @@ async fn search_modal_resumes_the_selected_session_directly() {
 }
 
 #[tokio::test]
-async fn modal_search_handles_missing_unknown_and_archived_folders() {
+async fn global_search_handles_missing_unknown_and_archived_folders() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use tracr::tui::{Action, View, handle_key};
     let mut browser = loaded().await;
-    let mut view = View::default();
+
     let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
     assert!(browser.search_results("Archived task").is_empty());
     browser.include_archived = true;
@@ -704,7 +734,9 @@ async fn modal_search_handles_missing_unknown_and_archived_folders() {
         ("No folder recorded", Action::ResumeSelected),
         ("Archived task", Action::OpenRelink),
     ] {
+        let mut view = View::default();
         handle_key(&mut browser, &mut view, key(KeyCode::Char('/')));
+        browser.open_folder("/".into());
         view.search_query = query.into();
         let target = browser.search_results(query)[0].clone();
         assert_eq!(
@@ -718,7 +750,7 @@ async fn modal_search_handles_missing_unknown_and_archived_folders() {
             handle_key(&mut browser, &mut view, key(KeyCode::Esc));
         } else {
             assert_eq!(browser.selected, Some(target.key));
-            assert!(!view.editing);
+            assert!(view.workspace_sessions && view.drawer_open);
             assert_eq!(browser.folder, FolderFilter::Path(target.cwd.unwrap()));
         }
     }
@@ -947,6 +979,7 @@ async fn unlinked_rows_use_explicit_undimmed_labels_and_footer_preserves_primary
         .find(|s| s.cwd.is_some())
         .unwrap();
     let path = session.cwd.clone().unwrap();
+    browser.open_folder(path.clone());
     browser.sources[0]
         .live
         .insert(session.key.clone(), RuntimeStatus::Running);
@@ -966,12 +999,11 @@ async fn unlinked_rows_use_explicit_undimmed_labels_and_footer_preserves_primary
         let unlinked = status == Some(FolderStatus::Unlinked);
         for selected in [false, true] {
             browser.selected = selected.then(|| session.key.clone());
-            for width in [12, 24, 36, 80, 140] {
+            for width in [36, 80, 140] {
                 let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
                 let view = View {
-                    focus: 1,
                     message: Some("Test message".into()),
-                    ..View::default()
+                    ..workspace_view(1)
                 };
                 terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
                 let buffer = terminal.backend().buffer();
@@ -980,8 +1012,8 @@ async fn unlinked_rows_use_explicit_undimmed_labels_and_footer_preserves_primary
                         .map(|col| buffer[(col, row)].symbol())
                         .collect::<String>()
                 };
-                assert!(line(0).contains('?'));
-                assert!(line(23).contains("Test message"));
+                assert!((0..24).any(|y| line(y).contains('?')));
+                assert!((0..24).any(|y| line(y).contains("Test message")));
                 let mut labels = 0;
                 for row in 1..21 {
                     for col in 0..width.saturating_sub(7) {
@@ -1027,8 +1059,10 @@ async fn information_modal_is_requested_pinned_scrollable_and_blocks_browser_act
     handle_key(
         &mut browser,
         &mut view,
-        KeyEvent::new(KeyCode::Char('`'), KeyModifiers::ALT),
+        KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
     );
+    browser.open_folder("/".into());
+    view.search_selected = browser.selected.clone();
     handle_key(&mut browser, &mut view, key(KeyCode::Char('i')));
     assert!(view.info.is_some());
     let folder = browser.folder.clone();
@@ -1063,6 +1097,7 @@ async fn information_modal_is_requested_pinned_scrollable_and_blocks_browser_act
         Action::CopyInformation
     );
     browser.selected = None;
+    view.search_query = "no matching row".into();
     browser
         .details
         .insert(session.key.clone(), Err("Metadata unavailable".into()));
@@ -1085,6 +1120,7 @@ async fn information_modal_is_requested_pinned_scrollable_and_blocks_browser_act
     handle_key(&mut browser, &mut view, key(KeyCode::Char('i')));
     assert!(view.info.is_none());
     browser.selected = selected;
+    view.search_query.clear();
     for close in [KeyCode::Esc, KeyCode::Char('i')] {
         handle_key(&mut browser, &mut view, key(KeyCode::Char('i')));
         assert_eq!(
@@ -1108,25 +1144,17 @@ async fn information_modal_is_requested_pinned_scrollable_and_blocks_browser_act
 #[tokio::test]
 async fn border_hint_and_searchable_menu_follow_focus() {
     use ratatui::{Terminal, backend::TestBackend};
-    use tracr::tui::{View, draw};
+    use tracr::tui::draw;
     let browser = loaded().await;
-    for width in [12, 24, 36, 80, 140, 240] {
+    for width in [36, 80, 140, 240] {
         for focus in [0, 1] {
             let mut terminal = Terminal::new(TestBackend::new(width, 30)).unwrap();
-            let mut view = View {
-                focus,
-                ..View::default()
-            };
-            if focus == 0 {
-                view.drawer_open = true;
-            }
+            let mut view = workspace_view(focus);
             terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
-            let hint_row = if focus == 0 { 29 } else { 0 };
-            let hint: String = (0..width)
-                .map(|col| terminal.backend().buffer()[(col, hint_row)].symbol())
-                .collect();
-            assert_eq!(hint.matches('?').count(), 1);
-            assert!(!hint.contains("Quit") && !hint.contains("Move"));
+            let lines = screen_lines(&terminal);
+            let hints: Vec<_> = lines.iter().filter(|row| row.contains('?')).collect();
+            assert_eq!(hints.len(), 1, "{lines:?}");
+            assert!(!hints[0].contains("Quit") && !hints[0].contains("Move"));
             if width >= 80 {
                 view.help = true;
                 view.help_query = "Move".into();
@@ -1157,7 +1185,7 @@ async fn border_hint_and_searchable_menu_follow_focus() {
 async fn idle_color_is_shared_by_sessions_search_and_info() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::{Terminal, backend::TestBackend, style::Color};
-    use tracr::tui::{View, draw, handle_key};
+    use tracr::tui::{draw, handle_key};
     let mut browser = loaded().await;
     let mut idle = browser.all().into_iter().find(|s| !s.archived).unwrap();
     idle.cwd = Some(PathBuf::from("/project/child"));
@@ -1203,10 +1231,7 @@ async fn idle_color_is_shared_by_sessions_search_and_info() {
         .insert(idle.key.clone(), RuntimeStatus::Idle);
     browser.open_folder(idle.cwd.clone().unwrap());
     browser.selected = Some(idle.key.clone());
-    let mut view = View {
-        focus: 1,
-        ..View::default()
-    };
+    let mut view = workspace_view(1);
     let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
     let pale = Color::Rgb(255, 255, 170);
     for surface in 0..3 {
@@ -1242,40 +1267,31 @@ async fn idle_color_is_shared_by_sessions_search_and_info() {
 #[tokio::test]
 async fn status_uses_one_row_only_when_needed_without_displacing_hint() {
     use ratatui::{Terminal, backend::TestBackend};
-    use tracr::tui::{View, draw};
+    use tracr::tui::draw;
     let browser = loaded().await;
     for width in [36, 140, 240] {
         for focus in [0, 1] {
             let mut terminal = Terminal::new(TestBackend::new(width, 30)).unwrap();
-            let mut view = View {
-                focus,
-                ..View::default()
-            };
+            let mut view = workspace_view(focus);
             for message in [
                 "界".repeat(width as usize),
                 "Long diagnostic ".repeat(30),
                 String::new(),
             ] {
                 view.message = Some(message.clone());
-                if focus == 0 && !view.drawer_open {
-                    view.drawer_open = true;
-                }
                 terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
-                let hint_row = if focus == 1 {
-                    0
-                } else if message.is_empty() {
-                    29
-                } else {
-                    28
-                };
-                let line: String = (0..width)
-                    .map(|col| terminal.backend().buffer()[(col, hint_row)].symbol())
-                    .collect();
-                assert_eq!(line.matches('?').count(), 1);
-                if let Some(first) = message.chars().next() {
+                let lines = screen_lines(&terminal);
+                assert_eq!(lines.iter().filter(|line| line.contains('?')).count(), 1);
+                if !message.is_empty() {
+                    let prefix = if message.starts_with('界') {
+                        "界 "
+                    } else {
+                        "Long diagnostic"
+                    };
                     assert_eq!(
-                        terminal.backend().buffer()[(0, 29)].symbol(),
-                        first.to_string()
+                        lines.iter().filter(|line| line.contains(prefix)).count(),
+                        1,
+                        "{lines:?}"
                     );
                 }
             }
@@ -1367,6 +1383,11 @@ async fn linked_checkout_is_projected_under_repository_and_aggregates_sessions()
         .iter()
         .position(|r| r.filter == FolderFilter::Path("/scratch/feature".into()))
         .unwrap();
+    assert!(
+        !rows
+            .iter()
+            .any(|r| r.filter == FolderFilter::Path("/scratch".into()))
+    );
     assert_eq!(feature, group + 1);
     assert!(rows[feature].label.starts_with("◇ "));
     assert!(!rows.iter().any(|r| r.label.starts_with("Worktrees")));
@@ -1875,7 +1896,7 @@ async fn worktree_labels_and_scope_titles_use_repository_identity() {
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 40)).unwrap();
         terminal
-            .draw(|frame| tracr::tui::draw(frame, &browser, &tracr::tui::View::default()))
+            .draw(|frame| tracr::tui::draw(frame, &browser, &workspace_view(1)))
             .unwrap();
         let text: String = terminal
             .backend()
@@ -1884,7 +1905,7 @@ async fn worktree_labels_and_scope_titles_use_repository_identity() {
             .iter()
             .map(|cell| cell.symbol())
             .collect();
-        assert!(text.contains("Sessions"));
+        assert!(text.contains("┏Search"));
     }
     let rows = browser.folder_rows();
     assert_eq!(
@@ -1955,51 +1976,25 @@ async fn folder_names_use_the_available_width() {
         browser.folder = FolderFilter::Path(path.clone());
         terminal.backend_mut().resize(width, height);
         terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
-        let pane_width = if width >= 120 {
-            let divider = (0..width)
-                .find(|x| terminal.backend().buffer()[(*x, 0)].symbol() == "┓")
-                .unwrap()
-                + 1;
-            assert!(divider <= width * 40 / 100);
-            divider
-        } else {
-            width
-        };
-        let lines = |terminal: &Terminal<TestBackend>| -> Vec<String> {
-            (0..height)
-                .map(|y| {
-                    (0..pane_width)
-                        .map(|x| terminal.backend().buffer()[(x, y)].symbol())
-                        .collect()
-                })
-                .collect()
-        };
-        assert_eq!(
-            terminal.backend().buffer()[(pane_width - 1, 0)].symbol(),
-            "┓"
-        );
-        if width >= 120 {
-            assert_eq!(terminal.backend().buffer()[(pane_width, 0)].symbol(), "┌");
-        }
-        let before = lines(&terminal);
-        let (selected_y, selected) = before
+        let lines = screen_lines(&terminal);
+        let heading = lines.iter().find(|row| row.contains("┏Folders")).unwrap();
+        let right = heading.chars().position(|c| c == '┓').unwrap();
+        let (y, selected) = lines
             .iter()
             .enumerate()
-            .find(|(_, line)| line.starts_with("┃> ") || line.starts_with("│> "))
+            .find(|(_, row)| row.contains("┃> "))
             .unwrap();
         assert!(selected.contains("feature-with-界"), "{selected}");
-        assert!(before[0].contains("Folders"));
-        let track = before.iter().any(|line| line.contains('🮇'));
-        assert_eq!(track, height == 9);
+        let buffer = terminal.backend().buffer();
+        let track = lines.iter().any(|line| line.contains('🮇'));
         assert_eq!(
-            terminal.backend().buffer()[(pane_width - 2 - u16::from(track), selected_y as u16)]
-                .symbol(),
+            buffer[((right - 1 - usize::from(track)) as u16, y as u16)].symbol(),
             "…",
             "{selected}"
         );
         browser.folder = FolderFilter::Unlinked;
         terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
-        let after = lines(&terminal);
+        let after = screen_lines(&terminal);
         let selected_after = after
             .iter()
             .find(|line| line.contains("Unlinked folders"))
@@ -2013,12 +2008,17 @@ async fn folder_names_use_the_available_width() {
 }
 
 #[tokio::test]
-async fn sessions_have_two_columns_of_right_padding() {
+async fn workspace_session_content_stays_inside_the_modal() {
     use ratatui::{Terminal, backend::TestBackend};
-    use tracr::tui::{View, draw};
+    use tracr::tui::draw;
     let mut browser = loaded().await;
-    let mut session = browser.all().into_iter().find(|s| !s.archived).unwrap();
+    let mut session = browser
+        .all()
+        .into_iter()
+        .find(|s| !s.archived && s.cwd.is_some())
+        .unwrap();
     session.title = "Long session title ".repeat(50);
+    browser.open_folder(session.cwd.clone().unwrap());
     browser.begin_refresh();
     browser.apply(Update::Page {
         generation: browser.generation,
@@ -2038,17 +2038,14 @@ async fn sessions_have_two_columns_of_right_padding() {
         for width in [80, 100, 140] {
             let mut terminal = Terminal::new(TestBackend::new(width, 40)).unwrap();
             terminal
-                .draw(|frame| {
-                    draw(
-                        frame,
-                        &browser,
-                        &View {
-                            focus: 1,
-                            ..View::default()
-                        },
-                    )
-                })
+                .draw(|frame| draw(frame, &browser, &workspace_view(1)))
                 .unwrap();
+            let rows = screen_lines(&terminal);
+            assert!(rows.iter().any(|row| row.contains("Workspace")));
+            assert_eq!(
+                rows.iter().any(|row| row.contains("Long session title")),
+                !empty
+            );
             let buffer = terminal.backend().buffer();
             for y in 1..37 {
                 assert_eq!(buffer[(width - 1, y)].symbol(), " ");
@@ -2245,33 +2242,40 @@ async fn focused_folder_ui_shows_scope_and_blocks_navigation_above_root() {
             .collect::<String>()
     };
     assert!(text(&terminal).contains("Folders · /focused/project"));
-    let folder_row = |terminal: &Terminal<TestBackend>| -> String {
-        (1..10)
-            .map(|x| terminal.backend().buffer()[(x, 1)].symbol())
-            .collect()
-    };
-    assert_eq!(folder_row(&terminal), "> project");
+    assert!(text(&terminal).contains("> project"));
     assert!(!text(&terminal).contains("z Exit zoom"));
-    let mut narrow = Terminal::new(TestBackend::new(20, 12)).unwrap();
+    let mut narrow = Terminal::new(TestBackend::new(36, 14)).unwrap();
     narrow.draw(|frame| draw(frame, &browser, &view)).unwrap();
-    assert!(text(&narrow).contains("Folders · …project"));
-    assert_eq!(folder_row(&narrow), "> project");
+    assert!(text(&narrow).contains("> project"));
     handle_key(
         &mut browser,
         &mut view,
         KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE),
     );
     terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
-    assert!(text(&terminal).contains("Search within folder"));
-    assert!(text(&terminal).contains("Within: /focused/project"));
+    assert!(view.workspace_sessions);
+    assert!(text(&terminal).contains("Folder search · New session in /focused/project"));
     handle_key(&mut browser, &mut view, zoom);
     assert_eq!(view.search_query, "z");
     assert!(browser.focus_root.is_some()); // Dialog input must not toggle focus.
+    view.terminals.get_mut().active = Some(7);
     handle_key(
         &mut browser,
         &mut view,
         KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
     );
+    assert!(!view.drawer_open);
+    handle_key(
+        &mut browser,
+        &mut view,
+        KeyEvent::new(KeyCode::Char('`'), KeyModifiers::ALT),
+    );
+    handle_key(
+        &mut browser,
+        &mut view,
+        KeyEvent::new(KeyCode::Left, KeyModifiers::ALT),
+    );
+    assert_eq!(view.focus, 0);
     handle_key(&mut browser, &mut view, zoom);
     assert!(browser.focus_root.is_none());
     terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
@@ -2344,4 +2348,105 @@ test "$*" = "app-server daemon start" && ln -s ../../ready "$CODEX_HOME/app-serv
             1
         );
     }
+}
+
+#[tokio::test]
+async fn nested_worktrees_share_projected_ancestry_for_rows_counts_and_search() {
+    let mut browser = loaded().await;
+    let mut record = browser.all()[0].clone();
+    record.cwd = Some("/elsewhere/inner/src".into());
+    record.archived = false;
+    browser.begin_refresh();
+    browser.apply(Update::Page {
+        generation: browser.generation,
+        source: 0,
+        sessions: vec![record],
+        warnings: vec![],
+    });
+    browser.apply(Update::Finished {
+        generation: browser.generation,
+        source: 0,
+        error: None,
+    });
+
+    install_linked_checkout(&mut browser, "/project", "/external/outer", "outer");
+    install_linked_checkout(
+        &mut browser,
+        "/external/outer/nested",
+        "/elsewhere/inner",
+        "inner",
+    );
+    browser.open_folder("/elsewhere/inner/src".into());
+    let rows = browser.folder_rows();
+    let ancestry = [
+        "/",
+        "/project",
+        "/external/outer",
+        "/external/outer/nested",
+        "/elsewhere/inner",
+        "/elsewhere/inner/src",
+    ];
+    for (depth, path) in ancestry.iter().enumerate() {
+        let matching: Vec<_> = rows
+            .iter()
+            .filter(|row| row.filter == FolderFilter::Path((*path).into()))
+            .collect();
+        assert_eq!(matching.len(), 1, "{path}");
+        let row = matching[0];
+        assert_eq!((row.depth, row.count), (depth, 1));
+        assert_eq!(row.has_children, depth + 1 < ancestry.len());
+        assert_eq!(row.label.starts_with("◇ "), matches!(depth, 2 | 4));
+        browser.select_folder(row.filter.clone());
+        assert_eq!(browser.search_results("").len(), 1, "{path}");
+    }
+    for physical in ["/external", "/elsewhere"] {
+        assert!(!browser.path_in_subtree(Path::new(ancestry[5]), Path::new(physical)));
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row.filter == FolderFilter::Path(physical.into()))
+        );
+    }
+    browser.select_folder(FolderFilter::Path(ancestry[2].into()));
+    browser.toggle_folder_focus();
+    assert_eq!(browser.folder_rows().len(), 4);
+    browser.expanded.remove(Path::new(ancestry[3]));
+    assert_eq!(browser.folder_rows().len(), 2);
+    assert_eq!(browser.search_results("").len(), 1);
+}
+
+fn install_linked_checkout(browser: &mut Browser, main: &str, linked: &str, name: &str) {
+    let wt = |path: &str, branch: &str| tracr::git::Worktree {
+        path: path.into(),
+        head: None,
+        branch: Some(format!("refs/heads/{branch}")),
+        bare: false,
+        locked: false,
+        prunable: false,
+    };
+    browser.install_repository(tracr::git::Repository {
+        common_dir: Path::new(main).join(".git"),
+        git_dir: Path::new(main).join(".git"),
+        worktrees: vec![wt(main, "main"), wt(linked, name)],
+    });
+}
+
+#[test]
+fn mutually_nested_projects_keep_each_checkout_reachable_once() {
+    let mut browser = Browser::new(vec![]);
+    install_linked_checkout(&mut browser, "/a/main", "/b", "b");
+    install_linked_checkout(&mut browser, "/b/main", "/a", "a");
+    browser.open_folder("/b/main".into());
+    let paths: Vec<_> = browser
+        .folder_rows()
+        .into_iter()
+        .filter_map(|row| match row.filter {
+            FolderFilter::Path(path) => Some(path),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        paths,
+        ["/", "/a", "/a/main", "/b", "/b/main"].map(PathBuf::from)
+    );
 }

@@ -6,7 +6,7 @@ use std::{
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 use ratatui::{Frame, layout::Rect, widgets::Paragraph};
 
-use super::{Action, Browser, Command, MenuEntry, OpenSessionPicker, View, attention};
+use super::{Action, Browser, Command, MenuEntry, OpenSessionPicker, View};
 use crate::{
     domain::SessionKey,
     inline_terminal::Manager,
@@ -83,8 +83,7 @@ impl PlatformDiscovery {
     }
 }
 
-/// Shared by manual and Attention navigation. The caller may supply an additional
-/// check for the specific attention item it is acting on.
+/// Revalidate the destination immediately before platform activation.
 pub(super) fn focus_session_destination(
     terminals: &Manager,
     destination: &Destination,
@@ -110,6 +109,12 @@ pub(super) fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
             .and_then(|row| terminals.hosted_session_id(&row.session.key))
     } else {
         match view.context() {
+            1 if view.drawer_open => view.selected_session_terminal.or_else(|| {
+                super::panel_session_key(browser, view)
+                    .ok()
+                    .flatten()
+                    .and_then(|key| terminals.hosted_session_id(&key))
+            }),
             1 => {
                 if terminals.visible {
                     terminals.active
@@ -138,12 +143,12 @@ pub(super) fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
         return Vec::new();
     }
     let section = match view.context() {
-        _ if view.open_sessions.is_some() => "Sessions",
+        _ if view.open_sessions.is_some() => "Open sessions",
         0 => "Folders",
-        1 => "Sessions",
+        1 => "Search",
         _ => "Git",
     };
-    let source = terminals.swap_source(manager_display_with(&terminals, view));
+    let source = terminals.swap_source(manager_display_with(&terminals));
     [
         Some((Command::MoveToSession(id), "Move to")),
         source.map(|source| (Command::SwapSession(id, source), "Swap Here")),
@@ -169,13 +174,10 @@ pub(super) enum OpenOutcome {
     Failed,
 }
 
-pub(super) fn open_local(browser: &mut Browser, view: &mut View, id: u64, previous: Option<u64>) {
+pub(super) fn open_local(browser: &mut Browser, view: &mut View) {
     view.open_sessions = None;
     view.worktree_picker = None;
     view.editing = false;
-    if previous != Some(id) && view.attention.reviewing() {
-        attention::exit(view);
-    }
     view.folder_navigation.selected_child = None;
     view.folder_navigation.return_from_sessions = None;
     super::show_session_terminal(browser, view);
@@ -216,33 +218,66 @@ fn open_with_focus(
     focus: impl FnOnce(&Manager, &Destination) -> Result<(), FocusError>,
 ) -> OpenOutcome {
     let id = target.id;
-    let previous = view.terminals.borrow().active;
     if !view.terminals.borrow().is_hosted() {
         super::open_terminal(view, id);
         if view.message.is_some() {
             return OpenOutcome::Failed;
         }
-        open_local(browser, view, id, previous);
+        open_local(browser, view);
         return OpenOutcome::Opened;
     }
 
     let attachment = view.terminals.borrow_mut().open_existing(target, false);
     match attachment {
         Ok(None) => {
-            open_local(browser, view, id, previous);
+            open_local(browser, view);
             OpenOutcome::Opened
         }
-        Ok(Some(destination)) => match focus(&view.terminals.borrow(), &destination) {
-            Ok(()) => OpenOutcome::Jumped,
-            Err(error) => {
-                view.session_jump_failure = Some(JumpFailure {
-                    target: destination.navigation_target(),
-                    error,
-                    focus: 0,
-                });
-                OpenOutcome::Failed
+        Ok(Some(destination)) => {
+            let handoff = destination
+                .key
+                .clone()
+                .and_then(|selected| super::workspace_transfer::outgoing(browser, view, selected));
+            let transfer = handoff.is_some();
+            let result = {
+                let terminals = view.terminals.borrow();
+                focus(&terminals, &destination).and_then(|()| {
+                    if let Some(state) = handoff
+                        && !terminals
+                            .send_workspace_handoff(destination.clone(), state)
+                            .map_err(|_| FocusError::Platform)?
+                    {
+                        return Err(FocusError::Stale);
+                    }
+                    Ok(())
+                })
+            };
+            match result {
+                Ok(()) => {
+                    if transfer {
+                        if view.terminals.borrow().active.is_some() {
+                            view.toggle_drawer();
+                            super::workspace_transfer::restore_if_closed(browser, view);
+                        } else {
+                            view.show_workspace_tab(1);
+                            view.show_workspace_tab(0);
+                            view.search_query.clear();
+                            view.search_selected = None;
+                        }
+                    }
+                    OpenOutcome::Jumped
+                }
+                Err(error) => {
+                    view.session_jump_failure = Some(JumpFailure {
+                        target: destination.navigation_target(),
+                        error,
+                        retry: transfer,
+                        focus: usize::from(transfer),
+                    });
+                    OpenOutcome::Failed
+                }
             }
-        },
+        }
         Err(error) => open_error(view, error),
     }
 }
@@ -260,11 +295,9 @@ pub(super) fn open_conversation_terminal(
 }
 
 pub(super) fn spectate(browser: &mut Browser, view: &mut View, target: NavigationTarget) {
-    let id = target.id;
-    let previous = view.terminals.borrow().active;
     let result = view.terminals.borrow_mut().spectate(target);
     match result {
-        Ok(()) => open_local(browser, view, id, previous),
+        Ok(()) => open_local(browser, view),
         Err(error) => {
             open_error(view, error);
         }
@@ -292,18 +325,11 @@ pub(super) fn launch(
 }
 
 pub(super) fn manager_display(view: &View) -> Option<u64> {
-    manager_display_with(&view.terminals.borrow(), view)
+    manager_display_with(&view.terminals.borrow())
 }
 
-fn manager_display_with(terminals: &Manager, view: &View) -> Option<u64> {
-    // The owned manager is also used for Git previews and remembers folder views
-    // even when its panel is hidden. A focused Attention review can replace the
-    // terminal cells while the view continues to display the same session.
-    if terminals.visible {
-        terminals.active
-    } else {
-        attention::displayed_review(view).filter(|id| terminals.active == Some(*id))
-    }
+fn manager_display_with(terminals: &Manager) -> Option<u64> {
+    terminals.active.filter(|_| terminals.visible)
 }
 
 pub(super) fn swap(view: &mut View, source: SwapSource, destination: Destination) {
@@ -317,9 +343,6 @@ pub(super) fn swap(view: &mut View, source: SwapSource, destination: Destination
 }
 
 pub(super) fn apply_swap(browser: &mut Browser, view: &mut View, swap: SwappedView) {
-    if view.attention.reviewing() {
-        attention::detach_review(view);
-    }
     let follows_outgoing = |modal: &crate::session_release_ui::Modal| {
         modal
             .pending_target()
@@ -339,16 +362,12 @@ pub(super) fn apply_swap(browser: &mut Browser, view: &mut View, swap: SwappedVi
     view.select_dialog_area(view.drawer_open);
     view.help = false;
     let active = view.terminals.get_mut().active;
-    if let Some(id) = active {
-        open_local(browser, view, id, swap.outgoing);
+    if active.is_some() {
+        open_local(browser, view);
     } else {
         view.open_sessions = None;
         view.worktree_picker = None;
-        view.editing = false;
-        super::show_terminal(view);
-    }
-    if let Some(review) = swap.review {
-        attention::restore_review(browser, view, review);
+        view.show_workspace_tab(0);
     }
     // Opening the incoming terminal can switch from drawer to main dialogs.
     view.help = false;
@@ -400,18 +419,9 @@ pub(super) fn reuse(
     browser: &mut Browser,
     view: &mut View,
     key: &SessionKey,
-    preview: bool,
 ) -> Option<OpenOutcome> {
     let id = view.terminals.borrow().hosted_session_id(key);
     if let Some(id) = id {
-        if preview {
-            super::open_session_terminal(browser, view, id);
-            return Some(if view.message.is_none() {
-                OpenOutcome::Opened
-            } else {
-                OpenOutcome::Failed
-            });
-        }
         return Some(open_key(browser, view, id, Some(key)));
     }
     if super::promote_session_preview(view, key) {
@@ -424,35 +434,53 @@ pub(super) fn reuse(
     None
 }
 
-pub(super) fn finish_resume_preview(browser: &Browser, view: &mut View, key: &SessionKey) {
-    if let Some(owner) = view.checkout_preview_owner(browser)
-        && owner.key.as_ref() == Some(key)
-    {
-        attention::open_preview(view, owner);
-    }
-}
-
 pub struct JumpFailure {
     target: NavigationTarget,
     error: FocusError,
+    retry: bool,
     pub(super) focus: usize,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum JumpAction {
+    Close,
+    Retry,
+    ViewHere,
+}
+
 impl JumpFailure {
-    const BUTTONS: [modal::Button<bool>; 2] = [
-        modal::Button {
-            action: false,
-            label: "Close",
-            enabled: true,
-            primary: false,
-        },
-        modal::Button {
-            action: true,
-            label: "View here",
-            enabled: true,
-            primary: true,
-        },
-    ];
+    const CLOSE: modal::Button<JumpAction> = modal::Button {
+        action: JumpAction::Close,
+        label: "Close",
+        enabled: true,
+        primary: false,
+    };
+    const RETRY: modal::Button<JumpAction> = modal::Button {
+        action: JumpAction::Retry,
+        label: "Retry",
+        enabled: true,
+        primary: true,
+    };
+    const VIEW: modal::Button<JumpAction> = modal::Button {
+        action: JumpAction::ViewHere,
+        label: "View here",
+        enabled: true,
+        primary: false,
+    };
+
+    fn buttons(&self) -> &'static [modal::Button<JumpAction>] {
+        if self.retry {
+            &[Self::CLOSE, Self::RETRY, Self::VIEW]
+        } else {
+            &[
+                Self::CLOSE,
+                modal::Button {
+                    primary: true,
+                    ..Self::VIEW
+                },
+            ]
+        }
+    }
 
     pub(super) fn draw(&self, frame: &mut Frame<'_>) {
         let body = modal::shell(frame, "Could not move to session", 56, 7);
@@ -461,7 +489,7 @@ impl JumpFailure {
             modal::buttons(
                 frame,
                 Rect::new(body.x, body.bottom() - 1, body.width, 1),
-                &Self::BUTTONS,
+                self.buttons(),
                 Some(self.focus),
             );
         }
@@ -478,22 +506,24 @@ pub(super) fn handle_jump_failure(browser: &mut Browser, view: &mut View, key: K
         KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right
             if key.kind == KeyEventKind::Press =>
         {
-            failure.focus = 1 - failure.focus
+            let count = failure.buttons().len();
+            let backward = matches!(key.code, KeyCode::BackTab | KeyCode::Left);
+            failure.focus = (failure.focus + if backward { count - 1 } else { 1 }) % count;
         }
         _ => {
-            let Some(view_here) = modal::activate(key, &JumpFailure::BUTTONS, failure.focus) else {
+            let Some(action) = modal::activate(key, failure.buttons(), failure.focus) else {
                 return;
             };
             let failure = view.session_jump_failure.take().expect("open move dialog");
-            if view_here {
-                let id = failure.target.id;
-                let previous = view.terminals.borrow().active;
+            if action == JumpAction::Retry {
+                open_target(browser, view, failure.target);
+            } else if action == JumpAction::ViewHere {
                 let opened = view
                     .terminals
                     .borrow_mut()
                     .open_existing(failure.target, true);
                 match opened {
-                    Ok(_) => open_local(browser, view, id, previous),
+                    Ok(_) => open_local(browser, view),
                     Err(error) => {
                         open_error(view, error);
                     }
@@ -507,7 +537,7 @@ pub(super) fn handle_jump_failure(browser: &mut Browser, view: &mut View, key: K
 pub(super) mod tests {
     use super::*;
     use crate::{domain::LaunchCommand, terminal_host::tests::with_test_views};
-    use crossterm::event::{Event, KeyModifiers};
+    use crossterm::event::Event;
 
     pub(in crate::tui) fn paired_session(
         test: impl FnOnce(&mut Browser, &mut View, &mut Manager, &LaunchCommand, u64, SessionKey),
@@ -651,32 +681,14 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn manual_and_next_attention_use_the_same_alternate_focus_adapter() {
+    fn manual_switch_uses_the_alternate_focus_adapter() {
         use std::{cell::RefCell, rc::Rc};
 
-        use crate::{
-            attention_queue::AttentionItem, session_focus::test_adapter,
-            terminal_host::AttentionObservation,
-        };
+        use crate::session_focus::test_adapter;
 
         for error in [None, Some(FocusError::Stale), Some(FocusError::Platform)] {
             paired_session(|browser, view, owner, _, id, key| {
                 let owner = Rc::new(RefCell::new(std::mem::take(owner)));
-                assert!(
-                    owner
-                        .borrow()
-                        .publish_attention(
-                            id,
-                            &key,
-                            Some(AttentionObservation {
-                                item: AttentionItem::Completed("review".into()),
-                                first_observed_ns: None,
-                                hosted_waiting_sequence: None,
-                            })
-                        )
-                        .unwrap()
-                );
-
                 let route = |switch: &mut dyn FnMut()| {
                     let registration = if error == Some(FocusError::Platform) {
                         test_adapter::failing_registration()
@@ -721,30 +733,57 @@ pub(super) mod tests {
                     error
                 );
                 assert_eq!(view.terminals.borrow().active, None);
-                assert!(owner.borrow().attention_control(id, &key).is_some());
-
-                route(&mut || attention::next(browser, view));
                 assert_eq!(
-                    view.attention.notice(),
-                    error.map(|_| "No reachable sessions need attention")
+                    owner.borrow().destination(id).unwrap(),
+                    DestinationLookup::Here
                 );
-                assert_eq!(view.terminals.borrow().active, None);
-                assert!(owner.borrow().attention_control(id, &key).is_some());
 
                 if error.is_some() {
                     handle_jump_failure(browser, view, KeyCode::Tab.into());
                     handle_jump_failure(browser, view, KeyCode::Enter.into());
                     assert_eq!(view.terminals.borrow().active, Some(id));
-                    assert!(
-                        view.terminals
-                            .borrow()
-                            .attention_control(id, &key)
-                            .is_none()
+                    assert_eq!(
+                        owner.borrow().destination(id).unwrap(),
+                        DestinationLookup::Here
                     );
-                    assert!(owner.borrow().attention_control(id, &key).is_some());
                 }
             });
         }
+    }
+
+    #[test]
+    fn retired_attention_shortcuts_preserve_the_switcher_and_remote_controller() {
+        use crossterm::event::{KeyEvent, KeyModifiers};
+
+        paired_session(|browser, view, owner, _, id, key| {
+            owner
+                .register_view(Some(
+                    crate::session_focus::test_adapter::ready_registration(),
+                ))
+                .unwrap();
+            view.open_sessions = Some(OpenSessionPicker {
+                selected: Some(key.clone()),
+                ..Default::default()
+            });
+            let remote = view.terminals.borrow().destination(id).unwrap();
+            assert!(matches!(remote, DestinationLookup::Elsewhere(_)));
+            for (code, modifiers) in [
+                (KeyCode::Char('g'), KeyModifiers::ALT),
+                (KeyCode::F(7), KeyModifiers::NONE),
+            ] {
+                assert!(matches!(
+                    super::super::handle_key(browser, view, KeyEvent::new(code, modifiers)),
+                    Action::Continue
+                ));
+                assert!(view.session_jump_failure.is_none());
+                assert_eq!(view.terminals.borrow().active, None);
+                assert_eq!(view.terminals.borrow().destination(id).unwrap(), remote);
+                assert_eq!(
+                    view.open_sessions.as_ref().unwrap().selected.as_ref(),
+                    Some(&key)
+                );
+            }
+        });
     }
 
     #[test]
@@ -891,7 +930,7 @@ pub(super) mod tests {
             assert!(
                 view.terminals
                     .get_mut()
-                    .publish_view(Some(id), None, None)
+                    .publish_view(Some(id), None)
                     .unwrap()
             );
 
@@ -907,257 +946,6 @@ pub(super) mod tests {
                 first.destination(id).unwrap(),
                 DestinationLookup::Elsewhere(_)
             ));
-        });
-    }
-
-    #[test]
-    fn swap_here_moves_pending_review_and_same_running_preview() {
-        use crate::{
-            checkout_preview::ReviewStep, domain::RuntimeStatus,
-            terminal_host::checkout_preview::Command as PreviewCommand,
-        };
-        use std::{
-            fs,
-            path::Path,
-            time::{Duration, Instant},
-        };
-
-        with_test_views(|first, second, first_worker| {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            runtime.block_on(async {
-                let temp = tempfile::tempdir().unwrap();
-                let mut browser = super::super::cleanup_tests::entry_fixture(2, 1);
-                let mut other_browser = super::super::cleanup_tests::entry_fixture(2, 1);
-                let sessions = browser.visible();
-                let mut left = View::default();
-                let mut right = View::default();
-                *left.terminals.get_mut() = first;
-                *right.terminals.get_mut() = second;
-                let mut ids = Vec::new();
-                let mut folders = Vec::new();
-                for (index, (view, session)) in [&mut left, &mut right]
-                    .into_iter()
-                    .zip(&sessions)
-                    .enumerate()
-                {
-                    let folder = temp.path().join(format!("checkout-{index}"));
-                    fs::create_dir(&folder).unwrap();
-                    let git = std::process::Command::new("git")
-                        .args(["init", "--quiet"])
-                        .current_dir(&folder)
-                        .output()
-                        .unwrap();
-                    assert!(git.status.success(), "{:?}", git.stderr);
-                    fs::create_dir(folder.join(".aiproj")).unwrap();
-                    fs::write(
-                        folder.join(".aiproj/launcher"),
-                        "command = [\"/bin/sh\", \"preview.sh\"]",
-                    )
-                    .unwrap();
-                    fs::write(
-                        folder.join("preview.sh"),
-                        r#"
-                        echo "$$" >> child-pids
-                        echo preview-ready
-                        while test ! -e continue-preview; do sleep 0.02; done
-                        echo preview-continued
-                        while :; do sleep 0.02; done
-                    "#,
-                    )
-                    .unwrap();
-                    let manager = view.terminals.get_mut();
-                    manager
-                        .register_view(Some(PlatformRegistration::test_raw(1, "{}")))
-                        .unwrap();
-                    manager.area = Rect::new(0, 0, 80, 20);
-                    manager
-                        .launch(
-                            &LaunchCommand {
-                                executable: "/bin/sleep".into(),
-                                args: vec!["60".into()],
-                                cwd: folder.clone(),
-                                env: Vec::new(),
-                            },
-                            Some(session.key.clone()),
-                            session.title.clone(),
-                        )
-                        .unwrap();
-                    let id = manager.active.unwrap();
-                    manager.publish_display(Some(id)).unwrap();
-                    ids.push(id);
-                    folders.push(folder);
-                }
-
-                left.terminals.get_mut().wake_display_poll();
-                left.terminals.get_mut().poll();
-                browser.set_hosted_sessions(left.terminals.get_mut().hosted_sessions(&browser));
-
-                let mut display =
-                    ratatui::Terminal::new(ratatui::backend::TestBackend::new(88, 28)).unwrap();
-                fn draw_contents(
-                    view: &View,
-                    browser: &Browser,
-                    display: &mut ratatui::Terminal<ratatui::backend::TestBackend>,
-                ) -> String {
-                    display
-                        .draw(|frame| super::super::draw(frame, browser, view))
-                        .unwrap();
-                    display
-                        .backend()
-                        .buffer()
-                        .content()
-                        .iter()
-                        .map(|cell| cell.symbol())
-                        .collect()
-                }
-
-                async fn tick(view: &mut View, browser: &Browser) {
-                    let owner = view.checkout_preview_owner(browser);
-                    view.checkout_preview
-                        .update(
-                            owner.as_ref(),
-                            true,
-                            true,
-                            |_| RuntimeStatus::Idle,
-                            |_, _| None,
-                        )
-                        .await;
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-
-                fn publish(view: &mut View, id: u64, turn: &str) {
-                    let mut review = attention::transfer_review(view, Some(id)).unwrap();
-                    review.turn = Some(turn.into());
-                    assert!(
-                        view.terminals
-                            .get_mut()
-                            .publish_view(Some(id), None, Some(review))
-                            .unwrap()
-                    );
-                }
-
-                for ((view, browser), (&id, turn)) in
-                    [(&mut left, &browser), (&mut right, &other_browser)]
-                        .into_iter()
-                        .zip(ids.iter().zip(["alpha-turn", "beta-turn"]))
-                {
-                    let owner = view.checkout_preview_owner(browser).unwrap();
-                    attention::open_preview(view, owner);
-                    let deadline = Instant::now() + Duration::from_secs(3);
-                    while !view.checkout_preview.has_dialog() {
-                        assert!(Instant::now() < deadline);
-                        tick(view, browser).await;
-                    }
-                    assert!(draw_contents(view, browser, &mut display).contains("What to review"));
-                    assert!(matches!(
-                        attention::transfer_review(view, Some(id)).unwrap().step,
-                        ReviewStep::Confirm(..)
-                    ));
-                    publish(view, id, turn);
-                }
-
-                right.checkout_preview.scroll_to(3);
-                let pending_step = attention::transfer_review(&right, Some(ids[1]))
-                    .unwrap()
-                    .step;
-                publish(&mut right, ids[1], "beta-turn");
-
-                // Bring the first preview up through the normal approval control.
-                let owner = left.checkout_preview_owner(&browser).unwrap();
-                let stale_channel = left
-                    .terminals
-                    .get_mut()
-                    .checkout_preview_channel(&owner)
-                    .unwrap();
-                draw_contents(&left, &browser, &mut display);
-                left.checkout_preview
-                    .input(Event::Key(KeyCode::Enter.into()), |_| RuntimeStatus::Idle);
-                let deadline = Instant::now() + Duration::from_secs(4);
-                while !draw_contents(&left, &browser, &mut display).contains("preview-ready") {
-                    assert!(Instant::now() < deadline);
-                    tick(&mut left, &browser).await;
-                }
-                let pids = |folder: &Path| fs::read_to_string(folder.join("child-pids")).unwrap();
-                let original = pids(&folders[0]);
-                let pid: libc::pid_t = original.trim().parse().unwrap();
-                publish(&mut left, ids[0], "alpha-turn");
-
-                // Open the picker despite the running preview, then use the same Actions entry
-                // a user would select. The other session is still awaiting preview approval.
-                let shortcut = KeyEvent::new(KeyCode::Char('g'), KeyModifiers::ALT);
-                super::super::handle_key(&mut browser, &mut left, shortcut);
-                left.open_sessions.as_mut().unwrap().selected = Some(sessions[1].key.clone());
-                super::super::handle_mapped_key(&mut browser, &mut left, KeyCode::Char('?').into());
-                left.help_query = "swap here".into();
-                super::super::handle_mapped_key(&mut browser, &mut left, KeyCode::Enter.into());
-                assert!(stale_channel.call(PreviewCommand::Stop).is_err());
-                drop(stale_channel);
-                left.checkout_preview.shutdown().await;
-
-                for (view, browser, id, turn) in [
-                    (&mut left, &mut browser, ids[1], "beta-turn"),
-                    (&mut right, &mut other_browser, ids[0], "alpha-turn"),
-                ] {
-                    view.terminals.get_mut().wake_display_poll();
-                    view.terminals.get_mut().poll();
-                    let swapped = view.terminals.get_mut().take_swap().unwrap();
-                    apply_swap(browser, view, *swapped);
-                    assert_eq!(view.terminals.get_mut().active, Some(id));
-                    let review = attention::transfer_review(view, Some(id)).unwrap();
-                    assert_eq!(review.turn.as_deref(), Some(turn));
-                    assert!(
-                        view.terminals
-                            .get_mut()
-                            .publish_view(Some(id), None, Some(review))
-                            .unwrap()
-                    );
-                }
-                assert_eq!(
-                    attention::transfer_review(&left, Some(ids[1]))
-                        .unwrap()
-                        .step,
-                    pending_step
-                );
-                assert!(left.checkout_preview.has_dialog());
-                assert!(
-                    draw_contents(&left, &browser, &mut display)
-                        .contains("Launch checkout preview?")
-                );
-                assert!(!folders[1].join("child-pids").exists());
-                assert!(right.checkout_preview.shows_review(Some(ids[0])));
-                assert!(
-                    draw_contents(&right, &other_browser, &mut display).contains("preview-ready")
-                );
-
-                // Closing the window that launched the preview leaves the receiving owner
-                // in charge of the same child. Ask it to emit another line after that exit.
-                drop(left);
-                first_worker.join().unwrap();
-                fs::write(folders[0].join("continue-preview"), "").unwrap();
-                let deadline = Instant::now() + Duration::from_secs(4);
-                while !draw_contents(&right, &other_browser, &mut display)
-                    .contains("preview-continued")
-                {
-                    assert!(Instant::now() < deadline);
-                    tick(&mut right, &other_browser).await;
-                }
-                assert_eq!(pids(&folders[0]), original);
-                right
-                    .checkout_preview
-                    .review_input(Event::Key(KeyCode::F(5).into()));
-                let deadline = Instant::now() + Duration::from_secs(4);
-                while right.checkout_preview.owns_review(Some(ids[0])) {
-                    assert!(Instant::now() < deadline);
-                    tick(&mut right, &other_browser).await;
-                }
-                // SAFETY: signal zero checks that the reported, reaped child PID is gone.
-                assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
-                assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
-                assert_eq!(pids(&folders[0]), original);
-            });
         });
     }
 
@@ -1212,7 +1000,7 @@ pub(super) mod tests {
             stop.focus_button(1);
             first.publish_display(Some(a)).unwrap();
             second
-                .publish_view(Some(b), stop.stop_confirmation(&stop_key), None)
+                .publish_view(Some(b), stop.stop_confirmation(&stop_key))
                 .unwrap();
             first.wake_display_poll();
             first.poll();
@@ -1279,7 +1067,7 @@ pub(super) mod tests {
                 assert!(
                     view.terminals
                         .get_mut()
-                        .publish_view(Some(id), stop, None)
+                        .publish_view(Some(id), stop)
                         .unwrap()
                 );
             }
@@ -1408,7 +1196,7 @@ pub(super) mod tests {
                 .draw(|frame| super::super::draw(frame, browser, view))
                 .unwrap();
             assert_eq!(view.terminals.borrow().active, Some(id));
-            assert_eq!(manager_display(view), None);
+            assert_eq!(manager_display(view), Some(id));
         });
     }
 }

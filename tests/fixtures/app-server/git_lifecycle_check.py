@@ -92,26 +92,25 @@ os.execv(os.environ['GIT_TEST_REAL'], [os.environ['GIT_TEST_REAL'], *args])
                    GIT_TEST_BLOCK=operation or '')
         size = (48, 119) if action in ('presentation', 'follow', 'progressive', 'expansion-quit') else (80, 240)
         terminal = Terminal([binary, '--codex-home', str(home), '--codex-bin', str(executable), str(linked)],
-                            env, start_in_sessions=False, keep_project_prompt=True, size=size)
+                            env, start_tab=None, keep_project_prompt=True, size=size)
         try:
-            terminal.wait(terminal.drawer_focused)
+            terminal.expect('╭ Workspace')
             if operation != 'directory':
                 # Only the directory fault blocks the project check. Complete the setup
                 # interaction before testing unrelated shortcuts in the other cases.
                 terminal.expect('Create agent project?')
                 terminal.send(b'\x1b')
                 terminal.wait(lambda: 'Create agent project?' not in terminal.text())
+            # Starting without a session leaves Workspace over an empty terminal.
             terminal.send(b'\x1b')
-            terminal.wait(lambda: not terminal.drawer_focused())
-            terminal.expect('Task first')
-            # Open navigation without giving up the main session workspace.
-            terminal.send(b'\x1b`')
             terminal.expect_focus('Folders')
+            if operation != 'directory':
+                terminal.workspace_tab('Git')
             if action == 'presentation':
                 terminal.expect('[remote: origin/main]')
                 terminal.expect('[tag: light]'); terminal.expect('[tag: release]')
                 terminal.expect('[HEAD]'); terminal.expect('[◇ feature]')
-                terminal.send(b'\tl')
+                terminal.send(b'l')
                 terminal.expect_action('Commit information')
                 terminal.send(b'r')
                 terminal.wait(lambda: 'loading more' not in terminal.text())
@@ -122,7 +121,7 @@ os.execv(os.environ['GIT_TEST_REAL'], [os.environ['GIT_TEST_REAL'], *args])
                 return
             if action == 'follow':
                 terminal.expect('[HEAD] History 099'); terminal.expect('[◇ feature]')
-                terminal.send(b'\t\x1b[A')
+                terminal.send(b'\x1b[A')
                 oid = subprocess.check_output([real_git, '-C', str(project), 'rev-parse', 'HEAD~199'], env=env).decode().strip()[:7]
                 terminal.expect_selected_commit(subprocess.check_output([real_git, '-C', str(project), 'show', '-s', '--format=%s', oid], env=env).decode().strip())
                 (home / 'gate-refresh').touch()
@@ -135,12 +134,14 @@ os.execv(os.environ['GIT_TEST_REAL'], [os.environ['GIT_TEST_REAL'], *args])
                 terminal.send(b'f')
                 terminal.expect('[HEAD]')
                 terminal.expect_selected_commit('History 099')
-                terminal.send(b'\x1b[Z');terminal.expect_focus('Folders')
-                terminal.send(b'z')  # Reveal the main checkout outside the focused worktree.
+                terminal.workspace_tab('Folders')
                 terminal.send(b'\x1b[A')
+                terminal.workspace_tab('Git')
                 terminal.expect('[HEAD] History 299')
                 terminal.expect(f'[{main_branch}]')
+                terminal.workspace_tab('Folders')
                 terminal.send(b'l\x1b[B')  # Expand the project and select its linked worktree.
+                terminal.workspace_tab('Git')
                 terminal.expect('[HEAD] History 099')
                 terminal.expect('[◇ feature]')
                 terminal.finish()
@@ -148,7 +149,7 @@ os.execv(os.environ['GIT_TEST_REAL'], [os.environ['GIT_TEST_REAL'], *args])
             if action in ('progressive', 'expansion-quit'):
                 terminal.expect('History 299')
                 terminal.expect('[HEAD]'); terminal.expect('[◇ feature]')
-                terminal.send(b'\t\x1b[F')
+                terminal.send(b'\x1b[F')
                 if action == 'expansion-quit':
                     terminal.wait(lambda: bool(list(home.glob('pending-*'))))
                 else:
@@ -184,23 +185,19 @@ os.execv(os.environ['GIT_TEST_REAL'], [os.environ['GIT_TEST_REAL'], *args])
             else:
                 terminal.expect('◇ feature')
                 terminal.expect('Lifecy')
-                terminal.expect_focus('Folders')
-                terminal.send(b'\t')
                 terminal.expect_action('Commit information')
-                terminal.send(b'\x1b`')
-                terminal.expect_focus('Sessions')
+                terminal.workspace_tab('Search')
                 terminal.send(b'?')
                 terminal.expect('Open session')
                 terminal.send(b'?')
                 terminal.wait(lambda: 'Actions & shortcuts' not in terminal.text())
-                terminal.send(b'\x1b`')
+                terminal.workspace_tab('Git')
                 terminal.expect('Lifecy')
                 terminal.resize(8, 80)
                 terminal.expect('Git')
                 terminal.resize(80, 240)
                 terminal.expect('Lifecy')
-                terminal.send(b'\t')
-                terminal.expect_focus('Folders')  # Tab already focuses Folders.
+                terminal.workspace_tab('Folders')
                 terminal.send(b'\r')
                 terminal.expect('Task first')
             pids = [int(p.name.split('-')[1]) for p in home.glob('pending-*')]
@@ -210,7 +207,9 @@ os.execv(os.environ['GIT_TEST_REAL'], [os.environ['GIT_TEST_REAL'], *args])
                     # Resume independently resolves the checkout to choose its daemon.
                     # Let that new probe finish while the original discovery is blocked.
                     resume_directory.touch()
-                terminal.send(b'\x1b`\r' if operation else b'\r')
+                terminal.send(b'\x02')
+                terminal.expect('Task first')
+                terminal.send(b'\r')
                 terminal.wait(lambda: (home / 'launch.json').exists())
                 resume_directory.unlink(missing_ok=True)
                 launch = json.loads((home / 'launch.json').read_text())
@@ -219,21 +218,25 @@ os.execv(os.environ['GIT_TEST_REAL'], [os.environ['GIT_TEST_REAL'], *args])
                 # Inline sessions keep discovery and filesystem monitoring alive.
                 terminal.expect('FAKE CODING SESSION')
                 terminal.send(b'\x1b`')
-                terminal.expect_focus('Folders')
+                terminal.workspace_tab('Folders')
                 assert os.tcgetpgrp(terminal.master) == terminal.child.pid
                 if action == 'walkthrough':
                     # Preserve the selected folder while removing its Git registration.
                     (linked / '.git').unlink()
                     git('worktree', 'prune', '--expire', 'now')
-                mark = len(terminal.output)
                 terminal.send(b'\x1b`x')
-                terminal.wait(lambda: b'Sessions' in terminal.output[mark:])
+                terminal.expect('Task exited: Success')
+                terminal.workspace_tab('Search')
                 terminal.expect('Task first')
                 if action == 'walkthrough':
+                    terminal.workspace_tab('Folders')
                     terminal.wait(lambda: '─ ◇ feature' not in terminal.text())
                 else:
-                    terminal.send(b'\x1b`')  # Reopening resumes visible-history reads.
-                    terminal.expect_focus('Folders')
+                    if operation == 'history':
+                        terminal.workspace_tab('Git')
+                    else:
+                        terminal.workspace_tab('Folders')
+                        terminal.send(b'r')
                     terminal.wait(lambda: len(list(home.glob('pending-*'))) > len(pids))
                 terminal.send(b'q')
             elif action == 'sigterm':

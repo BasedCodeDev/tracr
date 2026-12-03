@@ -1,5 +1,5 @@
 //! The overlay owns input and history for one running preview.
-use super::{markdown::Markdown, transfer::ReviewNotes};
+use super::markdown::Markdown;
 use crate::{
     browser::{Browser, SourceSpec},
     domain::SessionKey,
@@ -43,25 +43,6 @@ pub(super) struct Review {
 }
 
 impl Review {
-    pub(super) fn notes(&self) -> ReviewNotes {
-        match &self.summary {
-            Summary::Pending | Summary::Loading(_) => ReviewNotes::Loading,
-            Summary::Ready(notes) => {
-                ReviewNotes::Ready(notes.as_ref().map(|(source, _)| source.clone()))
-            }
-        }
-    }
-
-    pub(super) fn restore(scroll: u16, notes: ReviewNotes) -> Self {
-        let mut review = Self::default();
-        review.scroll = scroll;
-        review.summary = match notes {
-            ReviewNotes::Loading => Summary::Pending,
-            ReviewNotes::Ready(notes) => Self::loaded(notes),
-        };
-        review
-    }
-
     fn loaded(notes: Option<String>) -> Summary {
         Summary::Ready(notes.map(|source| {
             let markdown = Markdown::parse(&source);
@@ -177,7 +158,13 @@ impl Review {
             .min(self.scroll_limit.get());
     }
 
-    pub fn draw(&self, frame: &mut Frame<'_>, title: &str, branch: Option<&str>) {
+    pub fn draw(
+        &self,
+        frame: &mut Frame<'_>,
+        title: &str,
+        branch: Option<&str>,
+        dismissible: bool,
+    ) {
         let heading = "Preview running";
         self.stop_area.set(Rect::default());
         self.summary_area.set(Rect::default());
@@ -189,7 +176,15 @@ impl Review {
         let compact_width = shell_content_width(width, 0);
         if compact_width < STOP_WIDTH || max_height < 4 {
             let inner = modal::shell(frame, heading, width, max_height.min(3));
-            modal::static_body(frame, inner, "F5 stop");
+            modal::static_body(
+                frame,
+                inner,
+                if dismissible {
+                    "Esc hide · F5 stop"
+                } else {
+                    "F5 stop"
+                },
+            );
             return;
         }
 
@@ -275,6 +270,12 @@ impl Review {
             frame.render_widget(self.paragraph(reply.width), reply);
         }
         modal::buttons(frame, footer, &[STOP], Some(0));
+        if dismissible && footer.width >= STOP_WIDTH + 10 {
+            frame.render_widget(
+                Paragraph::new("Esc hide").style(Style::default().fg(Color::Gray)),
+                Rect { width: 8, ..footer },
+            );
+        }
         self.stop_area.set(Rect::new(
             footer.right() - STOP_WIDTH,
             footer.y,
@@ -337,7 +338,7 @@ mod tests {
                     .add_modifier(Modifier::BOLD | Modifier::REVERSED);
                 frame.render_widget(Paragraph::new("Codex").style(bright), frame.area());
                 modal::draw_overlay(frame, background, None, |frame| {
-                    review.draw(frame, "Update review flow", Some("topic"));
+                    review.draw(frame, "Update review flow", Some("topic"), false);
                 });
             })
             .unwrap();
@@ -446,7 +447,7 @@ mod tests {
     }
 
     #[test]
-    fn both_attention_dialogs_style_only_the_reply() {
+    fn both_preview_dialogs_style_only_the_reply() {
         use crate::checkout_preview::{
             dialogs::{Confirmation, Dialog},
             settings::{Scope, test_checkout},
@@ -463,7 +464,7 @@ mod tests {
                 terminal
                     .draw(|frame| {
                         if running {
-                            review.draw(frame, "**Title**", Some("feature"));
+                            review.draw(frame, "**Title**", Some("feature"), false);
                         } else {
                             dialog.draw_review(
                                 frame,

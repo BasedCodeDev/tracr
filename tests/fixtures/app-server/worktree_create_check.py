@@ -7,9 +7,10 @@ import subprocess
 import sys
 import tempfile
 import time
-from pty_support import Terminal
+from pty_support import Terminal, fixture_daemon
 
 binary = str(Path(sys.argv[1]).resolve())
+
 def open_worktree(terminal, expected='Starting commit:', menu=False):
     # Discovery can invalidate ownership between a rendered shortcut and a key.
     # Retry only opening this non-mutating form; never retry creation.
@@ -55,13 +56,13 @@ with tempfile.TemporaryDirectory(prefix='tracr-create-worktree-') as directory:
     fake = home / 'fake'
     shutil.copyfile(Path(__file__).with_name('fake.py'), fake)
     fake.chmod(0o755)
+    fixture_daemon(home)
     (home / 'fake.json').write_text(json.dumps({'read_cwd': str(project)}))
-    t = Terminal([binary, '--codex-home', str(home), '--codex-bin', str(fake), str(project)], env)
+    t = Terminal([binary, '--codex-home', str(home), '--codex-bin', str(fake), str(project)], env, start_tab='Folders')
     try:
-        t.expect('Sessions')
+        t.expect('Search')
         t.resize(80, 119)  # Full-width graph keeps commit subjects visible.
-        t.send(b'\x1b`')
-        t.expect('Second creation commit')
+        t.expect_focus('Folders')
         # Folders menu and keyboard use the same action; escape before execution is inert.
         t.expect_focus('Folders')
         open_worktree(t, menu=True)
@@ -79,25 +80,32 @@ with tempfile.TemporaryDirectory(prefix='tracr-create-worktree-') as directory:
         t.resize(22, 70)
         t.expect('>[ Create worktree ]')
         t.send(b'\r')
-        t.expect('Worktree created.')
+        t.expect('FAKE CODING SESSION')
+        t.send(b'\x1b`')
         created = project / '.worktrees/feature/from-folder'
+        assert json.loads((home / 'launch.json').read_text())['cwd'] == str(created)
         assert git(created, 'rev-parse', 'HEAD') == head
         assert git(project, 'status', '--porcelain') == ''
         assert not (project / '.gitignore').exists()
         # New worktree is selected in Folders, and its HEAD is followed.
         t.resize(60, 100)
-        t.expect('─ ◇ feature/from-folder')
+        t.expect_focus('Folders')
+        t.workspace_tab('Git')
+        t.expect('Second creation commit')
         # The old commit text remains visible during navigation. Wait
         # for the destination's HEAD label before interacting with its history.
         t.expect('[HEAD]');t.expect('[◇ feature/from-folder]')
-        t.send(b'\x1b[Z\x1b[B')
+        t.send(b'\x1b[B')
         t.expect_selected_commit(git(project, 'show', '-s', '--format=%s', first))
         open_worktree(t)
         t.expect(first[:8])
         t.send(b'from-history\r\r\r')
-        t.expect('Worktree created.')
         history = project / '.worktrees/from-history'
-        t.wait(lambda: history.exists())
+        t.wait(lambda: history.exists() and json.loads((home / 'launch.json').read_text())['cwd'] == str(history))
+        t.wait(lambda: '╭ Workspace' not in t.text())
+        t.send(b'\x1b`')
+        t.workspace_tab('Git')
+        assert json.loads((home / 'launch.json').read_text())['cwd'] == str(history)
         assert git(history, 'rev-parse', 'HEAD') == first
         assert not (created / '.worktrees').exists()
         # Wait for refreshed ownership before opening the next operation.
@@ -120,12 +128,11 @@ with tempfile.TemporaryDirectory(prefix='tracr-create-worktree-') as directory:
     wrapper.write_text('#!/usr/bin/env python3\nimport os, sys\nif "--version" in sys.argv:\n print("git version 2.47.0")\nelse:\n os.execv(' + repr(real_git) + ', [' + repr(real_git) + '] + sys.argv[1:])\n')
     wrapper.chmod(0o755)
     old_env = {**env, 'PATH': str(bindir) + os.pathsep + env['PATH']}
-    t = Terminal([binary, '--codex-home', str(home), '--codex-bin', str(fake), str(project)], old_env)
+    t = Terminal([binary, '--codex-home', str(home), '--codex-bin', str(fake), str(project)], old_env, start_tab='Folders')
     try:
-        t.expect('Sessions')
+        t.expect('Search')
         t.resize(80, 119)
-        t.send(b'\x1b`')
-        t.expect('Second creation commit')
+        t.expect_focus('Folders')
         # The menu snapshots availability while Git discovery is still updating.
         # This case checks version gating; the retrying shortcut waits for ownership.
         t.expect_focus('Folders');open_worktree(t, expected='requires Git 2.48 or newer')

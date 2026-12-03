@@ -7,11 +7,32 @@ import sys
 import tempfile
 from pty_support import Terminal
 
+def expect_creation_folder(terminal, folder):
+    # Long scratch paths wrap inside the modal while the workspace stays visible behind it.
+    def shown():
+        terminal.text()
+        rows, columns = terminal.dimensions
+        for row in range(rows):
+            line = ''.join(terminal.cells.get((row, col), ' ') for col in range(columns))
+            left = line.find('╭ New session ')
+            if left >= 0:
+                right = line.find('╮', left)
+                if right < 0:
+                    return False
+                body = ''.join(terminal.cells.get((y, x), '') for y in range(row + 1, rows)
+                               for x in range(left + 1, right))
+                return ''.join(('Folder:' + str(folder)).split()) in ''.join(body.split())
+        return False
+    terminal.wait(shown)
+
+
 binary = str(Path(sys.argv[1]).resolve())
 with tempfile.TemporaryDirectory(prefix='tracr-create-') as directory:
     root = Path(directory)
     project = root/'empty project $'
     project.mkdir()
+    destination = root/'undiscovered'
+    destination.mkdir()
     state = root/'state'
     config = root/'config.toml'
     config.write_text('')
@@ -25,115 +46,135 @@ with tempfile.TemporaryDirectory(prefix='tracr-create-') as directory:
     args = [binary, '--config', str(config), '--codex-bin', str(fake)]
     for home in homes:
         args += ['--codex-home', str(home)]
-    env = {**os.environ, 'XDG_STATE_HOME': str(state)}
-    t = Terminal(args+[str(project)], env)
+    env = {**os.environ, 'XDG_STATE_HOME': str(state), 'GIT_CEILING_DIRECTORIES': str(root)}
+    t = Terminal(args+[str(project)], env, start_tab='Folders')
     try:
-        t.expect('Create new session')
-        assert 'All sessions' not in t.text()
-        t.send(b'\x1b`'); t.expect_focus('Folders')
+        t.expect_focus('Folders')
+        t.send(b'\x02')
+        t.expect('New session in ' + str(project))
         t.send(b'n')
-        t.expect('Choose harness')
-        t.wait(lambda: not t.drawer_focused())
+        t.expect('╭ New session ')
+        expect_creation_folder(t, project)
         t.send(b'\x1b')
-        t.wait(lambda: 'Choose harness' not in t.text())
+        t.wait(lambda: '╭ New session ' not in t.text())
         assert not any((h/'launch.json').exists() for h in homes)
-        assert t.line(0).startswith('┌Folders')
-        t.expect('Create new session')
-        t.send(b'\x1b`');t.expect_focus('Folders')
-        t.action('Create new session');t.expect('Choose harness')
+        t.action('Create new session')
+        t.expect('╭ New session ')
         t.send(b'\x1b[B\r')
-        t.wait(lambda: (homes[1]/'launch.json').exists())
+        t.expect('FAKE CODING SESSION')
         launch = json.loads((homes[1]/'launch.json').read_text())
         assert launch['args'] == ['--cd', str(project), '--approve-for-me',
                                   '-c', 'tui.terminal_title=["session-id"]'], launch
         assert launch['cwd'] == str(project) and launch['home'] == str(homes[1]) and launch['foreground'], launch
         assert not (homes[0]/'launch.json').exists()
-        t.expect('FAKE CODING SESSION')
         t.wait(lambda: (homes[1]/'terminal-size.json').exists() and json.loads((homes[1]/'terminal-size.json').read_text())['columns'] == 240)
         saved = state/'tracr/browser-state.json'
         assert json.loads(saved.read_text())['folder'] == str(project)
         t.send(b'x')
-        t.wait(lambda: 'exited: Success' in t.text())
-        t.expect('New session')
-        t.inspect('ID: created')
-        assert '> New session' in t.text()
-        t.send(b'\x1b[F')
-        t.expect('[ Create new session · n ]')
-        t.send(b'\r')
-        t.expect('Choose harness')
-        t.send(b'\x1b');t.wait(lambda:'Choose harness' not in t.text())
-        t.send(b'\x1b[A')
-        t.expect('> New session')
+        t.expect_focus('Folders')
+        t.send(b'\x02')
+        t.expect('New session in ' + str(project))
         t.send(b'n')
-        t.expect('Choose harness')
-        t.send(b'\x1b');t.wait(lambda:'Choose harness' not in t.text())
+        t.expect('╭ New session ')
+        expect_creation_folder(t, project)
+        t.send(b'\x1b')
+        t.wait(lambda: '╭ New session ' not in t.text())
         t.finish()
     finally:
         t.close()
-    # A single configured harness creates directly even in a nonempty folder.
     (homes[1]/'launch.json').unlink()
-    single=[binary,'--config',str(config),'--codex-bin',str(fake),'--codex-home',str(homes[1]),str(project)]
-    t=Terminal(single,env)
+    single = [binary, '--config', str(config), '--codex-bin', str(fake), '--codex-home', str(homes[1])]
+    t = Terminal(single+[str(project)], env)
     try:
-        t.inspect('ID: created')
-        t.send(b'\x1b[F')
-        t.expect('[ Create new session · n ]')
-        t.send(b'\r')
-        t.wait(lambda:(homes[1]/'launch.json').exists())
+        t.expect('New session in ' + str(project))
+        t.create_session()
+        t.expect('FAKE CODING SESSION')
         launch=json.loads((homes[1]/'launch.json').read_text())
-        assert launch['args'] == ['--cd', str(project), '--approve-for-me',
-                                  '-c', 'tui.terminal_title=["session-id"]']
+        assert launch['args'][:3] == ['--cd', str(project), '--approve-for-me']
         assert launch['cwd'] == str(project)
-        t.expect('FAKE CODING SESSION')
-        assert 'Choose harness' not in t.text()
-        t.wait(lambda: not t.drawer_focused())
-        t.wait(lambda:json.loads((homes[1]/'terminal-size.json').read_text())['columns']==240)
-        t.send(b'x');t.wait(lambda:'exited: Success' in t.text() and 'FAKE CODING SESSION' not in t.text())
-        t.inspect('ID: created')
-        # Folder Return resumes the sole session directly.
+        t.send(b'x')
+        t.expect_focus('Folders')
+        t.send(b'\x02')
+        t.expect('New session in ' + str(project))
         (homes[1]/'launch.json').unlink()
-        t.send(b'\x1b`');t.expect_focus('Folders');t.send(b'\r')
-        t.wait(lambda:(homes[1]/'launch.json').exists())
-        resumed=json.loads((homes[1]/'launch.json').read_text())
-        assert 'resume' in resumed['args'], resumed
+        t.wait(lambda: '> New session' in t.text() and 'refreshing' not in t.text())
+        t.send(b'\r')
+        t.wait(lambda: (homes[1]/'launch.json').exists() or 'Wait for this source to finish loading' in t.text())
+        if not (homes[1]/'launch.json').exists():
+            t.inspect('ID: created')
+            t.send(b'\r')
+            t.wait(lambda: (homes[1]/'launch.json').exists())
+        assert 'resume' in json.loads((homes[1]/'launch.json').read_text())['args']
         t.expect('FAKE CODING SESSION')
-        t.wait(lambda:json.loads((homes[1]/'terminal-size.json').read_text())['columns']==240)
-        t.send(b'x');t.wait(lambda:'exited: Success' in t.text() and 'FAKE CODING SESSION' not in t.text())
+        t.send(b'x')
+        t.expect_focus('Folders')
+        t.send(b'\x02')
+        t.expect('New session in ' + str(project))
+        def choose_destination():
+            t.send(b'n')
+            t.expect('╭ New session ')
+            expect_creation_folder(t, project)
+            t.send(b'\t')
+            t.expect('>[ Choose folder… ]')
+            t.send(b'\r')
+            t.expect('╭ Choose folder ')
+            t.send(b'\x15' + str(destination).encode())
+            t.expect(destination.name)
+            t.send(b'\r')
+            t.expect('>[ Use this folder ]')
+            t.send(b'\r')
+            expect_creation_folder(t, destination)
 
-        t.inspect('ID: created')
-        t.send(b'\x1b`');t.expect_focus('Folders')
+        choose_destination()
+        t.send(b'\x1b')
+        t.wait(lambda: '╭ New session ' not in t.text())
+        t.expect('New session in ' + str(project))
+        t.expect('> New session')
+        choose_destination()
         fake.chmod(0o644)
         try:
-            t.send(b'n');t.expect('Could not start session:')
-            t.wait(lambda: not t.drawer_focused())
+            t.send(b'\r')
+            t.expect('Could not start session')
+            expect_creation_folder(t, destination)
         finally:
             fake.chmod(0o755)
+        t.send(b'\r')
+        t.expect('FAKE CODING SESSION')
+        launch = json.loads((homes[1]/'launch.json').read_text())
+        assert launch['cwd'] == str(destination), launch
+        assert json.loads(saved.read_text())['folder'] == str(destination)
+        t.send(b'x')
+        t.expect_focus('Folders')
         t.finish()
-    finally:t.close()
-    # Plain invocation restores the folder; explicit path overrides it.
-    for extra, expected in [([], 'ID: created'), ([str(root/'missing')], 'Create new session')]:
-        t = Terminal(args+extra, env)
+    finally:
+        t.close()
+    for extra, expected in [([], destination), ([str(root/'missing')], root/'missing')]:
+        t = Terminal(single+extra, env)
         try:
-            t.inspect(expected) if expected.startswith('ID:') else t.expect(expected)
+            t.expect('New session in ' + str(expected))
             if extra:
-                t.send(b'\r\r')
+                t.create_session()
                 t.expect('Cannot create a session')
+                t.send(b'\x1b')
+                t.wait(lambda: '╭ New session ' not in t.text())
             t.finish()
         finally:
             t.close()
     assert json.loads(saved.read_text())['folder'] == str(root/'missing')
-    # First launch uses the caller cwd, and a corrupt file falls back nonfatally.
     for content in [None, 'invalid']:
         if content is None:
             saved.unlink()
         else:
             saved.write_text(content)
-        t = Terminal(args, env, start_in_sessions=False)
+        t = Terminal(args, env, start_tab='Folders')
         try:
-            t.expect('Create new session')
-            if content: t.expect('Invalid browser state')
+            t.expect_focus('Folders')
+            if content:
+                t.expect('Invalid browser state')
+            t.send(b'\x02')
+            t.expect('New session in ' + os.getcwd())
             t.finish()
         finally:
             t.close()
         assert json.loads(saved.read_text())['folder'] == os.getcwd()
-    print('creation, source picker, refresh selection and startup state: passed')
+    print('Workspace session creation, configuration, resume, failure and startup folder passed')

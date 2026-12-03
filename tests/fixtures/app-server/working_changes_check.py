@@ -117,10 +117,11 @@ os.execv(git, [git, *args])
 
     def details_text():
         rows, cols = terminal.dimensions
-        start = terminal.line(0, 0, cols).find('Working changes')
-        if start < 0:
+        position = locate('┏Working changes') or locate('┌Working changes')
+        if position is None:
             return ''
-        lines = (terminal.line(row, start, cols).strip('│┃ ') for row in range(1, rows - 1))
+        top, start = position
+        lines = (terminal.line(row, start, cols).strip('│┃ ') for row in range(top + 1, rows - 1))
         return ' '.join(' '.join(lines).split())
 
     def expect_details(text):
@@ -153,7 +154,7 @@ os.execv(git, [git, *args])
 
     try:
         terminal.resize(40, 119)
-        terminal.send(b'\x1b`')
+        terminal.workspace_tab('Git')
         for checkout in (main, linked, peer):
             terminal.expect(label(checkout))
 
@@ -171,7 +172,7 @@ os.execv(git, [git, *args])
         assert heading.endswith('/peer'), heading
         assert all('○' in terminal.line(row) for row in (locate(label(main))[0], linked_row, peer_row))
 
-        terminal.send(b'\x1b[1;3C')
+        terminal.workspace_tab('Git')
         terminal.expect_focus('Git Worktrees')
         terminal.send(b'\x1b[F')
         expect_selected_node(peer)
@@ -218,7 +219,7 @@ os.execv(git, [git, *args])
         expect_details('Untracked > peer-only.txt')
         (root / 'delay-status').unlink()
         terminal.send(b'i')
-        terminal.wait(lambda: '┏Working changes' in terminal.line(0))
+        terminal.wait(lambda: '┏Working changes' in terminal.text())
         expect_details('Untracked > peer-only.txt')
         assert 'mixed.txt' not in details_text()
         terminal.send(b'\r')

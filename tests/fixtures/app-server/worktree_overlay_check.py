@@ -34,11 +34,11 @@ with tempfile.TemporaryDirectory(prefix='tracr-worktree-overlay-') as directory:
         terminal.send(b'\r')
         terminal.expect('FAKE CODING SESSION')
 
-        def label(value, framed=False):
+        def label(value):
             def matches():
                 row = terminal.line(0, 0, terminal.dimensions[1])
                 has_frame = any(heading in row for heading in ('┏ Codex ━ ', '┌ Codex ─ '))
-                return has_frame == framed and row.endswith(value)
+                return not has_frame and row.endswith(value)
 
             terminal.wait(matches)
 
@@ -67,8 +67,10 @@ with tempfile.TemporaryDirectory(prefix='tracr-worktree-overlay-') as directory:
         git(checkout, 'switch', 'feature/overlay')
         label('feature/overlay')
         terminal.send(b'\x1b`')
-        label('feature/overlay', framed=True)
-        terminal.send(b'\x1b`')
+        terminal.expect('╭ Workspace')
+        terminal.wait(fullscreen_size)
+        terminal.send(b'\x1b')
+        terminal.wait(lambda: '╭ Workspace' not in terminal.text())
         label('feature/overlay')
         terminal.resize(30, 45)
         terminal.wait(fullscreen_size)

@@ -41,6 +41,7 @@ pub enum FocusError {
 trait FocusAdapter {
     fn registration_version(&self) -> u16;
     fn discover(&self) -> Result<String, FocusError>;
+    #[cfg(test)]
     fn supports_payload(&self, payload: &str) -> bool;
     fn focus(
         &self,
@@ -82,6 +83,7 @@ pub(crate) fn recognizes_registration(registration: &PlatformRegistration) -> bo
 }
 
 /// Check the adapter's schema without contacting the compositor or multiplexer.
+#[cfg(test)]
 pub(crate) fn supports_registration(registration: &PlatformRegistration) -> bool {
     adapter_for(registration).is_some_and(|adapter| adapter.supports_payload(&registration.payload))
 }
@@ -684,6 +686,7 @@ mod linux {
             discover_current()
         }
 
+        #[cfg(test)]
         fn supports_payload(&self, payload: &str) -> bool {
             decode(payload).is_ok()
         }

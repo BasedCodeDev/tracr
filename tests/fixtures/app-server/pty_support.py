@@ -73,7 +73,7 @@ def stop_terminal_host():
 
 
 class Terminal:
-    def __init__(self, command, env=None, *, start_in_sessions=True, keep_project_prompt=False,
+    def __init__(self, command, env=None, *, start_tab='Search', keep_project_prompt=False,
                  size=(80, 240)):
         self.state = tempfile.TemporaryDirectory(prefix='tracr-pty-state-')
         self.master, self.slave = pty.openpty()
@@ -89,12 +89,16 @@ class Terminal:
         self._startup_frame_pending = not keep_project_prompt
         self._auto_dismiss_project_prompt = not keep_project_prompt
         self._dismissing_project_prompt = False
-        # Most interaction fixtures exercise Sessions first. Startup coverage opts
-        # out so it can verify the real initial drawer and its focus explicitly.
-        if start_in_sessions:
-            self.wait(lambda: self.drawer_focused())
-            self.send(b'\x1b')
-            self.wait(lambda: not self.drawer_focused())
+        # Fixtures select their starting pane through the UI. Startup tests use None.
+        if start_tab:
+            self.expect('╭ Workspace')
+            if start_tab == 'Search':
+                self.send(b'\x02')
+            elif start_tab == 'Folders':
+                self.send(b'\x1b1')
+            else:
+                raise ValueError(start_tab)
+            self.expect_focus(start_tab)
     def resize(self, rows, cols):
         changed = getattr(self, 'dimensions', None) != (rows, cols)
         self.dimensions = (rows, cols)
@@ -176,10 +180,14 @@ class Terminal:
                         return
                     raise RuntimeError('terminal EOF before expected state')
                 self.output.extend(data)
-                if (self._startup_frame_pending or self._auto_dismiss_project_prompt
-                        or self._dismissing_project_prompt) and data.endswith((b'\x1b[?25l', b'\x1b[?25h')):
+                # A visible child cursor can be repositioned after the visibility
+                # sequence. Once Escape is sent, inspect subsequent screen updates
+                # until the prompt actually disappears.
+                if self._dismissing_project_prompt or (
+                        (self._startup_frame_pending or self._auto_dismiss_project_prompt)
+                        and data.endswith((b'\x1b[?25l', b'\x1b[?25h'))):
                     screen = self.text()
-                    if self._startup_frame_pending and 'Folders' in screen:
+                    if self._startup_frame_pending and '╭ Workspace' in screen:
                         self._startup_frame_pending = False
                     visible = 'Create agent project?' in screen
                     if visible and self._auto_dismiss_project_prompt:
@@ -220,6 +228,33 @@ class Terminal:
         offset = next(i for i, row in enumerate(items()) if title in row)
         self.send(b'\x1b[B' * offset)
         self.wait(lambda: any('> ' in row and title in row for row in items()))
+    def workspace_tab(self, tab):
+        self.expect('╭ Workspace')
+        pane = 'Git Worktrees' if tab == 'Git' else tab
+        retry_at = 0
+        def select():
+            nonlocal retry_at
+            screen = self.text()
+            if '┏' + pane in screen:
+                return True
+            # Git discovery may enable its fixed tab after the first frame.
+            if time.monotonic() >= retry_at:
+                for row in range(self.dimensions[0]):
+                    line = ''.join(self.cells.get((row, col), ' ') for col in range(self.dimensions[1]))
+                    if tab == 'Folders':
+                        marker = '▸'
+                        selectable = marker in line
+                    else:
+                        marker = tab
+                        selectable = 'Search' in line and 'Git' in line
+                    if selectable:
+                        col = line.index(marker) + 1
+                        self.send(f'\x1b[<0;{col};{row + 1}M\x1b[<0;{col};{row + 1}m'.encode())
+                        retry_at = time.monotonic() + .3
+                        break
+            return False
+        self.wait(select)
+
     def expect_focus(self, pane):
         self.wait(lambda: '┏' + pane in self.text() and self.output.endswith((b'\x1b[?25l', b'\x1b[?25h')))
     def expect_action(self, label, present=True):
@@ -238,8 +273,13 @@ class Terminal:
         self.wait(lambda: self.text().count(label) >= 2)
         self.send(b'\r')
 
+    def create_session(self):
+        self.send(b'n')
+        self.expect('╭ New session ')
+        self.send(b'\r')
+
     def inspect(self, expected):
-        self.expect('Sessions')
+        self.expect('╭ Workspace')
         self.wait(lambda: all(marker not in self.text() for marker in ('Loading', 'refreshing', 'Fetching metadata')) and '? Actions' in self.text())
         self.send(b'i')
         self.expect('Session information')

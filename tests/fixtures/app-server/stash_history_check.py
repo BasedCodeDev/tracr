@@ -28,9 +28,9 @@ with tempfile.TemporaryDirectory(prefix='tracr-stash-history-') as directory:
     fixture.write_text(json.dumps({'sessions': [session]}))
     terminal = Terminal([binary, 'browse', '--fixture', str(fixture), str(project)], env)
     try:
-        terminal.expect('Sessions')
+        terminal.expect('Search')
         terminal.resize(80, 119)  # Keep complete stash labels visible.
-        terminal.send(b'\x1b`')
+        terminal.workspace_tab('Git')
         terminal.expect('Stash fixture base')
         (project/'tracked').write_text('first')
         git('stash', 'push', '-m', 'Older saved work')
@@ -44,7 +44,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-stash-history-') as directory:
         assert '▣' in terminal.text()
         assert 'index on main' not in terminal.text()
         assert 'untracked files on main' not in terminal.text()
-        terminal.send(b'\x1b[1;3B\x1b[H')
+        terminal.send(b'\x1b[H')
         terminal.expect_action('Describe saved stash')
         terminal.send(b'\r')
         terminal.expect('Saved stash stash@{0}')

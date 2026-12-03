@@ -216,9 +216,8 @@ def main():
                           '--codex-bin', codex, str(launch_project)]
         terminal = Terminal(launch_command, env)
         terminal.expect('Create new session')
-        terminal.send(b'\x1b`')
-        terminal.expect_focus('Folders')
-        terminal.send(b'n')
+        terminal.workspace_tab('Folders')
+        terminal.create_session()
         terminal.expect('OpenAI Codex')
         terminal.send(b'Synthetic Tracr launch status test.\r')
         terminal.wait(received.is_set)
@@ -229,8 +228,8 @@ def main():
                              '--codex-bin', codex, str(launch_project)], env)
         for window in (terminal, observer):
             window.expect('Running')
-            window.send(b'O')
-            window.expect('Open sessions')
+            window.send(b'\x1b~')
+            window.expect('Open sessions (')
             window.expect('Running ·')
         ids = owner.call('thread/loaded/list', {'limit': 100})['data']
         loaded = [
@@ -266,10 +265,9 @@ def main():
 
         expect_row(terminal, 'Synthetic Tracr launch status test.', 'Running')
         expect_row(observer, 'Synthetic Tracr launch status test.', 'Running')
-        observer.send(b'O')
-        observer.wait(lambda: 'Open sessions' not in observer.text())
-        observer.send(b'\x1b`')
-        observer.expect_focus('Folders')
+        observer.send(b'\x1b')
+        observer.wait(lambda: 'Open sessions (' not in observer.text())
+        observer.workspace_tab('Folders')
         expect_row(observer, 'Synthetic Tracr launch status test.', None)
         expect_row(observer, 'Synthetic Tracr launch status test.', 'Running')
 
@@ -285,8 +283,8 @@ def main():
         terminal.send(b'\x1b[3~')
         stop_selected_session(terminal)
         terminal.expect('No open sessions')
-        terminal.send(b'g')
-        terminal.wait(lambda: 'Open sessions' not in terminal.text())
+        terminal.send(b'\x1b~')
+        terminal.workspace_tab('Search')
         terminal.inspect(f"ID: {launched['id']}")
         terminal.send(b'\r')
         terminal.expect('OpenAI Codex')
@@ -320,7 +318,7 @@ def main():
         terminal.send(b'\x02')
         terminal.expect('Enter Open')
         assert 'Open here · Enter Open' not in terminal.text()
-        terminal.send(b'g')
+        terminal.send(b'\x1b~')
         terminal.expect('Open sessions (1)')
         expect_row(terminal, 'Switched Codex conversation.', 'Running')
         assert f'Running · {name}' not in terminal.text()

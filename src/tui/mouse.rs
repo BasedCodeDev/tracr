@@ -1,6 +1,6 @@
 //! Mouse routing uses only geometry and identities from the last completed draw.
 use super::{Action, FolderFilter, FolderPaneRow};
-use super::{Browser, Command, View, attention, execute_command, preview_runtime};
+use super::{Browser, Command, View, execute_command};
 use crate::domain::SessionKey;
 use crossterm::event::{Event, MouseButton, MouseEvent, MouseEventKind as Kind};
 use ratatui::layout::Rect;
@@ -20,10 +20,11 @@ pub(super) enum Target {
     Disclosure(FolderFilter),
     Subagents(Box<Target>),
     Git(PathBuf, crate::git_sessions::Selection),
-    Divider(Split, Rect),
+    Divider(Rect),
     GitPane,
     FolderPane,
     Drawer,
+    WorkspaceTab(usize),
     Search(SessionKey),
     Menu(Command),
     Worktree(PathBuf),
@@ -38,7 +39,6 @@ pub(super) enum Target {
     GitCommand(Command),
     Terminal(u64),
     Preview(SessionKey),
-    Attention(attention::Control),
     Actions,
     Bindings,
     Dialog(super::DialogOwner, crate::modal::Control, u64),
@@ -256,60 +256,36 @@ impl HitMap {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Split {
-    Drawer,
-    Folders,
-    Details,
-}
 #[derive(Default)]
-pub struct Splits {
-    drawer: Option<(u16, u16)>,
-    folders: Option<(u16, u16)>,
-    details: Option<(u16, u16)>,
-}
-impl Split {
-    pub(super) fn size(self, splits: &Splits, total: u16, default: u16) -> u16 {
-        let saved = match self {
-            Self::Drawer => splits.drawer,
-            Self::Folders => splits.folders,
-            Self::Details => splits.details,
-        };
-        let Some((value, whole)) = saved else {
+pub struct DetailsSplit(Option<(u16, u16)>);
+
+impl DetailsSplit {
+    pub(super) fn size(&self, total: u16, default: u16) -> u16 {
+        let Some((value, whole)) = self.0 else {
             return default;
         };
-        self.clamp(
+        Self::clamp(
             ((u32::from(value) * u32::from(total)) / u32::from(whole)) as u16,
             total,
         )
     }
-    fn clamp(self, value: u16, total: u16) -> u16 {
-        let (left, right) = match self {
-            Self::Folders => (3, 4),
-            Self::Details => (12, 38),
-            Self::Drawer => (22, 22),
-        };
-        let left = left.min(total / 2);
-        let right = right.min(total - left);
+
+    fn clamp(value: u16, total: u16) -> u16 {
+        let left = 12.min(total / 2);
+        let right = 38.min(total - left);
         value.clamp(left, total - right)
     }
-    fn set(self, splits: &mut Splits, area: Rect, event: MouseEvent) {
-        let (at, size) = match self {
-            Self::Folders => (event.row.saturating_sub(area.y), area.height),
-            _ => (event.column.saturating_sub(area.x), area.width),
-        };
-        let ratio = Some((self.clamp(at.saturating_add(1), size), size.max(1)));
-        match self {
-            Self::Drawer => splits.drawer = ratio,
-            Self::Folders => splits.folders = ratio,
-            Self::Details => splits.details = ratio,
-        }
+
+    fn set(&mut self, area: Rect, event: MouseEvent) {
+        let at = event.column.saturating_sub(area.x).saturating_add(1);
+        self.0 = Some((Self::clamp(at, area.width), area.width.max(1)));
     }
 }
+
 #[derive(Default)]
 pub(super) struct Router {
     hits: HitMap,
-    split: Option<(Split, Rect)>,
+    split: Option<Rect>,
     thumb: Option<(Surface, Rect, u16)>,
     armed: Option<Target>,
     down: Option<Target>,
@@ -363,11 +339,11 @@ impl Router {
         {
             self.thumb = None;
         }
-        if let Some((split, area)) = self.split
+        if let Some(area) = self.split
             && !hits
                 .targets
                 .iter()
-                .any(|(_, t)| *t == Target::Divider(split, area))
+                .any(|(_, t)| *t == Target::Divider(area))
         {
             self.split = None;
         }
@@ -410,10 +386,10 @@ impl Router {
         browser: &mut Browser,
         view: &mut View,
     ) -> Option<Action> {
-        if let Some((split, area)) = self.split {
+        if let Some(area) = self.split {
             match event.kind {
                 Kind::Drag(MouseButton::Left) | Kind::Up(MouseButton::Left) => {
-                    split.set(&mut view.splits, area, event);
+                    view.details_split.set(area, event);
                     if matches!(event.kind, Kind::Up(_)) {
                         self.split = None;
                     }
@@ -470,6 +446,20 @@ impl Router {
             }
         }
         let hit = self.hits.hit(event);
+        if event.kind == Kind::Down(MouseButton::Left)
+            && view.drawer_open
+            && view.context() == 0
+            && !view.modal_open()
+            && matches!(
+                hit,
+                Some(Target::Dialog(super::DialogOwner::Search, ..) | Target::Search(_))
+            )
+        {
+            view.show_workspace_tab(1);
+            // The content moves when the tree collapses. Avoid activating a different row on release.
+            self.clear_click();
+            return Some(Action::Continue);
+        }
         if let Some(armed) = self.armed.take() {
             if hit == Some(&armed) {
                 match event.kind {
@@ -487,11 +477,11 @@ impl Router {
                         }
                         if let Target::Search(key) = armed {
                             if view.dialog_owner() == Some(super::DialogOwner::Search)
-                                && browser
-                                    .search_results(&view.search_query)
+                                && super::search_rows(browser, view)
                                     .iter()
                                     .any(|session| session.key == key)
                             {
+                                view.search_selected = Some(key.clone());
                                 return Some(super::open_conversation(browser, view, key));
                             }
                             return Some(Action::Continue);
@@ -547,23 +537,25 @@ impl Router {
             self.pressed = None;
         }
         match target {
-            Some(Target::Divider(split, area)) if event.kind == Kind::Down(MouseButton::Left) => {
+            Some(Target::Divider(area)) if event.kind == Kind::Down(MouseButton::Left) => {
                 self.clear_click();
-                self.split = Some((split, area));
+                self.split = Some(area);
+                Some(Action::Continue)
+            }
+            Some(Target::WorkspaceTab(tab)) if event.kind == Kind::Down(MouseButton::Left) => {
+                view.show_workspace_tab(tab);
+                if tab == 0
+                    && let Some(focus) = view.actions_focus_mut()
+                {
+                    *focus = false;
+                }
                 Some(Action::Continue)
             }
             Some(Target::Drawer) if event.kind == Kind::Down(MouseButton::Left) => {
                 Some(execute_command(Command::ToggleDrawer, browser, view))
             }
             Some(Target::PreviewCommand(edit)) if event.kind == Kind::Down(MouseButton::Left) => {
-                if edit {
-                    if let Some(owner) = view.checkout_preview_owner(browser) {
-                        view.checkout_preview.press(owner, true);
-                    }
-                    Some(Action::Continue)
-                } else {
-                    Some(super::preview_shortcut(browser, view))
-                }
+                Some(super::preview_shortcut(browser, view, edit))
             }
             Some(Target::GitCommand(command))
                 if event.kind == Kind::Down(MouseButton::Left) && view.git_zoomed =>
@@ -634,6 +626,13 @@ impl Router {
                 Some(Action::Continue)
             }
             Some(Target::Actions) if event.kind == Kind::Down(MouseButton::Left) => {
+                if view.drawer_open {
+                    if view.context() == 1 {
+                        view.search_control = 8;
+                    } else if let Some(focus) = view.actions_focus_mut() {
+                        *focus = true;
+                    }
+                }
                 super::open_help(browser, view);
                 Some(Action::Continue)
             }
@@ -643,10 +642,6 @@ impl Router {
                 {
                     view.binding_editor = None;
                 }
-                Some(Action::Continue)
-            }
-            Some(Target::Attention(control)) if event.kind == Kind::Down(MouseButton::Left) => {
-                attention::click(control, browser, view);
                 Some(Action::Continue)
             }
             Some(Target::Preview(key))
@@ -739,10 +734,7 @@ fn dialog_control(target: &Target, browser: &mut Browser, view: &mut View) -> Op
         }
         Preview => {
             if view.checkout_preview.focus_mouse_control(control) && button {
-                view.checkout_preview
-                    .input(Event::Key(key.into()), |owner| {
-                        preview_runtime(browser, owner)
-                    });
+                view.checkout_preview.input(Event::Key(key.into()));
             }
             return Some(Action::Continue);
         }
@@ -754,7 +746,9 @@ fn dialog_control(target: &Target, browser: &mut Browser, view: &mut View) -> Op
         }
         Help => view.help_control = if button { i + 1 } else { 0 },
         Search => {
-            if matches!(control, DeepSearch) {
+            if view.drawer_open && view.context() == 1 && button {
+                view.search_control = i + 6;
+            } else if matches!(control, DeepSearch) {
                 browser.deep_search = !browser.deep_search;
                 view.search_selected = None;
                 view.search_control = 3;
@@ -783,13 +777,15 @@ fn dialog_control(target: &Target, browser: &mut Browser, view: &mut View) -> Op
                 m.caret[i] = caret;
             }
         }
-        FolderMove | Relink => {
+        ChooseFolder | FolderMove | Relink => {
             if matches!(control, Button(_, "Continue recovery")) {
                 key = crossterm::event::KeyCode::Char('u');
             } else if matches!(control, Button(0, "Cancel" | "Close" | "Back")) {
                 key = crossterm::event::KeyCode::Esc;
             }
-            let picker = if *owner == FolderMove {
+            let picker = if *owner == ChooseFolder {
+                Some(&mut view.creation_destination.as_mut()?.picker)
+            } else if *owner == FolderMove {
                 let m = view.folder_move.as_mut()?;
                 if m.plan.is_some() {
                     m.action_back = i == 0;
@@ -899,14 +895,20 @@ fn select_target(target: &Target, browser: &mut Browser, view: &mut View) -> boo
         None
     };
     if let Some(drawer) = drawer {
-        if view.drawer_open != drawer {
-            view.toggle_drawer();
-        }
         if view.modal_open() {
             return false;
         }
         if drawer {
-            view.drawer_git = matches!(target, Target::Git(..) | Target::GitPane);
+            view.show_workspace_tab(if matches!(target, Target::Git(..) | Target::GitPane) {
+                2
+            } else {
+                0
+            });
+        } else if view.drawer_open && !view.workspace_sessions {
+            view.show_workspace_tab(1);
+        }
+        if let Some(focus) = view.actions_focus_mut() {
+            *focus = false;
         }
         view.git_details_focused = false;
         view.normalize_focus();
@@ -922,7 +924,19 @@ fn select_target(target: &Target, browser: &mut Browser, view: &mut View) -> boo
             view.selected_session_terminal = None;
             view.session_create_folder = Some(folder.clone());
         }
-        Target::Session(key) if browser.visible().iter().any(|s| s.key == *key) => {
+        Target::Session(key)
+            if if view.drawer_open && view.workspace_sessions {
+                super::search_rows(browser, view)
+                    .iter()
+                    .any(|s| s.key == *key)
+            } else {
+                browser.visible().iter().any(|s| s.key == *key)
+            } =>
+        {
+            if view.drawer_open && view.workspace_sessions {
+                view.search_control = 4;
+                view.search_selected = Some(key.clone());
+            }
             view.session_create_folder = None;
             browser.selected = Some(key.clone());
             view.selected_session_terminal = None;
@@ -1014,7 +1028,9 @@ fn select_target(target: &Target, browser: &mut Browser, view: &mut View) -> boo
             view.help_control = 0;
         }
         Target::Path(path, worktrees) => {
-            let fields = if let Some(m) = &mut view.folder_move {
+            let fields = if let Some(destination) = &mut view.creation_destination {
+                Some((&mut destination.picker, &mut destination.input))
+            } else if let Some(m) = &mut view.folder_move {
                 m.picker.as_mut().map(|picker| (picker, &mut m.input))
             } else if let Some(m) = &mut view.relink {
                 m.picker.as_mut().map(|picker| (picker, &mut m.input))
@@ -1057,12 +1073,55 @@ mod tests {
     }
 
     #[test]
+    fn directory_selector_and_content_tabs_have_independent_click_targets() {
+        let mut browser = entry_fixture(2, 1);
+        super::super::select_git_fixture(&mut browser, "/synthetic/repo");
+        for width in [60, 180] {
+            let mut view = View::default();
+            view.show_workspace_tab(2);
+            let mut display = Terminal::new(TestBackend::new(width, 32)).unwrap();
+            let mut router = Router::default();
+            let collapsed = render(&mut display, &browser, &view);
+            let target = |hits: &HitMap, tab| {
+                hits.targets
+                    .iter()
+                    .find(|(_, target)| *target == Target::WorkspaceTab(tab))
+                    .unwrap()
+                    .0
+            };
+            let selector = target(&collapsed, 0);
+            let search = target(&collapsed, 1);
+            let git = target(&collapsed, 2);
+            assert_eq!((search.x, search.y), (selector.right() + 1, selector.y));
+            assert_eq!((search.width, git.width, git.x - search.right()), (6, 6, 1));
+            router.publish(collapsed, &mut view);
+            router.dispatch(
+                event(Kind::Down(MouseButton::Left), selector.x, selector.y),
+                &mut browser,
+                &mut view,
+            );
+            assert_eq!((view.context(), view.content_tab()), (0, 2));
+            let expanded = render(&mut display, &browser, &view);
+            let search = target(&expanded, 1);
+            assert!(search.y > selector.y + 1);
+            router.publish(expanded, &mut view);
+            router.dispatch(
+                event(Kind::Down(MouseButton::Left), search.x, search.y),
+                &mut browser,
+                &mut view,
+            );
+            assert_eq!((view.context(), view.content_tab()), (1, 1));
+        }
+    }
+
+    #[test]
     fn wheel_track_and_thumb_share_the_drawn_list_without_selecting_another_row() {
         let mut browser = entry_fixture(30, 1);
         let mut view = View::default();
+        view.show_workspace_tab(1);
         let selected = browser.selected.clone();
         let original_focus = view.context();
-        let mut display = Terminal::new(TestBackend::new(90, 24)).unwrap();
+        let mut display = Terminal::new(TestBackend::new(90, 46)).unwrap();
         let mut router = Router::default();
         router.publish(render(&mut display, &browser, &view), &mut view);
         let metrics = |router: &Router| {
@@ -1185,65 +1244,57 @@ mod tests {
         let mut wide = Terminal::new(TestBackend::new(160, 40)).unwrap();
         let mut compact = Terminal::new(TestBackend::new(85, 25)).unwrap();
         let left = MouseButton::Left;
-        for split in [Split::Drawer, Split::Folders, Split::Details] {
-            if split == Split::Details {
-                view.drawer_git = true;
-                view.git_zoomed = true;
-                view.normalize_focus();
-            }
-            router.publish(render(&mut wide, &browser, &view), &mut view);
-            let (edge, owner) = router
-                .hits
-                .targets
-                .iter()
-                .find_map(|(r, t)| match t {
-                    Target::Divider(id, owner) if *id == split => Some((*r, *owner)),
-                    _ => None,
-                })
-                .unwrap();
-            let press = event(
+        view.drawer_git = true;
+        view.git_zoomed = true;
+        view.normalize_focus();
+        router.publish(render(&mut wide, &browser, &view), &mut view);
+        let (edge, owner) = router
+            .hits
+            .targets
+            .iter()
+            .find_map(|(r, t)| match t {
+                Target::Divider(owner) => Some((*r, *owner)),
+                _ => None,
+            })
+            .unwrap();
+        let press = event(
+            Kind::Down(left),
+            edge.x + edge.width / 2,
+            edge.y + edge.height / 2,
+        );
+        assert_eq!(router.hits.hit(press), Some(&Target::Divider(owner)));
+        router.dispatch(press, &mut browser, &mut view);
+        router.dispatch(event(Kind::Drag(left), 0, 0), &mut browser, &mut view);
+        let (total, min, other) = (owner.width, 12, 38);
+        assert_eq!(view.details_split.size(total, 0), min);
+        router.publish(render(&mut wide, &browser, &view), &mut view);
+        router.dispatch(
+            event(Kind::Up(left), u16::MAX, u16::MAX),
+            &mut browser,
+            &mut view,
+        );
+        assert_eq!(view.details_split.size(total, 0), total - other);
+        assert!(router.split.is_none());
+        router.publish(render(&mut wide, &browser, &view), &mut view);
+        let edge = router
+            .hits
+            .targets
+            .iter()
+            .find(|(_, t)| *t == Target::Divider(owner))
+            .unwrap()
+            .0;
+        router.dispatch(
+            event(
                 Kind::Down(left),
                 edge.x + edge.width / 2,
                 edge.y + edge.height / 2,
-            );
-            assert_eq!(router.hits.hit(press), Some(&Target::Divider(split, owner)));
-            router.dispatch(press, &mut browser, &mut view);
-            router.dispatch(event(Kind::Drag(left), 0, 0), &mut browser, &mut view);
-            let (total, min, other) = match split {
-                Split::Drawer => (owner.width, 22, 22),
-                Split::Folders => (owner.height, 3, 4),
-                Split::Details => (owner.width, 12, 38),
-            };
-            assert_eq!(split.size(&view.splits, total, 0), min);
-            router.publish(render(&mut wide, &browser, &view), &mut view);
-            router.dispatch(
-                event(Kind::Up(left), u16::MAX, u16::MAX),
-                &mut browser,
-                &mut view,
-            );
-            assert_eq!(split.size(&view.splits, total, 0), total - other);
-            assert!(router.split.is_none());
-            router.publish(render(&mut wide, &browser, &view), &mut view);
-            let edge = router
-                .hits
-                .targets
-                .iter()
-                .find(|(_, t)| *t == Target::Divider(split, owner))
-                .unwrap()
-                .0;
-            router.dispatch(
-                event(
-                    Kind::Down(left),
-                    edge.x + edge.width / 2,
-                    edge.y + edge.height / 2,
-                ),
-                &mut browser,
-                &mut view,
-            );
-            router.publish(render(&mut compact, &browser, &view), &mut view);
-            assert!(router.split.is_none());
-            assert_eq!(split.size(&view.splits, total, 0), total - other);
-        }
+            ),
+            &mut browser,
+            &mut view,
+        );
+        router.publish(render(&mut compact, &browser, &view), &mut view);
+        assert!(router.split.is_none());
+        assert_eq!(view.details_split.size(total, 0), total - other);
     }
 
     #[test]
@@ -1362,7 +1413,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn clicking_a_rendered_git_session_preview_promotes_its_child() {
+    async fn git_rows_keep_mouse_input_in_workspace() {
         use crate::git_sessions::tests::{add_session, fixture};
         let (mut browser, history) = fixture().await;
         let folder = tempfile::tempdir().unwrap();
@@ -1407,21 +1458,22 @@ mod tests {
         let mut display = Terminal::new(TestBackend::new(160, 40)).unwrap();
         let mut router = Router::default();
         router.publish(render(&mut display, &browser, &view), &mut view);
-        let area = router
-            .hits
-            .targets
-            .iter()
-            .find(|(_, t)| *t == Target::Preview(key.clone()))
-            .unwrap()
-            .0;
-        router.dispatch(
-            event(Kind::Down(MouseButton::Left), area.x, area.y),
-            &mut browser,
-            &mut view,
+        assert!(
+            !router
+                .hits
+                .targets
+                .iter()
+                .any(|(_, target)| matches!(target, Target::Preview(_) | Target::Terminal(_)))
         );
-        assert_eq!(browser.selected, Some(key));
-        assert!(view.session_preview.get_mut().terminals.is_empty());
-        assert_eq!(view.terminals.get_mut().open_terminals().count(), 1);
+        assert!(
+            router
+                .hits
+                .targets
+                .iter()
+                .any(|(_, target)| matches!(target, Target::Git(..)))
+        );
+        assert!(view.terminals.borrow().active.is_none());
+        view.session_preview.get_mut().shutdown().await;
         view.terminals.get_mut().shutdown().await;
     }
 
@@ -1429,10 +1481,11 @@ mod tests {
     fn scrolled_rows_resolve_to_the_identity_that_was_drawn() {
         let mut browser = entry_fixture(12, 1);
         let mut view = View::default();
+        view.show_workspace_tab(1);
         let id = launch_folder_terminal(&view, Path::new("/tmp"), "Only terminal");
         view.terminals.get_mut().active = None;
         view.selected_session_terminal = Some(id);
-        let mut display = Terminal::new(TestBackend::new(90, 15)).unwrap();
+        let mut display = Terminal::new(TestBackend::new(90, 32)).unwrap();
         let mut pointer = Router::default();
         let hits = render(&mut display, &browser, &view);
         let terminal_row = hits
@@ -1441,23 +1494,34 @@ mod tests {
             .find(|(_, t)| t == &Target::TerminalRow(id))
             .unwrap()
             .0;
-        let last = browser.visible().last().unwrap().key.clone();
+        let (saved_area, last) = hits
+            .targets
+            .iter()
+            .rev()
+            .find_map(|(area, target)| match target {
+                Target::Session(key) => Some((*area, key.clone())),
+                _ => None,
+            })
+            .unwrap();
         let row = event(
             Kind::Down(MouseButton::Left),
-            terminal_row.x + 1,
-            terminal_row.y - 1,
+            saved_area.x + 1,
+            saved_area.y,
         );
         assert_eq!(hits.hit(row), Some(&Target::Session(last.clone())));
         assert_eq!(
-            hits.hit(event(row.kind, terminal_row.x, terminal_row.y + 2)),
+            hits.hit(event(row.kind, terminal_row.x, terminal_row.y)),
             Some(&Target::TerminalRow(id))
         );
         for x in [terminal_row.x - 1, terminal_row.right()] {
-            assert_eq!(hits.hit(event(row.kind, x, row.row)), None);
+            assert_eq!(
+                hits.hit(event(row.kind, x, row.row)),
+                Some(&Target::Barrier)
+            );
         }
         assert_eq!(
             hits.hit(event(row.kind, row.column, terminal_row.bottom())),
-            None
+            Some(&Target::Barrier)
         );
         pointer.publish(hits, &mut view);
         browser.remove_session(&last);
@@ -1481,7 +1545,7 @@ mod tests {
         assert!(pointer.down.is_none());
         view.help = true;
         pointer.publish(render(&mut display, &browser, &view), &mut view);
-        assert_eq!(pointer.target(row), Some(Target::Barrier));
+        assert!(!matches!(pointer.target(row), Some(Target::Session(_))));
         assert_eq!(pointer.target(event(row.kind, 0, 0)), Some(Target::Barrier));
         pointer.invalidate(&mut view);
         assert_eq!(pointer.target(row), None);
@@ -1569,24 +1633,25 @@ mod tests {
             &mut view,
         );
         router.dispatch(down, &mut browser, &mut view);
-        assert!(!view.drawer_open);
+        assert!(view.drawer_open && view.context() == 1);
         assert_eq!(
             view.selected_session_terminal(&browser),
             Some(first_terminal)
         );
-        assert!(view.terminals.borrow().active.is_none());
+        assert!(view.terminals.borrow().active.is_some());
         view.terminals.get_mut().shutdown().await;
     }
 
     #[test]
-    fn create_target_uses_the_rendered_folder_and_activates_on_double_click() {
+    fn new_session_button_uses_the_displayed_folder_on_click() {
         for count in [0, 2, 30] {
             let mut browser = entry_fixture(count, 1);
             let mut view = View::default();
+            view.show_workspace_tab(1);
             if count == 30 {
                 view.mouse_scroll.set(Surface::Sessions, usize::MAX);
             }
-            let mut display = Terminal::new(TestBackend::new(80, 18)).unwrap();
+            let mut display = Terminal::new(TestBackend::new(100, 30)).unwrap();
             let mut router = Router::default();
             router.publish(render(&mut display, &browser, &view), &mut view);
             let folder = browser.folder.clone();
@@ -1594,7 +1659,16 @@ mod tests {
                 .hits
                 .targets
                 .iter()
-                .find(|(_, t)| *t == Target::CreateSession(folder.clone()))
+                .find(|(_, t)| {
+                    matches!(
+                        t,
+                        Target::Dialog(
+                            super::super::DialogOwner::Search,
+                            crate::modal::Control::Button(_, "New session"),
+                            _
+                        )
+                    )
+                })
                 .unwrap()
                 .0;
             let down = event(Kind::Down(MouseButton::Left), row.x + 1, row.y);
@@ -1603,12 +1677,16 @@ mod tests {
                 router.dispatch(down, &mut browser, &mut view),
                 Some(Action::Continue)
             );
-            assert!(view.session_create_selected(&browser));
-            router.dispatch(up, &mut browser, &mut view);
-            router.publish(render(&mut display, &browser, &view), &mut view);
             assert_eq!(
-                router.dispatch(down, &mut browser, &mut view),
-                Some(Action::CreateNew(0))
+                router.dispatch(up, &mut browser, &mut view),
+                Some(Action::Continue)
+            );
+            assert!(view.new_session_dialog);
+            assert_eq!(view.creation_folder.as_deref(), Some(Path::new("/tmp")));
+            crate::tui::handle_key(
+                &mut browser,
+                &mut view,
+                crossterm::event::KeyCode::Esc.into(),
             );
             if count > 0 {
                 let key = browser.visible()[0].key.clone();
@@ -1632,6 +1710,7 @@ mod tests {
     fn activation_requires_two_clicks_on_the_same_current_session() {
         let mut browser = entry_fixture(2, 1);
         let mut view = View::default();
+        view.show_workspace_tab(1);
         let mut pointer = Router::default();
         let mut display = Terminal::new(TestBackend::new(90, 24)).unwrap();
         pointer.publish(render(&mut display, &browser, &view), &mut view);
@@ -1731,6 +1810,7 @@ mod tests {
         browser.state_path = Some("/example/state.json".into());
         let key = browser.visible()[1].key.clone();
         let mut view = View::default();
+        view.show_workspace_tab(1);
         let mut pointer = Router::default();
         let mut display = Terminal::new(TestBackend::new(140, 35)).unwrap();
         pointer.publish(render(&mut display, &browser, &view), &mut view);
@@ -1769,42 +1849,16 @@ mod tests {
     }
 
     #[test]
-    fn attention_footer_only_activates_on_left_press() {
-        let mut browser = entry_fixture(1, 1);
-        let mut view = View::default();
-        view.attention.enabled = true;
-        let mut pointer = Router::default();
-        let mut display = Terminal::new(TestBackend::new(90, 15)).unwrap();
-        pointer.publish(render(&mut display, &browser, &view), &mut view);
-        assert!(
-            !pointer
-                .dispatch(event(Kind::Moved, 1, 14), &mut browser, &mut view)
-                .is_some()
-        );
-        assert!(view.attention.enabled);
-        assert!(
-            pointer
-                .dispatch(
-                    event(Kind::Down(MouseButton::Left), 1, 14),
-                    &mut browser,
-                    &mut view
-                )
-                .is_some()
-        );
-        assert!(!view.attention.enabled);
-    }
-
-    #[test]
     fn terminal_drag_survives_repaint_and_ends_at_the_owner() {
         let mut browser = entry_fixture(1, 1);
         let mut view = View::default();
         let id = launch_folder_terminal(&view, Path::new("/tmp"), "Coding");
-        view.toggle_drawer();
+
         let mut display = Terminal::new(TestBackend::new(140, 35)).unwrap();
         let mut pointer = Router::default();
         pointer.publish(render(&mut display, &browser, &view), &mut view);
         let area = view.terminals.get_mut().area;
-        assert!(area.x > 0);
+        assert_eq!(area.x, 0);
         let press = event(Kind::Down(MouseButton::Left), area.x + 1, area.y + 1);
         let drag = event(Kind::Drag(MouseButton::Left), 0, 0);
         let release = event(Kind::Up(MouseButton::Left), 0, 0);

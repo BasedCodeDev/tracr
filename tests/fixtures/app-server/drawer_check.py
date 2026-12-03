@@ -1,9 +1,8 @@
-"""Sessions-first drawer, dialog ownership, and live PTY sizing/input acceptance."""
+"""Workspace overlay, input ownership, picker, and live PTY sizing."""
 import json
-import os
 from pathlib import Path
 import shutil
-import signal
+import subprocess
 import sys
 import tempfile
 from pty_support import Terminal
@@ -13,6 +12,13 @@ with tempfile.TemporaryDirectory(prefix='tracr-drawer-') as directory:
     root = Path(directory)
     project = root / 'project'
     project.mkdir()
+    subprocess.run(['git', 'init', '-q', project], check=True)
+    subprocess.run(['git', '-C', project, '-c', 'user.name=Fixture',
+                    '-c', 'user.email=test@example.invalid', 'commit',
+                    '--allow-empty', '-qm', 'Workspace fixture commit'], check=True)
+    # Keep the asynchronous project-setup prompt out of the shortcut sequence.
+    (project / '.aiproj').mkdir()
+    (project / '.aiproj' / 'project').write_text('version = 1\n')
     config = root / 'config.toml'
     config.write_text('')
     fake = root / 'fake'
@@ -22,132 +28,103 @@ with tempfile.TemporaryDirectory(prefix='tracr-drawer-') as directory:
         'report_size': True, 'scroll_fixture': True, 'read_cwd': str(project),
     }))
     t = Terminal([binary, '--config', str(config), '--codex-bin', str(fake),
-                  '--codex-home', str(root), str(project)], start_in_sessions=False)
+                  '--codex-home', str(root), str(project)], start_tab=None)
     toggle = b'\x1b`'
     try:
-        t.wait(lambda: t.drawer_focused())
         t.expect_focus('Folders')
-        assert t.line(0).startswith('┏Folders')
-        t.resize(30, 100)
+        t.send(b'\x1b~')
+        t.expect('╭ Open sessions (0)')
+        t.expect('No open sessions')
+        t.send(b'`')
+        t.wait(lambda: '╭ Open sessions' not in t.text())
         t.expect_focus('Folders')
-        assert 'Create new session' not in t.text()  # Narrow startup shows only the drawer.
-        t.resize(80, 240)
-        t.expect('Create new session')
+        t.send(toggle)
         t.send(b'\x1b')
-        t.expect_focus('Sessions')
-        assert t.line(0).startswith('┌Folders')
-        # With no active child, Tab enters the drawer and stays in its only panel.
-        t.send(b'\t')
-        t.expect_focus('Folders')
+        t.expect_focus('Search')
+        t.workspace_tab('Folders')
         t.send(b'\t\x1b[Z')
-        assert t.line(0).startswith('┏Folders')
-        t.send(b'\x1b[C')
-        t.expect_focus('Sessions')
-        t.send(b'\x1b[D')
         t.expect_focus('Folders')
-        t.send(b'\x1b[C')
-        t.expect_focus('Sessions')
-        t.resize(30, 100)
-        assert 'Folders' not in t.line(0)
-        t.send(b'\x1b[D')
+        t.expect('╭ Workspace')
+        # Wait for discovery to enable Git before testing its numbered shortcut.
+        t.workspace_tab('Git')
+        t.send(b'\x1b1')
         t.expect_focus('Folders')
-        t.send(b'\x1b[C')
-        t.expect_focus('Sessions')
+        t.send(b'\x1b3')
+        t.expect('Workspace fixture commit')
+        t.send(b'z')
+        t.expect('Commit information')
+        t.resize(21, 55)
+        t.send(b'\t')
+        t.expect('Commit information')
+        t.send(b'z')
+        t.expect_focus('Git Worktrees')
+        # Discovery briefly invalidates create actions while refreshing the checkout.
+        for _ in range(20):
+            t.send(b'w')
+            try:
+                t.wait(lambda: 'Create worktree' in t.text(), timeout=.5)
+                break
+            except AssertionError:
+                pass
+        t.expect('project/.worktrees/')
+        t.send(b'`')  # The branch field accepts a literal backtick.
+        t.expect('`')
+        t.send(b'\x1b')
         t.resize(80, 240)
-        assert t.line(0).startswith('┌Folders')
-        assert 'Close drawer' not in t.text()
-        # An unfinished main search and an unfinished drawer search are independent.
-        t.send(b'/main draft')
-        t.expect('main draft')
-        t.send(toggle)
-        t.wait(lambda: t.drawer_focused())
-        assert 'Search within folder' not in t.text()
-        t.send(b'/drawer draft')
-        t.expect('drawer draft')
-        t.send(toggle)
-        t.expect('main draft')
-        assert 'drawer draft' not in t.text()
-        t.send(b'\x1b')
-        t.wait(lambda: 'draft' not in t.text())
-        t.send(toggle)
-        t.expect('drawer draft')
-        t.send(b'\x1b')
-        t.wait(lambda: 'draft' not in t.text())
-        t.wait(lambda: t.drawer_focused())
-        t.send(b'\x1b')
-        t.wait(lambda: not t.drawer_focused())
-        # Launch a real child PTY using the test harness, without a real Codex account.
-        t.send(b'n')
+        t.send(b'\x1b1')
+        t.expect_focus('Folders')
+        t.create_session()
         t.wait(lambda: (root / 'launch.json').exists())
         t.expect('COMPOSER')
-        assert 'Alt+`' not in t.text()  # The earlier drawer shortcut retired the reminder.
+        t.expect('[Workspace]')
         launch = json.loads((root / 'launch.json').read_text())
         def size():
             return json.loads((root / 'terminal-size.json').read_text())
-        t.wait(lambda: size()['columns'] == 240)
-        t.send(b'\t')
         inputs = root / 'terminal-input.bin'
-        assert size()['rows'] == 79
-        t.wait(lambda: inputs.exists() and inputs.read_bytes() == b'\t')
-        t.send(toggle)
-        t.wait(lambda: t.drawer_focused())
-        t.wait(lambda: size()['columns'] == 179)
-        t.send(b'\t')
-        t.send(b'\x1b[C')
-        t.wait(lambda: size()['columns'] == 240)
-        t.send(b'a')
-        t.wait(lambda: inputs.read_bytes().endswith(b'a'))
-        assert inputs.read_bytes() == b'\ta', inputs.read_bytes()
-        assert size()['pid'] == launch['pid']
-        # Alt+F is ordinary child input, not a layout control.
-        t.send(b'\x1bf')
-        t.wait(lambda: inputs.read_bytes() == b'\ta\x1bf')
-        assert size()['columns'] == 240 and size()['rows'] == 79
-        assert 'Ctrl+B Browser' not in t.text() and 'Alt+`' not in t.text()
-        t.send(toggle)
-        t.expect_action('Background session')
-        assert 'Alt+`' not in t.text()
-        t.wait(lambda: size()['columns'] == 179)
-        t.send(b'\x1b~')
-        t.expect('No reachable sessions need attention')
-        assert t.drawer_focused()
-        t.send(toggle)
-        t.wait(lambda: size()['columns'] == 240)
-        # Resize across the breakpoint while the drawer owns input.
-        t.send(toggle)
-        t.wait(lambda: t.drawer_focused())
-        t.resize(30, 119)
-        t.wait(lambda: t.drawer_focused())
-        assert 'COMPOSER' not in t.text()
-        t.send(b'\x1b[C')
-        t.wait(lambda: size()['columns'] == 119)
-        t.wait(lambda: not t.drawer_focused())
-        t.send(toggle)
-        t.wait(lambda: t.drawer_focused())
-        t.resize(30, 120)
-        t.wait(lambda: size()['columns'] == 71)
-        t.send(toggle)
-        t.wait(lambda: size()['columns'] == 120)
-        assert size()['pid'] == launch['pid']
-        # A background child failure belongs to main, without replacing a drawer form.
-        t.send(toggle + b'/retained draft')
-        t.expect('retained draft')
-        os.kill(launch['pid'], signal.SIGTERM)
-        t.wait(lambda: not Path(f"/proc/{launch['pid']}").exists())
-        assert 'Session exited' not in t.text()
-        t.send(toggle)
-        t.expect('Session exited')
-        assert 'Alt+`' not in t.text()
+        t.send(toggle + toggle + b'v')
+        t.wait(lambda: inputs.exists() and inputs.read_bytes() == b'v')
+        t.send(b'\x1b[96;4u')
+        t.expect('╭ Open sessions')
+        assert '╭ Workspace' not in t.text()
         t.send(b'\x1b')
-        t.wait(lambda: 'Session exited' not in t.text())
+        t.wait(lambda: '╭ Open sessions' not in t.text())
+        t.expect('COMPOSER')
         t.send(toggle)
-        t.expect('retained draft')
+        t.workspace_tab('Folders')
+        t.send(b'n')
+        t.expect('╭ New session ')
+        t.expect('╭ Workspace')
         t.send(b'\x1b')
-        t.wait(lambda: 'draft' not in t.text())
-        t.wait(lambda: t.drawer_focused())
-        t.send(b'\x1b')
-        t.wait(lambda: not t.drawer_focused())
-        t.finish()
-        print('drawer startup, dual dialogs, input isolation, PTY resize and default full screen and child input: passed')
+        t.wait(lambda: '╭ New session ' not in t.text())
+        t.expect('┏Folders')
+        t.send(b'`')
+        t.wait(lambda: '┏Folders' not in t.text() and '╭ Workspace' in t.text())
+        t.send(b'`')
+        t.wait(lambda: '╭ Workspace' not in t.text())
+        t.send(b'a`')
+        t.wait(lambda: inputs.exists() and inputs.read_bytes() == b'va`')
+        for rows, cols in [(80, 240), (30, 100), (16, 40)]:
+            t.resize(rows, cols)
+            t.wait(lambda: size()['columns'] == cols and size()['rows'] == rows - 1)
+            previous = inputs.read_bytes() if inputs.exists() else b''
+            t.send(toggle)
+            t.expect('╭ Workspace')
+            t.send(b'\x1b1j')
+            t.send(b'\x1b~')
+            t.expect('╭ Open sessions')
+            t.send(b'\x1b')
+            t.wait(lambda: '╭ Open sessions' not in t.text())
+            t.expect_focus('Folders')
+            t.send(b'`')
+            t.wait(lambda: '┏Folders' not in t.text() and '╭ Workspace' in t.text())
+            t.send(b'`')
+            t.wait(lambda: '╭ Workspace' not in t.text())
+            assert size()['pid'] == launch['pid']
+            assert size()['columns'] == cols and size()['rows'] == rows - 1
+            t.send(b'a')
+            t.wait(lambda: inputs.exists() and inputs.read_bytes() == previous + b'a')
+        # Click the terminal footer. Input is now owned by the menu.
+        t.send(f'\x1b[<0;2;{rows}M\x1b[<0;2;{rows}m'.encode())
+        t.expect('╭ Workspace')
     finally:
         t.close()

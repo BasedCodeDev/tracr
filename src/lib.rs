@@ -74,8 +74,6 @@ pub mod inline_terminal;
 pub mod terminal_host;
 pub mod terminal_input;
 
-mod attention_queue;
-
 mod terminal_selection;
 
 pub mod search;
