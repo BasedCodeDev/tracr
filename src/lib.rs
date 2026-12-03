@@ -27,6 +27,7 @@ pub mod commit_info;
 
 pub mod relocation_profile;
 
+pub mod family_inventory;
 pub mod folder_move;
 
 mod folder_move_ui;

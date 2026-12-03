@@ -522,7 +522,7 @@ impl CodexProvider {
     pub async fn close(&self) {
         self.rpc.lock().await.close().await;
     }
-    pub(super) fn summary(
+    pub(crate) fn summary(
         source: &SourceConfig,
         value: Value,
         archived: bool,

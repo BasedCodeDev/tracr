@@ -31,8 +31,11 @@ for line in sys.stdin:
     thread=dict(path=str(metadata),id=session_id,name=state.get('title', 'Relink fixture'),preview='',cwd=state['cwd'],createdAt=100,updatedAt=state.get('updated_at', 200),source='cli',historyMode='legacy',model='probe',modelProvider='probe',canAcceptDirectInput=True)
     if 'attached_to' in state:thread['attachedToThreadId']=state['attached_to']
     if state.get('spawned'):
+        thread['parentThreadId'] = 'parent'
         thread['source'] = {'subAgent': {'threadSpawn': {'parentThreadId': 'parent', 'agentPath': '/root/picker'}}}
     side = metadata.with_name('side-fixture.jsonl')
+    side_thread = dict(id='side-fixture', name='Managed side chat', createdAt=101, updatedAt=201,
+                       cwd=state['cwd'], path=str(side), attachedToThreadId=session_id)
     if state.get('managed'):
         write_metadata(side, json.dumps({'type':'session_meta','payload':{'id':'side-fixture'}})+'\n')
     members = {}
@@ -49,11 +52,18 @@ for line in sys.stdin:
         if method=='initialize':result={}
         elif method=='thread/list':
             included = params.get('archived', False) == state.get('archived', False)
-            if state.get('spawned'):
-                included &= 'subAgentThreadSpawn' in params.get('sourceKinds', [])
-                included &= not params.get('useStateDbOnly') or params.get('parentThreadId') == 'parent'
-            if 'attached_to' in state: included &= params.get('attachedToThreadId') == state['attached_to']
+            if 'attachedToThreadId' in params:
+                included &= thread.get('attachedToThreadId') == params['attachedToThreadId']
+            elif 'parentThreadId' in params:
+                included &= thread.get('parentThreadId') == params['parentThreadId']
+            else:
+                included &= 'attached_to' not in state
+                if state.get('spawned'):
+                    included &= 'subAgentThreadSpawn' in params.get('sourceKinds', [])
+                    included &= not params.get('useStateDbOnly')
             rows = [thread] if included else []
+            if state.get('managed') and not params.get('archived') and params.get('attachedToThreadId') == session_id:
+                rows.append(side_thread)
             if not params.get('archived'):
                 rows += [row for row in members.values() if 'parentThreadId' not in row
                          or 'parentThreadId' in params or any(
@@ -65,8 +75,7 @@ for line in sys.stdin:
             result={'data':rows,'nextCursor':None}
         elif method=='thread/read':
             if params.get('threadId') == 'side-fixture':
-                thread = dict(id='side-fixture', name='Managed side chat', createdAt=101, updatedAt=201,
-                              cwd=state['cwd'], path=str(side), attachedToThreadId=session_id)
+                thread = side_thread
             elif params.get('threadId') in members:
                 tid = params['threadId']
                 thread = members[tid].copy()

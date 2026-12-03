@@ -209,7 +209,7 @@ pub(crate) async fn listed_with_parent(
     Err("Codex did not return this session in its native database listing. Refresh the session list and retry.".into())
 }
 
-async fn find_listed(
+pub(crate) async fn find_listed(
     rpc: &mut Rpc,
     id: &str,
     filters: &Value,
