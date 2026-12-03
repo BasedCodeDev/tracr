@@ -259,6 +259,7 @@ fn open_with_focus(
                             view.toggle_drawer();
                             super::workspace_transfer::restore_if_closed(browser, view);
                         } else {
+                            view.show_workspace_tab(1);
                             view.show_workspace_tab(0);
                             view.search_query.clear();
                             view.search_selected = None;

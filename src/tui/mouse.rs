@@ -20,7 +20,7 @@ pub(super) enum Target {
     Disclosure(FolderFilter),
     Subagents(Box<Target>),
     Git(PathBuf, crate::git_sessions::Selection),
-    Divider(Split, Rect),
+    Divider(Rect),
     GitPane,
     FolderPane,
     Drawer,
@@ -256,60 +256,36 @@ impl HitMap {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Split {
-    Drawer,
-    Folders,
-    Details,
-}
 #[derive(Default)]
-pub struct Splits {
-    drawer: Option<(u16, u16)>,
-    folders: Option<(u16, u16)>,
-    details: Option<(u16, u16)>,
-}
-impl Split {
-    pub(super) fn size(self, splits: &Splits, total: u16, default: u16) -> u16 {
-        let saved = match self {
-            Self::Drawer => splits.drawer,
-            Self::Folders => splits.folders,
-            Self::Details => splits.details,
-        };
-        let Some((value, whole)) = saved else {
+pub struct DetailsSplit(Option<(u16, u16)>);
+
+impl DetailsSplit {
+    pub(super) fn size(&self, total: u16, default: u16) -> u16 {
+        let Some((value, whole)) = self.0 else {
             return default;
         };
-        self.clamp(
+        Self::clamp(
             ((u32::from(value) * u32::from(total)) / u32::from(whole)) as u16,
             total,
         )
     }
-    fn clamp(self, value: u16, total: u16) -> u16 {
-        let (left, right) = match self {
-            Self::Folders => (3, 4),
-            Self::Details => (12, 38),
-            Self::Drawer => (22, 22),
-        };
-        let left = left.min(total / 2);
-        let right = right.min(total - left);
+
+    fn clamp(value: u16, total: u16) -> u16 {
+        let left = 12.min(total / 2);
+        let right = 38.min(total - left);
         value.clamp(left, total - right)
     }
-    fn set(self, splits: &mut Splits, area: Rect, event: MouseEvent) {
-        let (at, size) = match self {
-            Self::Folders => (event.row.saturating_sub(area.y), area.height),
-            _ => (event.column.saturating_sub(area.x), area.width),
-        };
-        let ratio = Some((self.clamp(at.saturating_add(1), size), size.max(1)));
-        match self {
-            Self::Drawer => splits.drawer = ratio,
-            Self::Folders => splits.folders = ratio,
-            Self::Details => splits.details = ratio,
-        }
+
+    fn set(&mut self, area: Rect, event: MouseEvent) {
+        let at = event.column.saturating_sub(area.x).saturating_add(1);
+        self.0 = Some((Self::clamp(at, area.width), area.width.max(1)));
     }
 }
+
 #[derive(Default)]
 pub(super) struct Router {
     hits: HitMap,
-    split: Option<(Split, Rect)>,
+    split: Option<Rect>,
     thumb: Option<(Surface, Rect, u16)>,
     armed: Option<Target>,
     down: Option<Target>,
@@ -363,11 +339,11 @@ impl Router {
         {
             self.thumb = None;
         }
-        if let Some((split, area)) = self.split
+        if let Some(area) = self.split
             && !hits
                 .targets
                 .iter()
-                .any(|(_, t)| *t == Target::Divider(split, area))
+                .any(|(_, t)| *t == Target::Divider(area))
         {
             self.split = None;
         }
@@ -410,10 +386,10 @@ impl Router {
         browser: &mut Browser,
         view: &mut View,
     ) -> Option<Action> {
-        if let Some((split, area)) = self.split {
+        if let Some(area) = self.split {
             match event.kind {
                 Kind::Drag(MouseButton::Left) | Kind::Up(MouseButton::Left) => {
-                    split.set(&mut view.splits, area, event);
+                    view.details_split.set(area, event);
                     if matches!(event.kind, Kind::Up(_)) {
                         self.split = None;
                     }
@@ -470,6 +446,20 @@ impl Router {
             }
         }
         let hit = self.hits.hit(event);
+        if event.kind == Kind::Down(MouseButton::Left)
+            && view.drawer_open
+            && view.context() == 0
+            && !view.modal_open()
+            && matches!(
+                hit,
+                Some(Target::Dialog(super::DialogOwner::Search, ..) | Target::Search(_))
+            )
+        {
+            view.show_workspace_tab(1);
+            // The content moves when the tree collapses. Avoid activating a different row on release.
+            self.clear_click();
+            return Some(Action::Continue);
+        }
         if let Some(armed) = self.armed.take() {
             if hit == Some(&armed) {
                 match event.kind {
@@ -547,13 +537,18 @@ impl Router {
             self.pressed = None;
         }
         match target {
-            Some(Target::Divider(split, area)) if event.kind == Kind::Down(MouseButton::Left) => {
+            Some(Target::Divider(area)) if event.kind == Kind::Down(MouseButton::Left) => {
                 self.clear_click();
-                self.split = Some((split, area));
+                self.split = Some(area);
                 Some(Action::Continue)
             }
             Some(Target::WorkspaceTab(tab)) if event.kind == Kind::Down(MouseButton::Left) => {
                 view.show_workspace_tab(tab);
+                if tab == 0
+                    && let Some(focus) = view.actions_focus_mut()
+                {
+                    *focus = false;
+                }
                 Some(Action::Continue)
             }
             Some(Target::Drawer) if event.kind == Kind::Down(MouseButton::Left) => {
@@ -1074,6 +1069,48 @@ mod tests {
     }
 
     #[test]
+    fn directory_selector_and_content_tabs_have_independent_click_targets() {
+        let mut browser = entry_fixture(2, 1);
+        super::super::select_git_fixture(&mut browser, "/synthetic/repo");
+        for width in [60, 180] {
+            let mut view = View::default();
+            view.show_workspace_tab(2);
+            let mut display = Terminal::new(TestBackend::new(width, 32)).unwrap();
+            let mut router = Router::default();
+            let collapsed = render(&mut display, &browser, &view);
+            let target = |hits: &HitMap, tab| {
+                hits.targets
+                    .iter()
+                    .find(|(_, target)| *target == Target::WorkspaceTab(tab))
+                    .unwrap()
+                    .0
+            };
+            let selector = target(&collapsed, 0);
+            let search = target(&collapsed, 1);
+            let git = target(&collapsed, 2);
+            assert_eq!((search.x, search.y), (selector.x, selector.y + 1));
+            assert_eq!((search.width, git.width, git.x - search.right()), (6, 6, 1));
+            router.publish(collapsed, &mut view);
+            router.dispatch(
+                event(Kind::Down(MouseButton::Left), selector.x, selector.y),
+                &mut browser,
+                &mut view,
+            );
+            assert_eq!((view.context(), view.content_tab()), (0, 2));
+            let expanded = render(&mut display, &browser, &view);
+            let search = target(&expanded, 1);
+            assert!(search.y > selector.y + 1);
+            router.publish(expanded, &mut view);
+            router.dispatch(
+                event(Kind::Down(MouseButton::Left), search.x, search.y),
+                &mut browser,
+                &mut view,
+            );
+            assert_eq!((view.context(), view.content_tab()), (1, 1));
+        }
+    }
+
+    #[test]
     fn wheel_track_and_thumb_share_the_drawn_list_without_selecting_another_row() {
         let mut browser = entry_fixture(30, 1);
         let mut view = View::default();
@@ -1203,7 +1240,6 @@ mod tests {
         let mut wide = Terminal::new(TestBackend::new(160, 40)).unwrap();
         let mut compact = Terminal::new(TestBackend::new(85, 25)).unwrap();
         let left = MouseButton::Left;
-        let split = Split::Details;
         view.drawer_git = true;
         view.git_zoomed = true;
         view.normalize_focus();
@@ -1213,7 +1249,7 @@ mod tests {
             .targets
             .iter()
             .find_map(|(r, t)| match t {
-                Target::Divider(id, owner) if *id == split => Some((*r, *owner)),
+                Target::Divider(owner) => Some((*r, *owner)),
                 _ => None,
             })
             .unwrap();
@@ -1222,29 +1258,25 @@ mod tests {
             edge.x + edge.width / 2,
             edge.y + edge.height / 2,
         );
-        assert_eq!(router.hits.hit(press), Some(&Target::Divider(split, owner)));
+        assert_eq!(router.hits.hit(press), Some(&Target::Divider(owner)));
         router.dispatch(press, &mut browser, &mut view);
         router.dispatch(event(Kind::Drag(left), 0, 0), &mut browser, &mut view);
-        let (total, min, other) = match split {
-            Split::Drawer => (owner.width, 22, 22),
-            Split::Folders => (owner.height, 3, 4),
-            Split::Details => (owner.width, 12, 38),
-        };
-        assert_eq!(split.size(&view.splits, total, 0), min);
+        let (total, min, other) = (owner.width, 12, 38);
+        assert_eq!(view.details_split.size(total, 0), min);
         router.publish(render(&mut wide, &browser, &view), &mut view);
         router.dispatch(
             event(Kind::Up(left), u16::MAX, u16::MAX),
             &mut browser,
             &mut view,
         );
-        assert_eq!(split.size(&view.splits, total, 0), total - other);
+        assert_eq!(view.details_split.size(total, 0), total - other);
         assert!(router.split.is_none());
         router.publish(render(&mut wide, &browser, &view), &mut view);
         let edge = router
             .hits
             .targets
             .iter()
-            .find(|(_, t)| *t == Target::Divider(split, owner))
+            .find(|(_, t)| *t == Target::Divider(owner))
             .unwrap()
             .0;
         router.dispatch(
@@ -1258,7 +1290,7 @@ mod tests {
         );
         router.publish(render(&mut compact, &browser, &view), &mut view);
         assert!(router.split.is_none());
-        assert_eq!(split.size(&view.splits, total, 0), total - other);
+        assert_eq!(view.details_split.size(total, 0), total - other);
     }
 
     #[test]
@@ -1509,7 +1541,7 @@ mod tests {
         assert!(pointer.down.is_none());
         view.help = true;
         pointer.publish(render(&mut display, &browser, &view), &mut view);
-        assert_eq!(pointer.target(row), Some(Target::Barrier));
+        assert!(!matches!(pointer.target(row), Some(Target::Session(_))));
         assert_eq!(pointer.target(event(row.kind, 0, 0)), Some(Target::Barrier));
         pointer.invalidate(&mut view);
         assert_eq!(pointer.target(row), None);

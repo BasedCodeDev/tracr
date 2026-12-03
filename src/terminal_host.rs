@@ -241,8 +241,27 @@ pub(crate) enum WorkspaceRow {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) enum WorkspaceGitRow {
+    Commit(String),
+    Session(SessionKey),
+    WorkingChanges(OsPath),
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) struct WorkspaceHandoff {
     pub tab: WorkspaceTab,
+    #[serde(default)]
+    pub tree_over_git: bool,
+    #[serde(default)]
+    pub git_row: Option<WorkspaceGitRow>,
+    #[serde(default)]
+    pub search_control: Option<usize>,
+    #[serde(default)]
+    pub search_selected: Option<SessionKey>,
+    #[serde(default)]
+    pub actions_focused: bool,
+    #[serde(default)]
+    pub git_inspection: Option<(bool, usize)>,
     // Preserve this discriminator when relaying between clients that have an Active sessions tab.
     #[serde(default)]
     pub active_sessions: bool,
@@ -1672,6 +1691,12 @@ pub(crate) mod tests {
         WorkspaceHandoff {
             row: WorkspaceRow::Session,
             tab: WorkspaceTab::Sessions,
+            tree_over_git: false,
+            git_row: None,
+            search_control: None,
+            search_selected: None,
+            actions_focused: false,
+            git_inspection: None,
             active_sessions: false,
             selected,
             search_query: "match this".into(),

@@ -2,7 +2,7 @@
 use super::*;
 use crate::domain::SessionKey;
 use crate::terminal_host::{
-    NavigationTarget, OsPath, WorkspaceHandoff, WorkspaceRow, WorkspaceTab,
+    NavigationTarget, OsPath, WorkspaceGitRow, WorkspaceHandoff, WorkspaceRow, WorkspaceTab,
 };
 
 #[derive(Default)]
@@ -44,6 +44,7 @@ struct Suspended {
 struct MenuState {
     dialogs: AreaDialogs,
     tab: usize,
+    content: usize,
     keyboard: workspace_keyboard::State,
     deep: bool,
     archived: bool,
@@ -77,6 +78,7 @@ impl MenuState {
         Self {
             dialogs,
             tab: view.context(),
+            content: view.content_tab(),
             keyboard: std::mem::take(&mut view.workspace_keyboard),
             deep: browser.deep_search,
             archived: browser.include_archived,
@@ -119,8 +121,9 @@ impl MenuState {
         view.folder_navigation = self.navigation;
         *view.git_sessions.get_mut() = self.git_sessions;
         view.history = self.history;
-        view.transferred_workspace.git_row = self.pending_git;
+        view.show_workspace_tab(self.content);
         view.show_workspace_tab(self.tab);
+        view.transferred_workspace.git_row = self.pending_git;
         view.workspace_keyboard = self.keyboard;
         view.workspace_keyboard.alt_down = 0;
         view.workspace_keyboard.first_backtick = None;
@@ -145,27 +148,49 @@ pub(super) fn outgoing(
     if !view.drawer_open || view.open_sessions.is_some() {
         return None;
     }
+    use crate::git_sessions::Selection;
+    let git_row = (view.content_tab() == 2)
+        .then(|| {
+            let rows = view.git_sessions.borrow();
+            rows.rows
+                .get(rows.selected)
+                .and_then(|row| rows.key(row, &view.history))
+        })
+        .flatten()
+        .map(|key| match key {
+            Selection::Commit(oid) => WorkspaceGitRow::Commit(oid),
+            Selection::Session(key) => WorkspaceGitRow::Session(key),
+            Selection::WorkingChanges(path) => {
+                WorkspaceGitRow::WorkingChanges(path.as_path().into())
+            }
+        });
     let row = match view.context() {
         0 if view.folder_navigation.selected_child.is_none() => match &browser.folder {
             FolderFilter::Path(path) => WorkspaceRow::Folder(path.as_path().into()),
             _ => WorkspaceRow::Session,
         },
-        2 => {
-            let rows = view.git_sessions.borrow();
-            match rows
-                .rows
-                .get(rows.selected)
-                .and_then(|row| rows.key(row, &view.history))
-            {
-                Some(crate::git_sessions::Selection::Commit(oid)) => WorkspaceRow::Commit(oid),
-                _ => WorkspaceRow::Session,
-            }
-        }
+        2 => match &git_row {
+            Some(WorkspaceGitRow::Commit(oid)) => WorkspaceRow::Commit(oid.clone()),
+            _ => WorkspaceRow::Session,
+        },
         _ => WorkspaceRow::Session,
     };
     Some(WorkspaceHandoff {
         row,
         active_sessions: false,
+        tree_over_git: view.context() == 0 && view.content_tab() == 2,
+        git_row,
+        search_control: Some(view.search_control),
+        search_selected: view.search_selected.clone(),
+        actions_focused: view.workspace_actions_focused(),
+        git_inspection: if view.git_zoomed {
+            Some((view.git_details_focused, view.git_details_tab))
+        } else {
+            view.workspace_keyboard
+                .saved_git_focus
+                .filter(|(zoom, _, _)| *zoom)
+                .map(|(_, focus, tab)| (focus, tab))
+        },
         tab: match view.context() {
             0 => WorkspaceTab::Folders,
             2 => WorkspaceTab::Git,
@@ -221,7 +246,9 @@ pub(super) fn receive(browser: &mut Browser, view: &mut View) -> bool {
     view.workspace_global_search = state.global_search;
     view.workspace_folder = state.selected_folder.as_ref().map(OsPath::path);
     view.search_query = state.search_query;
-    view.search_selected = Some(state.selected.clone());
+    view.search_selected = state
+        .search_selected
+        .or_else(|| Some(state.selected.clone()));
     view.selected_session_terminal = None;
     if state.tab != WorkspaceTab::Sessions {
         let header = match &state.row {
@@ -257,7 +284,33 @@ pub(super) fn receive(browser: &mut Browser, view: &mut View) -> bool {
             });
             view.show_workspace_tab(2);
         } else {
+            if state.tree_over_git {
+                view.show_workspace_tab(2);
+            }
             view.show_workspace_tab(0);
+        }
+    }
+    if let Some(row) = state.git_row {
+        use crate::git_sessions::Selection;
+        view.transferred_workspace.git_row = Some(match row {
+            WorkspaceGitRow::Commit(oid) => Selection::Commit(oid),
+            WorkspaceGitRow::Session(key) => Selection::Session(key),
+            WorkspaceGitRow::WorkingChanges(path) => Selection::WorkingChanges(path.path()),
+        });
+    }
+    if let Some(control) = state.search_control {
+        view.search_control = control;
+    }
+    if let Some(focus) = view.actions_focus_mut() {
+        *focus = state.actions_focused;
+    }
+    if let Some((focused, tab)) = state.git_inspection {
+        if view.context() == 2 {
+            view.git_zoomed = true;
+            view.git_details_focused = focused;
+            view.git_details_tab = tab;
+        } else {
+            view.workspace_keyboard.saved_git_focus = Some((true, focused, tab));
         }
     }
     true
@@ -367,6 +420,7 @@ mod tests {
             owner
                 .register_view(Some(test_adapter::ready_registration()))
                 .unwrap();
+            source.show_workspace_tab(2);
             source.show_workspace_tab(0);
             handle_key(browser, source, KeyCode::Enter.into());
             assert!(source.drawer_open);
@@ -386,6 +440,9 @@ mod tests {
             assert!(dest.folder_navigation.selected_child.is_none());
             assert_eq!(catalog.folder, browser.folder);
             assert!(dest.workflow_modal().is_none());
+            handle_key(&mut catalog, &mut dest, KeyCode::Esc.into());
+            assert!(dest.drawer_open);
+            assert_eq!(dest.context(), 2);
             handle_key(&mut catalog, &mut dest, KeyCode::Esc.into());
             assert!(!dest.drawer_open);
             assert!(matches!(dest.workflow_modal(), Some(Modal::Error(_))));

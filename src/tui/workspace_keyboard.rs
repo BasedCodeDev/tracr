@@ -197,7 +197,7 @@ impl View {
         false
     }
 
-    pub(super) fn workspace_input(&mut self, event: &Event) -> bool {
+    pub(super) fn workspace_input(&mut self, browser: &Browser, event: &Event) -> bool {
         if matches!(event, Event::FocusLost) {
             self.workspace_keyboard.alt_down = 0;
         }
@@ -223,8 +223,13 @@ impl View {
             && self.workspace_has_input()
         {
             let tab = (c as u8 - b'1') as usize;
-            if key.kind == KeyEventKind::Press && (tab != 2 || self.history.present()) {
+            if key.kind == KeyEventKind::Press
+                && (tab != 2 || selected_git_repository(browser).is_some())
+            {
                 self.show_workspace_tab(tab);
+                if tab == 0 {
+                    self.workspace_keyboard.folder_actions = false;
+                }
             }
             return true;
         }
