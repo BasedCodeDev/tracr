@@ -31,6 +31,7 @@ impl View {
             Some(Modal::CheckoutSetup) => !self.checkout_preview.command_field_focused(),
             Some(Modal::WorktreeCreate(dialog)) => !dialog.text_field_focused(),
             Some(Modal::Discard(dialog)) => !dialog.text_field_focused(),
+            Some(Modal::ChooseFolder(dialog)) => dialog.picker.focus != 0,
             Some(Modal::FolderMove(dialog)) => {
                 dialog.busy
                     || dialog.plan.is_some()

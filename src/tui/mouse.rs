@@ -777,13 +777,15 @@ fn dialog_control(target: &Target, browser: &mut Browser, view: &mut View) -> Op
                 m.caret[i] = caret;
             }
         }
-        FolderMove | Relink => {
+        ChooseFolder | FolderMove | Relink => {
             if matches!(control, Button(_, "Continue recovery")) {
                 key = crossterm::event::KeyCode::Char('u');
             } else if matches!(control, Button(0, "Cancel" | "Close" | "Back")) {
                 key = crossterm::event::KeyCode::Esc;
             }
-            let picker = if *owner == FolderMove {
+            let picker = if *owner == ChooseFolder {
+                Some(&mut view.creation_destination.as_mut()?.picker)
+            } else if *owner == FolderMove {
                 let m = view.folder_move.as_mut()?;
                 if m.plan.is_some() {
                     m.action_back = i == 0;
@@ -1026,7 +1028,9 @@ fn select_target(target: &Target, browser: &mut Browser, view: &mut View) -> boo
             view.help_control = 0;
         }
         Target::Path(path, worktrees) => {
-            let fields = if let Some(m) = &mut view.folder_move {
+            let fields = if let Some(destination) = &mut view.creation_destination {
+                Some((&mut destination.picker, &mut destination.input))
+            } else if let Some(m) = &mut view.folder_move {
                 m.picker.as_mut().map(|picker| (picker, &mut m.input))
             } else if let Some(m) = &mut view.relink {
                 m.picker.as_mut().map(|picker| (picker, &mut m.input))

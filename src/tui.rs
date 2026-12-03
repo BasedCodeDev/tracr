@@ -36,6 +36,11 @@ mod working_changes;
 mod workspace_keyboard;
 mod workspace_transfer;
 
+pub struct CreationDestination {
+    input: String,
+    picker: crate::path_picker::Picker,
+}
+
 pub struct RelinkModal {
     pub session: crate::domain::SessionSummary,
     pub input: String,
@@ -326,6 +331,7 @@ pub struct AreaDialogs {
     pub creation_folder: Option<std::path::PathBuf>,
     pub automatic_creation: bool,
     pub new_session_dialog: bool,
+    pub creation_destination: Option<CreationDestination>,
     pub worktree_picker: Option<WorktreePicker>,
     pub transcript_dialogs: TranscriptDialogs,
     pub relink: Option<RelinkModal>,
@@ -737,6 +743,7 @@ pub struct View {
     #[doc(hidden)]
     pub automatic_creation: bool,
     pub new_session_dialog: bool,
+    pub creation_destination: Option<CreationDestination>,
     pub worktree_picker: Option<WorktreePicker>,
     pub transcript_dialogs: TranscriptDialogs,
     #[doc(hidden)]
@@ -847,6 +854,7 @@ impl Default for View {
             creation_folder: Default::default(),
             automatic_creation: false,
             new_session_dialog: false,
+            creation_destination: None,
             worktree_picker: Default::default(),
             transcript_dialogs: Default::default(),
             transcript_drafts: Default::default(),
@@ -1100,6 +1108,10 @@ impl View {
             &mut self.new_session_dialog,
             &mut dialogs.new_session_dialog,
         );
+        std::mem::swap(
+            &mut self.creation_destination,
+            &mut dialogs.creation_destination,
+        );
         std::mem::swap(&mut self.creation_folder, &mut dialogs.creation_folder);
         std::mem::swap(
             &mut self.automatic_creation,
@@ -1286,6 +1298,8 @@ impl View {
             Some(Modal::Relink(modal))
         } else if self.editing && !self.drawer_open {
             Some(Modal::Search)
+        } else if let Some(destination) = &self.creation_destination {
+            Some(Modal::ChooseFolder(destination))
         } else if let Some(selected) = self.source_picker {
             Some(Modal::Harness(selected))
         } else if self.help {
@@ -1334,6 +1348,7 @@ impl View {
         Some(match self.workflow_modal() {
             Some(Modal::Help) => Surface::Menu,
             Some(Modal::Search) => Surface::Search,
+            Some(Modal::ChooseFolder(_)) => Surface::Paths,
             Some(Modal::Harness(_)) => Surface::Source,
             Some(Modal::OpenSessions(_)) => Surface::OpenSessions,
             Some(Modal::WorktreePicker(_)) => Surface::Worktrees,
@@ -2198,6 +2213,7 @@ enum Modal<'a> {
     SessionInfo(&'a InfoModal),
     Relink(&'a RelinkModal),
     Search,
+    ChooseFolder(&'a CreationDestination),
     Harness(usize),
     Help,
     WorktreePicker(&'a WorktreePicker),
@@ -2222,6 +2238,7 @@ enum DialogOwner {
     SessionInfo,
     Relink,
     Search,
+    ChooseFolder,
     Harness,
     Help,
 }
@@ -2245,6 +2262,7 @@ impl Modal<'_> {
             Self::SessionInfo(_) => DialogOwner::SessionInfo,
             Self::Relink(_) => DialogOwner::Relink,
             Self::Search => DialogOwner::Search,
+            Self::ChooseFolder(_) => DialogOwner::ChooseFolder,
             Self::Harness(_) => DialogOwner::Harness,
             Self::Help => DialogOwner::Help,
             _ => return None,
@@ -2327,6 +2345,7 @@ fn draw_frame(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mut 
                             | DialogOwner::Discard
                             | DialogOwner::SessionRelease
                             | DialogOwner::WorktreeCreate
+                            | DialogOwner::ChooseFolder
                             | DialogOwner::FolderMove
                             | DialogOwner::Relink
                             | DialogOwner::TerminalRecovery
@@ -3027,6 +3046,22 @@ fn draw_modal(
         }
         Modal::Relink(modal) => draw_relink(frame, browser, view, modal, hits),
         Modal::Search => draw_search(frame, browser, view, hits),
+        Modal::ChooseFolder(destination) => render_picker(
+            frame,
+            &destination.picker,
+            &destination.input,
+            PickerText {
+                title: "Choose folder",
+                heading: "New session",
+                old: "",
+                field: "Destination folder",
+                busy: false,
+                error: None,
+                sidebar: None,
+            },
+            view.terminal_background,
+            hits,
+        ),
         Modal::Harness(selected) => draw_source_picker(frame, browser, view, selected, hits),
         Modal::Help => draw_help(frame, browser, view, hits),
         Modal::WorktreePicker(picker) => {
@@ -3390,18 +3425,40 @@ fn draw_source_picker(
             );
         }
     }
-    modal_actions(
+    use crate::modal::Button;
+    let buttons = [
+        Button {
+            action: (),
+            label: "Cancel",
+            enabled: true,
+            primary: false,
+        },
+        Button {
+            action: (),
+            label: if view.pending_worktree_target.is_some() {
+                "Continue"
+            } else {
+                "Create session"
+            },
+            enabled: !creation_sources(browser).is_empty(),
+            primary: true,
+        },
+        Button {
+            action: (),
+            label: "Choose folder…",
+            enabled: true,
+            primary: false,
+        },
+    ];
+    crate::modal::buttons(
         frame,
         regions.actions,
-        "Cancel",
-        if view.pending_worktree_target.is_some() {
-            "Continue"
+        if view.new_session_dialog {
+            &buttons
         } else {
-            "Create session"
+            &buttons[..2]
         },
-        view.source_control,
-        !creation_sources(browser).is_empty(),
-        true,
+        view.source_control.checked_sub(1),
     );
     frame.render_widget(
         Paragraph::new(view.bindings.footer(
@@ -3666,7 +3723,9 @@ pub(crate) fn render_picker(
         );
         return;
     }
-    let heading = if picker.is_folder_move() {
+    let heading = if text.old.is_empty() {
+        safe_text(text.heading)
+    } else if picker.is_folder_move() {
         format!(
             "Previous folder: {}\n{}",
             safe_text(text.old),
@@ -8240,6 +8299,22 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
         return Action::Quit;
     }
+    if let Some(destination) = view.creation_destination.as_mut() {
+        if key.code == KeyCode::Esc
+            || (destination.picker.focus == 3
+                && matches!(key.code, KeyCode::Enter | KeyCode::Char(' ')))
+        {
+            view.creation_destination = None;
+        } else if destination.picker.key(&mut destination.input, key)
+            && key.kind != KeyEventKind::Repeat
+        {
+            view.creation_folder = destination.picker.selected.clone();
+            view.creation_destination = None;
+            view.source_control = 2;
+            view.message = None;
+        }
+        return Action::Continue;
+    }
     if let Some(selected) = view.source_picker.as_mut() {
         if key.kind == KeyEventKind::Repeat && key.code == KeyCode::Enter {
             return Action::Continue;
@@ -8248,9 +8323,19 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
         match key.code {
             KeyCode::Tab | KeyCode::BackTab => crate::modal::cycle(
                 &mut view.source_control,
-                &[true, true, !sources.is_empty()],
+                &[true, true, !sources.is_empty(), view.new_session_dialog],
                 key.code == KeyCode::BackTab,
             ),
+            KeyCode::Enter | KeyCode::Char(' ')
+                if view.source_control == 3 && view.new_session_dialog =>
+            {
+                if let Some(folder) = &view.creation_folder {
+                    view.creation_destination = Some(CreationDestination {
+                        input: folder.to_str().unwrap_or_default().to_owned(),
+                        picker: crate::path_picker::Picker::new(folder.clone()),
+                    });
+                }
+            }
             KeyCode::Enter | KeyCode::Char(' ') if view.source_control == 1 => {
                 view.source_picker = None;
                 view.new_session_dialog = false;
@@ -9731,7 +9816,7 @@ pub async fn run_with_browser_settings(
             watch_poll.finish("ok", None);
             if view.git_watch_error != git_watch.error { view.git_watch_error = git_watch.error.clone(); idle.wake(); }
             let copy_ready = view.error_dialog.as_ref().is_some_and(|dialog| dialog.copy_task.as_ref().is_some_and(|task| task.is_finished())) || view.info.as_ref().is_some_and(|info| info.dialog.copy_task.as_ref().is_some_and(|task| task.is_finished()));
-            let picker_ready = view.relink.as_ref().is_some_and(|modal| modal.picker.as_ref().is_some_and(|picker| picker.needs_tick()));
+            let picker_ready = view.creation_destination.as_ref().is_some_and(|destination| destination.picker.needs_tick()) || view.relink.as_ref().is_some_and(|modal| modal.picker.as_ref().is_some_and(|picker| picker.needs_tick()));
             let modal_timer = view.folder_move.is_some() && now >= modal_deadline;
             if modal_timer { modal_deadline = now + Duration::from_millis(100); }
             let resized = signals.resize.swap(false, std::sync::atomic::Ordering::Relaxed);
@@ -10103,6 +10188,9 @@ pub async fn run_with_browser_settings(
                 if let Some(p)=relocated.take(){browser.open_folder(p.target);browser.selected=Some(p.key);}
 
             }
+            if let Some(destination) = &mut view.creation_destination {
+                destination.picker.tick(&mut destination.input);
+            }
             if let Some(modal)=view.relink.as_mut(){
                 if !modal.busy && modal.preview.is_none(){if let Some(picker)=modal.picker.as_mut(){picker.tick(&mut modal.input);}}
             }
@@ -10390,6 +10478,9 @@ pub async fn run_with_browser_settings(
                         Err(error) => { view.message = Some(error.to_string()); continue; }
                     }
                     if let Event::Paste(text)=&incoming {
+                        if let Some(destination) = &mut view.creation_destination {
+                            destination.picker.paste(&mut destination.input, text);
+                        }
                         if let Some(modal)=view.discard.as_mut(){modal.paste(text);}
                         if let Some(modal)=view.worktree_create.as_mut(){modal.paste(text);}
                         if let Some(modal)=view.folder_move.as_mut(){modal.paste(text);}
@@ -10821,6 +10912,12 @@ pub async fn run_with_browser_settings(
                                 let launched = view.terminals.get_mut().launch(&command, None, title);
                                 match launched {
                                     Ok(()) => {
+                                        if view.new_session_dialog && browser.folder != FolderFilter::Path(path.clone()) {
+                                            open_session_folder(&mut browser, &path);
+                                            view.workspace_folder = Some(path.clone());
+                                            last_folder = Some(path.clone());
+                                            save_folder(&mut browser, Some(&path), &mut view);
+                                        }
                                         view.new_session_dialog = false;
                                         view.source_picker = None;
                                         view.creation_folder = None;
@@ -13285,6 +13382,47 @@ mod cleanup_tests {
         assert!(view.source_picker.is_none());
         assert!(view.drawer_open);
         assert_eq!(view.context(), 0);
+    }
+
+    #[test]
+    fn new_session_folder_picker_browses_without_changing_workspace() {
+        let root = tempfile::tempdir().unwrap();
+        let child = root.path().join("undiscovered");
+        std::fs::create_dir(&child).unwrap();
+        let mut browser = entry_fixture(1, 1);
+        browser.open_folder(root.path().to_owned());
+        let mut view = folder_view();
+        press(&mut browser, &mut view, KeyCode::Char('n'));
+        assert_eq!(view.creation_folder.as_deref(), Some(root.path()));
+        press(&mut browser, &mut view, KeyCode::Tab);
+        enter(&mut browser, &mut view);
+        let destination = view.creation_destination.as_mut().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while destination.picker.loading {
+            destination.picker.tick(&mut destination.input);
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            destination
+                .picker
+                .click_path(&mut destination.input, &child, false)
+        );
+        while destination.picker.loading {
+            destination.picker.tick(&mut destination.input);
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        press(&mut browser, &mut view, KeyCode::Tab);
+        press(&mut browser, &mut view, KeyCode::Tab);
+        enter(&mut browser, &mut view);
+        assert!(view.creation_destination.is_none());
+        assert_eq!(view.creation_folder.as_ref(), Some(&child));
+        assert_eq!(enter(&mut browser, &mut view), Action::CreateNew(0));
+        press(&mut browser, &mut view, KeyCode::Esc);
+        assert_eq!(browser.folder, FolderFilter::Path(root.path().into()));
+        press(&mut browser, &mut view, KeyCode::Char('n'));
+        assert_eq!(view.creation_folder.as_deref(), Some(root.path()));
     }
 
     #[test]

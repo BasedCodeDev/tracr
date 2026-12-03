@@ -50,6 +50,13 @@ fn scope(browser: &Browser, view: &View) -> Scope {
         Some(Modal::Error(_)) => REPORT,
         Some(Modal::Help) => HELP,
         Some(Modal::WorktreePicker(_)) => WORKTREE_PICK,
+        Some(Modal::ChooseFolder(m)) => {
+            if m.picker.focus == 1 {
+                PATH_LIST
+            } else {
+                PATH_INPUT
+            }
+        }
         Some(Modal::Harness(_)) => PICK,
         Some(Modal::Discard(_)) => DISCARD,
         Some(Modal::SessionRelease(_)) => RELEASE,
