@@ -258,7 +258,10 @@ def fixture(root):
     old, target, temp = root / 'old', root / 'target', root / 'tmp'
     for directory in (old, target, temp):
         directory.mkdir()
-    env.update(TMPDIR=str(temp), GIT_CEILING_DIRECTORIES=str(root))
+    # Disposable homes use only the loopback model and local Git fixtures.
+    # Codex may otherwise start a plugin catalog clone after the test exits.
+    env.update(TMPDIR=str(temp), GIT_CEILING_DIRECTORIES=str(root),
+               GIT_ALLOW_PROTOCOL='file', GIT_TERMINAL_PROMPT='0')
     config = root / 'codex/config.toml'
     with Model() as model:
         config.write_text(config.read_text().replace('127.0.0.1:1/v1', f'127.0.0.1:{model.server_port}/v1')
