@@ -86,6 +86,7 @@ pub mod worktree_report;
 
 #[doc(hidden)]
 pub mod checkout_preview;
+pub mod family_child;
 pub mod move_session;
 mod session_archive;
 pub(crate) mod session_focus;

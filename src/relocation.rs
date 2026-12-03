@@ -199,7 +199,11 @@ pub(crate) async fn listed_with_parent(
     // every source kind selected. Use the native spawn lineage for lookup.
     if parent.is_none() {
         let detail = read(rpc, id).await?;
-        if let Some(parent) = crate::providers::codex::subagent(&detail).and_then(|s| s.parent_id) {
+        let parent = detail["parentThreadId"]
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| crate::providers::codex::subagent(&detail).and_then(|s| s.parent_id));
+        if let Some(parent) = parent {
             filters["parentThreadId"] = json!(parent);
             if let Some(found) = find_listed(rpc, id, &filters).await? {
                 return Ok(found);

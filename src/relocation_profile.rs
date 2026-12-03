@@ -48,10 +48,18 @@ impl Profile {
     }
 }
 
-#[derive(Deserialize, Default)]
-struct Settings {
-    #[serde(default)]
-    active_permission_profile: Value,
+/// Selected metadata only. In particular, never retain prompts or thread instructions.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct Settings {
+    pub active_permission_profile: Value,
+    pub permission_profile: Value,
+    pub model: Value,
+    pub model_provider_id: Value,
+    pub approval_policy: Value,
+    pub approvals_reviewer: Value,
+    pub cwd: Value,
+    pub runtime_workspace_roots: Value,
 }
 #[derive(Deserialize)]
 struct Identity {
@@ -81,7 +89,7 @@ fn decode<T: serde::de::DeserializeOwned>(
         .map_err(|_| "Session permission metadata is malformed.".into())
 }
 
-fn parse(reader: impl BufRead, id: &str) -> Result<Profile, String> {
+fn parse_settings(reader: impl BufRead, id: &str, family: bool) -> Result<Settings, String> {
     let mut reader = reader;
     let mut owned = None;
     let mut owner_matches = false;
@@ -109,6 +117,12 @@ fn parse(reader: impl BufRead, id: &str) -> Result<Profile, String> {
         match record.kind.as_str() {
             "session_meta" => {
                 let meta: Identity = decode(record.payload)?;
+                // Spawned children can embed their parent's history after their own
+                // header. Family operations use only settings attributed to this child.
+                if family && identity && meta.id != id {
+                    owner_matches = false;
+                    continue;
+                }
                 if meta.id != id {
                     return Err(
                         "Session metadata identity does not match the selected session.".into(),
@@ -116,9 +130,7 @@ fn parse(reader: impl BufRead, id: &str) -> Result<Profile, String> {
                 }
                 identity = true;
             }
-            "turn_context" => {
-                fallback = Some(decode::<Settings>(record.payload)?.active_permission_profile)
-            }
+            "turn_context" => fallback = Some(decode::<Settings>(record.payload)?),
             "event_msg"
                 if decode::<EventKind>(record.payload)?.kind == "thread_settings_applied" =>
             {
@@ -128,17 +140,15 @@ fn parse(reader: impl BufRead, id: &str) -> Result<Profile, String> {
                 } = decode(record.payload)?;
                 match thread_id.as_deref() {
                     Some(owner) if owner == id => {
-                        owned = Some(settings.active_permission_profile.clone());
+                        owned = Some(settings.clone());
                         owner_matches = true;
                     }
                     Some(_) => owner_matches = false,
-                    None if owner_matches => {
-                        owned = Some(settings.active_permission_profile.clone())
-                    }
+                    None if owner_matches => owned = Some(settings.clone()),
                     None => {}
                 }
                 fallback = if thread_id.as_deref().is_none_or(|owner| owner == id) {
-                    Some(settings.active_permission_profile)
+                    Some(settings)
                 } else {
                     None
                 };
@@ -149,11 +159,9 @@ fn parse(reader: impl BufRead, id: &str) -> Result<Profile, String> {
     if !identity {
         return Err("Session identity metadata is missing.".into());
     }
-    Profile::from_native(
-        &owned
-            .or(fallback)
-            .ok_or("Cannot verify the session's recorded permission settings.")?,
-    )
+    owned
+        .or(if family { None } else { fallback })
+        .ok_or_else(|| "Cannot verify the session's recorded permission settings.".into())
 }
 
 fn open_history(home: &Path, path: &Path) -> io::Result<fs::File> {
@@ -185,6 +193,14 @@ fn open_rollout(home: &Path, plain: &Path, compressed: &Path) -> io::Result<(fs:
 }
 
 pub fn read(home: &Path, path: &Path, id: &str) -> Result<Profile, String> {
+    Profile::from_native(&read_metadata(home, path, id, false)?.active_permission_profile)
+}
+
+pub(crate) fn child_settings(home: &Path, path: &Path, id: &str) -> Result<Settings, String> {
+    read_metadata(home, path, id, true)
+}
+
+fn read_metadata(home: &Path, path: &Path, id: &str, family: bool) -> Result<Settings, String> {
     let home = fs::canonicalize(home).map_err(|e| e.to_string())?;
     let plain = match path.extension().and_then(|ext| ext.to_str()) {
         Some("jsonl") => path.to_path_buf(),
@@ -200,7 +216,7 @@ pub fn read(home: &Path, path: &Path, id: &str) -> Result<Profile, String> {
         _ => {
             let file = open_history(&home, path)
                 .map_err(|e| format!("Cannot read session permission metadata: {e}"))?;
-            return parse(BufReader::new(file), id);
+            return parse_settings(BufReader::new(file), id, family);
         }
     };
     let compressed = plain.with_extension("jsonl.zst");
@@ -221,15 +237,18 @@ pub fn read(home: &Path, path: &Path, id: &str) -> Result<Profile, String> {
     if is_compressed {
         let mut decoder = zstd::stream::read::Decoder::new(file).map_err(|e| e.to_string())?;
         decoder.window_log_max(27).map_err(|e| e.to_string())?;
-        parse(BufReader::new(decoder), id)
+        parse_settings(BufReader::new(decoder), id, family)
     } else {
-        parse(BufReader::new(file), id)
+        parse_settings(BufReader::new(file), id, family)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn parse(reader: impl BufRead, id: &str) -> Result<Profile, String> {
+        Profile::from_native(&parse_settings(reader, id, false)?.active_permission_profile)
+    }
     fn record(kind: &str, payload: Value) -> String {
         format!("{}\n", serde_json::json!({"type":kind,"payload":payload}))
     }
@@ -319,6 +338,30 @@ mod tests {
         assert!(parse((header() + &context("custom")).as_bytes(), "mine").is_err());
         assert!(parse((header() + &context(":workspace")).as_bytes(), "other").is_err());
     }
+    #[test]
+    fn child_settings_ignore_imported_parent_headers_and_unowned_settings() {
+        let input = header()
+            + &settings("mine".into(), ":read-only")
+            + &record("session_meta", serde_json::json!({"id":"parent"}))
+            + &settings("parent".into(), ":workspace")
+            + &settings(Value::Null, ":workspace");
+        assert_eq!(
+            parse_settings(input.as_bytes(), "mine", true)
+                .unwrap()
+                .active_permission_profile["id"],
+            ":read-only"
+        );
+        assert!(parse_settings(input.as_bytes(), "parent", true).is_err());
+        assert!(
+            parse_settings(
+                (header() + &settings("parent".into(), ":workspace")).as_bytes(),
+                "mine",
+                true
+            )
+            .is_err()
+        );
+    }
+
     #[test]
     fn message_payloads_are_ignored_without_reading_their_fields() {
         let input = header()

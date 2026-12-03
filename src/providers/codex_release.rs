@@ -957,7 +957,7 @@ fn verify_identity(thread: &Value, session: &SessionSummary) -> Result<(), Strin
     Ok(())
 }
 
-async fn active_turn(
+pub(crate) async fn active_turn(
     client: &mut OperationalClient,
     id: &str,
     status: RuntimeStatus,
