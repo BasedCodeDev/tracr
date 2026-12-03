@@ -194,6 +194,8 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
 
         observer.expect_focus('Folders')
         observer.expect('Open · Untitled · listed')
+        observer.send(b'z')
+        observer.expect_focus('Folders · ')
         observer.send(b'\x1b[H')
         def folder_selection():
             observer.text()
