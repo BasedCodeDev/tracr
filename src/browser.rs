@@ -1345,10 +1345,13 @@ impl Browser {
                                     .is_some_and(|cwd| self.path_in_subtree(cwd, root))
                             })
                         }
+                        crate::search::Scope::Group(group) => self.matches_folder(s, group),
                         crate::search::Scope::Folder(root) => root.is_some_and(|root| {
-                            s.cwd.as_deref().is_some_and(|cwd| cwd.starts_with(root))
+                            root.has_root() && root.parent().is_none()
+                                || s.cwd.as_deref().is_some_and(|cwd| {
+                                    cwd.is_absolute() && self.path_in_subtree(cwd, root)
+                                })
                         }),
-                        crate::search::Scope::AllFolders => true,
                     }
                     && if searching {
                         let text = format!(
@@ -1558,19 +1561,25 @@ impl Browser {
             row(FolderFilter::Unknown, "Unknown folders".into(), 0),
         ];
         let mut paths = BTreeSet::new();
-        if let Some(path) = &self.initial_folder {
-            paths.extend(path.ancestors().map(|p| p.to_owned()));
-        }
-        if let Some(root) = &self.focus_root {
-            paths.extend(root.ancestors().map(PathBuf::from));
-        }
         for path in directories
             .keys()
             .copied()
+            .chain(self.initial_folder.iter())
+            .chain(self.focus_root.iter())
             .chain(self.terminal_folders())
             .filter(|path| path.is_absolute())
         {
-            paths.extend(path.ancestors().map(PathBuf::from));
+            let checkout = linked
+                .iter()
+                .filter(|(_, w)| path.starts_with(&w.path))
+                .max_by_key(|(_, w)| w.path.components().count());
+            paths.extend(
+                path.ancestors()
+                    .take_while(|ancestor| {
+                        checkout.is_none_or(|(_, w)| ancestor.starts_with(&w.path))
+                    })
+                    .map(PathBuf::from),
+            );
         }
         for repo in self.repositories.values() {
             if let Some(main) = repo.worktrees.first() {

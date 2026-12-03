@@ -263,8 +263,6 @@ fn open_with_focus(
                             view.show_workspace_tab(0);
                             view.search_query.clear();
                             view.search_selected = None;
-                            view.workspace_folder = None;
-                            view.workspace_global_search = false;
                         }
                     }
                     OpenOutcome::Jumped

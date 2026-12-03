@@ -48,8 +48,6 @@ struct MenuState {
     keyboard: workspace_keyboard::State,
     deep: bool,
     archived: bool,
-    global: bool,
-    selected_folder: Option<PathBuf>,
     folder: FolderFilter,
     focus_root: Option<PathBuf>,
     expanded: BTreeSet<PathBuf>,
@@ -82,8 +80,6 @@ impl MenuState {
             keyboard: std::mem::take(&mut view.workspace_keyboard),
             deep: browser.deep_search,
             archived: browser.include_archived,
-            global: view.workspace_global_search,
-            selected_folder: view.workspace_folder.clone(),
             folder: browser.folder.clone(),
             focus_root: browser.focus_root.clone(),
             expanded: browser.expanded.clone(),
@@ -116,8 +112,6 @@ impl MenuState {
         browser.selected = self.selected;
         browser.invalidate_views();
         view.folder_rows_snapshot = None;
-        view.workspace_global_search = self.global;
-        view.workspace_folder = self.selected_folder;
         view.folder_navigation = self.navigation;
         *view.git_sessions.get_mut() = self.git_sessions;
         view.history = self.history;
@@ -175,6 +169,7 @@ pub(super) fn outgoing(
         },
         _ => WorkspaceRow::Session,
     };
+    let folder = workspace_folder(browser, view);
     Some(WorkspaceHandoff {
         row,
         active_sessions: false,
@@ -197,8 +192,8 @@ pub(super) fn outgoing(
             _ => WorkspaceTab::Sessions,
         },
         selected,
-        selected_folder: workspace_folder(browser, view).as_deref().map(OsPath::from),
-        global_search: view.workspace_global_search,
+        selected_folder: folder.as_deref().map(OsPath::from),
+        global_search: folder.is_some_and(|path| path.has_root() && path.parent().is_none()),
         search_query: view.search_query.clone(),
         deep_search: browser.deep_search,
         include_archived: browser.include_archived,
@@ -243,8 +238,9 @@ pub(super) fn receive(browser: &mut Browser, view: &mut View) -> bool {
     view.focus_search_results();
     browser.deep_search = state.deep_search;
     browser.include_archived = state.include_archived;
-    view.workspace_global_search = state.global_search;
-    view.workspace_folder = state.selected_folder.as_ref().map(OsPath::path);
+    if let Some(folder) = &state.selected_folder {
+        open_session_folder(browser, &folder.path());
+    }
     view.search_query = state.search_query;
     view.search_selected = state
         .search_selected
@@ -257,6 +253,7 @@ pub(super) fn receive(browser: &mut Browser, view: &mut View) -> bool {
         };
         if let Some(path) = header
             .clone()
+            .or_else(|| state.selected_folder.as_ref().map(OsPath::path))
             .or_else(|| browser.session_folder(&state.selected).map(Path::to_owned))
             .or_else(|| view.terminals.borrow().active_folder())
         {
@@ -350,8 +347,7 @@ mod tests {
                 .register_view(Some(test_adapter::failing_registration()))
                 .unwrap();
             source.show_workspace_tab(1);
-            source.workspace_global_search = true;
-            source.workspace_folder = Some("/different-folder".into());
+            browser.open_folder("/".into());
             browser.include_archived = true;
             browser.deep_search = true;
             source.search_query = "Session".into();
@@ -377,7 +373,7 @@ mod tests {
             let mut catalog = super::super::cleanup_tests::entry_fixture(2, 1);
             catalog.remove_session(&key);
             dest.show_workspace_tab(0);
-            dest.workspace_folder = Some("/original".into());
+            catalog.open_folder("/original".into());
             dest.error_dialog = Some(crate::error_dialog::ErrorDialog::new(
                 "Original confirmation",
                 "Existing workflow",
@@ -387,12 +383,10 @@ mod tests {
             dest.terminals.get_mut().poll();
             assert!(receive(&mut catalog, &mut dest));
             assert_eq!(dest.context(), 1);
-            assert!(
-                dest.workspace_global_search && catalog.include_archived && catalog.deep_search
-            );
+            assert!(catalog.include_archived && catalog.deep_search);
             assert_eq!(
-                dest.workspace_folder.as_deref(),
-                Some(Path::new("/different-folder"))
+                workspace_folder(&catalog, &dest).as_deref(),
+                Some(Path::new("/"))
             );
             assert_eq!(dest.search_query, "Session");
             assert_eq!(dest.search_selected.as_ref(), Some(&key));
@@ -405,11 +399,11 @@ mod tests {
             assert!(dest.drawer_open);
             assert_eq!(dest.context(), 0);
             assert_eq!(
-                dest.workspace_folder.as_deref(),
+                workspace_folder(&catalog, &dest).as_deref(),
                 Some(Path::new("/original"))
             );
             assert!(matches!(dest.workflow_modal(), Some(Modal::Error(_))));
-            assert!(!catalog.deep_search && !dest.workspace_global_search);
+            assert!(!catalog.deep_search);
             *owner = std::mem::take(dest.terminals.get_mut());
         });
     }

@@ -11,7 +11,7 @@ use tokio::{
 pub(crate) enum Scope<'a> {
     BrowserFocus,
     Folder(Option<&'a Path>),
-    AllFolders,
+    Group(&'a crate::browser::FolderFilter),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -538,13 +538,73 @@ mod tests {
             BTreeSet::from([exact.key.clone(), descendant.key.clone()])
         );
 
-        assert!(search.tick_scoped(&mut browser, true, Scope::AllFolders));
+        assert!(search.tick_scoped(&mut browser, true, Scope::Folder(Some(Path::new("/")))));
         assert_eq!(
             keys(&search),
             BTreeSet::from([exact.key, descendant.key, external.key])
         );
-        assert!(search.tick_scoped(&mut browser, false, Scope::AllFolders));
+        assert!(search.tick_scoped(&mut browser, false, Scope::Folder(Some(Path::new("/")))));
         assert!(search.candidates.is_empty());
+    }
+
+    #[tokio::test]
+    async fn directory_search_tracks_projected_worktrees_and_rejects_late_completions() {
+        let main = session("main", "/projects/app");
+        let checkout = session("linked", "/scratch/feature/src");
+        let other = session("other", "/projects/other");
+        let relative = session("relative", "unknown");
+        let mut missing = session("missing", "");
+        missing.cwd = None;
+        let mut browser = browser(vec![
+            main.clone(),
+            checkout.clone(),
+            other.clone(),
+            relative,
+            missing,
+        ]);
+        let worktree = |path: &str| crate::git::Worktree {
+            path: path.into(),
+            head: None,
+            branch: None,
+            bare: false,
+            locked: false,
+            prunable: false,
+        };
+        browser.install_repository(crate::git::Repository {
+            common_dir: "/projects/app/.git".into(),
+            git_dir: "/projects/app/.git".into(),
+            worktrees: vec![worktree("/projects/app"), worktree("/scratch/feature")],
+        });
+        let mut search = Search::default();
+        for (folder, count) in [
+            ("/", 5),
+            ("/projects/app", 2),
+            ("/scratch/feature", 1),
+            ("/scratch", 0),
+            ("/projects/other", 1),
+        ] {
+            let scope = Scope::Folder(Some(Path::new(folder)));
+            search.tick_scoped(&mut browser, true, scope);
+            for query in ["", "Unrelated"] {
+                assert_eq!(
+                    browser.search_results_in(query, scope).len(),
+                    count,
+                    "{folder}"
+                );
+            }
+            if folder == "/projects/app" {
+                search
+                    .tx
+                    .send(Completion {
+                        epoch: search.epoch,
+                        cached: CachedContent::new(main.clone(), Ok(vec![])),
+                    })
+                    .await
+                    .unwrap();
+            }
+        }
+        assert_eq!(search.candidates, vec![other]);
+        assert!(!browser.search_cache.contains_key(&main.key));
     }
 
     #[tokio::test]

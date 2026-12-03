@@ -397,7 +397,7 @@ async fn enter_respects_focus_search_and_pending_preparation() {
         &mut view,
         KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
     );
-    view.workspace_global_search = true;
+    browser.open_folder("/".into());
     view.search_selected = browser.selected.clone();
     assert_eq!(
         handle_key(&mut browser, &mut view, enter),
@@ -653,19 +653,14 @@ async fn workspace_search_resumes_the_selected_global_result() {
     };
     browser.open_folder("/unrelated".into());
     view.terminals.get_mut().active = Some(7);
-    let original_folder = browser.folder.clone();
-    let original_selection = browser.selected.clone();
     let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
     handle_key(&mut browser, &mut view, key(KeyCode::Char('/')));
     let enter = key(KeyCode::Enter);
     assert_eq!(handle_key(&mut browser, &mut view, enter), Action::Continue);
     assert!(view.resume_selection.is_none());
-    handle_key(
-        &mut browser,
-        &mut view,
-        KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
-    );
-    assert!(view.workspace_global_search);
+    browser.open_folder("/".into());
+    let original_folder = browser.folder.clone();
+    let original_selection = browser.selected.clone();
     for c in "café".chars() {
         handle_key(&mut browser, &mut view, key(KeyCode::Char(c)));
     }
@@ -746,12 +741,7 @@ async fn global_search_handles_missing_unknown_and_archived_folders() {
     ] {
         let mut view = View::default();
         handle_key(&mut browser, &mut view, key(KeyCode::Char('/')));
-        handle_key(
-            &mut browser,
-            &mut view,
-            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
-        );
-        assert!(view.workspace_global_search);
+        browser.open_folder("/".into());
         view.search_query = query.into();
         let target = browser.search_results(query)[0].clone();
         assert_eq!(
@@ -1076,7 +1066,7 @@ async fn information_modal_is_requested_pinned_scrollable_and_blocks_browser_act
         &mut view,
         KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
     );
-    view.workspace_global_search = true;
+    browser.open_folder("/".into());
     view.search_selected = browser.selected.clone();
     handle_key(&mut browser, &mut view, key(KeyCode::Char('i')));
     assert!(view.info.is_some());
@@ -1398,6 +1388,11 @@ async fn linked_checkout_is_projected_under_repository_and_aggregates_sessions()
         .iter()
         .position(|r| r.filter == FolderFilter::Path("/scratch/feature".into()))
         .unwrap();
+    assert!(
+        !rows
+            .iter()
+            .any(|r| r.filter == FolderFilter::Path("/scratch".into()))
+    );
     assert_eq!(feature, group + 1);
     assert!(rows[feature].label.starts_with("◇ "));
     assert!(!rows.iter().any(|r| r.label.starts_with("Worktrees")));

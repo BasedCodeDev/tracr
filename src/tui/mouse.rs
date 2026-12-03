@@ -747,7 +747,7 @@ fn dialog_control(target: &Target, browser: &mut Browser, view: &mut View) -> Op
         Help => view.help_control = if button { i + 1 } else { 0 },
         Search => {
             if view.drawer_open && view.context() == 1 && button {
-                view.search_control = i + 5;
+                view.search_control = i + 6;
             } else if matches!(control, DeepSearch) {
                 browser.deep_search = !browser.deep_search;
                 view.search_selected = None;

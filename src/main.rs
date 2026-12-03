@@ -272,7 +272,7 @@ async fn run(cli: Cli, launched: std::time::Instant) -> Result<u8, Box<dyn std::
         } else {
             None
         };
-        let focus = saved_focus.unwrap_or_else(|| path.as_ref().map(|_| folder.clone()));
+        let focus = saved_focus.flatten();
         browser.open_folder(focus.clone().unwrap_or(folder));
         browser.focus_root = focus;
         browser.launch_folder = Some(launch_folder);

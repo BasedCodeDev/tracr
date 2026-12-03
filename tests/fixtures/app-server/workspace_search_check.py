@@ -1,4 +1,4 @@
-"""Exercise folder selection, scoped and global queries, and result actions through the Workspace menu."""
+"""Exercise live folder-scoped queries, root search and result actions in Workspace."""
 import json
 import sys
 import tempfile
@@ -22,71 +22,68 @@ with tempfile.TemporaryDirectory(prefix="tracr-workspace-search-") as directory:
     t = Terminal([binary, "browse", "--fixture", str(catalog), str(first)], start_tab='Folders')
     try:
         t.expect_focus("Folders")
-        # A legacy Alt+number works without an Alt-only event. With no Git
-        # repository the third slot stays unavailable even in enhanced input.
-        t.send(b"\x1b3")
-        t.expect_focus("Folders")
-        labels = ("Folders", "Search", "Git")
-        def hints():
+        def alt_hints():
             t.text()
             rows, cols = t.dimensions
-            lines = ["".join(t.cells.get((y, x), " ") for x in range(cols))
-                     for y in range(rows)]
+            lines = ["".join(t.cells.get((y, x), " ") for x in range(cols)) for y in range(rows)]
             for y, line in enumerate(lines):
-                if all(label in line for label in labels):
-                    left, right = line.index("│") + 1, line.rindex("│")
-                    for slot, label in enumerate(labels):
-                        center = line.index(label) + len(label) / 2
-                        expected = left + (slot + .5) * (right - left) / 3
-                        assert abs(center - expected) <= 3, (label, center, expected)
-                    return [lines[y - 1][line.index(label):line.index(label) + len(label)].strip()
-                            for label in labels]
-            return []
-        assert hints() == ["", "", ""]
-        t.send(b"\x1b[57443;3:1u")
-        t.wait(lambda: hints() == ["1", "2", ""])
-        t.send(b"\x1b[57443;1:3u")
-        t.wait(lambda: hints() == ["", "", ""])
-        t.send(b"\x1b[57443;3:1u")
-        t.wait(lambda: hints() == ["1", "2", ""])
-        t.send(b"\x1b[O")
-        t.wait(lambda: hints() == ["", "", ""])
-        t.send(b"\x1b[I")
-        t.send(b"\r")
-        t.expect("New session in " + str(first))
-        t.expect("Alpha local")
-        t.expect("Second local")
-        assert "Alpha elsewhere" not in t.text()
-        t.send(b"/Alpha")
-        t.wait(lambda: "Second local" not in t.text() and "Alpha local" in t.text())
-        # Keep keyboard focus in the query across a visit to Folders.
-        t.send(b"\x1b1")
+                x = line.find("Search")
+                if x >= 0 and line[x + 7:x + 13].strip() == "Git":
+                    return lines[y - 1][x:x + 6].strip(), lines[y - 1][x + 7:x + 13].strip()
+            return None
+
+        t.send(b"\x1b3")
         t.expect_focus("Folders")
+        t.send(b"\x1b[57443;3:1u")
+        t.wait(lambda: alt_hints() == ("2", ""))
+        t.send(b"\x1b[57443;1:3u")
+        t.wait(lambda: alt_hints() != ("2", ""))
+        t.send(b"\x1b[57443;3:1u")
+        t.wait(lambda: alt_hints() == ("2", ""))
+        t.send(b"\x1b[O")
+        t.wait(lambda: alt_hints() != ("2", ""))
+        t.send(b"\x1b[I")
+
+        def results(folder, present, absent=()):
+            def matches():
+                screen = t.text()
+                return ("Folder search · New session in " + str(folder) + " " in screen
+                        and all(title in screen for title in present)
+                        and all(title not in screen for title in absent))
+            t.wait(matches)
+
+        # Search is already visible beneath the focused tree on a fresh launch.
+        results(first, ["Alpha local", "Second local"], ["Alpha elsewhere"])
+        t.send(b"\x1b[B")
+        results(other, ["Alpha elsewhere"], ["Alpha local", "Second local"])
+        t.send(b"\x1b2/Alpha")
+        results(other, ["Alpha elsewhere"], ["Alpha local", "Second local"])
+        t.send(b"\x1b1\x1b[A")
+        results(first, ["Alpha local"], ["Alpha elsewhere", "Second local"])
+
+        # Both virtual groups precede the physical root. Move directly between
+        # projects, then back to the root while preserving the same query.
+        t.send(b"\x1b[H\x1b[B\x1b[B")
+        results("/", ["Alpha local", "Alpha elsewhere"], ["Second local"])
         t.send(b"\x1b2")
-        t.expect("Alpha local")
+        results("/", ["Alpha local", "Alpha elsewhere"], ["Second local"])
         t.send(b"`")
         t.expect("Alpha`")
         t.expect("No matching sessions")
-        t.send(b"\x15Alpha\x07")
+        t.send(b"\x15Alpha\x02\x1b[H")
         t.expect("Alpha elsewhere")
-        t.expect("Global search")
-        t.expect("New session in " + str(first))
-        t.send(b"\x02\x1b[H")
         t.send(b"i")
         t.expect("Session information")
         t.send(b"\x1b1")
         t.expect("Session information")
-        t.expect("Alpha elsewhere")
         t.send(b"\x1b[F")
         t.expect("Session ID 3")
         t.send(b"`")
         t.wait(lambda: "Session information" not in t.text())
-        t.send(b"\x07")
-        t.wait(lambda: "Folder search" in t.text() and "Alpha elsewhere" not in t.text())
         t.send(b"?")
         t.expect("Actions")
         t.send(b"?")
         t.finish()
     finally:
         t.close()
-print("Workspace folder and global search, keyboard focus and result actions passed")
+print("Workspace directory selection, root search and result actions passed")

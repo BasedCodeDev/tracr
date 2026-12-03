@@ -269,6 +269,8 @@ pub(crate) struct WorkspaceHandoff {
     pub row: WorkspaceRow,
     pub selected: SessionKey,
     pub search_query: String,
+    // Older terminal hosts require this wire field. New clients derive it from the directory.
+    #[serde(default)]
     pub global_search: bool,
     pub selected_folder: Option<OsPath>,
     pub deep_search: bool,
@@ -1700,7 +1702,7 @@ pub(crate) mod tests {
             active_sessions: false,
             selected,
             search_query: "match this".into(),
-            global_search: true,
+            global_search: false,
             selected_folder: Some(Path::new(std::ffi::OsStr::from_bytes(b"/folder/\xff")).into()),
             deep_search: true,
             include_archived: true,
