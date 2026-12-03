@@ -10905,7 +10905,6 @@ pub async fn run_with_browser_settings(
                                     Ok(()) => {
                                         if view.new_session_dialog && browser.folder != FolderFilter::Path(path.clone()) {
                                             open_session_folder(&mut browser, &path);
-                                            view.workspace_folder = Some(path.clone());
                                             last_folder = Some(path.clone());
                                             save_folder(&mut browser, Some(&path), &mut view);
                                         }
