@@ -556,6 +556,9 @@ async fn folder_focus_cycles_within_workspace_until_escape() {
         assert_eq!(browser.folder, FolderFilter::Unlinked);
     }
     handle_key(&mut browser, &mut view, key(KeyCode::Esc));
+    assert!(view.drawer_open && view.workspace_sessions);
+    assert_eq!(browser.folder, FolderFilter::Unlinked);
+    handle_key(&mut browser, &mut view, key(KeyCode::Esc));
     assert!(!view.drawer_open);
     assert_eq!(view.focus, 1);
 }
@@ -595,34 +598,26 @@ fn escape_closes_drawer_and_closes_help_and_cancels_resume() {
     use tracr::tui::{Action, View, handle_key};
     let mut browser = Browser::new(vec![]);
     browser.query = "keep filter".into();
-    {
-        let editing = false;
-        for focus in 0..2 {
-            {
-                let code = KeyCode::Esc;
-                let mut view = View {
-                    focus,
-                    drawer_open: focus == 0,
-                    dialog_area: focus == 0,
-                    editing,
-                    ..View::default()
-                };
-                view.terminals.get_mut().active = Some(7);
-                assert_eq!(
-                    handle_key(
-                        &mut browser,
-                        &mut view,
-                        KeyEvent::new(code, KeyModifiers::NONE)
-                    ),
-                    Action::Continue
-                );
-                assert_eq!(view.focus, 1);
-                assert_eq!(view.editing, editing);
-                assert_eq!(browser.query, "keep filter");
-            }
-        }
-    }
     let escape = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+    let mut workspace = View {
+        focus: 0,
+        drawer_open: true,
+        dialog_area: true,
+        ..View::default()
+    };
+    workspace.terminals.get_mut().active = Some(7);
+    assert_eq!(
+        handle_key(&mut browser, &mut workspace, escape),
+        Action::Continue
+    );
+    assert!(workspace.drawer_open && workspace.workspace_sessions && workspace.editing);
+    assert_eq!(workspace.focus, 1);
+    assert_eq!(
+        handle_key(&mut browser, &mut workspace, escape),
+        Action::Continue
+    );
+    assert!(!workspace.drawer_open);
+    assert_eq!(browser.query, "keep filter");
     let mut view = View {
         focus: 1,
         help: true,

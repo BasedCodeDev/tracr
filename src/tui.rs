@@ -1588,7 +1588,11 @@ fn panel_layout(
     let mut area = area;
     if view.context() == 0 {
         let rows = view.folder_rows(browser).len().saturating_add(2);
-        let height = (area.height / 2).min(u16::try_from(rows).unwrap_or(u16::MAX));
+        // The frame needs three lines to show even one selectable directory.
+        let height = (area.height / 2)
+            .max(3)
+            .min(area.height.saturating_sub(1))
+            .min(u16::try_from(rows).unwrap_or(u16::MAX));
         result.folders = Some(Rect { height, ..area });
         area.y += height;
         area.height -= height;

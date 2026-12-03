@@ -63,7 +63,10 @@ with tempfile.TemporaryDirectory(prefix="tracr-workspace-search-") as directory:
 
         # Both virtual groups precede the physical root. Move directly between
         # projects, then back to the root while preserving the same query.
-        t.send(b"\x1b[H\x1b[B\x1b[B")
+        for key, group in [(b"\x1b[H", "Unlinked folders"), (b"\x1b[B", "Unknown folders")]:
+            t.send(key)
+            t.expect("> " + group)
+        t.send(b"\x1b[B")
         results("/", ["Alpha local", "Alpha elsewhere"], ["Second local"])
         t.send(b"\x1b2")
         results("/", ["Alpha local", "Alpha elsewhere"], ["Second local"])
