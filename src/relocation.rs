@@ -567,12 +567,57 @@ async fn execute_inner(
     binary: &Path,
     source: &SourceConfig,
     state: &Path,
-    mut p: Preview,
+    p: Preview,
     recovery: bool,
     progress: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     preparation: WriterPreparation,
 ) -> Result<(), Failure> {
-    let _coordination = crate::folder_move::lock(state)?;
+    let coordination = crate::folder_move::lock(state)?;
+    execute_locked(
+        binary,
+        source,
+        state,
+        p,
+        recovery,
+        progress,
+        preparation,
+        &coordination,
+    )
+    .await
+}
+
+pub(crate) async fn execute_family_root(
+    binary: &Path,
+    source: &SourceConfig,
+    state: &Path,
+    p: Preview,
+    recovery: bool,
+    coordination: &crate::folder_move::CoordinationLock,
+) -> Result<(), Failure> {
+    execute_locked(
+        binary,
+        source,
+        state,
+        p,
+        recovery,
+        None,
+        WriterPreparation::Direct,
+        coordination,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_locked(
+    binary: &Path,
+    source: &SourceConfig,
+    state: &Path,
+    mut p: Preview,
+    recovery: bool,
+    progress: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    preparation: WriterPreparation,
+    _coordination: &crate::folder_move::CoordinationLock,
+) -> Result<(), Failure> {
     crate::move_session::require_no_pending_live(state, |key| key == &p.key)?;
     if crate::folder_move::pending(state)?.is_some() {
         return Err("Recover the unfinished folder move first.".into());

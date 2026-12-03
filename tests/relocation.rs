@@ -160,6 +160,7 @@ fn relink_modal_has_separate_confirmation_and_ignores_escape_while_busy() {
     };
     let mut view = View {
         relink: Some(RelinkModal {
+            family: None,
             session: session.clone(),
             input: String::new(),
             picker: None,

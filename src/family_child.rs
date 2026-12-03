@@ -473,12 +473,16 @@ pub async fn refresh_work(
         if parent_dir != cwd(&r.parent)? && parent_dir != r.target {
             return Err("Parent moved outside the reviewed directories.".into());
         }
-        n.parent(source, r, parent_dir).await?;
+        let (parent_loaded, _) = n.parent(source, r, parent_dir).await?;
         let (loaded, turn, commands) = n.work(source, r, &path).await?;
-        if phase == ChildPhase::Reviewed && r.loaded != loaded || archive && loaded {
-            return Err("The child's writer changed before relocation.".into());
+        if archive && loaded {
+            return Err("Archived child still has a live writer.".into());
         }
         let mut fresh = r.clone();
+        if matches!(phase, ChildPhase::Reviewed | ChildPhase::LoadingParent) {
+            fresh.loaded = loaded;
+            fresh.parent_loaded = parent_loaded;
+        }
         fresh.turn = turn;
         fresh.commands = commands;
         Ok(fresh)

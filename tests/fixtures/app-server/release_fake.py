@@ -173,6 +173,20 @@ if sys.argv[1:]==['app-server','proxy']:
                 target[field]=entries
                 save_settings(settings)
                 result={} if mode=='malformed' else {'terminated':mode!='false_removed'}
+            elif method == 'thread/settings/update':
+                assert params['threadId'] == 'session' and settings['loaded']
+                settings['cwd'] = params['cwd']
+                save_settings(settings)
+                result = {}
+            elif method == 'thread/resume' and 'config' not in params:
+                assert params == {'threadId': 'session', 'excludeTurns': True} and settings['loaded']
+                cwd = settings['cwd']
+                thread = dict(id='session', createdAt=100, cwd=cwd, path=str(home/'sessions/fixture.jsonl'),
+                              source='cli', historyMode='legacy', canAcceptDirectInput=True,
+                              environments=[dict(environmentId='local', cwd=cwd, runtimeWorkspaceRoots=[cwd])])
+                result = dict(thread=thread, cwd=cwd, runtimeWorkspaceRoots=[cwd], model='probe',
+                              modelProvider='probe', approvalPolicy='never', activePermissionProfile=None,
+                              sandbox=dict(type='readOnly', networkAccess=False))
             elif method == 'thread/resume':
                 assert params == {'threadId':tid,'excludeTurns':True,'config':{'thread_unload_delay_secs':0}},params
                 if settings.get('stall'): time.sleep(60)

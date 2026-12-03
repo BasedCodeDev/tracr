@@ -92,3 +92,5 @@ mod session_archive;
 pub(crate) mod session_focus;
 pub mod session_preview;
 mod subagents;
+
+pub mod family_relink;

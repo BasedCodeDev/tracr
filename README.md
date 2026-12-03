@@ -4,7 +4,7 @@ tracr is a Linux terminal application for browsing Codex sessions by folder,
 searching metadata and conversation content, and resuming work in the same terminal. Browsing and
 resume pass automated checks and isolated real-Codex acceptance with Codex 0.167.2.
 Relink individual sessions or move a folder and its sessions together, with
-recovery support verified on Codex 0.167.2 and 0.169.0.
+single-session recovery verified on Codex 0.167.2 and 0.169.0 and family relinking verified on 0.173.0.
 
 ## Install
 
@@ -851,7 +851,7 @@ python3 -B scripts/check_codex_live_move.py --codex /absolute/path/to/codex --tr
 ## Relink or relocate a session
 
 Select the session and choose **Move session** from Actions. Supply an
-existing directory using the folder tree or the editable **New folder** field
+existing directory for a standalone session using the folder tree or the editable **New folder** field
 (absolute, `~/…`, or relative to tracr's launch directory).
 
 - Up/Down selects a folder and fills the path field, including while typing.
@@ -864,20 +864,25 @@ existing directory using the folder tree or the editable **New folder** field
 The tree starts at the closest existing parent of the original folder. It includes
 hidden directories and loads expanded folders in the background.
 
-Review the resolved destination and confirm. On success, tracr opens that folder
-and highlights the same session. It does not start a model turn or launch a chat.
+The review shows the selected conversation and its saved descendants. Each row
+shows its relationship, current folder and destination. Children in the parent's
+original folder and children with missing folders follow their parent. A child in
+another accessible checkout keeps that checkout. Selecting a managed child
+directly targets its immediate parent's current folder. Selecting a parent already
+at the destination can repair children left in a retired worktree. If the immediate parent is archived, start the review from that parent so its temporary restoration and affected children are visible.
 
-Relinking uses runtime API validation, with legacy and paginated histories. Codex
-version numbers are diagnostic only; updates do not require compatibility approval.
-Close the session in other Codex clients first, even if it is idle.
-Native writer exclusion prevents changing a session owned elsewhere. Archived
-sessions are temporarily unarchived and restored. The built-in `:workspace` and
-`:read-only` profiles are supported, along with ordinary legacy read-only and trusted
-single-root workspace-write settings. The confirmation shows the permission profile.
-Custom profiles, full-access profiles, explicit extra writable roots, and multi-root
-workspaces remain blocked. A permission-profile
-rejection means tracr does not yet support moving that session with its current
-permission settings; it does not mean you selected the wrong folder.
+Choose **Stop and relink** to approve the listed changes. Tracr moves parents
+before children. Ordinary loaded sessions move through the daemon that owns
+them. For a managed child, Tracr stops the reviewed turn and background commands,
+temporarily archives the child to unload it when necessary, and resumes its
+original ID in the destination. Originally archived members return to the archive
+after their descendants finish. New work that would need stopping requires
+another review. On success, the workspace opens the destination and selects the
+original conversation.
+
+Tracr verifies the persisted directory, ownership, and supported permissions.
+The review supports legacy and paginated history with a verified single local
+workspace root and supported read-only or workspace-write permissions.
 
 To test built-in-profile support from this checkout, run `./dev.sh .`.
 Restarting an older installed binary does not load these source changes.
@@ -897,12 +902,13 @@ Relinking changes Codex's persisted directory through its API. Database-only
 listing reflects the current folder; clients using Codex's default rollout listing
 may still display the original folder. Historical messages are not rewritten.
 tracr does not move files, create destinations, or update project-root associations.
-The original folder may still exist or be missing. Selecting the same directory,
-including a symlink alias, is rejected. Use the separate **Move folder** action below to move files and descendant sessions together.
+The original folder may still exist or be missing. Selecting the same directory
+also checks descendants for needed moves. Use **Move folder** below to move files
+and descendant sessions together.
 
-Private recovery journals live in `$XDG_STATE_HOME/tracr/relocations` (default
-`~/.local/state/tracr/relocations`). If execution is interrupted, press `u` to inspect
-and attempt guarded completion. Press `u` in recovery to cycle unfinished operations. Conflicting later changes are left untouched.
+Tracr records family progress in `family-relink.json` in its state directory,
+which defaults to `~/.local/state/tracr`. After an interruption, press `u` to
+inspect the recorded progress and resume the move.
 Escape cannot abandon a running mutation; forced termination leaves a journal.
 
 See [relocation compatibility](docs/codex-relocation-compatibility.md) for the native

@@ -319,6 +319,20 @@ fn destination(
     Ok(target.to_path_buf())
 }
 
+/// The overview can omit native parent links for forks and attached side chats.
+pub(crate) async fn has_parent(
+    binary: &Path,
+    source: &SourceConfig,
+    selected: &SessionSummary,
+) -> Result<bool> {
+    let mut rpc = Rpc::start(binary, &source.home)
+        .await
+        .map_err(|e| e.to_string())?;
+    let detail = read_detail(binary, source, &mut rpc, &selected.key.native_id).await;
+    rpc.close().await;
+    Ok(lineage(&detail?)?.0.is_some())
+}
+
 pub async fn current(binary: &Path, source: &SourceConfig, id: &str) -> Result<SessionSummary> {
     let mut rpc = Rpc::start(binary, &source.home)
         .await

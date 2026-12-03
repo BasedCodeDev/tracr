@@ -268,7 +268,8 @@ def fixture(root):
         assert config.read_bytes() == original_config
 
 
-def check(binary, test, root, archived):
+def check(binary, test, root, mode):
+    archived = mode == 'archived'
     with fixture(root) as (env, model, old, target):
         tids, settings, history = create_family(binary, env, model, old, archived)
         parent, child, sibling, side = (tids[key] for key in ('parent', 'child', 'sibling', 'side'))
@@ -288,7 +289,7 @@ def check(binary, test, root, archived):
             check_runtime(owner, parent, target, settings['parent'])
 
             if test:
-                app_relink(test, env, root, wrapper, tids, archived, 'child')
+                app_relink(test, env, root, wrapper, tids, archived, mode)
             else:
                 if selected_turn:
                     owner.call('turn/interrupt', {'threadId': child, 'turnId': selected_turn.turn_id})
@@ -354,7 +355,7 @@ def check(binary, test, root, archived):
             assert probe.read(fresh, sibling)['cwd'] == str(old)
 
 
-def check_entire_family(binary, test, root):
+def check_entire_family(binary, test, root, mode):
     with fixture(root) as (env, model, old, target):
         tids, settings, history = create_family(binary, env, model, old, False, nested_side=True)
         side = settings['side']['thread']
@@ -362,7 +363,7 @@ def check_entire_family(binary, test, root):
         with shared_owner(binary, root, env) as (owner, wrapper):
             assert not owner.call('thread/loaded/list', {})['data']
             if test:
-                app_relink(test, env, root, wrapper, tids, False, 'parent')
+                app_relink(test, env, root, wrapper, tids, False, mode)
             else:
                 resume(owner, tids['parent'], cwd=str(target), runtimeWorkspaceRoots=[str(target)])
                 for key in ('child', 'sibling'):
@@ -391,7 +392,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--codex', type=Path, required=True, help='Path to the actual Codex binary')
     parser.add_argument('--test-binary', type=Path, help='Tracr integration test executable')
-    parser.add_argument('--case', action='append', choices=('active', 'archived', 'parent'))
+    parser.add_argument('--case', action='append', choices=('active', 'archived', 'parent', 'recovery', 'child-recovery'))
     parser.add_argument('--keep-temp', action='store_true', help='Retain the disposable Codex home')
     args = parser.parse_args()
     binary = str(args.codex.resolve(strict=True))
@@ -401,11 +402,13 @@ def main():
     root = Path(scratch_dir(prefix='family-relink-', dir=scratch))
     print('Evidence', root, flush=True)
     results = {}
-    for case in args.case or ('active', 'archived', 'parent'):
-        if case == 'parent':
-            check_entire_family(binary, test, root / case)
+    for case in args.case or (('active', 'archived', 'parent', 'recovery', 'child-recovery') if test else ('active', 'archived', 'parent')):
+        if case.endswith('recovery') and not test:
+            parser.error('recovery requires --test-binary')
+        if case in ('parent', 'recovery'):
+            check_entire_family(binary, test, root / case, case)
         else:
-            check(binary, test, root / case, case == 'archived')
+            check(binary, test, root / case, case)
         results[case] = 'passed'
         (root / 'results.json').write_text(json.dumps(results, indent=2) + '\n')
         print(f'{case} family relink passed', flush=True)
