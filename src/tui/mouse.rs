@@ -1092,7 +1092,7 @@ mod tests {
             let selector = target(&collapsed, 0);
             let search = target(&collapsed, 1);
             let git = target(&collapsed, 2);
-            assert_eq!((search.x, search.y), (selector.x, selector.y + 1));
+            assert_eq!((search.x, search.y), (selector.right() + 1, selector.y));
             assert_eq!((search.width, git.width, git.x - search.right()), (6, 6, 1));
             router.publish(collapsed, &mut view);
             router.dispatch(

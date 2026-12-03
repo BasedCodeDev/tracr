@@ -1596,11 +1596,10 @@ fn panel_layout(
         result.folders = Some(Rect { height, ..area });
         area.y += height;
         area.height -= height;
+        let strip = (1 + u16::from(view.show_tab_hints())).min(area.height);
+        area.y += strip;
+        area.height -= strip;
     }
-    // The tab strip follows the selector, with a separate shortcut hint row when needed.
-    let strip = (1 + u16::from(view.show_tab_hints())).min(area.height);
-    area.y += strip;
-    area.height -= strip;
     if view.git_zoomed && view.drawer_git && present && !git_preview_blocked(browser, view) {
         let min_width = crate::commit_info::PANEL_MIN_WIDTH
             + GIT_DETAILS_PADDING.left
@@ -2517,10 +2516,18 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
     let hint_inset = view.tab_hint_inset(shell);
     let selector_y = inner.y + hint_inset;
     let expanded_tree = view.context() == 0;
+    let (selector_width, tabs_x, tab_width) = if expanded_tree {
+        (inner.width, inner.x, 6)
+    } else {
+        // Leave room for the disclosure arrow and a gap on either side of Search.
+        let width = (inner.width.saturating_sub(3) / 2).min(6);
+        let x = inner.right().saturating_sub(2 * width + 1);
+        (x.saturating_sub(inner.x + 1).max(1), x, width)
+    };
+    let selector = Rect::new(inner.x, selector_y, selector_width, 1);
     let path = workspace_folder(browser, view)
-        .map(|path| path_suffix(&path, usize::from(inner.width.saturating_sub(2))))
+        .map(|path| path_suffix(&path, usize::from(selector.width.saturating_sub(2))))
         .unwrap_or_else(|| "Select a folder".into());
-    let selector = Rect::new(inner.x, selector_y, inner.width, 1);
     let arrow = if expanded_tree { "▾" } else { "▸" };
     frame.render_widget(
         Paragraph::new(format!("{arrow} {path}")).style(Style::default().fg(Color::Cyan)),
@@ -2555,14 +2562,16 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
         browser,
         selected_git_repository(browser).is_some(),
     );
-    let tab_y = panels.folders.map_or(area.y, |tree| tree.bottom()) + u16::from(show_hints);
+    let tab_y = panels
+        .folders
+        .map_or(selector_y, |tree| tree.bottom() + u16::from(show_hints));
     for (tab, label) in [(1, "Search"), (2, "Git")] {
         let enabled = tab == 1 || selected_git_repository(browser).is_some();
-        let offset = (tab as u16 - 1) * 7;
+        let offset = (tab as u16 - 1) * (tab_width + 1);
         let field = Rect::new(
-            inner.x + offset,
+            tabs_x + offset,
             tab_y,
-            inner.width.saturating_sub(offset).min(6),
+            inner.width.saturating_sub(offset).min(tab_width),
             1,
         );
         if show_hints && enabled {
@@ -15799,6 +15808,7 @@ mod cleanup_tests {
                     .iter()
                     .position(|line| line.contains("Search") && line.contains("Git"))
                     .unwrap();
+                assert!(screen[tab_line].contains('▸'));
                 let labels: Vec<_> = screen[tab_line].chars().collect();
                 let start = labels
                     .windows(6)
@@ -15982,7 +15992,8 @@ mod cleanup_tests {
             (119, 30, Some(39)),
             (90, 30, Some(38)),
             (76, 21, Some(38)),
-            (76, 20, None),
+            (76, 20, Some(38)),
+            (76, 19, None),
             (75, 24, None),
             (40, 10, None),
             (12, 4, None),
@@ -16161,7 +16172,7 @@ mod cleanup_tests {
             view.show_workspace_tab(1);
             let collapsed = panel_layout(body, height, &view, &browser, true);
             assert!(collapsed.folders.is_none());
-            assert_eq!(collapsed.sessions.unwrap().y, body.y + 1);
+            assert_eq!(collapsed.sessions.unwrap().y, body.y);
         }
     }
 
