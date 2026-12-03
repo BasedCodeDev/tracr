@@ -87,6 +87,8 @@ os.execv(os.environ['WATCH_GIT'], [os.environ['WATCH_GIT'], *sys.argv[1:]])
         assert len(t.output) == before, 'Unexpected unchanged-screen output'
         t.workspace_tab('Folders')
         t.send(b'\x1b[A')
+        t.expect('Other initial')
+        t.expect_focus('Folders')
         t.workspace_tab('Git')
         t.expect('Other initial')
         settle()

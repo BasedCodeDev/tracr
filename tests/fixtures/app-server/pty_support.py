@@ -241,8 +241,14 @@ class Terminal:
             if time.monotonic() >= retry_at:
                 for row in range(self.dimensions[0]):
                     line = ''.join(self.cells.get((row, col), ' ') for col in range(self.dimensions[1]))
-                    if ' Folders ' in line and ' Search ' in line and f' {tab} ' in line:
-                        col = line.index(f' {tab} ') + 2
+                    if tab == 'Folders':
+                        marker = '▸'
+                        selectable = marker in line
+                    else:
+                        marker = tab
+                        selectable = 'Search' in line and 'Git' in line
+                    if selectable:
+                        col = line.index(marker) + 1
                         self.send(f'\x1b[<0;{col};{row + 1}M\x1b[<0;{col};{row + 1}m'.encode())
                         retry_at = time.monotonic() + .3
                         break

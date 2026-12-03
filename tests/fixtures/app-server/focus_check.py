@@ -51,13 +51,13 @@ with tempfile.TemporaryDirectory(prefix='tracr-folder-focus-') as directory:
             terminal.expect(str(path))
             if path == outside:
                 terminal.expect('No matching sessions')
-                terminal.send(b'\x07')
-                terminal.expect('Global search')
-            terminal.expect('Task first')
+                assert 'Task first' not in terminal.text()
+            else:
+                terminal.expect('Task first')
             terminal.finish()
         finally:
             terminal.close()
-    # Tree zoom is stored per launch folder, independently of Global search.
+    # Tree zoom is stored per launch folder, independently of the selected Search result.
     terminal = Terminal(args + [str(outside)], env, start_tab='Folders')
     try:
         terminal.expect_focus('Folders · ')

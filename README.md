@@ -234,9 +234,10 @@ directory.
 
 In Folders or the Search results list, press **n** to start a session, even
 when the folder already contains sessions. The **New session** button in Search
-uses the destination displayed above the search field. Global search keeps that
-creation destination. The **New session** dialog opens over Workspace and shows
-the destination folder. With one configuration, **Create session** is focused.
+uses the directory selected in Workspace. The **New session** dialog opens over
+Workspace. Use **Choose folder…** to browse to or enter another existing
+directory, including one that has never appeared in the tree. Cancel returns
+you to your original directory. With one configuration, **Create session** is focused.
 With several, select the configuration to use. Escape or Cancel returns to the
 same Workspace tab. A launch error stays in the dialog so you can retry. On success,
 the menu closes and the new session receives keyboard input. Creation requires
@@ -283,21 +284,28 @@ are hidden unless independently referenced by ordinary history or a checkout.
 Stash rows are read-only: Enter describes the stash, and worktree creation is
 unavailable. Creating or removing stashes refreshes the history automatically.
 
-The active Codex terminal fills the coding area. **Alt+backtick** or the **[Workspace]** button opens the Workspace menu above it. With an empty background, Tracr opens Folders and keeps Workspace visible until a session opens or you quit.
+The active Codex terminal fills the coding area. **Alt+backtick** or the **[Workspace]** button opens the Workspace menu above it. On a fresh launch with an empty background, the directory tree has focus above Search. Workspace stays visible until a session opens or you quit.
 
 Press **F5** to launch the checkout preview. With the Workspace menu open, F5
 uses the background session’s checkout. Closing the preview returns to the same
 tab and row. **Shift+F5** edits the launcher command.
 
-The tabs have fixed shortcuts whenever Workspace owns the keyboard.
+Click the working path or press **Alt+1** to expand the directory selector.
+The tree sits above Search or Git and scrolls when it reaches half the available
+height. Moving to a directory updates the panel underneath immediately.
+Press **Escape** to fold the tree and return to that panel. Selecting a
+content tab also folds the tree. The path at the top shows the selected checkout.
 
-| Shortcut | Tab |
+Workspace has three navigation shortcuts.
+
+| Shortcut | Destination |
 |---|---|
-| Alt+1 | Folders |
+| Alt+1 | Directory selector |
 | Alt+2 | Search |
 | Alt+3 | Git |
 
-Git stays in the third slot and is disabled outside a repository. Click a tab or
+Search and Git use equal, compact tabs. Git keeps the third shortcut. If Git is
+visible while you move outside a repository, it shows an empty state. Click a tab or
 press its shortcut to return to its last focused control and row. Search also
 keeps its query. Terminals that report Alt press and release show numbers above
 available tabs while Alt is held. Tab and Shift+Tab move forward and backward
@@ -409,10 +417,10 @@ An open dialog handles its own keyboard input.
 - `q` or Ctrl-C: quit. While editing search, `q` is text.
 
 Every search term must match. Folder search includes sessions recorded in
-the selected folder and its subdirectories. It defaults to the background
-session’s folder, or to the startup folder when the terminal is empty.
-Choose **Scope** or press **Ctrl+G** to switch between folder and Global search.
-Global search includes all available folders.
+the selected folder and its subtree. Linked worktrees belong to their owning
+project in this hierarchy, even when stored elsewhere on disk. Select the filesystem
+root to search all sessions, including conversations with no recorded directory.
+Moving between directories preserves your query.
 
 **Deep search**
 
@@ -423,7 +431,7 @@ your messages, proposed plans, and final Codex replies, alongside the usual titl
 Tool output, reasoning, and progress updates are excluded. Older completed turns
 without final-answer markers use their last unmarked agent reply.
 
-Deep search uses the same folder or Global scope. Matching ignores case.
+Deep search uses the same directory selection. Matching ignores case.
 Results show a matching excerpt. Press Enter to open the selected session.
 
 Content loads in the background only for a nonempty deep-search query. Progress
