@@ -96,7 +96,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-pointer-') as directory:
         t.wait(lambda: clipboard.exists() and clipboard.read_text() == oid)
         t.send(b'z')
         t.wait(lambda: 'z Exit zoom' not in t.text())
-        click(t, ' Search ')
+        t.workspace_tab('Search')
         t.expect('Folder search')
         click(t, '? Actions')
         t.expect('Actions & shortcuts')

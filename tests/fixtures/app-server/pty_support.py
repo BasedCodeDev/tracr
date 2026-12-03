@@ -187,7 +187,7 @@ class Terminal:
                         (self._startup_frame_pending or self._auto_dismiss_project_prompt)
                         and data.endswith((b'\x1b[?25l', b'\x1b[?25h'))):
                     screen = self.text()
-                    if self._startup_frame_pending and 'Folders' in screen:
+                    if self._startup_frame_pending and '╭ Workspace' in screen:
                         self._startup_frame_pending = False
                     visible = 'Create agent project?' in screen
                     if visible and self._auto_dismiss_project_prompt:

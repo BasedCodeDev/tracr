@@ -16,6 +16,9 @@ with tempfile.TemporaryDirectory(prefix='tracr-drawer-') as directory:
     subprocess.run(['git', '-C', project, '-c', 'user.name=Fixture',
                     '-c', 'user.email=test@example.invalid', 'commit',
                     '--allow-empty', '-qm', 'Workspace fixture commit'], check=True)
+    # Keep the asynchronous project-setup prompt out of the shortcut sequence.
+    (project / '.aiproj').mkdir()
+    (project / '.aiproj' / 'project').write_text('version = 1\n')
     config = root / 'config.toml'
     config.write_text('')
     fake = root / 'fake'
@@ -63,7 +66,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-drawer-') as directory:
                 break
             except AssertionError:
                 pass
-        t.expect('Starting commit:')
+        t.expect('project/.worktrees/')
         t.send(b'`')  # The branch field accepts a literal backtick.
         t.expect('`')
         t.send(b'\x1b')
