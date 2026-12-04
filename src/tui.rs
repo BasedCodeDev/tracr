@@ -5209,6 +5209,24 @@ fn draw_search(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mut
     draw_search_body(frame, inner, browser, view, hits, false);
 }
 
+fn displayed_folder(browser: &Browser, view: &View, displayed: Option<u64>) -> Option<PathBuf> {
+    if view.drawer_visible() {
+        return match &browser.folder {
+            FolderFilter::Path(path) => Some(path.clone()),
+            _ => None,
+        };
+    }
+    let id = displayed?;
+    let terminals = view.terminals.borrow();
+    let session = terminals
+        .open_terminals()
+        .find(|session| session.id == id)?;
+    match terminals.context_key(session, browser) {
+        Some(key) => browser.session_folder(key).map(Path::to_path_buf),
+        None => Some(session.folder.clone()),
+    }
+}
+
 fn workspace_folder(browser: &Browser, view: &View) -> Option<PathBuf> {
     match &browser.folder {
         FolderFilter::Path(path) => Some(path.clone()),
@@ -10293,12 +10311,13 @@ pub async fn run_with_browser_settings(
             })?;
             let displayed = session_navigation::manager_display(&view);
             if host.borrow().online() {
-                if let Err(error) = platform_discovery.register_after_draw(view.terminals.get_mut(), displayed) {
+                if let Err(error) = platform_discovery.register_after_draw(view.terminals.get_mut(), displayed, view.drawer_open) {
                     view.message = Some(error.to_string());
                     idle.wake();
                 }
                 let stop = session_navigation::displayed_stop(&view, displayed);
-                let _ = view.terminals.get_mut().publish_view(displayed, stop);
+                let folder = displayed_folder(&browser, &view, displayed);
+                let _ = view.terminals.get_mut().publish_view(displayed, stop, folder.as_deref().map(Into::into));
             }
             pointer.publish(hits, &mut view);
             frame_timing.finish("ok", None);
@@ -12889,6 +12908,43 @@ mod cleanup_tests {
         }
         browser.open_folder("/tmp".into());
         browser
+    }
+
+    #[test]
+    fn displayed_folder_follows_workspace_visibility() {
+        let mut browser = entry_fixture(1, 1);
+        let mut view = View::default();
+        browser.open_folder("/selected worktree/subdir".into());
+        view.show_workspace_tab(0);
+        assert_eq!(
+            displayed_folder(&browser, &view, None),
+            Some("/selected worktree/subdir".into())
+        );
+        browser.folder = FolderFilter::All;
+        assert_eq!(displayed_folder(&browser, &view, None), None);
+        let key = browser.visible()[0].key.clone();
+        let command = crate::domain::LaunchCommand {
+            executable: "/bin/sleep".into(),
+            args: vec!["30".into()],
+            cwd: std::env::current_dir().unwrap(),
+            env: vec![],
+        };
+        view.terminals
+            .get_mut()
+            .launch(&command, Some(key), "fixture".into())
+            .unwrap();
+        let displayed = view.terminals.borrow().active;
+        browser.open_folder("/another folder".into());
+        assert_eq!(
+            displayed_folder(&browser, &view, displayed),
+            Some("/another folder".into())
+        );
+        view.drawer_open = false;
+        assert_eq!(
+            displayed_folder(&browser, &view, displayed),
+            Some("/tmp".into())
+        );
+        assert_eq!(displayed_folder(&browser, &view, None), None);
     }
 
     #[test]

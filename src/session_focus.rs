@@ -12,6 +12,17 @@ pub(crate) struct PlatformRegistration {
 }
 
 impl PlatformRegistration {
+    pub(crate) fn matches_window(&self, instance: &str, window: &str) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            recognizes_registration(self) && linux::matches_window(&self.payload, instance, window)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (instance, window);
+            false
+        }
+    }
     /// Apply the existing IPC envelope bounds without probing any platform.
     pub(crate) fn fits_host_wire(&self) -> bool {
         self.version != 0 && self.payload.len() <= MAX_WIRE_PAYLOAD
@@ -565,6 +576,13 @@ mod linux {
             return Err(FocusError::Unsupported);
         }
         Ok(destination)
+    }
+
+    pub(super) fn matches_window(payload: &str, instance: &str, id: &str) -> bool {
+        decode(payload)
+            .ok()
+            .and_then(|d| d.window)
+            .is_some_and(|w| w.instance == instance && w.stable_id == id)
     }
 
     fn verify_window(platform: &impl Platform, window: &Window) -> Result<(), FocusError> {

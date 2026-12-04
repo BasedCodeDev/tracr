@@ -22,3 +22,18 @@ Each window has independent context. If the focused window has no usable Tracr f
 2. With a session in B, select C in Workspace. Check the shortcut opens C while Workspace is visible and B after returning to the session. Also check a new Workspace with no attached terminal.
 3. Cover a linked worktree or subdirectory with spaces, a plain terminal, and a closed or ambiguous view. Check the fallback matches Super + Return.
 4. Add targeted tests for folder selection and host lookup. Run the relevant Tracr checks. Reload Hyprland, check config errors, and verify the shortcut in the live desktop.
+
+## Desktop installation after merge
+
+The shortcut helper lives in `scripts/open-view-folder.sh`. After the installed
+launcher supports `view-folder`, replace the existing binding with this callback.
+Hyprland exposes the stable ID as a Lua integer and uses hexadecimal on its IPC.
+
+```lua
+o.bind("SUPER + backslash", "Open Tracr in current directory", function()
+  local window = hl.get_active_window()
+  local id = window and window.stable_id and string.format("%x", window.stable_id) or ""
+  local pid = window and window.pid and tostring(window.pid) or ""
+  hl.exec_cmd(string.format("/home/seb/Projects/Based.Tracr/scripts/open-view-folder.sh '%s' '%s'", id, pid))
+end)
+```

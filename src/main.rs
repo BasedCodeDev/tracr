@@ -28,6 +28,11 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Print the folder displayed in a Hyprland window.
+    ViewFolder {
+        #[arg(long)]
+        window: String,
+    },
     /// Move a session's directory association, detecting its owner automatically (JSON output).
     MoveSession {
         /// Exact native session ID, as shown by list --json.
@@ -116,6 +121,16 @@ struct Output {
 }
 
 async fn run(cli: Cli, launched: std::time::Instant) -> Result<u8, Box<dyn std::error::Error>> {
+    if let Some(Command::ViewFolder { window }) = &cli.command {
+        use std::io::Write;
+        let Some(folder) = tracr::terminal_host::view_folder(window) else {
+            return Ok(1);
+        };
+        let mut stdout = std::io::stdout().lock();
+        stdout.write_all(folder.as_os_str().as_encoded_bytes())?;
+        stdout.write_all(b"\n")?;
+        return Ok(0);
+    }
     let trace = if matches!(cli.command, None | Some(Command::Browse { .. }))
         && let Some(directory) = std::env::var_os("TRACR_STARTUP_TRACE_DIR")
         && !directory.is_empty()
@@ -207,7 +222,10 @@ async fn run(cli: Cli, launched: std::time::Instant) -> Result<u8, Box<dyn std::
         return Ok(if report.complete { 0 } else { 1 });
     }
     let (fixture, include_archived) = match &command {
-        Command::Worktrees { .. } | Command::MoveSession { .. } | Command::Preview { .. } => {
+        Command::ViewFolder { .. }
+        | Command::Worktrees { .. }
+        | Command::MoveSession { .. }
+        | Command::Preview { .. } => {
             unreachable!()
         }
         Command::Browse {
@@ -281,7 +299,10 @@ async fn run(cli: Cli, launched: std::time::Instant) -> Result<u8, Box<dyn std::
         }
     }
     match command {
-        Command::Worktrees { .. } | Command::MoveSession { .. } | Command::Preview { .. } => {
+        Command::ViewFolder { .. }
+        | Command::Worktrees { .. }
+        | Command::MoveSession { .. }
+        | Command::Preview { .. } => {
             unreachable!()
         }
         Command::Browse { .. } => {

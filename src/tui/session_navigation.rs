@@ -44,10 +44,11 @@ impl PlatformDiscovery {
         &mut self,
         terminals: &mut Manager,
         displayed: Option<u64>,
+        workspace_open: bool,
     ) -> io::Result<()> {
         self.register_with(
             terminals,
-            displayed,
+            displayed.is_some() || workspace_open,
             Instant::now,
             session_focus::discover_current,
         )
@@ -56,11 +57,11 @@ impl PlatformDiscovery {
     fn register_with(
         &mut self,
         terminals: &mut Manager,
-        displayed: Option<u64>,
+        eligible: bool,
         clock: impl Fn() -> Instant,
         discover: impl FnOnce() -> Result<PlatformRegistration, FocusError>,
     ) -> io::Result<()> {
-        if displayed.is_none() {
+        if !eligible {
             self.retry_at = None;
             return Ok(());
         }
@@ -594,32 +595,32 @@ pub(super) mod tests {
             let mut discovery = PlatformDiscovery::default();
             let now = Instant::now();
             discovery
-                .register_with(owner, None, || now, || unreachable!())
+                .register_with(owner, false, || now, || unreachable!())
                 .unwrap();
             assert_eq!(discovery.retry_deadline(), None);
             discovery
-                .register_with(owner, Some(id), || now, || Err(FocusError::Stale))
+                .register_with(owner, true, || now, || Err(FocusError::Stale))
                 .unwrap();
             let retry_at = discovery.retry_deadline().unwrap();
             discovery
-                .register_with(owner, Some(id), || now, || unreachable!())
+                .register_with(owner, true, || now, || unreachable!())
                 .unwrap();
             discovery
-                .register_with(owner, Some(id), || retry_at, || Err(FocusError::Platform))
+                .register_with(owner, true, || retry_at, || Err(FocusError::Platform))
                 .unwrap();
             let next_retry_at = discovery.retry_deadline().unwrap();
             assert!(next_retry_at > retry_at);
             discovery
                 .register_with(
                     owner,
-                    Some(id),
+                    true,
                     || next_retry_at,
                     || Ok(PlatformRegistration::test_raw(1, "{}")),
                 )
                 .unwrap();
             assert_eq!(discovery.retry_deadline(), None);
             discovery
-                .register_with(owner, Some(id), || next_retry_at, || unreachable!())
+                .register_with(owner, true, || next_retry_at, || unreachable!())
                 .unwrap();
 
             let registered = lookup(other);
@@ -642,17 +643,17 @@ pub(super) mod tests {
         let mut discovery = PlatformDiscovery::default();
         let mut now = Instant::now();
         discovery
-            .register_with(&mut manager, Some(1), || now, || Err(FocusError::Platform))
+            .register_with(&mut manager, true, || now, || Err(FocusError::Platform))
             .unwrap();
         now = discovery.retry_deadline().unwrap();
         discovery
-            .register_with(&mut manager, None, || now, || unreachable!())
+            .register_with(&mut manager, false, || now, || unreachable!())
             .unwrap();
         assert_eq!(discovery.retry_deadline(), None);
 
         for attempt in 2..=PLATFORM_DISCOVERY_ATTEMPTS {
             discovery
-                .register_with(&mut manager, Some(1), || now, || Err(FocusError::Stale))
+                .register_with(&mut manager, true, || now, || Err(FocusError::Stale))
                 .unwrap();
             if attempt < PLATFORM_DISCOVERY_ATTEMPTS {
                 now = discovery.retry_deadline().unwrap();
@@ -660,7 +661,7 @@ pub(super) mod tests {
         }
         assert_eq!(discovery.retry_deadline(), None);
         discovery
-            .register_with(&mut manager, Some(1), || now, || unreachable!())
+            .register_with(&mut manager, true, || now, || unreachable!())
             .unwrap();
     }
 
@@ -671,11 +672,11 @@ pub(super) mod tests {
         for error in [FocusError::Unsupported, FocusError::Ambiguous] {
             let mut discovery = PlatformDiscovery::default();
             discovery
-                .register_with(&mut manager, Some(1), || now, || Err(error))
+                .register_with(&mut manager, true, || now, || Err(error))
                 .unwrap();
             assert_eq!(discovery.retry_deadline(), None);
             discovery
-                .register_with(&mut manager, Some(1), || now, || unreachable!())
+                .register_with(&mut manager, true, || now, || unreachable!())
                 .unwrap();
         }
     }
@@ -930,7 +931,7 @@ pub(super) mod tests {
             assert!(
                 view.terminals
                     .get_mut()
-                    .publish_view(Some(id), None)
+                    .publish_view(Some(id), None, None)
                     .unwrap()
             );
 
@@ -1000,7 +1001,7 @@ pub(super) mod tests {
             stop.focus_button(1);
             first.publish_display(Some(a)).unwrap();
             second
-                .publish_view(Some(b), stop.stop_confirmation(&stop_key))
+                .publish_view(Some(b), stop.stop_confirmation(&stop_key), None)
                 .unwrap();
             first.wake_display_poll();
             first.poll();
@@ -1067,7 +1068,7 @@ pub(super) mod tests {
                 assert!(
                     view.terminals
                         .get_mut()
-                        .publish_view(Some(id), stop)
+                        .publish_view(Some(id), stop, None)
                         .unwrap()
                 );
             }
