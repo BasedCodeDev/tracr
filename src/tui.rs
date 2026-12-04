@@ -3136,6 +3136,7 @@ struct OpenSessionRow {
     is_open: bool,
     last_input: Option<i64>,
     first_in_project: bool,
+    inherits_worktree: bool,
 }
 
 impl OpenSessionPicker {
@@ -3398,10 +3399,14 @@ fn open_session_line(
     line.spans
         .push(Span::raw(" ".repeat(title_width - line.width() + GAP)));
     if show_branch {
-        let branch = ellipsize(
-            open_session_labels(browser, row.session.cwd.as_deref()).0,
-            WORKTREE_WIDTH,
-        );
+        let branch = if row.inherits_worktree {
+            String::new()
+        } else {
+            ellipsize(
+                open_session_labels(browser, row.session.cwd.as_deref()).0,
+                WORKTREE_WIDTH,
+            )
+        };
         line.spans
             .push(Span::raw(" ".repeat(WORKTREE_WIDTH - branch.width())));
         line.spans.push(Span::raw(branch));
@@ -11423,6 +11428,12 @@ mod cleanup_tests {
         assert!(wide.starts_with("   └─ Idle · "));
         assert!(wide.ends_with("fix/界    —"));
         assert_eq!(wide.width(), 60);
+        row.inherits_worktree = true;
+        let inherited = render(&browser, &row, 60);
+        assert!(!inherited.contains("fix/界"));
+        assert_eq!(inherited.width(), wide.width());
+        assert!(inherited.ends_with("    —"));
+        row.inherits_worktree = false;
         let narrow = render(&browser, &row, 42);
         assert!(!narrow.contains("fix/界"));
         assert!(narrow.ends_with("    —"));

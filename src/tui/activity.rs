@@ -28,9 +28,17 @@ fn project(browser: &Browser, cwd: Option<&Path>) -> Project {
     }
 }
 
+fn checkout_root<'a>(browser: &'a Browser, row: &OpenSessionRow) -> Option<&'a Path> {
+    let cwd = row.session.cwd.as_ref()?;
+    match browser.ownership.get(cwd)?.effective()? {
+        crate::git_discovery::Outcome::Repository { root, .. } => root.as_deref(),
+        _ => None,
+    }
+}
+
 pub(super) fn rows(browser: &Browser) -> Vec<OpenSessionRow> {
     let (sessions, open_count) = browser.activity_sessions();
-    let rows: Vec<_> = sessions
+    let mut rows: Vec<_> = sessions
         .into_iter()
         .enumerate()
         .map(|(index, (session, status))| OpenSessionRow {
@@ -40,6 +48,7 @@ pub(super) fn rows(browser: &Browser) -> Vec<OpenSessionRow> {
             is_open: index < open_count,
             depth: 0,
             first_in_project: false,
+            inherits_worktree: false,
         })
         .collect();
     let indices: BTreeMap<_, _> = rows
@@ -70,6 +79,9 @@ pub(super) fn rows(browser: &Browser) -> Vec<OpenSessionRow> {
     let mut groups: BTreeMap<_, Vec<usize>> = BTreeMap::new();
     for index in order {
         if let Some(parent) = parents[index] {
+            if let Some(root) = checkout_root(browser, &rows[index]) {
+                rows[index].inherits_worktree = checkout_root(browser, &rows[parent]) == Some(root);
+            }
             children[parent].push(index);
         } else {
             groups
@@ -159,7 +171,7 @@ mod tests {
             ),
             (
                 "Sibling",
-                "/repo",
+                "/repo/src",
                 "/repo/.git",
                 Some("Parent"),
                 RuntimeStatus::Idle,
@@ -193,7 +205,8 @@ mod tests {
                 RuntimeStatus::Running,
             ),
         ] {
-            let key = add_session(&mut browser, name, cwd, cwd, repo, status, 1);
+            let root = if cwd == "/repo/src" { "/repo" } else { cwd };
+            let key = add_session(&mut browser, name, cwd, root, repo, status, 1);
             if let Some(time) = match name {
                 "Grandchild" => Some(1000),
                 "Other project" => Some(945),
@@ -222,6 +235,9 @@ mod tests {
             }
         }
         let rows = rows(&browser);
+        for row in &rows {
+            assert_eq!(row.inherits_worktree, row.session.title == "Sibling");
+        }
         let actual: Vec<_> = rows
             .iter()
             .map(|r| {
