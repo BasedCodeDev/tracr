@@ -9536,6 +9536,7 @@ pub async fn run_with_browser_settings(
     terminal_setup.finish("ok", None);
     let mut content_search = crate::search::Search::default();
     let mut discovery = Discovery::new();
+    let mut input_monitor = crate::activity_input::Monitor::default();
     discovery.enable_live();
     discovery.trace_startup(trace.clone());
     browser.invalidate_git();
@@ -9761,6 +9762,7 @@ pub async fn run_with_browser_settings(
                 discovery.refresh(&mut browser);
             }
             view.select_dialog_area(view.drawer_open);
+            if input_monitor.poll(&mut browser, view.open_sessions.is_some()).await { idle.wake(); }
             // The setup prompt belongs to the initial Folders view. If the user
             // starts navigating before discovery finishes, do not interrupt a
             // later return to the menu with the delayed startup prompt.

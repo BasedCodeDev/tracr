@@ -402,6 +402,7 @@ impl FolderParents {
 }
 
 pub struct Browser {
+    pub(crate) input_times: BTreeMap<SessionKey, i64>,
     cache: Option<RefCell<BrowserCache>>,
     pub(crate) view_revision: u64,
     pub deep_search: bool,
@@ -449,6 +450,7 @@ impl Browser {
     pub fn new(specs: Vec<SourceSpec>) -> Self {
         Self {
             cache: None,
+            input_times: BTreeMap::new(),
             view_revision: 0,
             deep_search: false,
             search_cache: BTreeMap::new(),
@@ -485,6 +487,10 @@ impl Browser {
             details: BTreeMap::new(),
         }
     }
+    pub fn last_user_input(&self, key: &SessionKey) -> Option<i64> {
+        self.input_times.get(key).copied()
+    }
+
     pub(crate) fn enable_view_cache(&mut self) {
         self.cache = Some(RefCell::new(BrowserCache::default()));
     }
