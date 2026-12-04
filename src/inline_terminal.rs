@@ -2198,7 +2198,7 @@ os.read(0, 1)
         browser.repositories.insert(
             common.clone(),
             crate::git::Repository {
-                remote_name: None,
+                remote_name: Some("project".into()),
                 common_dir: common.clone(),
                 git_dir: common.clone(),
                 worktrees: [(&main, "main"), (&linked, "feature/overlay")]

@@ -3201,7 +3201,7 @@ impl OpenSessionPicker {
             let items: Vec<_> = rows
                 .iter()
                 .zip(crate::subagents::tree_prefixes(&depths))
-                .map(|(row, prefix)| ListItem::new(open_session_line(row, prefix, width)))
+                .map(|(row, prefix)| ListItem::new(open_session_line(browser, row, prefix, width)))
                 .collect();
             let track = scrollbar::border_track(body, list_area);
             if !hits.manual_list(
@@ -3278,31 +3278,72 @@ impl OpenSessionPicker {
     }
 }
 
-fn open_session_line(row: &OpenSessionRow, prefix: String, width: usize) -> Line<'static> {
+fn open_session_labels(browser: &Browser, cwd: Option<&std::path::Path>) -> (String, String) {
+    let Some(cwd) = cwd else {
+        return Default::default();
+    };
+    if let Some(crate::git_discovery::Outcome::Repository { repository, root }) = browser
+        .ownership
+        .get(cwd)
+        .and_then(|owner| owner.effective())
+        && let Some(inventory) = browser.repositories.get(&repository.common_dir)
+    {
+        let branch = inventory
+            .worktrees
+            .iter()
+            .skip(1)
+            .find(|worktree| Some(&worktree.path) == root.as_ref())
+            .and_then(|worktree| worktree.branch.as_deref())
+            .and_then(|branch| branch.strip_prefix("refs/heads/"))
+            .unwrap_or_default();
+        return (safe_text(branch), safe_text(&crate::project::name(inventory)));
+    }
+    let folder = cwd
+        .file_name()
+        .map(|name| safe_text(&name.to_string_lossy()))
+        .unwrap_or_default();
+    (String::new(), folder)
+}
+
+fn open_session_line(
+    browser: &Browser,
+    row: &OpenSessionRow,
+    prefix: String,
+    width: usize,
+) -> Line<'static> {
     use unicode_width::UnicodeWidthStr;
+
+    const MIN_SESSION_WIDTH: usize = 28;
+    const WORKTREE_WIDTH: usize = 16;
+    const PROJECT_WIDTH: usize = 14;
+    const GAP: usize = 1;
 
     let [mut status, title] = conversation_spans(row.status, &safe_text(&row.session.title), 0);
     if !row.is_open && row.status == crate::domain::RuntimeStatus::Unknown {
         status.content = row.status.compact_label().into();
     }
-    let prefix = Span::raw(prefix);
-    let label_width = prefix.width() + status.width() + " · ".width();
-    let line = Line::from(vec![prefix, status, title]);
-    let path = row
-        .session
-        .cwd
-        .as_deref()
-        .map(|path| path_suffix(path, width / 3));
-    let suffix = path
-        .filter(|path| !path.is_empty())
-        .map(|path| Span::raw(format!(" · {path}")));
-    let Some(suffix) = suffix.filter(|suffix| width > label_width + suffix.width()) else {
+    let line = Line::from(vec![Span::raw(prefix), status, title]);
+    if width < MIN_SESSION_WIDTH + GAP + PROJECT_WIDTH {
         return clip_folder_line(line, width, Style::default());
-    };
-    let mut line = clip_folder_line(line, width - suffix.width(), Style::default());
-    let padding = width - line.width() - suffix.width();
+    }
+    let (branch, project) = open_session_labels(browser, row.session.cwd.as_deref());
+    let show_branch = width >= MIN_SESSION_WIDTH + GAP + WORKTREE_WIDTH + GAP + PROJECT_WIDTH;
+    let mut session_width = width - GAP - PROJECT_WIDTH;
+    if show_branch {
+        session_width -= GAP + WORKTREE_WIDTH;
+    }
+    let mut line = clip_folder_line(line, session_width, Style::default());
+    let padding = session_width - line.width() + GAP;
     line.spans.push(Span::raw(" ".repeat(padding)));
-    line.spans.push(suffix);
+    if show_branch {
+        let branch = ellipsize(branch, WORKTREE_WIDTH);
+        line.spans
+            .push(Span::raw(" ".repeat(WORKTREE_WIDTH - branch.width())));
+        line.spans.push(Span::raw(branch));
+        line.spans.push(Span::raw(" ".repeat(GAP)));
+    }
+    line.spans
+        .push(Span::raw(ellipsize(project, PROJECT_WIDTH)));
     line
 }
 
@@ -11163,49 +11204,101 @@ mod cleanup_tests {
         assert_eq!(buffer[(0, 39)].fg, Color::Rgb(219, 219, 219));
     }
 
-    #[test]
-    fn open_session_paths_share_a_right_edge() {
+    #[tokio::test]
+    async fn open_session_columns_use_checkout_ownership_and_folder_names() {
         use crate::domain::RuntimeStatus;
+        use crate::git_sessions::tests::{add_session, fixture};
+        use std::path::Path;
 
-        let browser = entry_fixture(1, 1);
-        let mut row = OpenSessionRow {
-            session: browser.all().remove(0),
-            status: RuntimeStatus::Idle,
-            depth: 0,
-            is_open: true,
+        let (mut browser, _) = fixture().await;
+        let id = "/repo/.git";
+        browser
+            .repositories
+            .get_mut(Path::new(id))
+            .unwrap()
+            .worktrees[1]
+            .branch = Some("refs/heads/fix/menu".into());
+        for (cwd, root) in [
+            ("/repo", "/repo"),
+            ("/repo/src", "/repo"),
+            ("/worktree", "/worktree"),
+            ("/worktree/src", "/worktree"),
+        ] {
+            add_session(&mut browser, cwd, cwd, root, id, RuntimeStatus::Idle, 1);
+            let (branch, project) = open_session_labels(&browser, Some(Path::new(cwd)));
+            assert_eq!(project, "project");
+            assert_eq!(branch, if root == "/worktree" { "fix/menu" } else { "" });
+        }
+        browser
+            .repositories
+            .get_mut(Path::new(id))
+            .unwrap()
+            .worktrees[1]
+            .branch = None;
+        assert_eq!(
+            open_session_labels(&browser, Some(Path::new("/worktree/src"))),
+            (String::new(), "project".into())
+        );
+        for (cwd, project) in [
+            (Some("/Clients/Sketches"), "Sketches"),
+            (Some("/"), ""),
+            (None, ""),
+        ] {
+            assert_eq!(
+                open_session_labels(&browser, cwd.map(Path::new)),
+                (String::new(), project.into())
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn open_session_columns_align_clip_and_hide_in_order() {
+        use crate::domain::RuntimeStatus;
+        use crate::git_sessions::tests::{add_session, fixture};
+        use std::path::Path;
+        use unicode_width::UnicodeWidthStr;
+
+        let (mut browser, _) = fixture().await;
+        let id = "/repo/.git";
+        let repo = browser.repositories.get_mut(Path::new(id)).unwrap();
+        repo.remote_name = Some("界界界界界界界界".into());
+        repo.worktrees[1].branch = Some("refs/heads/fix/界".into());
+        add_session(
+            &mut browser,
+            "A very long title that needs to be shortened",
+            "/worktree/src",
+            "/worktree",
+            id,
+            RuntimeStatus::Idle,
+            1,
+        );
+        let mut row = OpenSessionPicker::rows(&browser).remove(0);
+        let render = |browser: &Browser, row: &OpenSessionRow, width| {
+            open_session_line(browser, row, "└─ ".into(), width).to_string()
         };
-        row.session.title = "Short title".into();
-        row.session.cwd = Some("/短".into());
-        let width = 36;
-        let short = open_session_line(&row, String::new(), width);
-        assert_eq!(short.width(), width);
-        assert!(short.to_string().ends_with(" · /短"));
+        let wide = render(&browser, &row, 60);
+        assert!(wide.starts_with("└─ Idle · A very long title…"));
+        assert!(wide.ends_with("           fix/界 界界界界界界…"));
+        assert_eq!(wide.split("fix/界").next().unwrap().width(), 39);
+        let medium = render(&browser, &row, 59);
+        assert!(!medium.contains("fix/界"));
+        assert!(medium.ends_with(" 界界界界界界…"));
+        assert!(render(&browser, &row, 43).ends_with(" 界界界界界界…"));
+        let narrow = render(&browser, &row, 42);
+        assert!(!narrow.contains("界"));
+        assert_eq!(narrow.width(), 42);
+        browser
+            .repositories
+            .get_mut(Path::new(id))
+            .unwrap()
+            .worktrees[1]
+            .branch = Some("refs/heads/very-long-branch-name".into());
+        assert!(render(&browser, &row, 60).ends_with(" very-long-branc… 界界界界界界…"));
 
-        row.session.title = "A very long title that needs to be shortened".into();
-        row.session.cwd = Some("/a/very/long/path/worktree".into());
-        let long = open_session_line(&row, "└─ ".into(), width);
-        assert_eq!(long.width(), width);
-        assert!(long.to_string().starts_with("└─ Idle · "));
-        assert!(long.to_string().ends_with("… · …th/worktree"));
-
-        row.session.cwd = None;
-        assert!(
-            open_session_line(&row, String::new(), width)
-                .to_string()
-                .ends_with('…')
-        );
         row.status = RuntimeStatus::Unknown;
-        assert!(
-            open_session_line(&row, String::new(), width)
-                .to_string()
-                .starts_with("Open · ")
-        );
+        assert!(render(&browser, &row, 42).starts_with("└─ Open · "));
         row.is_open = false;
-        assert!(
-            open_session_line(&row, String::new(), width)
-                .to_string()
-                .starts_with("Status unknown · ")
-        );
+        assert!(render(&browser, &row, 42).starts_with("└─ Status unknown · "));
     }
 
     #[tokio::test]
@@ -12207,7 +12300,7 @@ mod cleanup_tests {
         let mut browser = Browser::new(vec![crate::browser::SourceSpec::Fixture(main.clone())]);
         browser.open_folder(main.clone());
         browser.install_repository(crate::git::Repository {
-            remote_name: None,
+            remote_name: Some("project".into()),
             common_dir: main.join(".git"),
             git_dir: main.join(".git"),
             worktrees: vec![
@@ -15027,7 +15120,7 @@ mod cleanup_tests {
         let mut browser = Browser::new(vec![]);
         let repository = std::path::PathBuf::from("/project/.git");
         browser.install_repository(crate::git::Repository {
-            remote_name: None,
+            remote_name: Some("project".into()),
             common_dir: repository.clone(),
             git_dir: repository.clone(),
             worktrees: heads
@@ -15432,7 +15525,7 @@ mod cleanup_tests {
             prunable: false,
         };
         browser.install_repository(crate::git::Repository {
-            remote_name: None,
+            remote_name: Some("project".into()),
             common_dir: "/project/.git".into(),
             git_dir: "/project/.git".into(),
             worktrees: vec![worktree("/project"), worktree("/elsewhere/feature")],
