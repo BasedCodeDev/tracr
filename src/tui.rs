@@ -3150,7 +3150,35 @@ impl OpenSessionPicker {
             .unwrap_or(0)
     }
 
-    fn navigate(&self, rows: &[OpenSessionRow], index: usize, code: KeyCode) -> usize {
+    fn navigate(&self, rows: &[OpenSessionRow], index: usize, key: KeyEvent) -> usize {
+        if key.modifiers == KeyModifiers::CONTROL && !rows.is_empty() {
+            match key.code {
+                KeyCode::Down => {
+                    return rows
+                        .iter()
+                        .enumerate()
+                        .skip(index + 1)
+                        .find(|(_, row)| row.first_in_project)
+                        .map_or(index, |(i, _)| i);
+                }
+                KeyCode::Up => {
+                    let start = rows[..=index]
+                        .iter()
+                        .rposition(|row| row.first_in_project)
+                        .unwrap_or(0);
+                    return rows[..start]
+                        .iter()
+                        .rposition(|row| row.first_in_project)
+                        .unwrap_or(index);
+                }
+                _ => {}
+            }
+        }
+        let code = match key.code {
+            KeyCode::Char('j') => KeyCode::Down,
+            KeyCode::Char('k') => KeyCode::Up,
+            code => code,
+        };
         if !matches!(code, KeyCode::PageUp | KeyCode::PageDown) || rows.is_empty() {
             return list_index(code, index, rows.len(), self.page.get());
         }
@@ -4165,7 +4193,7 @@ enum Command {
     SwapSession(u64, crate::terminal_host::SwapSource),
     SpectateSession(u64),
     OpenSessions,
-    ActivityKey(KeyCode),
+    ActivityKey(KeyEvent),
     OpenFolderSession,
     CreateWorktree,
     CreateProject,
@@ -4309,26 +4337,63 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
     let navigation_entries = session_navigation::menu_entries(browser, view);
     if view.open_sessions.is_some() {
         let mut entries: Vec<_> = [
-            (KeyCode::Enter, "Open session", "open.select", "Enter"),
             (
-                KeyCode::Char('i'),
+                KeyCode::Enter.into(),
+                "Open session",
+                "open.select",
+                "Enter",
+            ),
+            (
+                KeyCode::Char('i').into(),
                 "Session information",
                 "session.info",
                 "i",
             ),
             (
-                KeyCode::Delete,
+                KeyCode::Delete.into(),
                 "Stop session…",
                 "session.stop",
                 STOP_SESSION_SHORTCUT,
             ),
-            (KeyCode::Up, "Previous session", "list.up", "Up / k"),
-            (KeyCode::Down, "Next session", "list.down", "Down / j"),
-            (KeyCode::PageUp, "Previous page", "list.page-up", "PageUp"),
-            (KeyCode::PageDown, "Next page", "list.page-down", "PageDown"),
-            (KeyCode::Home, "First session", "list.first", "Home"),
-            (KeyCode::End, "Last session", "list.last", "End"),
-            (KeyCode::Esc, "Close Activity panel", "open.close", "Esc"),
+            (KeyCode::Up.into(), "Previous session", "list.up", "Up / k"),
+            (
+                KeyCode::Down.into(),
+                "Next session",
+                "list.down",
+                "Down / j",
+            ),
+            (
+                KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL),
+                "Previous folder",
+                "open.previous-folder",
+                "Ctrl+Up",
+            ),
+            (
+                KeyEvent::new(KeyCode::Down, KeyModifiers::CONTROL),
+                "Next folder",
+                "open.next-folder",
+                "Ctrl+Down",
+            ),
+            (
+                KeyCode::PageUp.into(),
+                "Previous page",
+                "list.page-up",
+                "PageUp",
+            ),
+            (
+                KeyCode::PageDown.into(),
+                "Next page",
+                "list.page-down",
+                "PageDown",
+            ),
+            (KeyCode::Home.into(), "First session", "list.first", "Home"),
+            (KeyCode::End.into(), "Last session", "list.last", "End"),
+            (
+                KeyCode::Esc.into(),
+                "Close Activity panel",
+                "open.close",
+                "Esc",
+            ),
         ]
         .into_iter()
         .map(|(key, label, id, fallback)| MenuEntry {
@@ -4337,7 +4402,7 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
             group: "Activity panel",
             destination: None,
             label,
-            shortcut: if key == KeyCode::Esc {
+            shortcut: if key.code == KeyCode::Esc {
                 view.bindings.open_sessions_close_hint()
             } else {
                 view.bindings.hint(id, fallback)
@@ -4965,7 +5030,7 @@ fn worktree_unavailable(browser: &Browser, view: &View) -> Option<String> {
 
 fn unavailable(command: Command, browser: &Browser, view: &View) -> Option<String> {
     if let Command::ActivityKey(key) = command {
-        if key == KeyCode::Esc {
+        if key.code == KeyCode::Esc {
             return None;
         }
         let selected = view
@@ -4977,7 +5042,7 @@ fn unavailable(command: Command, browser: &Browser, view: &View) -> Option<Strin
             .find(|row| Some(&row.session.key) == selected)
         {
             None => Some("Select a session first.".into()),
-            Some(row) if key == KeyCode::Delete && !row.is_open => {
+            Some(row) if key.code == KeyCode::Delete && !row.is_open => {
                 Some("Session is already closed.".into())
             }
             _ => None,
@@ -8443,14 +8508,9 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
                     view.info = Some(InfoModal::new(browser, row.session.clone()));
                 }
             }
-            code => {
-                let code = match code {
-                    KeyCode::Char('j') => KeyCode::Down,
-                    KeyCode::Char('k') => KeyCode::Up,
-                    code => code,
-                };
+            _ => {
                 picker.selected = rows
-                    .get(picker.navigate(&rows, index, code))
+                    .get(picker.navigate(&rows, index, key))
                     .map(|row| row.session.key.clone());
             }
         }
@@ -9155,7 +9215,7 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
     match command {
         Command::ActivityKey(key) => {
             if unavailable(command, browser, view).is_none() {
-                return handle_area_key(browser, view, key.into());
+                return handle_area_key(browser, view, key);
             }
         }
 
@@ -12641,8 +12701,10 @@ mod cleanup_tests {
             .live
             .insert(key.clone(), RuntimeStatus::Unloaded);
         assert_eq!(browser.open_sessions()[0].0.key, other);
-        assert!(unavailable(Command::ActivityKey(KeyCode::Enter), &browser, &view).is_some());
-        assert!(unavailable(Command::ActivityKey(KeyCode::Esc), &browser, &view).is_none());
+        assert!(
+            unavailable(Command::ActivityKey(KeyCode::Enter.into()), &browser, &view).is_some()
+        );
+        assert!(unavailable(Command::ActivityKey(KeyCode::Esc.into()), &browser, &view).is_none());
         assert!(browser.all().iter().any(|session| session.key == key));
     }
 

@@ -453,6 +453,20 @@ fn catalog() -> Vec<Binding> {
     add(
         "Activity panel",
         OPEN,
+        "open.previous-folder",
+        "Previous folder",
+        "Ctrl+Up",
+    );
+    add(
+        "Activity panel",
+        OPEN,
+        "open.next-folder",
+        "Next folder",
+        "Ctrl+Down",
+    );
+    add(
+        "Activity panel",
+        OPEN,
         "open.close",
         "Close Activity panel",
         "Esc",

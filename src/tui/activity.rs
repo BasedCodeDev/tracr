@@ -238,6 +238,15 @@ mod tests {
         for row in &rows {
             assert_eq!(row.inherits_worktree, row.session.title == "Sibling");
         }
+        let picker = super::super::OpenSessionPicker::default();
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let up = KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL);
+        let down = KeyEvent::new(KeyCode::Down, KeyModifiers::CONTROL);
+        assert_eq!(picker.navigate(&rows, 2, down), 5);
+        assert_eq!(picker.navigate(&rows, 5, up), 0);
+        assert_eq!(picker.navigate(&rows, 2, up), 2);
+        assert_eq!(picker.navigate(&rows, 5, down), 5);
+        assert_eq!(picker.navigate(&rows, 2, KeyCode::Down.into()), 3);
         let actual: Vec<_> = rows
             .iter()
             .map(|r| {
