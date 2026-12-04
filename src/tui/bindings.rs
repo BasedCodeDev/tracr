@@ -451,6 +451,20 @@ fn catalog() -> Vec<Binding> {
         );
     }
     add(
+        "Folders",
+        FOLDERS,
+        "folders.previous-session-folder",
+        "Previous folder with open sessions",
+        "Ctrl+Up",
+    );
+    add(
+        "Folders",
+        FOLDERS,
+        "folders.next-session-folder",
+        "Next folder with open sessions",
+        "Ctrl+Down",
+    );
+    add(
         "Activity panel",
         OPEN,
         "open.previous-folder",

@@ -889,6 +889,39 @@ impl View {
         rows
     }
 
+    fn conversation_folder<'a>(
+        browser: &'a Browser,
+        session: &'a crate::domain::SessionSummary,
+    ) -> Option<&'a PathBuf> {
+        crate::git_sessions::conversation_checkout(browser, session)
+            .map(|(_, root)| root)
+            .or(session.cwd.as_ref())
+    }
+
+    fn jump_session_folder(&mut self, browser: &mut Browser, forward: bool) {
+        let folders: BTreeSet<_> = browser
+            .open_sessions()
+            .iter()
+            .filter_map(|(session, _)| Self::conversation_folder(browser, session).cloned())
+            .collect();
+        let rows = self.folder_rows(browser);
+        let Some(current) = rows
+            .iter()
+            .position(|row| matches!(row, FolderPaneRow::Folder(f) if f.filter == browser.folder))
+        else {
+            return;
+        };
+        let eligible = |row: &&FolderPaneRow| matches!(row, FolderPaneRow::Folder(f) if matches!(&f.filter, FolderFilter::Path(path) if folders.contains(path)));
+        let destination = if forward {
+            rows[current + 1..].iter().find(eligible)
+        } else {
+            rows[..current].iter().rev().find(eligible)
+        };
+        if let Some(row) = destination {
+            self.select_folder_row(browser, row);
+        }
+    }
+
     fn folder_rows(&self, browser: &Browser) -> std::rc::Rc<Vec<FolderPaneRow>> {
         if let Some(rows) = &self.folder_rows_snapshot {
             return rows.clone();
@@ -908,12 +941,9 @@ impl View {
         {
             return cached.rows.clone();
         }
-        let worktrees: BTreeMap<_, _> = crate::git_sessions::worktree_conversations(browser)
-            .map(|row| (row.session.key, row.root))
-            .collect();
         let mut grouped = BTreeMap::<_, Vec<_>>::new();
         for (session, status) in browser.open_conversation_families() {
-            let group = match worktrees.get(&session.key).or(session.cwd.as_ref()) {
+            let group = match Self::conversation_folder(browser, &session) {
                 Some(path)
                     if browser.folders.get(path)
                         == Some(&crate::domain::FolderStatus::Unlinked) =>
@@ -4187,6 +4217,8 @@ pub(crate) fn render_picker(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Command {
+    PreviousSessionFolder,
+    NextSessionFolder,
     Bindings,
     ToggleDrawer,
     MoveToSession(u64),
@@ -4730,6 +4762,20 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
         );
     }
     if view.drawer_open && view.context() == 0 {
+        entries.extend([
+            (
+                PreviousSessionFolder,
+                "Folders",
+                "Ctrl+Up",
+                "Previous folder with open sessions",
+            ),
+            (
+                NextSessionFolder,
+                "Folders",
+                "Ctrl+Down",
+                "Next folder with open sessions",
+            ),
+        ]);
         entries.push((
             ExpandFolderOrFocusSessions,
             "Folders",
@@ -9135,6 +9181,12 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
         KeyCode::Left if view.focus == 1 => Command::CyclePane,
         KeyCode::Backspace if view.focus == 1 => Command::PreviousPane,
         KeyCode::Esc => Command::PreviousPane,
+        KeyCode::Up if key.modifiers == KeyModifiers::CONTROL && view.focus == 0 => {
+            Command::PreviousSessionFolder
+        }
+        KeyCode::Down if key.modifiers == KeyModifiers::CONTROL && view.focus == 0 => {
+            Command::NextSessionFolder
+        }
         KeyCode::Up | KeyCode::Char('k') => Command::PreviousItem,
         KeyCode::Down | KeyCode::Char('j') => Command::NextItem,
         KeyCode::PageUp => Command::PageUp,
@@ -9536,6 +9588,9 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
         Command::EnterFolder => return enter_folder(browser, view),
         Command::PreviousPane => {
             view.message = None;
+        }
+        Command::PreviousSessionFolder | Command::NextSessionFolder => {
+            view.jump_session_folder(browser, command == Command::NextSessionFolder);
         }
         Command::PreviousItem | Command::NextItem | Command::PageUp | Command::PageDown => {
             let direction = if matches!(command, Command::PreviousItem | Command::PageUp) {
@@ -12977,6 +13032,66 @@ mod cleanup_tests {
                 saved
             );
         }
+    }
+
+    #[tokio::test]
+    async fn folder_shortcuts_land_on_visible_headings_with_open_sessions() {
+        use crate::git_sessions::tests::{add_session, fixture};
+        let (mut browser, _) = fixture().await;
+        browser.open_folder("/repo".into());
+        browser.toggle_folder_focus();
+        for (id, cwd, root) in [
+            ("parent", "/repo/src", "/repo"),
+            ("linked", "/worktree/src", "/worktree"),
+        ] {
+            add_session(
+                &mut browser,
+                id,
+                cwd,
+                root,
+                "/repo/.git",
+                RuntimeStatus::Idle,
+                1,
+            );
+        }
+        let mut view = folder_view();
+        let parent = FolderFilter::Path("/repo".into());
+        let linked = FolderFilter::Path("/worktree".into());
+        browser.select_folder(parent.clone());
+        press(&mut browser, &mut view, KeyCode::Down);
+        assert!(view.folder_child(&browser).is_some());
+        let jump = |browser: &mut Browser, view: &mut View, code| {
+            handle_key(browser, view, KeyEvent::new(code, KeyModifiers::CONTROL));
+        };
+        jump(&mut browser, &mut view, KeyCode::Down);
+        assert_eq!(browser.folder, linked);
+        assert!(view.folder_child(&browser).is_none());
+        jump(&mut browser, &mut view, KeyCode::Down);
+        assert_eq!(browser.folder, linked);
+        view.bindings = bindings::Bindings::from_config(
+            "config.toml".into(),
+            r#"[keybindings]
+"folders.previous-session-folder" = ["F11"]"#,
+        )
+        .unwrap();
+        assert!(
+            menu_entries(&browser, &view)
+                .iter()
+                .any(|e| e.command == Command::PreviousSessionFolder && e.shortcut == "F11")
+        );
+        press(&mut browser, &mut view, KeyCode::F(11));
+        assert_eq!(browser.folder, parent);
+        assert!(view.folder_child(&browser).is_none());
+        browser.expanded.remove(Path::new("/repo"));
+        jump(&mut browser, &mut view, KeyCode::Down);
+        assert_eq!(browser.folder, parent);
+        browser.expanded.insert("/repo".into());
+        browser.sources[0]
+            .live
+            .retain(|key, _| key.native_id != "linked");
+        browser.invalidate_views();
+        jump(&mut browser, &mut view, KeyCode::Down);
+        assert_eq!(browser.folder, parent);
     }
 
     #[tokio::test]
