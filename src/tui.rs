@@ -3149,6 +3149,31 @@ impl OpenSessionPicker {
             .unwrap_or(0)
     }
 
+    fn navigate(&self, rows: &[OpenSessionRow], index: usize, code: KeyCode) -> usize {
+        if !matches!(code, KeyCode::PageUp | KeyCode::PageDown) || rows.is_empty() {
+            return list_index(code, index, rows.len(), self.page.get());
+        }
+        // Page by visible lines, including the folder headings between sessions.
+        let mut line = 0;
+        let positions: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                line += usize::from(row.first_in_project) + 1;
+                line - 1
+            })
+            .collect();
+        let target = list_index(code, positions[index], line, self.page.get());
+        if code == KeyCode::PageDown {
+            positions
+                .partition_point(|position| *position < target)
+                .min(rows.len() - 1)
+        } else {
+            positions
+                .partition_point(|position| *position <= target)
+                .saturating_sub(1)
+        }
+    }
+
     fn draw(
         &self,
         frame: &mut Frame<'_>,
@@ -3171,7 +3196,8 @@ impl OpenSessionPicker {
                 .map(|seconds| std::time::Instant::now() + Duration::from_secs(seconds)),
         );
         let open_count = rows.iter().filter(|row| row.is_open).count();
-        let size = u16::try_from(rows.len())
+        let line_count = rows.len() + rows.iter().filter(|row| row.first_in_project).count();
+        let size = u16::try_from(line_count)
             .unwrap_or(u16::MAX)
             .saturating_add(5);
         let title = format!("Activity panel ({open_count})");
@@ -3196,28 +3222,55 @@ impl OpenSessionPicker {
         if rows.is_empty() {
             frame.render_widget(Paragraph::new("No open sessions"), list_area);
         } else {
-            let list_area = scrollbar::content_area(list_area, rows.len());
+            let list_area = scrollbar::content_area(list_area, line_count);
             let width = usize::from(list_area.width.saturating_sub(2));
             let depths: Vec<_> = rows.iter().map(|row| row.depth).collect();
-            let items: Vec<_> = rows
+            let mut items = Vec::with_capacity(line_count);
+            let mut targets = Vec::with_capacity(line_count);
+            let mut selected_line = 0;
+            for ((index, row), prefix) in rows
                 .iter()
+                .enumerate()
                 .zip(crate::subagents::tree_prefixes(&depths))
-                .map(|(row, prefix)| {
-                    ListItem::new(open_session_line(browser, row, prefix, width, now))
-                })
-                .collect();
+            {
+                if row.first_in_project {
+                    let folder = open_session_labels(browser, row.session.cwd.as_deref()).1;
+                    let folder = if folder.is_empty() {
+                        "Unknown folder".to_owned()
+                    } else {
+                        folder
+                    };
+                    items.push(ListItem::new(Span::styled(
+                        ellipsize(folder, width),
+                        Style::default().add_modifier(Modifier::BOLD),
+                    )));
+                    targets.push(None);
+                }
+                if index == selected {
+                    selected_line = items.len();
+                }
+                items.push(ListItem::new(open_session_line(
+                    browser, row, prefix, width, now,
+                )));
+                targets.push(Some(&row.session.key));
+            }
             let track = scrollbar::border_track(body, list_area);
             if !hits.manual_list(
                 frame,
                 mouse::ListViewport::new(list_area, track, mouse::Surface::OpenSessions),
                 &items,
-                Some(selected),
+                Some(selected_line),
                 selection_style(true, terminal_background),
-                |i| Some(mouse::Target::OpenSession(rows[i].session.key.clone())),
+                |i| targets[i].cloned().map(mouse::Target::OpenSession),
             ) {
+                let offset = if rows[selected].first_in_project {
+                    self.offset.get().min(selected_line - 1)
+                } else {
+                    self.offset.get()
+                };
                 let mut state = ListState::default()
-                    .with_offset(self.offset.get())
-                    .with_selected(Some(selected));
+                    .with_offset(offset)
+                    .with_selected(Some(selected_line));
                 frame.render_stateful_widget(
                     List::new(items)
                         .highlight_symbol("> ")
@@ -3228,23 +3281,19 @@ impl OpenSessionPicker {
                 hits.bar(
                     frame,
                     mouse::ListViewport::new(list_area, track, mouse::Surface::OpenSessions),
-                    rows.len(),
+                    line_count,
                     list_area.height.into(),
                     state.offset(),
                 );
                 self.offset.set(state.offset());
-                for (y, row) in rows
+                for (y, key) in targets
                     .iter()
                     .skip(state.offset())
                     .take(list_area.height.into())
                     .enumerate()
                 {
-                    hits.row(
-                        list_area,
-                        y,
-                        1,
-                        mouse::Target::OpenSession(row.session.key.clone()),
-                    );
+                    let Some(key) = key else { continue };
+                    hits.row(list_area, y, 1, mouse::Target::OpenSession((*key).clone()));
                 }
             }
         }
@@ -3299,7 +3348,13 @@ fn open_session_labels(browser: &Browser, cwd: Option<&std::path::Path>) -> (Str
             .and_then(|worktree| worktree.branch.as_deref())
             .and_then(|branch| branch.strip_prefix("refs/heads/"))
             .unwrap_or_default();
-        return (safe_text(branch), safe_text(&crate::project::name(inventory)));
+        let folder = inventory
+            .worktrees
+            .first()
+            .and_then(|tree| tree.path.file_name())
+            .map(|name| safe_text(&name.to_string_lossy()))
+            .unwrap_or_default();
+        return (safe_text(branch), folder);
     }
     let folder = cwd
         .file_name()
@@ -3319,7 +3374,7 @@ fn open_session_line(
 
     const MIN_SESSION_WIDTH: usize = 28;
     const WORKTREE_WIDTH: usize = 16;
-    const PROJECT_WIDTH: usize = 14;
+    const AGE_WIDTH: usize = 4;
     const GAP: usize = 1;
 
     let [mut status, title] = conversation_spans(row.status, &safe_text(&row.session.title), 0);
@@ -3327,44 +3382,36 @@ fn open_session_line(
         status.content = row.status.compact_label().into();
     }
     let line = Line::from(vec![Span::raw(prefix), status, title]);
-    let show_project = width >= MIN_SESSION_WIDTH + GAP + PROJECT_WIDTH;
-    let show_branch = width >= MIN_SESSION_WIDTH + GAP + WORKTREE_WIDTH + GAP + PROJECT_WIDTH;
-    let mut session_width = width;
-    if show_project {
-        session_width -= GAP + PROJECT_WIDTH;
-    }
-    if show_branch {
-        session_width -= GAP + WORKTREE_WIDTH;
-    }
     let age = row.last_input.map_or_else(
         || "—".into(),
         |time| compact_elapsed(now.saturating_sub(time)),
     );
-    if session_width <= age.width() + GAP {
-        return clip_folder_line(line, session_width, Style::default());
+    let age = ellipsize(age, AGE_WIDTH.min(width));
+    if width <= AGE_WIDTH + GAP {
+        return Line::from(format!("{age:>width$}"));
     }
-    let mut line = clip_folder_line(line, session_width - age.width() - GAP, Style::default());
-    line.spans.push(Span::styled(
-        format!(" {age}"),
-        Style::default().add_modifier(Modifier::DIM),
-    ));
-    if !show_project {
-        return line;
-    }
-    let (branch, project) = open_session_labels(browser, row.session.cwd.as_deref());
-    let padding = session_width - line.width() + GAP;
-    line.spans.push(Span::raw(" ".repeat(padding)));
+    let show_branch = width >= MIN_SESSION_WIDTH + GAP + WORKTREE_WIDTH + GAP + AGE_WIDTH;
+    let mut title_width = width - AGE_WIDTH - GAP;
     if show_branch {
-        let branch = ellipsize(branch, WORKTREE_WIDTH);
+        title_width -= WORKTREE_WIDTH + GAP;
+    }
+    let mut line = clip_folder_line(line, title_width, Style::default());
+    line.spans
+        .push(Span::raw(" ".repeat(title_width - line.width() + GAP)));
+    if show_branch {
+        let branch = ellipsize(
+            open_session_labels(browser, row.session.cwd.as_deref()).0,
+            WORKTREE_WIDTH,
+        );
         line.spans
             .push(Span::raw(" ".repeat(WORKTREE_WIDTH - branch.width())));
         line.spans.push(Span::raw(branch));
-        line.spans.push(Span::raw(" ".repeat(GAP)));
+        line.spans.push(Span::raw(" "));
     }
-    if row.first_in_project {
-        line.spans
-            .push(Span::raw(ellipsize(project, PROJECT_WIDTH)));
-    }
+    line.spans.push(Span::styled(
+        format!("{age:>AGE_WIDTH$}"),
+        Style::default().add_modifier(Modifier::DIM),
+    ));
     line
 }
 
@@ -8335,7 +8382,7 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
                     code => code,
                 };
                 picker.selected = rows
-                    .get(list_index(code, index, rows.len(), picker.page.get()))
+                    .get(picker.navigate(&rows, index, code))
                     .map(|row| row.session.key.clone());
             }
         }
@@ -11252,7 +11299,7 @@ mod cleanup_tests {
         ] {
             add_session(&mut browser, cwd, cwd, root, id, RuntimeStatus::Idle, 1);
             let (branch, project) = open_session_labels(&browser, Some(Path::new(cwd)));
-            assert_eq!(project, "project");
+            assert_eq!(project, "repo");
             assert_eq!(branch, if root == "/worktree" { "fix/menu" } else { "" });
         }
         browser
@@ -11263,7 +11310,7 @@ mod cleanup_tests {
             .branch = None;
         assert_eq!(
             open_session_labels(&browser, Some(Path::new("/worktree/src"))),
-            (String::new(), "project".into())
+            (String::new(), "repo".into())
         );
         for (cwd, project) in [
             (Some("/Clients/Sketches"), "Sketches"),
@@ -11287,7 +11334,6 @@ mod cleanup_tests {
         let (mut browser, _) = fixture().await;
         let id = "/repo/.git";
         let repo = browser.repositories.get_mut(Path::new(id)).unwrap();
-        repo.remote_name = Some("界界界界界界界界".into());
         repo.worktrees[1].branch = Some("refs/heads/fix/界".into());
         add_session(
             &mut browser,
@@ -11303,15 +11349,12 @@ mod cleanup_tests {
             open_session_line(browser, row, "└─ ".into(), width, 4000).to_string()
         };
         let wide = render(&browser, &row, 60);
-        assert!(wide.starts_with("└─ Idle · A very long tit… —"));
-        assert!(wide.ends_with("           fix/界 界界界界界界…"));
-        assert_eq!(wide.split("fix/界").next().unwrap().width(), 39);
-        let medium = render(&browser, &row, 59);
-        assert!(!medium.contains("fix/界"));
-        assert!(medium.ends_with(" 界界界界界界…"));
-        assert!(render(&browser, &row, 43).ends_with(" 界界界界界界…"));
+        assert!(wide.starts_with("└─ Idle · "));
+        assert!(wide.ends_with("fix/界    —"));
+        assert_eq!(wide.width(), 60);
         let narrow = render(&browser, &row, 42);
-        assert!(!narrow.contains("界"));
+        assert!(!narrow.contains("fix/界"));
+        assert!(narrow.ends_with("    —"));
         assert_eq!(narrow.width(), 42);
         browser
             .repositories
@@ -11319,7 +11362,7 @@ mod cleanup_tests {
             .unwrap()
             .worktrees[1]
             .branch = Some("refs/heads/very-long-branch-name".into());
-        assert!(render(&browser, &row, 60).ends_with(" very-long-branc… 界界界界界界…"));
+        assert!(render(&browser, &row, 60).ends_with(" very-long-branc…    —"));
 
         row.status = RuntimeStatus::Unknown;
         assert!(render(&browser, &row, 42).starts_with("└─ Open · "));
@@ -12485,7 +12528,7 @@ mod cleanup_tests {
             .collect();
         assert_eq!(rendered.matches("Input · Shared title").count(), 1);
         assert_eq!(rendered.matches("Idle · Shared title").count(), 1);
-        assert_eq!(rendered.matches("project").count(), 1);
+        assert_eq!(rendered.matches("repo").count(), 1);
         assert!(rendered.contains("Del / x / Shift+U → Stop"));
         assert!(rendered.contains("i → Info"));
 
@@ -14851,6 +14894,22 @@ mod cleanup_tests {
 
         let mut pointer = mouse::Router::default();
         pointer.publish(hits, &mut picker_view);
+        let before_header_click = selection(&picker_view);
+        pointer.dispatch(
+            event::MouseEvent {
+                kind: event::MouseEventKind::Down(event::MouseButton::Left),
+                column: 12,
+                row: (rendered
+                    .iter()
+                    .position(|line| line.contains("Activity panel (4)"))
+                    .unwrap()
+                    + 1) as u16,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut browser,
+            &mut picker_view,
+        );
+        assert_eq!(selection(&picker_view), before_header_click);
         for (row, key) in [(parent_y, parent), (parent_y + 2, child)] {
             pointer.dispatch(
                 event::MouseEvent {

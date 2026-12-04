@@ -637,9 +637,9 @@ Codex. **Alt+backtick** toggles the Workspace menu, and keyboard input follows f
 
 Press **Alt+Shift+backtick** in the terminal or Workspace to open the **Activity panel**.
 Projects are ordered by their most recent sent user message. Subagents appear below their
-parent, even across projects, and their input counts toward the parent’s project. Each row
-shows the age of that conversation’s own last input, or an em dash if unknown. The branch
-and project appear to the right of the title, with the project named once per group.
+parent, even across projects, and their input counts toward the parent’s project. Each group starts with its local folder name. Linked worktrees share the main checkout’s
+folder heading. Each session shows its branch when applicable and the age of its own last
+input at the far right. An em dash means the age is unknown.
 Use the arrow keys or **j/k** to select a running session and **Enter** to open it.
 Press **Alt+Shift+backtick** again, **Esc**, or a plain **backtick** to return to the
 terminal or Workspace tab where you started.

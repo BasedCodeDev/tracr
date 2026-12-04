@@ -42,15 +42,20 @@ with tempfile.TemporaryDirectory(prefix='tracr-activity-') as directory:
 
         input_age('second', 120)
         input_age('peer', 300)
-        terminal.wait(lambda: 'Task second 2m' in terminal.activity_items()[0])
-        terminal.wait(lambda: 'Sibling root 5m' in terminal.activity_items()[1])
+        def shows(index, title, age):
+            rows = terminal.activity_items()
+            return len(rows) > index and title in rows[index] and rows[index].rstrip().endswith(age)
+
+        terminal.wait(lambda: shows(1, 'Task second', '2m'))
+        terminal.wait(lambda: shows(3, 'Sibling root', '5m'))
         input_age('child', 52)
-        terminal.wait(lambda: 'Across projects <1m' in terminal.activity_items()[1])
-        parent, child, peer, selected = terminal.activity_items()[:4]
-        assert 'Task first —' in parent and 'Sketches' in parent, parent
-        assert '└─' in child and 'Notes' not in child, child
-        assert 'Sibling root 5m' in peer and 'Sketches' not in peer, peer
-        assert '> ' in selected and 'Task second 2m' in selected and 'Notes' in selected, selected
-        terminal.wait(lambda: 'Across projects 1m' in terminal.activity_items()[1])
+        terminal.wait(lambda: shows(2, 'Across projects', '<1m'))
+        first, parent, child, peer, second, selected = terminal.activity_items()[:6]
+        assert first.strip() == 'Sketches' and second.strip() == 'Notes'
+        assert 'Task first' in parent and parent.rstrip().endswith('—')
+        assert '└─' in child and 'Sibling root' in peer
+        assert '> ' in selected and 'Task second' in selected
+        assert len({len(row.rstrip()) for row in (parent, child, peer, selected)}) == 1
+        terminal.wait(lambda: shows(2, 'Across projects', '1m'))
     finally:
         terminal.close()

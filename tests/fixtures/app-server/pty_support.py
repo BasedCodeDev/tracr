@@ -223,8 +223,10 @@ class Terminal:
         # Restrict matches to the panel, above the dimmed workspace.
         self.wait(lambda: any(title in row for row in self.activity_items()))
         self.send(b'\x1b[H')
-        self.wait(lambda: any('> ' in row for row in self.activity_items()[:1]))
-        offset = next(i for i, row in enumerate(self.activity_items()) if title in row)
+        def sessions():
+            return [row for row in self.activity_items() if ' · ' in row]
+        self.wait(lambda: any('> ' in row for row in sessions()[:1]))
+        offset = next(i for i, row in enumerate(sessions()) if title in row)
         self.send(b'\x1b[B' * offset)
         self.wait(lambda: any('> ' in row and title in row for row in self.activity_items()))
     def workspace_tab(self, tab):
