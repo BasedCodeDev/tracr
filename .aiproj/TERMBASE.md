@@ -7,3 +7,7 @@ A local Git repository known to Tracr counts as one project, including its linke
 ## Non-Git workspace in the Folders filter
 
 Outside Git, a workspace is the exact working directory recorded by an AI session. Its parent and child directories need their own session evidence to qualify.
+
+## Activity panel
+
+The Activity panel is the Tracr panel for finding and switching among open sessions across projects. Earlier versions call it the “Open sessions” picker.
