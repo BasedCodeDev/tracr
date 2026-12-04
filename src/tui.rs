@@ -3381,7 +3381,7 @@ fn open_session_line(
     if !row.is_open && row.status == crate::domain::RuntimeStatus::Unknown {
         status.content = row.status.compact_label().into();
     }
-    let line = Line::from(vec![Span::raw(prefix), status, title]);
+    let line = Line::from(vec![Span::raw("   "), Span::raw(prefix), status, title]);
     let age = row.last_input.map_or_else(
         || "—".into(),
         |time| compact_elapsed(now.saturating_sub(time)),
@@ -11348,8 +11348,10 @@ mod cleanup_tests {
         let render = |browser: &Browser, row: &OpenSessionRow, width| {
             open_session_line(browser, row, "└─ ".into(), width, 4000).to_string()
         };
+        let root = open_session_line(&browser, &row, String::new(), 60, 4000).to_string();
+        assert!(root.starts_with("   Idle · "));
         let wide = render(&browser, &row, 60);
-        assert!(wide.starts_with("└─ Idle · "));
+        assert!(wide.starts_with("   └─ Idle · "));
         assert!(wide.ends_with("fix/界    —"));
         assert_eq!(wide.width(), 60);
         let narrow = render(&browser, &row, 42);
@@ -11365,9 +11367,9 @@ mod cleanup_tests {
         assert!(render(&browser, &row, 60).ends_with(" very-long-branc…    —"));
 
         row.status = RuntimeStatus::Unknown;
-        assert!(render(&browser, &row, 42).starts_with("└─ Open · "));
+        assert!(render(&browser, &row, 42).starts_with("   └─ Open · "));
         row.is_open = false;
-        assert!(render(&browser, &row, 42).starts_with("└─ Status unknown · "));
+        assert!(render(&browser, &row, 42).starts_with("   └─ Status unknown · "));
     }
 
     #[tokio::test]
