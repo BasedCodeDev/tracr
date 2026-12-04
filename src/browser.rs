@@ -759,14 +759,23 @@ impl Browser {
 
     pub(crate) fn open_conversation_families(&self) -> Vec<(SessionSummary, RuntimeStatus)> {
         let mut rows = self.open_sessions();
-        self.append_open_session_ancestors(&mut rows, self.focus_root.as_deref());
+        self.append_open_session_ancestors(&mut rows, |child, parent| {
+            self.conversation_root(child).is_some()
+                && self.conversation_root(child) == self.conversation_root(parent)
+                && self.focus_root.as_deref().is_none_or(|scope| {
+                    parent
+                        .cwd
+                        .as_ref()
+                        .is_some_and(|cwd| self.path_in_subtree(cwd, scope))
+                })
+        });
         rows
     }
 
     pub(crate) fn append_open_session_ancestors(
         &self,
         rows: &mut Vec<(SessionSummary, RuntimeStatus)>,
-        scope: Option<&std::path::Path>,
+        include: impl Fn(&SessionSummary, &SessionSummary) -> bool,
     ) {
         let mut seen: BTreeSet<_> = rows
             .iter()
@@ -782,16 +791,7 @@ impl Browser {
             else {
                 continue;
             };
-            if (!self.include_archived && parent.archived)
-                || self.conversation_root(child).is_none()
-                || self.conversation_root(child) != self.conversation_root(&parent)
-                || scope.is_some_and(|scope| {
-                    parent
-                        .cwd
-                        .as_ref()
-                        .is_none_or(|cwd| !self.path_in_subtree(cwd, scope))
-                })
-            {
+            if (!self.include_archived && parent.archived) || !include(child, &parent) {
                 continue;
             }
             seen.insert(parent.key.clone());

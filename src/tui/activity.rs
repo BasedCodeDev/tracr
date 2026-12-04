@@ -1,0 +1,302 @@
+use super::{Browser, OpenSessionRow, open_session_labels};
+use crate::domain::SessionSummary;
+use std::{
+    cmp::Reverse,
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Project {
+    Repository(PathBuf),
+    Folder(PathBuf),
+    Unknown,
+}
+
+fn project(browser: &Browser, cwd: Option<&Path>) -> Project {
+    let Some(cwd) = cwd else {
+        return Project::Unknown;
+    };
+    match browser
+        .ownership
+        .get(cwd)
+        .and_then(|owner| owner.effective())
+    {
+        Some(crate::git_discovery::Outcome::Repository { repository, .. }) => {
+            Project::Repository(repository.common_dir.clone())
+        }
+        _ => Project::Folder(cwd.to_owned()),
+    }
+}
+
+pub(super) fn rows(
+    browser: &Browser,
+    last_input: impl Fn(&SessionSummary) -> Option<i64>,
+) -> Vec<OpenSessionRow> {
+    let mut sessions = browser.open_sessions();
+    let open_count = sessions.len();
+    browser.append_open_session_ancestors(&mut sessions, |_, _| true);
+    let rows: Vec<_> = sessions
+        .into_iter()
+        .enumerate()
+        .map(|(index, (session, status))| OpenSessionRow {
+            last_input: last_input(&session),
+            session,
+            status,
+            is_open: index < open_count,
+            depth: 0,
+            first_in_project: false,
+        })
+        .collect();
+    let indices: BTreeMap<_, _> = rows
+        .iter()
+        .enumerate()
+        .map(|(index, row)| (&row.session.key, index))
+        .collect();
+    let mut parents: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            row.session
+                .parent_key()
+                .and_then(|key| indices.get(&key).copied())
+        })
+        .collect();
+    let newest = subtree_times(&rows, &mut parents);
+
+    let mut order: Vec<_> = (0..rows.len()).collect();
+    order.sort_by_cached_key(|&index| {
+        let session = &rows[index].session;
+        (
+            Reverse(newest[index]),
+            session.title.to_lowercase(),
+            &session.key,
+        )
+    });
+    let mut children = vec![Vec::new(); rows.len()];
+    let mut groups: BTreeMap<_, Vec<usize>> = BTreeMap::new();
+    for index in order {
+        if let Some(parent) = parents[index] {
+            children[parent].push(index);
+        } else {
+            groups
+                .entry(project(browser, rows[index].session.cwd.as_deref()))
+                .or_default()
+                .push(index);
+        }
+    }
+    // Groups already have alphabetical identity order as a final tie breaker.
+    let mut groups: Vec<_> = groups.into_values().collect();
+    groups.sort_by_cached_key(|roots| {
+        let head = roots[0];
+        (
+            Reverse(newest[head]),
+            open_session_labels(browser, rows[head].session.cwd.as_deref())
+                .1
+                .to_lowercase(),
+        )
+    });
+
+    let mut ordered = Vec::with_capacity(rows.len());
+    let mut rows: Vec<_> = rows.into_iter().map(Some).collect();
+    for roots in groups {
+        let first = roots[0];
+        let mut stack: Vec<_> = roots.into_iter().rev().map(|root| (root, 0)).collect();
+        while let Some((index, depth)) = stack.pop() {
+            let mut row = rows[index].take().expect("unique Activity panel row");
+            row.first_in_project = index == first;
+            row.depth = depth;
+            ordered.push(row);
+            stack.extend(
+                children[index]
+                    .iter()
+                    .rev()
+                    .map(|&child| (child, depth + 1)),
+            );
+        }
+    }
+    ordered
+}
+
+// Process leaves first so each branch passes its newest input to its parent once.
+fn subtree_times(rows: &[OpenSessionRow], parents: &mut [Option<usize>]) -> Vec<Option<i64>> {
+    let mut remaining = vec![0; rows.len()];
+    for parent in parents.iter().flatten() {
+        remaining[*parent] += 1;
+    }
+    let mut leaves: Vec<_> = (0..rows.len()).filter(|&i| remaining[i] == 0).collect();
+    let mut newest: Vec<_> = rows.iter().map(|row| row.last_input).collect();
+    while let Some(index) = leaves.pop() {
+        if let Some(parent) = parents[index] {
+            newest[parent] = newest[parent].max(newest[index]);
+            remaining[parent] -= 1;
+            if remaining[parent] == 0 {
+                leaves.push(parent);
+            }
+        }
+    }
+    // Only cycle members remain. Promote each to a root, preserving valid descendants.
+    for (parent, count) in parents.iter_mut().zip(remaining) {
+        if count > 0 {
+            *parent = None;
+        }
+    }
+    newest
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        browser::Update,
+        domain::{RuntimeStatus, Subagent},
+        git_sessions::tests::{add_session, fixture},
+    };
+
+    #[tokio::test]
+    async fn activity_orders_project_families_by_descendant_input() {
+        let (mut browser, _) = fixture().await;
+        for (name, cwd, repo, parent, status) in [
+            (
+                "Parent",
+                "/repo",
+                "/repo/.git",
+                None,
+                RuntimeStatus::Unloaded,
+            ),
+            (
+                "Sibling",
+                "/repo",
+                "/repo/.git",
+                Some("Parent"),
+                RuntimeStatus::Idle,
+            ),
+            (
+                "Child",
+                "/worktree",
+                "/repo/.git",
+                Some("Parent"),
+                RuntimeStatus::Unloaded,
+            ),
+            (
+                "Grandchild",
+                "/other",
+                "/other/.git",
+                Some("Child"),
+                RuntimeStatus::Idle,
+            ),
+            (
+                "Other root",
+                "/worktree",
+                "/repo/.git",
+                None,
+                RuntimeStatus::Idle,
+            ),
+            (
+                "Other project",
+                "/other",
+                "/other/.git",
+                None,
+                RuntimeStatus::Running,
+            ),
+        ] {
+            let key = add_session(&mut browser, name, cwd, cwd, repo, status, 1);
+            if let Some(parent) = parent {
+                let mut session = browser.saved_session(&key).unwrap();
+                session.subagent = Some(Subagent {
+                    parent_id: Some(parent.into()),
+                    ..Subagent::default()
+                });
+                session.updated_at += 1;
+                browser.apply(Update::Page {
+                    source: 0,
+                    generation: browser.generation,
+                    sessions: vec![session],
+                    warnings: vec![],
+                });
+            }
+        }
+        let rows = rows(&browser, |session| match session.title.as_str() {
+            "Grandchild" => Some(1000),
+            "Other project" => Some(945),
+            "Other root" => Some(900),
+            "Sibling" => Some(850),
+            _ => None,
+        });
+        let actual: Vec<_> = rows
+            .iter()
+            .map(|r| {
+                (
+                    r.session.title.as_str(),
+                    r.depth,
+                    r.last_input,
+                    r.is_open,
+                    r.first_in_project,
+                )
+            })
+            .collect();
+        assert_eq!(
+            actual,
+            [
+                ("Parent", 0, None, false, true),
+                ("Child", 1, None, false, false),
+                ("Grandchild", 2, Some(1000), true, false),
+                ("Sibling", 1, Some(850), true, false),
+                ("Other root", 0, Some(900), true, false),
+                ("Other project", 0, Some(945), true, true),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn activity_groups_exact_folders_and_breaks_ties_by_title_and_identity() {
+        let (mut browser, _) = fixture().await;
+        for (id, title, cwd) in [
+            ("second", "same", Some("/a/Sketches")),
+            ("first", "same", Some("/a/Sketches")),
+            ("alpha", "Alpha", Some("/a/Sketches")),
+            ("undated", "Aaa", Some("/a/Sketches")),
+            ("separate", "A", Some("/b/Sketches")),
+            ("unknown1", "z", None),
+            ("unknown2", "a", None),
+        ] {
+            let key = add_session(
+                &mut browser,
+                id,
+                "/unused",
+                "/unused",
+                "/unused/.git",
+                RuntimeStatus::Idle,
+                1,
+            );
+            let mut session = browser.saved_session(&key).unwrap();
+            session.title = title.into();
+            session.cwd = cwd.map(PathBuf::from);
+            session.updated_at += 1;
+            browser.apply(Update::Page {
+                source: 0,
+                generation: browser.generation,
+                sessions: vec![session],
+                warnings: vec![],
+            });
+        }
+        let rows = rows(&browser, |session| {
+            (session.cwd.is_some() && session.key.native_id != "undated").then_some(10)
+        });
+        let order: Vec<_> = rows
+            .iter()
+            .map(|r| (r.session.key.native_id.as_str(), r.first_in_project))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                ("alpha", true),
+                ("first", false),
+                ("second", false),
+                ("undated", false),
+                ("separate", true),
+                ("unknown2", true),
+                ("unknown1", false)
+            ]
+        );
+    }
+}

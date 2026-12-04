@@ -28,6 +28,7 @@ use std::{
 const TERMINAL_UPDATE_WARNING: &str =
     "Terminal updates degraded · Reopen Tracr to restore notifications";
 
+mod activity;
 pub(crate) mod bindings;
 pub(crate) mod mouse;
 mod project_filter;
@@ -3126,31 +3127,13 @@ struct OpenSessionRow {
     status: crate::domain::RuntimeStatus,
     depth: usize,
     is_open: bool,
+    last_input: Option<i64>,
+    first_in_project: bool,
 }
 
 impl OpenSessionPicker {
     fn rows(browser: &Browser) -> Vec<OpenSessionRow> {
-        let mut sessions = browser.open_sessions();
-        let open_count = sessions.len();
-        browser.append_open_session_ancestors(&mut sessions, None);
-        let layout = crate::subagents::layout(
-            &sessions,
-            |(session, _)| (session, browser.conversation_root(session)),
-            &BTreeMap::new(),
-        );
-        let mut sessions: Vec<_> = sessions.into_iter().map(Some).collect();
-        layout
-            .into_iter()
-            .map(|row| {
-                let (session, status) = sessions[row.index].take().expect("unique session row");
-                OpenSessionRow {
-                    session,
-                    status,
-                    depth: row.depth,
-                    is_open: row.index < open_count,
-                }
-            })
-            .collect()
+        activity::rows(browser, |_| None)
     }
 
     fn selection(&self, rows: &[OpenSessionRow]) -> usize {
@@ -3342,8 +3325,10 @@ fn open_session_line(
         line.spans.push(Span::raw(branch));
         line.spans.push(Span::raw(" ".repeat(GAP)));
     }
-    line.spans
-        .push(Span::raw(ellipsize(project, PROJECT_WIDTH)));
+    if row.first_in_project {
+        line.spans
+            .push(Span::raw(ellipsize(project, PROJECT_WIDTH)));
+    }
     line
 }
 
@@ -12437,7 +12422,7 @@ mod cleanup_tests {
             KeyEvent::new(KeyCode::Char('~'), KeyModifiers::ALT),
         );
         let picker = view.open_sessions.as_ref().unwrap();
-        assert_eq!(picker.selected.as_ref(), Some(&key));
+        assert_eq!(picker.selected.as_ref(), Some(&other));
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 12)).unwrap();
         terminal
             .draw(|frame| {
@@ -12459,6 +12444,7 @@ mod cleanup_tests {
             .collect();
         assert_eq!(rendered.matches("Input · Shared title").count(), 1);
         assert_eq!(rendered.matches("Idle · Shared title").count(), 1);
+        assert_eq!(rendered.matches("project").count(), 1);
         assert!(rendered.contains("Del / x / Shift+U → Stop"));
         assert!(rendered.contains("i → Info"));
 
@@ -14763,12 +14749,13 @@ mod cleanup_tests {
             .position(|row| row.session.key == parent)
             .unwrap();
         assert_eq!(
-            rows[parent_index..parent_index + 3]
+            rows[parent_index..parent_index + 4]
                 .iter()
                 .map(|row| (&row.session.key, row.depth, row.status, row.is_open))
                 .collect::<Vec<_>>(),
             [
                 (&parent, 0, RuntimeStatus::Unloaded, false),
+                (&sibling, 1, RuntimeStatus::Idle, true),
                 (&child, 1, RuntimeStatus::Idle, true),
                 (&grandchild, 2, RuntimeStatus::Idle, true),
             ]
@@ -14785,6 +14772,8 @@ mod cleanup_tests {
         );
         let selection = |view: &View| view.open_sessions.as_ref().unwrap().selected.clone();
         assert_eq!(selection(&picker_view), Some(parent.clone()));
+        press(&mut browser, &mut picker_view, KeyCode::Down);
+        assert_eq!(selection(&picker_view), Some(sibling));
         press(&mut browser, &mut picker_view, KeyCode::Down);
         assert_eq!(selection(&picker_view), Some(child.clone()));
         press(&mut browser, &mut picker_view, KeyCode::Down);
@@ -14815,12 +14804,13 @@ mod cleanup_tests {
             .iter()
             .position(|line| line.contains("Unloaded · Parent conversation"))
             .unwrap();
-        assert!(rendered[parent_y + 1].contains("└─ Idle · Square spec"));
-        assert!(rendered[parent_y + 2].contains("   └─ Idle · Nested"));
+        assert!(rendered[parent_y + 1].contains("├─ Idle · Other checkout"));
+        assert!(rendered[parent_y + 2].contains("└─ Idle · Square spec"));
+        assert!(rendered[parent_y + 3].contains("   └─ Idle · Nested"));
 
         let mut pointer = mouse::Router::default();
         pointer.publish(hits, &mut picker_view);
-        for (row, key) in [(parent_y, parent), (parent_y + 1, child)] {
+        for (row, key) in [(parent_y, parent), (parent_y + 2, child)] {
             pointer.dispatch(
                 event::MouseEvent {
                     kind: event::MouseEventKind::Down(event::MouseButton::Left),
