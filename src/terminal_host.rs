@@ -295,6 +295,8 @@ pub(crate) struct StopConfirmation {
 pub(crate) struct ViewDisplay {
     pub swap_epoch: u64,
     pub terminal: Option<u64>,
+    #[serde(default)]
+    pub folder: Option<OsPath>,
     pub stop: Option<StopConfirmation>,
 }
 
@@ -318,6 +320,10 @@ pub(crate) enum Request {
     Hello(u16),
     NotificationChannel,
     WatchDisplays(u64),
+    ViewFolder {
+        instance: String,
+        window: String,
+    },
     RegisterView(Option<PlatformRegistration>),
     PublishDisplay(Box<ViewDisplay>),
     BeginStop(u64, SessionKey),
@@ -386,6 +392,7 @@ pub(crate) enum Reply {
         view: u64,
         generation: u64,
     },
+    Folder(Option<OsPath>),
     Published(u64),
     Destination(DestinationLookup),
     Validated(bool),
@@ -603,6 +610,35 @@ impl Client {
     }
 }
 
+/// Query an existing terminal host without starting one.
+pub fn view_folder(window: &str) -> Option<PathBuf> {
+    let instance = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok()?;
+    let runtime = Runtime::open_directory(false).ok()?;
+    let mut stream = UnixStream::connect(runtime.socket()).ok()?;
+    verify_peer(&stream).ok()?;
+    stream.set_read_timeout(Some(DEADLINE)).ok()?;
+    stream.set_write_timeout(Some(DEADLINE)).ok()?;
+    send(&mut stream, &Request::Hello(VERSION), MAX_REQUEST).ok()?;
+    if !matches!(receive(&mut stream, MAX_REPLY).ok()?, Reply::Ok) {
+        return None;
+    }
+    send(
+        &mut stream,
+        &Request::ViewFolder {
+            instance,
+            window: window.into(),
+        },
+        MAX_REQUEST,
+    )
+    .ok()?;
+    match receive(&mut stream, MAX_REPLY).ok()? {
+        Reply::Folder(Some(folder)) => {
+            Some(folder.path()).filter(|path| path.is_absolute() && path.is_dir())
+        }
+        _ => None,
+    }
+}
+
 fn open_notifications(socket: &Path, client: &mut Client) -> io::Result<UnixStream> {
     // Keep readiness messages separate from framed command replies.
     let mut stream = UnixStream::connect(socket)?;
@@ -658,6 +694,9 @@ fn uid() -> u32 {
 
 impl Runtime {
     fn open() -> io::Result<Self> {
+        Self::open_directory(true)
+    }
+    fn open_directory(create: bool) -> io::Result<Self> {
         let directory = std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
             .filter(|path| path.is_absolute())
@@ -672,10 +711,12 @@ impl Runtime {
                 },
                 |path| path.join("tracr"),
             );
-        match fs::DirBuilder::new().mode(0o700).create(&directory) {
-            Ok(()) => (),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
-            Err(error) => return Err(error),
+        if create {
+            match fs::DirBuilder::new().mode(0o700).create(&directory) {
+                Ok(()) => (),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+                Err(error) => return Err(error),
+            }
         }
         let directory = OpenOptions::new()
             .read(true)
@@ -1225,6 +1266,7 @@ impl Host {
             let state = self.registered_view(view).expect("validated view");
             state.generation += 1;
             state.display.swap_epoch += 1;
+            state.display.folder = None;
             state.display.terminal = incoming;
             state.display.stop = stop;
             state.pending_swap = Some(OutgoingView { terminal, key });
@@ -1246,6 +1288,19 @@ impl Host {
                     .ok_or_else(|| io::Error::other("Terminal notification channel unavailable"))?;
                 channel.window = Some((client, DisplayWatch::default()));
                 Ok(Reply::Ok)
+            }
+            Request::ViewFolder { instance, window } => {
+                let mut views = self
+                    .clients
+                    .values()
+                    .filter_map(|client| client.view.as_ref())
+                    .filter(|view| {
+                        view.platform
+                            .as_ref()
+                            .is_some_and(|p| p.matches_window(&instance, &window))
+                    });
+                let folder = views.next().and_then(|view| view.display.folder.clone());
+                Ok(Reply::Folder(folder.filter(|_| views.next().is_none())))
             }
             Request::RegisterView(platform) => {
                 if platform
@@ -1634,6 +1689,44 @@ pub(crate) mod tests {
             panic!("view did not register");
         };
         id
+    }
+
+    #[test]
+    fn folder_lookup_requires_one_connected_window_in_the_instance() {
+        let mut host = host_with_clients();
+        let registration = |instance: &str| {
+            serde_json::json!({"version":1,"window":{"instance":instance,"stable_id":"abc"}})
+                .to_string()
+        };
+        let query = |host: &mut Host| match host
+            .request(
+                1,
+                Request::ViewFolder {
+                    instance: "one".into(),
+                    window: "abc".into(),
+                },
+            )
+            .unwrap()
+        {
+            Reply::Folder(folder) => folder,
+            _ => panic!("unexpected reply"),
+        };
+        let folder = Some(OsPath::from(Path::new("/project with spaces/subdir")));
+        register(&mut host, 1, &registration("one"));
+        host.request(
+            1,
+            Request::PublishDisplay(Box::new(ViewDisplay {
+                folder: folder.clone(),
+                ..Default::default()
+            })),
+        )
+        .unwrap();
+        register(&mut host, 2, &registration("two"));
+        assert_eq!(query(&mut host), folder);
+        register(&mut host, 2, &registration("one"));
+        assert_eq!(query(&mut host), None);
+        host.event(Event::Disconnected(2));
+        assert_eq!(query(&mut host), folder);
     }
 
     fn lookup(host: &mut Host, client: u64, terminal: u64) -> DestinationLookup {

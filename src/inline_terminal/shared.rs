@@ -183,7 +183,7 @@ impl Manager {
 
     #[cfg(test)]
     pub(crate) fn publish_display(&mut self, terminal: Option<u64>) -> io::Result<()> {
-        if self.publish_view(terminal, None)? {
+        if self.publish_view(terminal, None, None)? {
             Ok(())
         } else {
             Err(io::Error::other("A swap has changed this view"))
@@ -195,11 +195,13 @@ impl Manager {
         &mut self,
         terminal: Option<u64>,
         stop: Option<host::StopConfirmation>,
+        folder: Option<host::OsPath>,
     ) -> io::Result<bool> {
         let display = host::ViewDisplay {
             swap_epoch: self.swap_epoch,
             terminal,
             stop,
+            folder,
         };
         if self
             .published_view
