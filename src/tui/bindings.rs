@@ -158,7 +158,13 @@ fn catalog() -> Vec<Binding> {
         "Copy selected terminal text",
         "Alt+c|Ctrl+Shift+c",
     );
-    add("Browsing", BROWSE, "actions.open", "Help / actions", "?");
+    add(
+        "Browsing",
+        BROWSE | OPEN,
+        "actions.open",
+        "Help / actions",
+        "?",
+    );
     add("Browsing", BROWSE, "app.quit", "Quit tracr", "q|Ctrl+c");
     add(
         "Browsing",

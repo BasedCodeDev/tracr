@@ -1364,6 +1364,72 @@ mod tests {
     }
 
     #[test]
+    fn empty_activity_panel_actions_button_offers_close() {
+        let mut browser = Browser::new(vec![]);
+        let mut view = View {
+            open_sessions: Some(Default::default()),
+            ..Default::default()
+        };
+        let mut router = Router::default();
+        let mut display = Terminal::new(TestBackend::new(100, 25)).unwrap();
+        router.publish(render(&mut display, &browser, &view), &mut view);
+        let button = router
+            .hits
+            .targets
+            .iter()
+            .find(|(_, target)| {
+                matches!(
+                    target,
+                    Target::Dialog(_, crate::modal::Control::Button(_, "Actions"), _)
+                )
+            })
+            .unwrap()
+            .0;
+        for kind in [Kind::Down(MouseButton::Left), Kind::Up(MouseButton::Left)] {
+            router.dispatch(event(kind, button.x, button.y), &mut browser, &mut view);
+        }
+        assert!(view.help);
+        let entries = view.help_entries.as_ref().unwrap();
+        assert_eq!(entries[view.help_selected].label, "Close Activity panel");
+        crate::tui::handle_key(
+            &mut browser,
+            &mut view,
+            crossterm::event::KeyCode::Enter.into(),
+        );
+        assert!(!view.help && view.open_sessions.is_none());
+
+        view.open_sessions = Some(Default::default());
+        view.bindings = crate::tui::bindings::Bindings::from_config(
+            "config.toml".into(),
+            r#"[keybindings]
+"actions.open" = ["F10"]
+"open.close" = ["F11"]"#,
+        )
+        .unwrap();
+        let mut compact = Terminal::new(TestBackend::new(38, 12)).unwrap();
+        render(&mut compact, &browser, &view);
+        let text: String = compact
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(text.contains("F10 → Actions"));
+        crate::tui::handle_key(
+            &mut browser,
+            &mut view,
+            crossterm::event::KeyCode::F(10).into(),
+        );
+        assert!(view.help);
+        assert!(
+            view.help_entries.as_ref().unwrap()[view.help_selected]
+                .shortcut
+                .contains("F11")
+        );
+    }
+
+    #[test]
     fn a_button_requires_release_in_the_same_foreground_dialog() {
         let mut browser = entry_fixture(1, 1);
         let mut view = View {

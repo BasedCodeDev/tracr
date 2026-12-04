@@ -3202,13 +3202,12 @@ impl OpenSessionPicker {
             .saturating_add(5);
         let title = format!("Activity panel ({open_count})");
         let body = crate::modal::shell(frame, &title, 78, size.clamp(5, 100));
-        let hints = Paragraph::new(format!(
-            "{} → Open  │  {} → Stop  │  {} → Info  │  ? → Actions  │  {} → Close",
-            bindings.hint("open.select", "Enter"),
-            bindings.hint("session.stop", STOP_SESSION_SHORTCUT),
-            bindings.hint("session.info", "i"),
-            bindings.open_sessions_close_hint()
-        ))
+        let shortcut = bindings.hint("actions.open", "?");
+        let hints = Paragraph::new(if shortcut.is_empty() {
+            String::new()
+        } else {
+            format!("{shortcut} → Actions")
+        })
         .wrap(Wrap { trim: true });
         let footer = hints
             .line_count(body.width)
@@ -3304,7 +3303,7 @@ impl OpenSessionPicker {
                     action: (),
                     label,
                     enabled: match label {
-                        "Close" => true,
+                        "Close" | "Actions" => true,
                         "Stop" => rows.get(selected).is_some_and(|row| row.is_open),
                         _ => !rows.is_empty(),
                     },
@@ -4161,6 +4160,7 @@ enum Command {
     SwapSession(u64, crate::terminal_host::SwapSource),
     SpectateSession(u64),
     OpenSessions,
+    ActivityKey(KeyCode),
     OpenFolderSession,
     CreateWorktree,
     CreateProject,
@@ -4243,6 +4243,7 @@ fn available_when_folders_hidden(command: Command) -> bool {
         Command::Bindings
             | Command::FolderToggle
             | Command::OpenSessions
+            | Command::ActivityKey(_)
             | Command::MoveToSession(_)
             | Command::SwapSession(..)
             | Command::SpectateSession(_)
@@ -4274,6 +4275,12 @@ pub struct MenuEntry {
 fn open_help(browser: &Browser, view: &mut View) {
     view.project_filter = Default::default();
     view.help = false;
+    if let Some(picker) = &mut view.open_sessions {
+        let rows = OpenSessionPicker::rows(browser);
+        picker.selected = rows
+            .get(picker.selection(&rows))
+            .map(|row| row.session.key.clone());
+    }
     let entries = menu_entries(browser, view);
     view.help_selected = entries
         .iter()
@@ -4296,7 +4303,44 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
     use Command::*;
     let navigation_entries = session_navigation::menu_entries(browser, view);
     if view.open_sessions.is_some() {
-        return navigation_entries.into_iter().collect();
+        let mut entries: Vec<_> = [
+            (KeyCode::Enter, "Open session", "open.select", "Enter"),
+            (
+                KeyCode::Char('i'),
+                "Session information",
+                "session.info",
+                "i",
+            ),
+            (
+                KeyCode::Delete,
+                "Stop session…",
+                "session.stop",
+                STOP_SESSION_SHORTCUT,
+            ),
+            (KeyCode::Up, "Previous session", "list.up", "Up / k"),
+            (KeyCode::Down, "Next session", "list.down", "Down / j"),
+            (KeyCode::PageUp, "Previous page", "list.page-up", "PageUp"),
+            (KeyCode::PageDown, "Next page", "list.page-down", "PageDown"),
+            (KeyCode::Home, "First session", "list.first", "Home"),
+            (KeyCode::End, "Last session", "list.last", "End"),
+            (KeyCode::Esc, "Close Activity panel", "open.close", "Esc"),
+        ]
+        .into_iter()
+        .map(|(key, label, id, fallback)| MenuEntry {
+            command: ActivityKey(key),
+            section: "Activity panel",
+            group: "Activity panel",
+            destination: None,
+            label,
+            shortcut: if key == KeyCode::Esc {
+                view.bindings.open_sessions_close_hint()
+            } else {
+                view.bindings.hint(id, fallback)
+            },
+        })
+        .collect();
+        entries.extend(navigation_entries);
+        return entries;
     }
     let stop_session = |section| {
         (
@@ -4915,6 +4959,25 @@ fn worktree_unavailable(browser: &Browser, view: &View) -> Option<String> {
 }
 
 fn unavailable(command: Command, browser: &Browser, view: &View) -> Option<String> {
+    if let Command::ActivityKey(key) = command {
+        if key == KeyCode::Esc {
+            return None;
+        }
+        let selected = view
+            .open_sessions
+            .as_ref()
+            .and_then(|picker| picker.selected.as_ref());
+        return match OpenSessionPicker::rows(browser)
+            .iter()
+            .find(|row| Some(&row.session.key) == selected)
+        {
+            None => Some("Select a session first.".into()),
+            Some(row) if key == KeyCode::Delete && !row.is_open => {
+                Some("Session is already closed.".into())
+            }
+            _ => None,
+        };
+    }
     if command.targets_session_row() && view.context() == 1 && view.session_create_selected(browser)
     {
         return Some("Select a session first.".into());
@@ -9085,6 +9148,12 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
     }
     let previous_context = view.context();
     match command {
+        Command::ActivityKey(key) => {
+            if unavailable(command, browser, view).is_none() {
+                return handle_area_key(browser, view, key.into());
+            }
+        }
+
         Command::ToggleDrawer => view.toggle_drawer(),
         Command::SwapSession(_, source) => {
             if let Some(destination) = view.help_entries.as_ref().and_then(|entries| {
@@ -12531,14 +12600,38 @@ mod cleanup_tests {
         assert_eq!(rendered.matches("Input · Shared title").count(), 1);
         assert_eq!(rendered.matches("Idle · Shared title").count(), 1);
         assert_eq!(rendered.matches("repo").count(), 1);
-        assert!(rendered.contains("Del / x / Shift+U → Stop"));
-        assert!(rendered.contains("i → Info"));
+        assert!(rendered.contains("? → Actions"));
+        assert!(!rendered.contains("→ Stop"));
+        assert!(!rendered.contains("→ Info"));
+        handle_key(&mut browser, &mut view, KeyCode::Char('?').into());
+        assert!(view.help);
+        let entries = filtered_menu_entries(&browser, &view);
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.label == "Stop session…" && e.shortcut == STOP_SESSION_SHORTCUT)
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.label == "Session information" && e.shortcut == "i")
+        );
+        handle_key(&mut browser, &mut view, KeyCode::Esc.into());
+        assert!(!view.help);
+        assert_eq!(
+            view.open_sessions.as_ref().unwrap().selected.as_ref(),
+            Some(&other)
+        );
+        view.open_sessions.as_mut().unwrap().selected = Some(key.clone());
+        handle_key(&mut browser, &mut view, KeyCode::Char('?').into());
 
         browser.set_hosted_sessions(BTreeMap::new());
         browser.sources[0]
             .live
             .insert(key.clone(), RuntimeStatus::Unloaded);
         assert_eq!(browser.open_sessions()[0].0.key, other);
+        assert!(unavailable(Command::ActivityKey(KeyCode::Enter), &browser, &view).is_some());
+        assert!(unavailable(Command::ActivityKey(KeyCode::Esc), &browser, &view).is_none());
         assert!(browser.all().iter().any(|session| session.key == key));
     }
 
