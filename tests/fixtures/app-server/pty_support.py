@@ -204,30 +204,29 @@ class Terminal:
     def drawer_focused(self):
         text = self.text()
         return "┏Folders" in text or "┏Git Worktrees" in text or "┏Git━" in text
+    def activity_items(self):
+        self.text()
+        rows, cols = self.dimensions
+        lines = [''.join(self.cells.get((y, x), ' ') for x in range(cols)) for y in range(rows)]
+        for y, line in enumerate(lines):
+            left = line.find('╭ Activity panel (')
+            right = line.find('╮', left + 1)
+            if left >= 0 and right > left:
+                visible = []
+                for row in lines[y + 1:]:
+                    if row[left] != '│':
+                        break
+                    visible.append(row[left + 1:right])
+                return visible
+        return []
     def select_open_session(self, title):
-        # The same session title can already be visible in the dimmed workspace.
-        def items():
-            self.text()
-            rows, cols = self.dimensions
-            lines = [''.join(self.cells.get((y, x), ' ') for x in range(cols)) for y in range(rows)]
-            for y, line in enumerate(lines):
-                left = line.find('╭ Open sessions (')
-                right = line.find('╮', left + 1)
-                if left >= 0 and right > left:
-                    visible = []
-                    for row in lines[y + 1:]:
-                        if row[left] != '│':
-                            break
-                        visible.append(row[left + 1:right])
-                    return visible
-            return []
-
-        self.wait(lambda: any(title in row for row in items()))
+        # Restrict matches to the panel, above the dimmed workspace.
+        self.wait(lambda: any(title in row for row in self.activity_items()))
         self.send(b'\x1b[H')
-        self.wait(lambda: any('> ' in row for row in items()[:1]))
-        offset = next(i for i, row in enumerate(items()) if title in row)
+        self.wait(lambda: any('> ' in row for row in self.activity_items()[:1]))
+        offset = next(i for i, row in enumerate(self.activity_items()) if title in row)
         self.send(b'\x1b[B' * offset)
-        self.wait(lambda: any('> ' in row and title in row for row in items()))
+        self.wait(lambda: any('> ' in row and title in row for row in self.activity_items()))
     def workspace_tab(self, tab):
         self.expect('╭ Workspace')
         pane = 'Git Worktrees' if tab == 'Git' else tab

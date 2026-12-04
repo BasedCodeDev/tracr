@@ -1,5 +1,4 @@
 use super::{Browser, OpenSessionRow, open_session_labels};
-use crate::domain::SessionSummary;
 use std::{
     cmp::Reverse,
     collections::BTreeMap,
@@ -29,18 +28,13 @@ fn project(browser: &Browser, cwd: Option<&Path>) -> Project {
     }
 }
 
-pub(super) fn rows(
-    browser: &Browser,
-    last_input: impl Fn(&SessionSummary) -> Option<i64>,
-) -> Vec<OpenSessionRow> {
-    let mut sessions = browser.open_sessions();
-    let open_count = sessions.len();
-    browser.append_open_session_ancestors(&mut sessions, |_, _| true);
+pub(super) fn rows(browser: &Browser) -> Vec<OpenSessionRow> {
+    let (sessions, open_count) = browser.activity_sessions();
     let rows: Vec<_> = sessions
         .into_iter()
         .enumerate()
         .map(|(index, (session, status))| OpenSessionRow {
-            last_input: last_input(&session),
+            last_input: browser.last_user_input(&session.key),
             session,
             status,
             is_open: index < open_count,
@@ -200,6 +194,18 @@ mod tests {
             ),
         ] {
             let key = add_session(&mut browser, name, cwd, cwd, repo, status, 1);
+            if let Some(time) = match name {
+                "Grandchild" => Some(1000),
+                "Other project" => Some(945),
+                "Other root" => Some(900),
+                "Sibling" => Some(850),
+                _ => None,
+            } {
+                browser.input_times.insert(key.clone(), time);
+            }
+            if name == "Parent" {
+                browser.mark_session_archived(&key);
+            }
             if let Some(parent) = parent {
                 let mut session = browser.saved_session(&key).unwrap();
                 session.subagent = Some(Subagent {
@@ -215,13 +221,7 @@ mod tests {
                 });
             }
         }
-        let rows = rows(&browser, |session| match session.title.as_str() {
-            "Grandchild" => Some(1000),
-            "Other project" => Some(945),
-            "Other root" => Some(900),
-            "Sibling" => Some(850),
-            _ => None,
-        });
+        let rows = rows(&browser);
         let actual: Vec<_> = rows
             .iter()
             .map(|r| {
@@ -269,6 +269,9 @@ mod tests {
                 1,
             );
             let mut session = browser.saved_session(&key).unwrap();
+            if cwd.is_some() && id != "undated" {
+                browser.input_times.insert(key, 10);
+            }
             session.title = title.into();
             session.cwd = cwd.map(PathBuf::from);
             session.updated_at += 1;
@@ -279,9 +282,7 @@ mod tests {
                 warnings: vec![],
             });
         }
-        let rows = rows(&browser, |session| {
-            (session.cwd.is_some() && session.key.native_id != "undated").then_some(10)
-        });
+        let rows = rows(&browser);
         let order: Vec<_> = rows
             .iter()
             .map(|r| (r.session.key.native_id.as_str(), r.first_in_project))

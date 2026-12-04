@@ -21,13 +21,13 @@ def exited(pid):
 
 def picker(window):
     window.send(b'\x1b~')
-    window.expect('Open sessions (')
+    window.expect('Activity panel (')
 
 
 def exit_selected(window, pid, title):
     window.select_open_session(title)
     window.send(b'\r')
-    window.wait(lambda: 'Open sessions (' not in window.text() and '╭ Workspace' not in window.text())
+    window.wait(lambda: 'Activity panel (' not in window.text() and '╭ Workspace' not in window.text())
     window.expect('COMPOSER')
     window.send(b'x')
     window.wait(lambda: exited(pid))
@@ -184,7 +184,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         observer = Terminal([*command[:-1], str(root)], start_tab='Folders')
         windows.extend([reopened, observer])
         picker(reopened)
-        reopened.expect('Open sessions (2)')
+        reopened.expect('Activity panel (2)')
         reopened.expect('Open · Untitled · listed')
         reopened.select_open_session('Untitled · listed')
         reopened.send(b'\r')
@@ -225,12 +225,12 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         observer.wait(lambda: 'Open · Untitled · listed' not in observer.text())
         reopened.wait(lambda: 'HISTORY-0199' not in reopened.text())
         picker(reopened)
-        reopened.expect('Open sessions (1)')
+        reopened.expect('Activity panel (1)')
         exit_selected(reopened, independent_pid, 'Open · Task')
         picker(reopened)
         reopened.expect('No open sessions')
         reopened.send(b'\x1b~')
-        reopened.wait(lambda: 'Open sessions (' not in reopened.text())
+        reopened.wait(lambda: 'Activity panel (' not in reopened.text())
         reopened.finish()
         observer.finish()
 
@@ -282,7 +282,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         witness.expect('Open · Parser notes')
         witness.expect(r'Open · Documentation\u{1b}')
         picker(owner)
-        owner.expect('Open sessions (2)')
+        owner.expect('Activity panel (2)')
         owner.expect('Open · Parser notes')
         owner.expect(r'Open · Documentation\u{1b}')
 
@@ -295,7 +295,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         owner.wait(lambda: thread_id(2) in requests.read_text()[offset:])
         owner.select_open_session(r'Documentation\u{1b}')
         owner.send(b'\r')
-        owner.wait(lambda: 'Open sessions (' not in owner.text() and '╭ Workspace' not in owner.text())
+        owner.wait(lambda: 'Activity panel (' not in owner.text() and '╭ Workspace' not in owner.text())
         owner.expect('COMPOSER')
         owner.send(b'3\x02')
         owner.expect('Untitled · listed')
@@ -319,7 +319,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
             picker(owner)
         owner.expect('No open sessions')
         owner.send(b'\x1b~')
-        owner.wait(lambda: 'Open sessions (' not in owner.text())
+        owner.wait(lambda: 'Activity panel (' not in owner.text())
         owner.finish()
         witness.finish()
 
@@ -346,12 +346,12 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         assert len(created) == 1, created
         race[1].send(b'\x02')
         picker(race[1])
-        race[1].expect('Open sessions (1)')
+        race[1].expect('Activity panel (1)')
         exit_selected(race[1], created[0]['pid'], 'Untitled · empty')
         picker(race[1])
         race[1].expect('No open sessions')
         race[1].send(b'\x1b~')
-        race[1].wait(lambda: 'Open sessions (' not in race[1].text())
+        race[1].wait(lambda: 'Activity panel (' not in race[1].text())
         race[0].wait(lambda: 'COMPOSER' not in race[0].text())
         for window in race:
             window.finish()

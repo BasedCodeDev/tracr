@@ -186,6 +186,7 @@ with (home / 'requests.jsonl').open('a', buffering=1) as log:
                         createdAt=100, updatedAt=200, source='exec', gitInfo={'branch':'main'})
             result = {'data':[item], 'nextCursor':None if archived or cursor else 'page-2'}
             if not archived and not cursor:
+                result['data'].extend(dict(item, **row) for row in settings.get('extra_threads', []))
                 result['data'].extend(
                     dict(item, id=f'benchmark-{i}', cwd=folder, updatedAt=100)
                     for i, folder in enumerate(settings.get('benchmark_folders', []))

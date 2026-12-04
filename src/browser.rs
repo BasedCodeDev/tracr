@@ -766,7 +766,8 @@ impl Browser {
     pub(crate) fn open_conversation_families(&self) -> Vec<(SessionSummary, RuntimeStatus)> {
         let mut rows = self.open_sessions();
         self.append_open_session_ancestors(&mut rows, |child, parent| {
-            self.conversation_root(child).is_some()
+            (self.include_archived || !parent.archived)
+                && self.conversation_root(child).is_some()
                 && self.conversation_root(child) == self.conversation_root(parent)
                 && self.focus_root.as_deref().is_none_or(|scope| {
                     parent
@@ -778,7 +779,14 @@ impl Browser {
         rows
     }
 
-    pub(crate) fn append_open_session_ancestors(
+    pub(crate) fn activity_sessions(&self) -> (Vec<(SessionSummary, RuntimeStatus)>, usize) {
+        let mut sessions = self.open_sessions();
+        let open_count = sessions.len();
+        self.append_open_session_ancestors(&mut sessions, |_, _| true);
+        (sessions, open_count)
+    }
+
+    fn append_open_session_ancestors(
         &self,
         rows: &mut Vec<(SessionSummary, RuntimeStatus)>,
         include: impl Fn(&SessionSummary, &SessionSummary) -> bool,
@@ -797,7 +805,7 @@ impl Browser {
             else {
                 continue;
             };
-            if (!self.include_archived && parent.archived) || !include(child, &parent) {
+            if !include(child, &parent) {
                 continue;
             }
             seen.insert(parent.key.clone());

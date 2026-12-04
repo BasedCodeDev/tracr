@@ -7,7 +7,7 @@ use crate::{
 use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fs::File,
     io::{self, BufRead, BufReader},
     os::unix::fs::MetadataExt,
@@ -114,18 +114,11 @@ impl Reader {
 }
 
 fn panel_sources(browser: &Browser) -> Vec<(SourceConfig, Vec<SessionKey>)> {
-    let mut keys = BTreeSet::new();
-    for (mut session, _) in browser.open_sessions() {
-        while keys.insert(session.key.clone()) {
-            let Some(parent) = session
-                .parent_key()
-                .and_then(|key| browser.saved_session(&key))
-            else {
-                break;
-            };
-            session = parent;
-        }
-    }
+    let (sessions, _) = browser.activity_sessions();
+    let keys: Vec<_> = sessions
+        .into_iter()
+        .map(|(session, _)| session.key)
+        .collect();
     browser
         .specs
         .iter()

@@ -1918,6 +1918,9 @@ fn age_delay(updated: i64, now: i64) -> u64 {
     (unit - elapsed % unit).min(next_bucket) as u64
 }
 fn next_age_update(browser: &Browser, view: &View, height: u16) -> Option<std::time::Instant> {
+    if let Some(picker) = &view.open_sessions {
+        return picker.age_deadline.get();
+    }
     if view.editing {
         return view.search_age_deadline.get();
     }
@@ -1968,7 +1971,10 @@ fn compact_age(updated_at: i64, now: i64) -> String {
     if updated_at <= 0 {
         return "—".into();
     }
-    let elapsed = now.saturating_sub(updated_at);
+    compact_elapsed(now.saturating_sub(updated_at))
+}
+
+fn compact_elapsed(elapsed: i64) -> String {
     AGE_UNITS
         .iter()
         .find(|(seconds, _, _)| elapsed >= *seconds)
@@ -3117,6 +3123,7 @@ const STOP_SESSION_SHORTCUT: &str = "Del / x / Shift+U";
 
 #[derive(Default)]
 pub struct OpenSessionPicker {
+    age_deadline: std::cell::Cell<Option<std::time::Instant>>,
     offset: std::cell::Cell<usize>,
     selected: Option<crate::domain::SessionKey>,
     page: std::cell::Cell<usize>,
@@ -3133,7 +3140,7 @@ struct OpenSessionRow {
 
 impl OpenSessionPicker {
     fn rows(browser: &Browser) -> Vec<OpenSessionRow> {
-        activity::rows(browser, |_| None)
+        activity::rows(browser)
     }
 
     fn selection(&self, rows: &[OpenSessionRow]) -> usize {
@@ -3152,11 +3159,22 @@ impl OpenSessionPicker {
     ) {
         let rows = Self::rows(browser);
         let selected = self.selection(&rows);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        self.age_deadline.set(
+            rows.iter()
+                .filter_map(|row| row.last_input)
+                .map(|time| age_delay(time, now))
+                .min()
+                .map(|seconds| std::time::Instant::now() + Duration::from_secs(seconds)),
+        );
         let open_count = rows.iter().filter(|row| row.is_open).count();
         let size = u16::try_from(rows.len())
             .unwrap_or(u16::MAX)
             .saturating_add(5);
-        let title = format!("Open sessions ({open_count})");
+        let title = format!("Activity panel ({open_count})");
         let body = crate::modal::shell(frame, &title, 78, size.clamp(5, 100));
         let hints = Paragraph::new(format!(
             "{} → Open  │  {} → Stop  │  {} → Info  │  ? → Actions  │  {} → Close",
@@ -3184,7 +3202,9 @@ impl OpenSessionPicker {
             let items: Vec<_> = rows
                 .iter()
                 .zip(crate::subagents::tree_prefixes(&depths))
-                .map(|(row, prefix)| ListItem::new(open_session_line(browser, row, prefix, width)))
+                .map(|(row, prefix)| {
+                    ListItem::new(open_session_line(browser, row, prefix, width, now))
+                })
                 .collect();
             let track = scrollbar::border_track(body, list_area);
             if !hits.manual_list(
@@ -3293,6 +3313,7 @@ fn open_session_line(
     row: &OpenSessionRow,
     prefix: String,
     width: usize,
+    now: i64,
 ) -> Line<'static> {
     use unicode_width::UnicodeWidthStr;
 
@@ -3306,16 +3327,31 @@ fn open_session_line(
         status.content = row.status.compact_label().into();
     }
     let line = Line::from(vec![Span::raw(prefix), status, title]);
-    if width < MIN_SESSION_WIDTH + GAP + PROJECT_WIDTH {
-        return clip_folder_line(line, width, Style::default());
-    }
-    let (branch, project) = open_session_labels(browser, row.session.cwd.as_deref());
+    let show_project = width >= MIN_SESSION_WIDTH + GAP + PROJECT_WIDTH;
     let show_branch = width >= MIN_SESSION_WIDTH + GAP + WORKTREE_WIDTH + GAP + PROJECT_WIDTH;
-    let mut session_width = width - GAP - PROJECT_WIDTH;
+    let mut session_width = width;
+    if show_project {
+        session_width -= GAP + PROJECT_WIDTH;
+    }
     if show_branch {
         session_width -= GAP + WORKTREE_WIDTH;
     }
-    let mut line = clip_folder_line(line, session_width, Style::default());
+    let age = row.last_input.map_or_else(
+        || "—".into(),
+        |time| compact_elapsed(now.saturating_sub(time)),
+    );
+    if session_width <= age.width() + GAP {
+        return clip_folder_line(line, session_width, Style::default());
+    }
+    let mut line = clip_folder_line(line, session_width - age.width() - GAP, Style::default());
+    line.spans.push(Span::styled(
+        format!(" {age}"),
+        Style::default().add_modifier(Modifier::DIM),
+    ));
+    if !show_project {
+        return line;
+    }
+    let (branch, project) = open_session_labels(browser, row.session.cwd.as_deref());
     let padding = session_width - line.width() + GAP;
     line.spans.push(Span::raw(" ".repeat(padding)));
     if show_branch {
@@ -4592,7 +4628,7 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
         .iter()
         .any(|spec| matches!(spec, crate::browser::SourceSpec::Codex { .. }));
     if has_codex || !browser.open_sessions().is_empty() {
-        entries.push((OpenSessions, "Sessions", "", "Open sessions"));
+        entries.push((OpenSessions, "Sessions", "", "Activity panel"));
     }
     if view.context() == 0 {
         let index = entries
@@ -10377,6 +10413,9 @@ pub async fn run_with_browser_settings(
             view.folder_rows_snapshot = Some(folder_rows);
             view.session_rows_drawn.set(false);
             view.search_age_deadline.set(None);
+            if let Some(picker) = &view.open_sessions {
+                picker.age_deadline.set(None);
+            }
             let mut animation_deadline = None;
             let mut hits = mouse::HitMap::default();
             terminal.draw(|frame| {
@@ -11261,10 +11300,10 @@ mod cleanup_tests {
         );
         let mut row = OpenSessionPicker::rows(&browser).remove(0);
         let render = |browser: &Browser, row: &OpenSessionRow, width| {
-            open_session_line(browser, row, "└─ ".into(), width).to_string()
+            open_session_line(browser, row, "└─ ".into(), width, 4000).to_string()
         };
         let wide = render(&browser, &row, 60);
-        assert!(wide.starts_with("└─ Idle · A very long title…"));
+        assert!(wide.starts_with("└─ Idle · A very long tit… —"));
         assert!(wide.ends_with("           fix/界 界界界界界界…"));
         assert_eq!(wide.split("fix/界").next().unwrap().width(), 39);
         let medium = render(&browser, &row, 59);
@@ -11420,7 +11459,7 @@ mod cleanup_tests {
             assert_eq!(buffer[(0, 0)].bg, Color::Reset);
             assert!(buffer.content.iter().any(|cell| cell.fg == Color::Cyan));
         };
-        assert_overlay(&view, "Open sessions");
+        assert_overlay(&view, "Activity panel");
         view.open_sessions = None;
         terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
         assert_eq!(terminal.backend().buffer()[(0, 0)], original);
@@ -14800,7 +14839,7 @@ mod cleanup_tests {
         assert!(
             rendered
                 .iter()
-                .any(|line| line.contains("Open sessions (4)"))
+                .any(|line| line.contains("Activity panel (4)"))
         );
         let parent_y = rendered
             .iter()

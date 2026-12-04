@@ -189,7 +189,7 @@ while True:
         assert not (home / 'launch.json').exists()
         command_path.unlink()
         terminal.send(b'\x1b~')
-        terminal.expect('Open sessions (1)')
+        terminal.expect('Activity panel (1)')
         terminal.send(F5)
         terminal.expect('Set up preview')
         terminal.expect('Shared project')

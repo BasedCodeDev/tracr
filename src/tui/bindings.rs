@@ -133,7 +133,7 @@ fn catalog() -> Vec<Binding> {
         "Global",
         BROWSE | CODING | OPEN,
         SESSIONS_TOGGLE,
-        "Toggle Open sessions picker",
+        "Toggle Activity panel",
         PICKER_KEY,
     );
     add(
@@ -445,14 +445,14 @@ fn catalog() -> Vec<Binding> {
         );
     }
     add(
-        "Open sessions",
+        "Activity panel",
         OPEN,
         "open.close",
-        "Close open sessions",
+        "Close Activity panel",
         "Esc",
     );
     add(
-        "Open sessions",
+        "Activity panel",
         OPEN,
         "open.select",
         "Open selected session",
@@ -642,7 +642,7 @@ fn catalog() -> Vec<Binding> {
     rows.push(Binding {
         id: "sessions.open",
         group: "Browsing",
-        label: "Open sessions",
+        label: "Activity panel",
         scope: BROWSE,
         defaults: vec![],
         target: parse(PICKER_KEY).unwrap(),

@@ -183,7 +183,7 @@ class Fixture:
     def attach(self, terminal):
         terminal.expect('Untitled · listed')
         terminal.send(b'\x1b~')
-        terminal.expect('Open sessions (1)')
+        terminal.expect('Activity panel (1)')
         terminal.send(b'\r')
         terminal.expect('COMPOSER')
 
