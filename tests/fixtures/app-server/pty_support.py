@@ -257,7 +257,8 @@ class Terminal:
         self.wait(select)
 
     def expect_focus(self, pane):
-        self.wait(lambda: '┏' + pane in self.text() and self.output.endswith((b'\x1b[?25l', b'\x1b[?25h')))
+        # Later cursor positioning can follow the frame that drew the focused border.
+        self.expect('┏' + pane)
     def expect_action(self, label, present=True):
         self.send(b'?')
         self.expect('Search:')
