@@ -20,6 +20,10 @@ pub(crate) struct Palette {
     pub green: Option<Rgb>,
 }
 
+pub(crate) const LAVENDER: Color = Color::Rgb(190, 160, 255);
+pub(crate) const VIOLET: Color = Color::Rgb(112, 70, 173);
+const INDICATOR_PERIOD: Duration = Duration::from_millis(2400);
+const INDICATOR_FRAME: Duration = Duration::from_millis(80);
 const IDLE_YELLOW: Rgb = [255, 255, 170];
 pub(crate) const IDLE_COLOR: Color = Color::Rgb(IDLE_YELLOW[0], IDLE_YELLOW[1], IDLE_YELLOW[2]);
 const WAITING_ORANGE: Rgb = [255, 165, 0];
@@ -39,6 +43,8 @@ pub struct ActivityAnimation {
     shimmer_started: Cell<Option<Instant>>,
     pulse_started: Cell<Option<Instant>>,
     waiting_started: Cell<Option<Instant>>,
+    indicator_drawn: Cell<bool>,
+    indicator_started: Cell<Option<Instant>>,
     glyphs: RefCell<Vec<Glyph>>,
 }
 
@@ -127,14 +133,44 @@ impl ActivityAnimation {
             .retain(|glyph| !area.contains(glyph.position));
     }
 
+    pub(crate) fn note_indicator(&self) {
+        self.indicator_drawn.set(true);
+    }
+
+    fn pulse_indicators(&self, frame: &mut Frame<'_>, now: Instant) -> Option<Instant> {
+        let start = self.indicator_started.get().unwrap_or(now);
+        let mut visible = false;
+        if self.indicator_drawn.replace(false) && self.enabled() {
+            let phase =
+                now.saturating_duration_since(start).as_secs_f64() / INDICATOR_PERIOD.as_secs_f64();
+            let intensity = (1.0 - (std::f64::consts::TAU * phase).cos()) * 0.5;
+            // Inspect the composed frame so clipped rows and covered arrows cannot
+            // keep the redraw timer awake. Only change the indicator foreground.
+            for cell in &mut frame.buffer_mut().content {
+                if cell.symbol() == "↗" && matches!(cell.fg, LAVENDER | VIOLET) {
+                    let Color::Rgb(r, g, b) = cell.fg else {
+                        unreachable!()
+                    };
+                    let target = if cell.fg == LAVENDER { 255 } else { 0 };
+                    let tint = |v| interpolate_channel(v, target, 0.25 * intensity);
+                    cell.fg = Color::Rgb(tint(r), tint(g), tint(b));
+                    visible = true;
+                }
+            }
+        }
+        self.indicator_started.set(visible.then_some(start));
+        visible.then_some(now + INDICATOR_FRAME)
+    }
+
     pub(crate) fn finish(&self, frame: &mut Frame<'_>, now: Instant) -> Option<Instant> {
+        let indicator_deadline = self.pulse_indicators(frame, now);
         let mut glyphs = self.glyphs.borrow_mut();
         let Some(palette) = self.palette.get().filter(|_| !glyphs.is_empty()) else {
             glyphs.clear();
             self.shimmer_started.set(None);
             self.pulse_started.set(None);
             self.waiting_started.set(None);
-            return None;
+            return indicator_deadline;
         };
 
         let shimmer_start = self.shimmer_started.get().unwrap_or(now);
@@ -192,6 +228,7 @@ impl ActivityAnimation {
             .then(|| now + shimmer_wait(shimmer_elapsed, shimmer_phase))
             .into_iter()
             .chain((has_pulse || has_waiting_pulse).then_some(now + FRAME))
+            .chain(indicator_deadline)
             .min()
     }
 }
@@ -261,6 +298,44 @@ fn bidi_sensitive(text: &str) -> bool {
 mod tests {
     use super::*;
     use ratatui::{Terminal, backend::TestBackend, style::Style, widgets::Paragraph};
+
+    #[test]
+    fn indicator_pulse_preserves_the_glyph_and_stops_when_hidden() {
+        let start = Instant::now();
+        for (base, peak) in [
+            (LAVENDER, Color::Rgb(206, 184, 255)),
+            (VIOLET, Color::Rgb(84, 53, 130)),
+        ] {
+            let animation = ActivityAnimation::default();
+            animation.set_palette(Some(Palette { green: None }));
+            let mut terminal = Terminal::new(TestBackend::new(2, 1)).unwrap();
+            for (ms, symbol, expected, scheduled) in [
+                (0, "↗", base, true),
+                (1200, "↗", peak, true),
+                (2400, "↗", base, true),
+                (2500, "x", base, false),
+            ] {
+                terminal
+                    .draw(|frame| {
+                        animation.note_indicator();
+                        let row = frame.area();
+                        frame.render_widget(
+                            Paragraph::new(Line::styled(symbol, Style::default().fg(base))),
+                            row,
+                        );
+                        assert_eq!(
+                            animation
+                                .finish(frame, start + Duration::from_millis(ms))
+                                .is_some(),
+                            scheduled
+                        );
+                        assert_eq!(frame.buffer_mut()[(0, 0)].fg, expected);
+                        assert_eq!(frame.buffer_mut()[(0, 0)].symbol(), symbol);
+                    })
+                    .unwrap();
+            }
+        }
+    }
 
     #[test]
     fn sweep_has_a_soft_peak_and_repeats_after_the_pause() {

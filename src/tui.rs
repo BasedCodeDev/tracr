@@ -2220,12 +2220,13 @@ fn git_session_status_span(status: crate::domain::RuntimeStatus) -> Span<'static
     )
 }
 
-fn session_indicator(focuses_elsewhere: bool, background: Option<[u8; 3]>) -> [Span<'static>; 2] {
+fn session_indicator(view: &View, focuses_elsewhere: bool) -> [Span<'static>; 2] {
     let arrow = if focuses_elsewhere {
-        let color = if background.is_some_and(light_background) {
-            Color::Rgb(0x70, 0x46, 0xad)
+        view.activity_animation.note_indicator();
+        let color = if view.terminal_background.is_some_and(light_background) {
+            crate::activity_animation::VIOLET
         } else {
-            Color::Rgb(0xbe, 0xa0, 0xff)
+            crate::activity_animation::LAVENDER
         };
         Span::styled("↗", Style::default().fg(color))
     } else {
@@ -2269,10 +2270,10 @@ fn git_session_spans(
         Style::default().fg(Color::White),
     ));
     spans.extend(session_indicator(
+        view,
         view.terminals
             .borrow()
             .session_focuses_elsewhere(&annotation.session.key),
-        view.terminal_background,
     ));
     spans.extend(conversation_spans(
         annotation.status,
@@ -3359,10 +3360,10 @@ impl OpenSessionPicker {
                     width,
                     now,
                     session_indicator(
+                        view,
                         view.terminals
                             .borrow()
                             .session_focuses_elsewhere(&row.session.key),
-                        view.terminal_background,
                     ),
                 )));
                 targets.push(Some(&row.session.key));
@@ -5528,10 +5529,10 @@ fn session_title(
 ) -> Line<'static> {
     session_label(
         session_indicator(
+            view,
             view.terminals
                 .borrow()
                 .session_focuses_elsewhere(&session.key),
-            view.terminal_background,
         ),
         &safe_text(&session.title),
         session.archived,
@@ -6021,7 +6022,7 @@ fn draw_search_body(
         })
         .collect();
     items.extend(terminals.iter().map(|t| {
-        let [arrow, gap] = session_indicator(t.focuses_elsewhere, view.terminal_background);
+        let [arrow, gap] = session_indicator(view, t.focuses_elsewhere);
         let available = usize::from(title_width).saturating_sub(2 + t.status.width());
         let title = Span::raw(ellipsize(t.title.clone(), available.saturating_sub(1)));
         let padding = Span::raw(" ".repeat(available.saturating_sub(title.width())));
@@ -6405,10 +6406,7 @@ fn draw_pane_targets(
                     ..
                 } => folder_conversation_line(
                     prefix.to_owned(),
-                    session_indicator(
-                        view.terminals.borrow().session_focuses_elsewhere(key),
-                        view.terminal_background,
-                    ),
+                    session_indicator(view, view.terminals.borrow().session_focuses_elsewhere(key)),
                     *status,
                     title,
                     family.count,
@@ -6652,10 +6650,8 @@ fn draw_pane_targets(
                         browser.runtime_status(&session.key),
                     )
                 };
-                let indicator = session_indicator(
-                    manager.session_focuses_elsewhere(&session.key),
-                    view.terminal_background,
-                );
+                let indicator =
+                    session_indicator(view, manager.session_focuses_elsewhere(&session.key));
                 let mut line = if family.in_family() {
                     let count = if family.group.count > 0 {
                         format!(" [{}]", family.group.count)
@@ -6724,8 +6720,7 @@ fn draw_pane_targets(
                     ])
                 })
                 .chain(terminals.iter().map(|terminal| {
-                    let [arrow, gap] =
-                        session_indicator(terminal.focuses_elsewhere, view.terminal_background);
+                    let [arrow, gap] = session_indicator(view, terminal.focuses_elsewhere);
                     ListItem::new(vec![
                         Line::from(vec![
                             arrow,
@@ -11681,7 +11676,7 @@ mod cleanup_tests {
                 "└─ ".into(),
                 width,
                 4000,
-                session_indicator(false, None),
+                [Span::raw(" "), Span::raw(" ")],
             )
             .to_string()
         };
@@ -11691,7 +11686,7 @@ mod cleanup_tests {
             String::new(),
             60,
             4000,
-            session_indicator(false, None),
+            [Span::raw(" "), Span::raw(" ")],
         )
         .to_string();
         assert!(root.starts_with("     Idle · "));
