@@ -30,7 +30,9 @@ with tempfile.TemporaryDirectory(prefix='tracr-changes-') as tmp:
     git(main, 'init', '-qb', 'main')
     (main / 'mixed.txt').write_text('base-version\n')
     (main / 'old.txt').write_text('recognizable rename\n')
-    git(main, 'add', 'mixed.txt', 'old.txt')
+    (main / 'suppressed').mkdir()
+    (main / 'suppressed/tracked.txt').write_text('base\n')
+    git(main, 'add', 'mixed.txt', 'old.txt', 'suppressed/tracked.txt')
     git(main, 'commit', '-qm', 'Base commit')
     git(main, 'worktree', 'add', '-qb', 'linked', str(linked))
     git(main, 'worktree', 'add', '--detach', str(peer))
@@ -39,7 +41,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-changes-') as tmp:
     for folder in ('one', 'two'):
         (main / folder).mkdir()
         (main / folder / 'same.txt').write_text('local\n')
-    (main / '.git/info/exclude').write_text('cache/\n*.log\n')
+    (main / '.git/info/exclude').write_text('cache/\nsuppressed/\n*.log\n')
     (main / 'cache/deep').mkdir(parents=True)
     (main / 'cache/deep/secret.txt').write_text('content-outside-ignored-inventory\n')
     (linked / 'local.log').write_text('ignored alone is clean\n')
@@ -92,10 +94,14 @@ os.execv(git, [git, *args])
                   'TRACR_CHANGES_FIXTURE': str(root), 'TRACR_CHANGES_REAL_GIT': git_binary}
     terminal = Terminal([binary, 'browse', '--fixture', str(fixture), str(main)], client_env)
 
-    def locate(text):
+    def screen_lines():
+        terminal.text()
         rows, cols = terminal.dimensions
-        for row in range(rows):
-            line = terminal.line(row, 0, cols)
+        return [''.join(terminal.cells.get((row, col), ' ') for col in range(cols))
+                for row in range(rows)]
+
+    def locate(text, lines=None):
+        for row, line in enumerate(lines if lines is not None else screen_lines()):
             if text in line:
                 return row, line.index(text)
         return None
@@ -128,17 +134,19 @@ os.execv(git, [git, *args])
                 if time.monotonic() >= deadline:
                     raise
 
-    def header(*, dialog=False, focused=False):
+    def header(*, dialog=False, focused=False, lines=None):
         corners = [('╭', '╮')] if dialog else [('┏', '┓')]
         if not dialog and not focused:
             corners.append(('┌', '┐'))
-        screen = terminal.text()
+        if lines is None:
+            lines = screen_lines()
         for left, right in corners:
             suffix = ' Working changes ' + right
-            if suffix not in screen:
+            position = locate(suffix, lines)
+            if position is None:
                 continue
-            row, end = locate(suffix)
-            line = terminal.line(row)
+            row, end = position
+            line = lines[row]
             start = line.rfind(left, 0, end)
             if start >= 0:
                 return row, start, line[start:end + len(suffix)]
@@ -159,12 +167,12 @@ os.execv(git, [git, *args])
         terminal.wait(matches)
 
     def details_text():
-        rows, cols = terminal.dimensions
-        position = header()
+        screen = screen_lines()
+        position = header(lines=screen)
         if position is None:
             return ''
         top, start, _ = position
-        lines = (terminal.line(row, start, cols).strip('│┃ ') for row in range(top + 1, rows - 1))
+        lines = (line[start:].strip('│┃ ') for line in screen[top + 1:-1])
         return ' '.join(' '.join(lines).split())
 
     def expect_details(text):
@@ -175,14 +183,15 @@ os.execv(git, [git, *args])
         terminal.wait(lambda: header(dialog=True))
 
     def dialog_text():
-        position = header(dialog=True)
+        screen = screen_lines()
+        position = header(dialog=True, lines=screen)
         if position is None:
             return ''
         top, left, _ = position
-        right = terminal.line(top).index('╮', left)
+        right = screen[top].index('╮', left)
         lines = []
-        for row in range(top + 1, terminal.dimensions[0]):
-            line = terminal.line(row, left, right + 1)
+        for row in screen[top + 1:]:
+            line = row[left:right + 1]
             if not line.startswith('│'):
                 break
             lines.append(line[1:-1].strip())
@@ -234,9 +243,22 @@ os.execv(git, [git, *args])
             assert 'content-outside-ignored-inventory' not in content()
             added = main / 'cache/deep/added.log'
             added.write_text('new ignored file\n')
-            # An ordinary changed file drives the same-checkout live refresh.
+            # Wait for an observable live status update while Ignored stays expanded.
+            click('▸ Untracked')
             (main / 'project-only.txt').write_text('another line\n')
+            terminal.wait(lambda: 'project-only.txt Untracked +1 −0' in content())
+            assert 'added.log' not in content(), content()
+            click('▾ Untracked')
+            terminal.wait(lambda: '▸ Untracked' in content())
+            click('secret.txt')
+            terminal.wait(lambda: 'cache/deep/secret.txt' in content())
+            terminal.send(b'r')
             terminal.wait(lambda: 'added.log' in content() and 'cache/deep/secret.txt' in content())
+            added.unlink()
+            click('▾ deep/')
+            terminal.wait(lambda: 'secret.txt' not in content())
+            click('▸ deep/')
+            terminal.wait(lambda: 'secret.txt Ignored —' in content() and 'added.log' not in content())
             assert '▸ Tracked' in content() and '▸ Untracked' in content()
             terminal.send(b'\x1b[H')
             terminal.wait(lambda: '> ▸ Tracked' in content())
@@ -255,7 +277,6 @@ os.execv(git, [git, *args])
             terminal.wait(lambda: '> ▾ two/' in content())
             terminal.send(b'\x1b[B')
             terminal.wait(lambda: 'two/same.txt' in content())
-            added.unlink()
             (main / 'project-only.txt').write_text('project-only-content\n' * 24)
             if not dialog:
                 terminal.send(b'\x1b')
@@ -387,6 +408,10 @@ os.execv(git, [git, *args])
         assert label(peer) in terminal.text()
         terminal.send(b'r')
         expect_selected('Clean linked commit')
+        (linked / 'suppressed/tracked.txt').write_text('changed inside ignored directory\n')
+        terminal.send(b'r')
+        select_node(linked)
+        expect_details('tracked.txt Unstaged +1 −1')
         terminal.finish()
     finally:
         terminal.close()
