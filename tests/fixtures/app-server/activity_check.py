@@ -47,15 +47,43 @@ with tempfile.TemporaryDirectory(prefix='tracr-activity-') as directory:
             return len(rows) > index and title in rows[index] and rows[index].rstrip().endswith(age)
 
         terminal.wait(lambda: shows(1, 'Task second', '2m'))
-        terminal.wait(lambda: shows(3, 'Sibling root', '5m'))
+        terminal.wait(lambda: shows(2, 'Sibling root', '5m'))
         input_age('child', 52)
         terminal.wait(lambda: shows(2, 'Across projects', '<1m'))
-        first, parent, child, peer, second, selected = terminal.activity_items()[:6]
-        assert first.strip() == 'Sketches' and second.strip() == 'Notes'
+        heading, parent, child, peer, selected = terminal.activity_items()[:5]
+        assert heading.split() == ['Sketches', 'Worktree']
         assert 'Task first' in parent and parent.rstrip().endswith('—')
         assert '└─' in child and 'Sibling root' in peer
         assert '> ' in selected and 'Task second' in selected
         assert len({len(row.rstrip()) for row in (parent, child, peer, selected)}) == 1
         terminal.wait(lambda: shows(2, 'Across projects', '1m'))
+
+        def window(project, *titles):
+            rows = terminal.activity_items()
+            return (len(rows) > len(titles) and rows[0].split() == [project, 'Worktree']
+                    and all(title in row for title, row in zip(titles, rows[1:])))
+
+        # Two visible sessions per page. The cross-project child stays under Sketches.
+        terminal.resize(7, 80)
+        terminal.send(b'\x1b[H')
+        terminal.wait(lambda: window('Sketches', 'Task first', 'Across projects'))
+        terminal.send(b'\x1b[6~')
+        terminal.wait(lambda: window('Sketches', 'Across projects', 'Sibling root')
+                      and '> ' in terminal.activity_items()[2])
+        terminal.send(b'\x1b[5~')
+        terminal.wait(lambda: window('Sketches', 'Task first', 'Across projects')
+                      and '> ' in terminal.activity_items()[1])
+
+        # One visible session. Wheel scrolling leaves the cursor on Task first.
+        terminal.resize(6, 80)
+        terminal.send(b'\x1b[<65;10;3M')
+        terminal.wait(lambda: window('Notes', 'Task second') and '> ' not in terminal.activity_items()[1])
+        terminal.send(b'\x1b[<64;10;3M')
+        terminal.wait(lambda: window('Sketches', 'Task first') and '> ' in terminal.activity_items()[1])
+        terminal.send(b'\x1b[<65;10;3M')
+        terminal.wait(lambda: window('Notes', 'Task second'))
+        terminal.send(b'\x1b[<0;10;2M\x1b[<0;10;2m')  # Heading
+        terminal.send(b'\x1b[<0;10;3M\x1b[<0;10;3m')  # Session
+        terminal.wait(lambda: window('Notes', 'Task second') and '> ' in terminal.activity_items()[1])
     finally:
         terminal.close()

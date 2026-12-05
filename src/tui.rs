@@ -3256,28 +3256,7 @@ impl OpenSessionPicker {
             KeyCode::Char('k') => KeyCode::Up,
             code => code,
         };
-        if !matches!(code, KeyCode::PageUp | KeyCode::PageDown) || rows.is_empty() {
-            return list_index(code, index, rows.len(), self.page.get());
-        }
-        // Page by visible lines, including the folder headings between sessions.
-        let mut line = 0;
-        let positions: Vec<_> = rows
-            .iter()
-            .map(|row| {
-                line += usize::from(row.first_in_project) + 1;
-                line - 1
-            })
-            .collect();
-        let target = list_index(code, positions[index], line, self.page.get());
-        if code == KeyCode::PageDown {
-            positions
-                .partition_point(|position| *position < target)
-                .min(rows.len() - 1)
-        } else {
-            positions
-                .partition_point(|position| *position <= target)
-                .saturating_sub(1)
-        }
+        list_index(code, index, rows.len(), self.page.get())
     }
 
     fn draw(
@@ -3301,7 +3280,7 @@ impl OpenSessionPicker {
                 .map(|seconds| std::time::Instant::now() + Duration::from_secs(seconds)),
         );
         let open_count = rows.iter().filter(|row| row.is_open).count();
-        let line_count = rows.len() + rows.iter().filter(|row| row.first_in_project).count();
+        let line_count = rows.len() + usize::from(!rows.is_empty());
         let size = u16::try_from(line_count)
             .unwrap_or(u16::MAX)
             .saturating_add(5);
@@ -3322,66 +3301,48 @@ impl OpenSessionPicker {
             height: body.height.saturating_sub(footer + actions),
             ..body
         };
-        self.page.set(usize::from(list_area.height));
         if rows.is_empty() {
             frame.render_widget(Paragraph::new("No open sessions"), list_area);
         } else {
-            let list_area = scrollbar::content_area(list_area, line_count);
+            let [heading, list_area] =
+                Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(list_area);
+            self.page.set(usize::from(list_area.height));
+            let list_area = scrollbar::content_area(list_area, rows.len());
             let width = usize::from(list_area.width.saturating_sub(2));
             let depths: Vec<_> = rows.iter().map(|row| row.depth).collect();
-            let mut items = Vec::with_capacity(line_count);
-            let mut targets = Vec::with_capacity(line_count);
-            let mut selected_line = 0;
-            for ((index, row), prefix) in rows
+            let items: Vec<_> = rows
                 .iter()
-                .enumerate()
                 .zip(crate::subagents::tree_prefixes(&depths))
-            {
-                if row.first_in_project {
-                    let folder = open_session_labels(browser, row.session.cwd.as_deref()).1;
-                    let folder = if folder.is_empty() {
-                        "Unknown folder".to_owned()
-                    } else {
-                        folder
-                    };
-                    items.push(ListItem::new(open_session_heading(folder, width)));
-                    targets.push(None);
-                }
-                if index == selected {
-                    selected_line = items.len();
-                }
-                items.push(ListItem::new(open_session_line(
-                    browser,
-                    row,
-                    prefix,
-                    width,
-                    now,
-                    session_indicator(
+                .map(|(row, prefix)| {
+                    let indicator = session_indicator(
                         view,
                         view.terminals
                             .borrow()
                             .session_focuses_elsewhere(&row.session.key),
-                    ),
-                )));
-                targets.push(Some(&row.session.key));
-            }
+                    );
+                    ListItem::new(open_session_line(
+                        browser, row, prefix, width, now, indicator,
+                    ))
+                })
+                .collect();
             let track = scrollbar::border_track(body, list_area);
-            if !hits.manual_list(
+            let viewport = mouse::ListViewport::new(list_area, track, mouse::Surface::OpenSessions);
+            let top = if hits.manual_list(
                 frame,
-                mouse::ListViewport::new(list_area, track, mouse::Surface::OpenSessions),
+                viewport,
                 &items,
-                Some(selected_line),
+                Some(selected),
                 selection_style(true, view.terminal_background),
-                |i| targets[i].cloned().map(mouse::Target::OpenSession),
+                |i| Some(mouse::Target::OpenSession(rows[i].session.key.clone())),
             ) {
-                let offset = if rows[selected].first_in_project {
-                    self.offset.get().min(selected_line - 1)
-                } else {
-                    self.offset.get()
-                };
+                hits.offsets
+                    .get(mouse::Surface::OpenSessions)
+                    .unwrap_or(0)
+                    .min(rows.len().saturating_sub(self.page.get()))
+            } else {
                 let mut state = ListState::default()
-                    .with_offset(offset)
-                    .with_selected(Some(selected_line));
+                    .with_offset(self.offset.get())
+                    .with_selected(Some(selected));
                 frame.render_stateful_widget(
                     List::new(items)
                         .highlight_symbol("> ")
@@ -3389,23 +3350,42 @@ impl OpenSessionPicker {
                     list_area,
                     &mut state,
                 );
-                hits.bar(
-                    frame,
-                    mouse::ListViewport::new(list_area, track, mouse::Surface::OpenSessions),
-                    line_count,
-                    list_area.height.into(),
-                    state.offset(),
-                );
+                hits.bar(frame, viewport, rows.len(), self.page.get(), state.offset());
                 self.offset.set(state.offset());
-                for (y, key) in targets
+                for (y, row) in rows
                     .iter()
                     .skip(state.offset())
-                    .take(list_area.height.into())
+                    .take(self.page.get())
                     .enumerate()
                 {
-                    let Some(key) = key else { continue };
-                    hits.row(list_area, y, 1, mouse::Target::OpenSession((*key).clone()));
+                    hits.row(
+                        list_area,
+                        y,
+                        1,
+                        mouse::Target::OpenSession(row.session.key.clone()),
+                    );
                 }
+                state.offset()
+            };
+            if let Some(leader) = rows
+                .iter()
+                .take(top.saturating_add(1))
+                .rfind(|row| row.first_in_project)
+            {
+                let folder = open_session_labels(browser, leader.session.cwd.as_deref()).1;
+                let folder = if folder.is_empty() {
+                    "Unknown folder".to_owned()
+                } else {
+                    folder
+                };
+                // Match the two cells reserved for the list's selection marker.
+                let heading = Rect::new(
+                    heading.x.saturating_add(2),
+                    heading.y,
+                    width as u16,
+                    heading.height,
+                );
+                frame.render_widget(open_session_heading(folder, width), heading);
             }
         }
         if actions > 0 {
