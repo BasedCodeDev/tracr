@@ -424,6 +424,7 @@ pub struct Manager {
     focus_elsewhere: std::collections::BTreeSet<u64>,
     preview: bool,
     last_poll: Option<Instant>,
+    last_destination_lookup: Option<Instant>,
     last_polled_active: Option<u64>,
     swap_epoch: u64,
     published_view: Option<(host::ViewDisplay, u64)>,

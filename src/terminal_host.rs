@@ -383,8 +383,8 @@ pub(crate) enum Reply {
     Error(String),
     Poll {
         terminals: Vec<Terminal>,
-        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-        focus_elsewhere: BTreeSet<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        focus_elsewhere: Option<BTreeSet<u64>>,
         display: Option<Box<Display>>,
         exits: Vec<ExitNotice>,
         exit_cursor: u64,
@@ -1496,7 +1496,7 @@ impl Host {
                 }
                 Ok(Reply::Poll {
                     terminals: manager.host_catalog(client, preview),
-                    focus_elsewhere,
+                    focus_elsewhere: Some(focus_elsewhere),
                     display: active
                         .and_then(|id| manager.host_display(client, preview, id, cursor, &rows))
                         .map(Box::new),
@@ -2019,6 +2019,56 @@ pub(crate) mod tests {
         drop(events);
         test(participants);
         host.join().unwrap();
+    }
+
+    #[test]
+    fn session_row_indicator_refreshes_against_legacy_v7_poll_replies() {
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        stream.set_read_timeout(Some(DEADLINE)).unwrap();
+        let server = std::thread::spawn(move || {
+            let mut host = host_with_clients();
+            register(&mut host, 1, "{}");
+            let terminal = launch(&mut host, 1, false).unwrap();
+            let id = terminal.id;
+            // An explicit empty result must require no destination lookups.
+            // Legacy replies omit the field, even when another view is focusable.
+            for (legacy, displayed) in [(false, false), (true, true), (true, false)] {
+                publish(&mut host, 1, displayed.then_some(id));
+                let request = receive(&mut peer, MAX_REQUEST).unwrap();
+                assert!(matches!(request, Request::Poll { .. }));
+                let mut reply = serde_json::to_value(host.request(2, request).unwrap()).unwrap();
+                let poll = reply["Poll"].as_object_mut().unwrap();
+                if legacy {
+                    poll.remove("focus_elsewhere");
+                } else {
+                    assert_eq!(poll["focus_elsewhere"], serde_json::json!([]));
+                }
+                send(&mut peer, &reply, MAX_REPLY).unwrap();
+                if legacy {
+                    let request = receive(&mut peer, MAX_REQUEST).unwrap();
+                    assert!(
+                        matches!(request, Request::LookupDestination(terminal) if terminal == id)
+                    );
+                    send(&mut peer, &host.request(2, request).unwrap(), MAX_REPLY).unwrap();
+                }
+            }
+        });
+        let client = Client {
+            stream: Some(stream),
+            notifications: None,
+            startup_error: None,
+        };
+        let mut manager = Manager::connected(Rc::new(RefCell::new(client)), false);
+        for (expected, wait_for_refresh) in [(false, false), (true, false), (false, true)] {
+            if wait_for_refresh {
+                std::thread::sleep(Duration::from_millis(510));
+            }
+            manager.wake_display_poll();
+            assert!(manager.poll().0);
+            let id = manager.open_terminals().next().unwrap().id;
+            assert_eq!(manager.terminal_focuses_elsewhere(id), expected);
+        }
+        server.join().unwrap();
     }
 
     #[test]

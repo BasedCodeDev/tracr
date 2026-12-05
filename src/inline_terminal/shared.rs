@@ -591,8 +591,7 @@ impl Manager {
                 swap,
                 workspace,
             }) => {
-                changed |= self.focus_elsewhere != focus_elsewhere;
-                self.focus_elsewhere = focus_elsewhere;
+                changed |= self.refresh_focus_elsewhere(focus_elsewhere, &terminals);
                 (terminals, display, exits, exit_cursor, swap, workspace)
             }
             Err(error) => {
@@ -663,7 +662,38 @@ impl Manager {
         (changed || !exits.is_empty(), exits)
     }
 
+    fn refresh_focus_elsewhere(
+        &mut self,
+        reported: Option<std::collections::BTreeSet<u64>>,
+        terminals: &[host::Terminal],
+    ) -> bool {
+        let next = if let Some(reported) = reported {
+            reported
+        } else {
+            // Earlier v7 hosts only expose destinations through individual lookups.
+            if self.preview
+                || self
+                    .last_destination_lookup
+                    .is_some_and(|last| last.elapsed() < Duration::from_millis(500))
+            {
+                return false;
+            }
+            let destinations = terminals.iter()
+                .filter(|terminal| !terminal.preview && !terminal.closing && terminal.control.is_none())
+                .filter(|terminal| matches!(self.destination(terminal.id),
+                    Ok(host::DestinationLookup::Elsewhere(destination)) if destination.platform.is_some()))
+                .map(|terminal| terminal.id)
+                .collect();
+            self.last_destination_lookup = Some(Instant::now());
+            destinations
+        };
+        let changed = self.focus_elsewhere != next;
+        self.focus_elsewhere = next;
+        changed
+    }
+
     fn clear_remote(&mut self) -> bool {
+        self.last_destination_lookup = None;
         let changed = !self.sessions.is_empty();
         self.focus_elsewhere.clear();
         self.sessions.clear();
