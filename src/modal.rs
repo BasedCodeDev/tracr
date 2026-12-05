@@ -134,7 +134,7 @@ pub fn regions(inner: Rect) -> Regions {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Control {
-    ChangedFile(std::path::PathBuf),
+    WorkingChange(crate::tui::working_changes::RowKey),
     Button(usize, &'static str),
     Field(usize, usize),
     DeepSearch,

@@ -18,7 +18,9 @@ disappears after a commit or discard, selection follows that checkout's
 current HEAD.
 
 Both views read the selected checkout asynchronously and list its changed files
-in an expanded directory tree. Folder rows show recursive file counts and change totals.
+in independently foldable Tracked and Untracked trees. Changed folder rows show recursive file counts and change totals.
+A third section exposes ignored paths one directory at a time. Its inventory is read only while expanded and never contributes to graph counts.
+Same-checkout refreshes retain section and directory fold state.
 File rows show staging labels and net changes against HEAD. Selecting a file reveals its
 full project-relative path, including both paths of a recognized rename.
 The zoomed pane also supports opening file diffs. Status revisions refresh

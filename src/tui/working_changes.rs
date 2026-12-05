@@ -12,13 +12,16 @@ use std::{
     cell::Cell,
     collections::BTreeMap,
     path::{Path, PathBuf},
+    sync::Arc,
 };
-use tokio::task::JoinHandle;
+use tokio::{sync::Semaphore, task::JoinHandle};
 use unicode_width::UnicodeWidthStr;
 
 pub(super) const TITLE: &str = "Working changes";
 
-pub(super) type FileKey = PathBuf;
+mod tree;
+pub(crate) use tree::RowKey;
+use tree::{Children, Tree, TreeRow};
 
 struct Diff {
     group: Group,
@@ -51,9 +54,18 @@ impl Drop for Diff {
     }
 }
 
+#[derive(PartialEq)]
+enum Update {
+    None,
+    Status,
+    Inventory,
+}
+
 struct Files {
     rows: Vec<TreeRow>,
-    order: Vec<usize>,
+    tree: Tree,
+    inventory_tasks: BTreeMap<PathBuf, JoinHandle<Children>>,
+    inventory_slots: Arc<Semaphore>,
     root: PathBuf,
     revision: u64,
     task: Option<JoinHandle<Result<Vec<File>, String>>>,
@@ -64,7 +76,9 @@ impl Files {
     fn new(root: PathBuf, browser: &Browser) -> Self {
         let mut files = Self {
             rows: Vec::new(),
-            order: Vec::new(),
+            tree: Tree::default(),
+            inventory_tasks: BTreeMap::new(),
+            inventory_slots: Arc::new(Semaphore::new(4)),
             root,
             revision: 0,
             task: None,
@@ -83,6 +97,9 @@ impl Files {
         if let Some(task) = self.task.take() {
             task.abort();
         }
+        for (_, task) in std::mem::take(&mut self.inventory_tasks) {
+            task.abort();
+        }
         let root = self.root.clone();
         self.task = Some(tokio::spawn(
             async move { working_changes::read(&root).await },
@@ -90,32 +107,91 @@ impl Files {
     }
 
     fn ready(&self, browser: &Browser) -> bool {
-        self.needs_reload(browser) || self.task.as_ref().is_some_and(JoinHandle::is_finished)
+        self.needs_reload(browser)
+            || self.task.as_ref().is_some_and(JoinHandle::is_finished)
+            || self.inventory_tasks.values().any(JoinHandle::is_finished)
     }
 
-    async fn tick(&mut self, browser: &Browser) -> bool {
+    async fn tick(&mut self, browser: &Browser) -> Update {
         if self.needs_reload(browser) {
             self.reload(browser);
         }
-        if !self.task.as_ref().is_some_and(JoinHandle::is_finished) {
-            return false;
+        let changed = self.task.as_ref().is_some_and(JoinHandle::is_finished);
+        if changed {
+            self.result = Some(
+                self.task
+                    .take()
+                    .unwrap()
+                    .await
+                    .unwrap_or_else(|e| Err(e.to_string())),
+            );
+            self.rebuild(true);
         }
-        self.result = Some(
-            self.task
-                .take()
+        let ready: Vec<_> = self
+            .inventory_tasks
+            .iter()
+            .filter(|(_, task)| task.is_finished())
+            .map(|(dir, _)| dir.clone())
+            .collect();
+        let inventory_changed = !ready.is_empty();
+        for dir in ready {
+            let result = self
+                .inventory_tasks
+                .remove(&dir)
                 .unwrap()
                 .await
-                .unwrap_or_else(|error| Err(error.to_string())),
-        );
-        self.rows = tree(self.entries().unwrap_or_default());
-        self.order = self.rows.iter().filter_map(|row| row.file).collect();
-        true
+                .unwrap_or_else(|e| Err(e.to_string()));
+            self.tree.inventory.insert(dir, result);
+        }
+        if inventory_changed {
+            self.rebuild(false);
+        }
+        if changed {
+            Update::Status
+        } else if inventory_changed {
+            Update::Inventory
+        } else {
+            Update::None
+        }
+    }
+
+    fn rebuild(&mut self, refresh: bool) {
+        let files = self.result.as_ref().and_then(|r| r.as_ref().ok());
+        self.rows = self.tree.rows(files.map(Vec::as_slice).unwrap_or_default());
+        let visible = &self.tree.visible_ignored_dirs;
+        self.tree.inventory.retain(|dir, _| visible.contains(dir));
+        self.inventory_tasks.retain(|dir, task| {
+            if visible.contains(dir) && !refresh {
+                true
+            } else {
+                task.abort();
+                false
+            }
+        });
+        for dir in visible {
+            if (refresh || !self.tree.inventory.contains_key(dir))
+                && !self.inventory_tasks.contains_key(dir)
+            {
+                let root = self.root.clone();
+                let parent = dir.clone();
+                let slots = Arc::clone(&self.inventory_slots);
+                self.inventory_tasks.insert(
+                    dir.clone(),
+                    tokio::spawn(async move {
+                        let _permit = slots
+                            .acquire()
+                            .await
+                            .expect("inventory semaphore stays open");
+                        working_changes::ignored_children(&root, &parent).await
+                    }),
+                );
+            }
+        }
     }
 
     fn entries(&self) -> Result<&[File], &str> {
         match self.result.as_ref() {
             None => Err("Loading working changes…"),
-            Some(Ok(entries)) if entries.is_empty() => Err("Clean — no uncommitted changes"),
             Some(Ok(entries)) => Ok(entries),
             Some(Err(error)) => Err(error),
         }
@@ -124,6 +200,9 @@ impl Files {
 
 impl Drop for Files {
     fn drop(&mut self) {
+        for task in self.inventory_tasks.values() {
+            task.abort();
+        }
         if let Some(task) = &self.task {
             task.abort();
         }
@@ -131,6 +210,7 @@ impl Drop for Files {
 }
 
 pub struct Dialog {
+    pub(super) tree_focused: bool,
     pub(super) pane: Pane,
     pub(super) dialog: ErrorDialog,
 }
@@ -139,7 +219,33 @@ impl Dialog {
     pub(super) fn new(root: PathBuf, browser: &Browser) -> Self {
         let pane = Pane::new(root, browser);
         let dialog = ErrorDialog::information(TITLE, Self::body(&pane.files));
-        Self { pane, dialog }
+        Self {
+            pane,
+            dialog,
+            tree_focused: true,
+        }
+    }
+
+    pub(super) fn click(&mut self, key: RowKey) {
+        self.tree_focused = true;
+        self.pane.click(key, false);
+    }
+
+    pub(super) fn tree_key(&mut self, key: KeyEvent) -> bool {
+        if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
+            self.tree_focused = false;
+        }
+        if key.code == KeyCode::Enter
+            && (!self.tree_focused || matches!(self.pane.selected, None | Some(RowKey::File(_))))
+        {
+            return false;
+        }
+        if self.pane.key(key) {
+            self.tree_focused = true;
+            true
+        } else {
+            false
+        }
     }
 
     fn body(files: &Files) -> String {
@@ -167,10 +273,10 @@ impl Dialog {
         let path = self.pane.header_path(width);
         self.dialog.draw_with_body(
             frame,
-            &|s| hint(&s.replace("↑/↓ scroll", "↑/↓ select file")),
+            &|s| hint(&s.replace("↑/↓ scroll", "↑/↓ select · ←/→ fold")),
             width,
             Some(&path),
-            |frame, area| self.pane.draw_tree(frame, area, true, None),
+            |frame, area| self.pane.draw_tree(frame, area, self.tree_focused, None),
         );
     }
 
@@ -184,7 +290,7 @@ impl Dialog {
     }
 
     pub(super) async fn tick(&mut self, browser: &Browser) {
-        if self.pane.files.tick(browser).await {
+        if self.pane.files.tick(browser).await != Update::None {
             self.pane.ensure_selection();
             self.dialog.set_body(Self::body(&self.pane.files));
         }
@@ -198,7 +304,7 @@ impl Dialog {
 
 pub struct Pane {
     files: Files,
-    selected: Option<FileKey>,
+    selected: Option<RowKey>,
     diff: Option<Diff>,
     top: Cell<usize>,
     page: Cell<usize>,
@@ -256,13 +362,16 @@ impl Pane {
         {
             task.abort();
         }
-        if self.files.tick(browser).await {
-            if self.selected_file().is_none() {
+        let update = self.files.tick(browser).await;
+        if update != Update::None {
+            if self.selected_index().is_none() {
                 self.diff = None;
                 self.ensure_selection();
                 self.follow_selection.set(true);
             }
-            if let Some(diff) = self.diff.take() {
+            if update == Update::Status
+                && let Some(diff) = self.diff.take()
+            {
                 self.diff = self.selected_file().and_then(|file| {
                     let entry = file
                         .patches
@@ -290,51 +399,63 @@ impl Pane {
     }
 
     fn ensure_selection(&mut self) {
-        if self.files.entries().is_ok() && self.selected_file().is_none() {
-            self.selected = self
-                .files
-                .order
-                .first()
-                .map(|&i| self.entries()[i].path.clone());
-            self.follow_selection.set(true);
-        }
-    }
-
-    pub(super) fn select(&mut self, path: FileKey) {
-        if self.entries().iter().any(|f| f.path == path) {
-            self.selected = Some(path);
+        if self.files.entries().is_ok() && self.selected_index().is_none() {
+            let rows = &self.files.rows;
+            self.selected = rows
+                .iter()
+                .find(|row| row.file.is_some())
+                .or(rows.first())
+                .map(|row| row.key.clone());
             self.follow_selection.set(true);
         }
     }
 
     fn selected_index(&self) -> Option<usize> {
         let selected = self.selected.as_ref()?;
-        self.entries()
-            .iter()
-            .position(|entry| *selected == entry.path)
+        self.files.rows.iter().position(|row| &row.key == selected)
     }
 
     fn selected_file(&self) -> Option<&File> {
-        self.entries().get(self.selected_index()?)
+        let i = self.files.rows.get(self.selected_index()?)?.file?;
+        self.entries().get(i)
     }
 
-    pub(super) fn open(&mut self, file: FileKey) -> bool {
-        if self.diff.is_some() {
-            return false;
-        }
-        let Some(entry) = self
-            .entries()
-            .iter()
-            .find(|entry| file == entry.path)
-            .and_then(|file| file.patches.first())
-            .cloned()
-        else {
+    fn fold(&mut self, open: Option<bool>) -> bool {
+        let Some(key) = &self.selected else {
             return false;
         };
-        self.selected = Some(file);
-        self.diff = Some(Diff::request(self.root(), entry, 0));
-        self.follow_selection.set(true);
+        if !key.heading() {
+            return false;
+        }
+        let expanded = self.files.tree.expanded(key);
+        let next = open.unwrap_or(!expanded);
+        if expanded != next {
+            self.files.tree.set_expanded(key, next);
+            self.files.rebuild(false);
+        }
         true
+    }
+
+    pub(super) fn click(&mut self, key: RowKey, preview: bool) -> bool {
+        if self.diff.is_some() || !self.files.rows.iter().any(|r| r.key == key) {
+            return false;
+        }
+        self.selected = Some(key);
+        self.follow_selection.set(true);
+        if !self.fold(None) && preview {
+            self.open_file();
+        }
+        true
+    }
+
+    fn open_file(&mut self) {
+        if let Some(entry) = self
+            .selected_file()
+            .and_then(|file| file.patches.first())
+            .cloned()
+        {
+            self.diff = Some(Diff::request(self.root(), entry, 0));
+        }
     }
 
     pub(super) fn showing_diff(&self) -> bool {
@@ -380,13 +501,23 @@ impl Pane {
             }
             return true;
         }
-        if code == KeyCode::Enter {
-            if key.kind == KeyEventKind::Press
-                && let Some(file) = self.selected.clone()
-            {
-                self.open(file);
+        if self.diff.is_none() && matches!(code, KeyCode::Enter | KeyCode::Left | KeyCode::Right) {
+            if self.selected.as_ref().is_some_and(RowKey::heading) {
+                if key.kind == KeyEventKind::Press {
+                    self.fold(match code {
+                        KeyCode::Left => Some(false),
+                        KeyCode::Right => Some(true),
+                        _ => None,
+                    });
+                }
+                return true;
             }
-            return true;
+            if code == KeyCode::Enter {
+                if key.kind == KeyEventKind::Press {
+                    self.open_file();
+                }
+                return true;
+            }
         }
         let page = self.page.get().saturating_sub(1).max(1);
         if let Some(diff) = &mut self.diff {
@@ -399,19 +530,13 @@ impl Pane {
         }
         let Some(next) = movement(
             code,
-            self.selected_index()
-                .and_then(|i| self.files.order.iter().position(|&j| i == j))
-                .unwrap_or(0),
+            self.selected_index().unwrap_or(0),
             page,
-            self.entries().len().saturating_sub(1),
+            self.files.rows.len().saturating_sub(1),
         ) else {
             return false;
         };
-        self.selected = self
-            .files
-            .order
-            .get(next)
-            .map(|&i| self.entries()[i].path.clone());
+        self.selected = self.files.rows.get(next).map(|row| row.key.clone());
         self.follow_selection.set(true);
         true
     }
@@ -479,7 +604,10 @@ impl Pane {
             Ok(files) => files,
             Err(status) => return crate::commit_info::draw_placeholder(frame, area, status),
         };
-        let detail = self.selected_file().map(full_path).unwrap_or_default();
+        let detail = match &self.selected {
+            Some(RowKey::Directory(_, path) | RowKey::IgnoredFile(path)) => clean(path),
+            _ => self.selected_file().map(full_path).unwrap_or_default(),
+        };
         let detail = Paragraph::new(detail).wrap(Wrap { trim: false });
         let height = (detail.line_count(area.width) as u16).min(area.height.saturating_sub(2));
         let table = Rect {
@@ -506,7 +634,7 @@ impl Pane {
             .map(|f| state_label(f).width())
             .max()
             .unwrap_or(5)
-            .max(5)
+            .max(7)
             .min((width.saturating_sub(changes + 8) / 2).max(5));
         let name = width.saturating_sub(state + changes + 6);
         let header_text = format!(
@@ -523,9 +651,7 @@ impl Pane {
         let max = rows.len().saturating_sub(page);
         let mut top = self.top.get().min(max);
         if self.follow_selection.get()
-            && let Some(i) = rows
-                .iter()
-                .position(|r| r.file.is_some() && r.file == selected)
+            && let Some(i) = selected
         {
             top = top.min(i).max((i + 1).saturating_sub(page));
         }
@@ -533,16 +659,23 @@ impl Pane {
         if hits.is_none() {
             crate::scrollbar::report(area, top.min(65535) as u16, max.min(65535) as u16);
         }
-        for (y, row) in rows.iter().skip(top).take(page).enumerate() {
+        // Give the sections a blank line between them when the whole tree fits.
+        let spaced = rows.len().saturating_add(2) <= page;
+        let mut gap = 0;
+        for (index, row) in rows.iter().skip(top).take(page).enumerate() {
+            if spaced && index > 0 && matches!(row.key, RowKey::Section(_)) {
+                gap += 1;
+            }
+            let y = index + gap;
             let rect = Rect::new(body.x, body.y + y as u16, body.width, 1);
-            let active = row.file.is_some() && row.file == selected;
+            let active = selected == Some(top + index);
             // Directory totals can use the space normally reserved for staging labels.
-            let change_width = if row.file.is_none() {
+            let change_width = if row.key.heading() {
                 changes.max(row.changes.width().min(width.saturating_sub(9)))
             } else {
                 changes
             };
-            let path_width = if row.file.is_none() {
+            let path_width = if row.key.heading() {
                 width.saturating_sub(change_width + 4)
             } else {
                 name
@@ -551,7 +684,7 @@ impl Pane {
             let title = compact(&row.title, path_width.saturating_sub(guide.width()));
             let style = if active && focused {
                 Style::default().add_modifier(Modifier::REVERSED)
-            } else if row.file.is_none() || active {
+            } else if row.key.heading() || active {
                 Style::default().add_modifier(Modifier::BOLD)
             } else {
                 Style::default()
@@ -579,9 +712,16 @@ impl Pane {
                     state_used += label.len();
                 }
             }
+            if matches!(row.key, RowKey::IgnoredFile(_)) {
+                spans.push(Span::styled(
+                    "Ignored",
+                    Style::default().fg(Color::DarkGray),
+                ));
+                state_used = 7;
+            }
             let change = compact(&row.changes, change_width);
             spans.push(Span::raw(" ".repeat(
-                (if row.file.is_some() {
+                (if !row.key.heading() {
                     state.saturating_sub(state_used) + 2
                 } else {
                     0
@@ -601,16 +741,13 @@ impl Pane {
                 spans.push(Span::styled(word.to_owned(), style));
             }
             frame.render_widget(Line::from(spans), rect);
-            if let Some(i) = row.file {
-                let path = entries[i].path.clone();
-                if let Some(map) = hits.as_deref_mut() {
-                    map.add(
-                        rect,
-                        mouse::Target::WorkingChange(self.root().to_owned(), path),
-                    );
-                } else {
-                    crate::modal::control(rect, crate::modal::Control::ChangedFile(path));
-                }
+            if let Some(map) = hits.as_deref_mut() {
+                map.add(
+                    rect,
+                    mouse::Target::WorkingChange(self.root().to_owned(), row.key.clone()),
+                );
+            } else {
+                crate::modal::control(rect, crate::modal::Control::WorkingChange(row.key.clone()));
             }
         }
         let track = crate::scrollbar::border_track(area, body);
@@ -738,109 +875,6 @@ fn compact_middle(text: &str, width: usize, suffix: usize) -> String {
     format!("{left}…{}", &text[end..])
 }
 
-#[derive(Default)]
-struct TreeRow {
-    file: Option<usize>,
-    guide: String,
-    title: String,
-    changes: String,
-}
-#[derive(Default)]
-struct Directory {
-    children: BTreeMap<PathBuf, Directory>,
-    files: Vec<usize>,
-    count: usize,
-    add: u64,
-    del: u64,
-    binary: usize,
-    other: usize,
-}
-fn tree(files: &[File]) -> Vec<TreeRow> {
-    let mut root = Directory::default();
-    for (i, file) in files.iter().enumerate() {
-        let mut dir = &mut root;
-        for component in file.path.parent().into_iter().flat_map(Path::components) {
-            dir = dir
-                .children
-                .entry(PathBuf::from(component.as_os_str()))
-                .or_default();
-            dir.count += 1;
-            match file.extent {
-                Extent::Lines(a, d) => {
-                    dir.add += a;
-                    dir.del += d
-                }
-                Extent::Binary => dir.binary += 1,
-                _ => dir.other += 1,
-            }
-        }
-        dir.files.push(i);
-    }
-    let mut rows = Vec::new();
-    root.emit(files, 0, &mut rows);
-    rows
-}
-impl Directory {
-    fn emit(&self, files: &[File], depth: usize, rows: &mut Vec<TreeRow>) {
-        for (path, child) in &self.children {
-            if depth == 0 && !rows.is_empty() {
-                rows.push(TreeRow::default());
-            }
-            let mut child = child;
-            let mut path = path.clone();
-            while child.files.is_empty() && child.children.len() == 1 {
-                let (next, dir) = child.children.first_key_value().unwrap();
-                path.push(next);
-                child = dir;
-            }
-            let mut changes = format!("+{} −{}", child.add, child.del);
-            if child.binary > 0 {
-                changes += &format!(" · {} binary", child.binary);
-            }
-            if child.other > 0 {
-                changes += &format!(" · {} other", child.other);
-            }
-            rows.push(TreeRow {
-                file: None,
-                guide: "  ".repeat(depth),
-                title: format!(
-                    "{}/ · {} {}",
-                    clean(&path),
-                    child.count,
-                    if child.count == 1 { "file" } else { "files" }
-                ),
-                changes,
-            });
-            child.emit(files, depth + 1, rows);
-        }
-        if depth == 0 && !rows.is_empty() && !self.files.is_empty() {
-            rows.push(TreeRow::default());
-        }
-        for (n, &i) in self.files.iter().enumerate() {
-            let file = &files[i];
-            let guide = if depth == 0 {
-                String::new()
-            } else {
-                format!(
-                    "{}{}",
-                    "  ".repeat(depth - 1),
-                    if n + 1 == self.files.len() {
-                        "└─ "
-                    } else {
-                        "├─ "
-                    }
-                )
-            };
-            rows.push(TreeRow {
-                file: Some(i),
-                guide,
-                title: clean(Path::new(file.path.file_name().unwrap_or_default())),
-                changes: extent_label(file),
-            });
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -881,20 +915,23 @@ mod tests {
         std::fs::write(&file, "after\nmore\n").unwrap();
         std::fs::write(dir.join("image.bin"), [0, 1]).unwrap();
         let files = working_changes::read(root).await.unwrap();
-        let rows = tree(&files);
-        assert_eq!(rows[0].title, "src/deep/ · 2 files");
-        assert_eq!(rows[0].changes, "+2 −1 · 1 binary");
-        let order = rows.iter().filter_map(|r| r.file).collect();
-        let pane = Pane {
+        let mut tree = Tree::default();
+        let rows = tree.rows(&files);
+        assert_eq!(rows[1].title, "▾ src/ · 1 file");
+        assert_eq!(rows[1].changes, "+2 −1");
+        assert_eq!(rows[5].changes, "+0 −0 · 1 binary");
+        let mut pane = Pane {
             files: Files {
                 root: root.to_owned(),
                 revision: 0,
                 result: Some(Ok(files)),
                 task: None,
                 rows,
-                order,
+                tree,
+                inventory_tasks: BTreeMap::new(),
+                inventory_slots: Arc::new(Semaphore::new(4)),
             },
-            selected: Some("src/deep/lib.rs".into()),
+            selected: Some(RowKey::File("src/deep/lib.rs".into())),
             diff: None,
             top: Cell::new(0),
             page: Cell::new(1),
@@ -910,10 +947,52 @@ mod tests {
             let x = line[..line.find(text).unwrap()].width() as u16;
             buffer[(x, row)].fg
         };
-        assert_eq!(color(2, "Untracked"), Color::Magenta);
-        assert_eq!(color(3, "Staged"), Color::Cyan);
-        assert_eq!(color(3, "Unstaged"), Color::Yellow);
-        assert_eq!(color(3, "+2"), Color::Green);
-        assert_eq!(color(3, "−1"), Color::Red);
+        assert_eq!(color(8, "Untracked"), Color::Magenta);
+        assert_eq!(color(4, "Staged"), Color::Cyan);
+        assert_eq!(color(4, "Unstaged"), Color::Yellow);
+        assert_eq!(color(4, "+2"), Color::Green);
+        assert_eq!(color(4, "−1"), Color::Red);
+
+        // A staged deletion with a replacement in the checkout has two state
+        // labels on the same tracked row.
+        git(&["rm", "--cached", "-f", "src/deep/lib.rs"]);
+        let files = working_changes::read(root).await.unwrap();
+        let rows = pane.files.tree.rows(&files);
+        assert_eq!(
+            state_label(&files[rows[3].file.unwrap()]),
+            "Staged, Untracked"
+        );
+        assert_eq!(rows.iter().filter(|r| r.title == "lib.rs").count(), 1);
+
+        std::fs::write(root.join(".git/info/exclude"), "lib.rs\n").unwrap();
+        let files = working_changes::read(root).await.unwrap();
+        let mut tree = Tree::default();
+        use tree::Section::Ignored;
+        tree.set_expanded(&RowKey::Section(Ignored), true);
+        for parent in ["", "src", "src/deep"] {
+            let dir = PathBuf::from(parent);
+            tree.set_expanded(&RowKey::Directory(Ignored, dir.clone()), true);
+            tree.inventory.insert(
+                dir.clone(),
+                working_changes::ignored_children(root, &dir).await,
+            );
+        }
+        let rows = tree.rows(&files);
+        assert_eq!(rows.iter().filter(|row| row.title == "lib.rs").count(), 1);
+        assert!(
+            rows.iter()
+                .any(|row| row.key == RowKey::File("src/deep/lib.rs".into()))
+        );
+
+        let tracked_src = pane.files.rows[1].key.clone();
+        assert!(pane.click(tracked_src.clone(), false));
+        assert_eq!(pane.selected.as_ref(), Some(&tracked_src));
+        assert!(!pane.files.rows.iter().any(|r| r.title == "lib.rs"));
+        assert!(pane.files.rows.iter().any(|r| r.title == "image.bin"));
+        pane.files.rebuild(true);
+        assert!(!pane.files.tree.expanded(&tracked_src));
+        assert!(pane.files.inventory_tasks.is_empty());
+        assert!(pane.key(KeyCode::Right.into()));
+        assert!(pane.files.rows.iter().any(|r| r.title == "lib.rs"));
     }
 }

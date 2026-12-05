@@ -34,7 +34,7 @@ pub(crate) mod mouse;
 mod project_filter;
 mod project_transcripts;
 mod session_navigation;
-mod working_changes;
+pub(crate) mod working_changes;
 mod workspace_keyboard;
 mod workspace_transfer;
 
@@ -4757,9 +4757,15 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
                 ]
             } else {
                 &[
-                    (KeyCode::Enter, "Enter", "Open file diff"),
-                    (KeyCode::Up, "↑ / k", "Previous file"),
-                    (KeyCode::Down, "↓ / j", "Next file"),
+                    (
+                        KeyCode::Enter,
+                        "Enter",
+                        "Toggle heading or open changed file",
+                    ),
+                    (KeyCode::Left, "←", "Collapse heading"),
+                    (KeyCode::Right, "→", "Expand heading"),
+                    (KeyCode::Up, "↑ / k", "Previous row"),
+                    (KeyCode::Down, "↓ / j", "Next row"),
                 ]
             }
         } else {
@@ -8512,7 +8518,7 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
         return Action::Continue;
     }
     if let Some(changes) = view.working_changes_dialog.as_mut() {
-        if key.code != KeyCode::Enter && changes.pane.key(key) {
+        if changes.tree_key(key) {
             return Action::Continue;
         }
         if key.code == KeyCode::Char('r')
