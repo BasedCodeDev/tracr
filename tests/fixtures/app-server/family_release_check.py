@@ -1,0 +1,212 @@
+"""Exercise family Stop from Activity using disposable Codex clients and PTYs."""
+import json
+from pathlib import Path
+import sys
+import tempfile
+
+from pty_support import stop_terminal_host
+from release_support import (active, expect_workspace_message, fixture, repo, scroll_pages,
+                             settings, state, terminal)
+
+
+parent = '01a20206-cc1c-7902-b7de-aaaaa1234567'
+side = '01a20206-cc1c-7902-b7de-bbbbb1234567'
+third = '01a20206-cc1c-7902-b7de-ccccc1234567'
+delete = b'\x1b[3~'
+activity = b'\x1b~'
+
+
+def chats(home):
+    return {path.name: path.read_bytes() for path in (home / 'sessions').glob('*.jsonl')}
+
+
+def mutations(home):
+    requests = (home / 'live_requests.jsonl').read_text().splitlines()
+    methods = {'turn/interrupt', 'thread/backgroundTerminals/terminate', 'thread/resume', 'thread/unsubscribe'}
+    return [(r['method'], r['params']['threadId']) for line in requests
+            if (r := json.loads(line))['method'] in methods]
+
+
+def change_member(home, tid, **updates):
+    members = state(home)['members']
+    members[tid].update(updates)
+    settings(home, members=members)
+
+
+def activity_result(t, message):
+    t.wait(lambda: any(message in row for row in t.activity_items()))
+
+
+def agent_family(condition):
+    with tempfile.TemporaryDirectory(prefix='tracr-agents-') as tmp:
+        root = Path(tmp)
+        project = repo(root)
+        members = {
+            # Codex can report an older live timestamp than its saved listing.
+            tid: dict(title=title, loaded=True, parentThreadId=parent, created_at=index,
+                      live_updated_at=index + 5, saved_updated_at=index + 35)
+            for index, (tid, title) in enumerate([(side, 'First child'), (third, 'Second child')], 101)
+        }
+        if condition == 'running':
+            members[third].update(status=active, active_turn='child-turn')
+        elif condition == 'waiting':
+            members[third].update(status=dict(type='active', activeFlags=['waitingOnUserInput']),
+                                  active_turn='waiting-turn')
+        elif condition == 'command':
+            members[third]['terminals'] = True
+        home = fixture(root, project, 'Agent parent', session_id=parent, members=members)
+        settings(home, loaded=False)
+        t = terminal(root, project, [home])
+        try:
+            workspace = condition.startswith('workspace-')
+            if workspace:
+                t.expect('> Agent parent Unloaded')
+            else:
+                t.send(activity)
+                t.expect('Activity panel (2)')
+                t.select_open_session('Agent parent')
+            before = chats(home)
+            assert len(before) == 3
+            if condition == 'workspace-menu':
+                t.action('Stop session')
+            else:
+                t.send(b'x' if workspace else delete)
+            if condition == 'idle' or workspace:
+                if workspace:
+                    expect_workspace_message(t, 'Stopped Agent parent')
+                    t.send(activity)
+                else:
+                    activity_result(t, 'Stopped Agent parent')
+                t.expect('No open sessions')
+                assert not any(m['loaded'] for m in state(home)['members'].values())
+            else:
+                # Look only in the message area: the child is also listed in the picker.
+                t.wait(lambda: any('Second child' in row and ' · ' not in row
+                                   for row in t.activity_items()))
+                assert state(home)['members'] == members and not mutations(home)
+                if condition == 'running':
+                    t.select_open_session('Second child')
+                    t.send(delete)
+                    activity_result(t, 'Stopped Second child')
+                    assert ('turn/interrupt', third) in mutations(home)
+                    assert not state(home)['members'][third]['loaded']
+                    assert state(home)['members'][side]['loaded']
+            assert chats(home) == before
+        finally:
+            t.close()
+
+
+def launch(t, title):
+    t.send(activity)
+    t.select_open_session(title)
+    t.send(b'\r')
+    t.wait(lambda: 'Activity panel (' not in t.text() and '╭ Workspace' not in t.text())
+    t.expect('DISPOSABLE IDLE CODEX TERMINAL')
+
+
+def terminal_family(case):
+    with tempfile.TemporaryDirectory(prefix='tracr-chats-') as tmp:
+        root = Path(tmp)
+        project = repo(root)
+        members = {side: dict(title='Build chat', loaded=True, attached=True,
+                              created_at=101, attachedToThreadId=parent)}
+        if case in ('three', 'membership', 'joining'):
+            members[third] = dict(title='Review chat', loaded=True, attached=True,
+                                  created_at=102, attachedToThreadId=parent)
+        switches = {'0': parent, '1': side, '2': third}
+        if case not in ('separate', 'overlay'):
+            for m in members.values():
+                m['shared_terminal'] = parent
+            members[side]['terminals'] = True
+            if case == 'three':
+                members[third].update(status=active, active_turn='review-turn')
+        if case == 'overlay':
+            members.clear()
+        home = fixture(root, project, 'Main chat', session_id=parent, managed=True,
+                       attached=True, members=members, terminal_switches=switches)
+        t = terminal(root, project, [home])
+        try:
+            if case == 'separate':
+                launch(t, 'Build chat')
+                assert (home / ('terminal-started-' + side)).exists()
+            launch(t, 'Main chat')
+            assert (home / 'terminal-started').exists()
+            saved = chats(home)
+            if case not in ('separate', 'overlay'):
+                for key, tid in switches.items():
+                    if tid in members:
+                        t.send(key.encode())
+                        t.expect('Viewing ' + tid)
+                t.send(b'0')
+                t.expect('Viewing ' + parent)
+            if case == 'joining':
+                change_member(home, third, loaded=False)
+            t.send(activity)
+            t.select_open_session('Main chat')
+            t.send(delete)
+            if case not in ('separate', 'overlay'):
+                reviewed = {tid: m for tid, m in state(home)['members'].items() if m['loaded']}
+                label = 'Stop all 3 chats' if len(reviewed) == 2 else 'Stop both chats'
+                t.expect(label)
+                review = ' '.join(scroll_pages(t, 0, 'Stop session').split())
+                assert all(m['title'] in review for m in reviewed.values()), review
+                assert 'Main chat' in review and 'Build chat' in review, review
+                build_work = review.split('Build chat', 1)[1].split('Review chat', 1)[0]
+                assert 'sleep 300' in build_work, review
+                if case == 'three':
+                    assert 'review-turn' in review.split('Review chat', 1)[1], review
+                assert not mutations(home) and not (home / 'terminal-closed').exists()
+                before_cancel = state(home)['members']
+                t.send(b'\x1b')
+                t.wait(lambda: label not in t.text())
+                assert state(home)['members'] == before_cancel and not mutations(home)
+                t.send(delete)
+                t.expect(label)
+                if case == 'work':
+                    command = dict(processId='p2', itemId='i2', command='sleep 500', cwd=str(project))
+                    change_member(home, side, terminals=[command])
+                elif case == 'membership':
+                    change_member(home, third, loaded=False)
+                elif case == 'joining':
+                    change_member(home, third, loaded=True)
+                t.send(b'\t\r')
+                if case in ('work', 'membership', 'joining'):
+                    refreshed = {'work': 'sleep 500', 'membership': 'Stop both chats',
+                                 'joining': 'Stop all 3 chats'}
+                    t.expect(refreshed[case])
+                    if case == 'joining':
+                        assert 'Review chat' in scroll_pages(t, 0, 'Stop session')
+                    assert not mutations(home) and not (home / 'terminal-closed').exists()
+                    t.send(b'\t\r')
+            activity_result(t, 'Stopped Main chat')
+            assert (home / 'terminal-closed').exists() and not state(home)['loaded']
+            if case == 'separate':
+                t.expect('Activity panel (1)')
+                t.wait(lambda: any('> ' in row and 'Build chat' in row for row in t.activity_items()))
+                assert state(home)['members'][side]['loaded']
+                assert not (home / ('terminal-closed-' + side)).exists()
+            else:
+                t.expect('No open sessions')
+                assert not any(m['loaded'] for m in state(home)['members'].values())
+                if members:
+                    assert ('thread/backgroundTerminals/terminate', side) in mutations(home)
+                    assert not state(home)['members'][side]['terminals']
+                if case == 'three':
+                    assert ('turn/interrupt', third) in mutations(home)
+                    assert 'active_turn' not in state(home)['members'][third]
+            assert chats(home) == saved
+        finally:
+            t.close()
+            stop_terminal_host()
+
+
+agent_cases = ('idle', 'running', 'waiting', 'command', 'workspace-menu', 'workspace-shortcut')
+terminal_cases = ('overlay', 'separate', 'two', 'three', 'work', 'membership', 'joining')
+for scenario in sys.argv[2:] or (*agent_cases, *terminal_cases):
+    if scenario in agent_cases:
+        agent_family(scenario)
+    elif scenario in terminal_cases:
+        terminal_family(scenario)
+    else:
+        raise ValueError(f'Unknown family scenario: {scenario}')
+    print(f'Family Stop passed ({scenario}).', flush=True)

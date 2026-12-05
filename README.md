@@ -502,9 +502,18 @@ authorizes Tracr to interrupt its active turn, stop its background commands, and
 Tracr-managed terminal as needed.
 
 The panel shows progress and briefly displays **Stopped** with the session title on success.
-Activity selects the next open session so you can continue without dismissing a dialog. If
-closing a shared terminal would close another open chat, Tracr names the affected chat and
-leaves both open. If Tracr cannot complete the stop, the panel reports the outcome.
+Activity selects the next open session so you can continue without dismissing a dialog,
+even when the panel covers the session’s terminal. Stopping a parent includes its idle
+child agents, even if the parent is already unloaded. If a child is running, waiting
+for input, or has background commands, Tracr names the child and leaves the family open.
+Select that child directly to authorize stopping its work. Saved conversations remain
+available after Stop.
+
+If closing a terminal also requires closing other chats, Tracr lists those chats and
+the work that would be interrupted. Choose **Stop both chats** or **Stop all N chats**
+to approve the listed group, or cancel to keep them running. If the group or its work
+changes, review the updated list before confirming. A chat in its own terminal can
+be stopped independently. If Tracr cannot complete a stop, the panel reports the outcome.
 
 Choose **Stop sessions…** from Actions on a folder header to review stopping the open
 sessions in that folder and its displayed descendants. Saved conversations stay in folder
