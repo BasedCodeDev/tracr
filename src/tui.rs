@@ -3134,7 +3134,7 @@ fn draw_modal(
         Modal::CommitInfo(info) => {
             info.draw_with_hints(frame, &|s| view.bindings.footer(browser, view, s), hits)
         }
-        Modal::WorkingChanges(changes) => changes.dialog.draw_with_animation(frame, None, &hint),
+        Modal::WorkingChanges(changes) => changes.draw(frame, &hint),
         Modal::SessionInfo(info) => {
             info.dialog
                 .draw_with_animation(frame, Some(&view.activity_animation), &|s| {

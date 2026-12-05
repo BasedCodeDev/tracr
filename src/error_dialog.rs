@@ -204,6 +204,32 @@ impl ErrorDialog {
         animation: Option<&crate::activity_animation::ActivityAnimation>,
         hint: &dyn Fn(&str) -> String,
     ) {
+        self.draw_with_body(frame, hint, |frame, body| {
+            if let Some(content) = &self.content {
+                self.scroll_limit.set(content.draw_with_animation(
+                    frame,
+                    body,
+                    self.scroll,
+                    animation,
+                ));
+            } else {
+                let text = if self.summary.is_empty() {
+                    self.body.clone()
+                } else {
+                    format!("{}\n\n{}", self.summary, self.body)
+                };
+                self.scroll_limit
+                    .set(crate::modal::body(frame, body, text, self.scroll));
+            }
+        });
+    }
+
+    pub(crate) fn draw_with_body(
+        &self,
+        frame: &mut Frame<'_>,
+        hint: &dyn Fn(&str) -> String,
+        draw_body: impl FnOnce(&mut Frame<'_>, ratatui::layout::Rect),
+    ) {
         let area = frame.area();
         if area.width < 12 || area.height < 4 {
             frame.render_widget(Clear, area);
@@ -217,22 +243,7 @@ impl ErrorDialog {
             if self.information { 28 } else { 24 },
         );
         let regions = crate::modal::regions(inner);
-        if let Some(content) = &self.content {
-            self.scroll_limit.set(content.draw_with_animation(
-                frame,
-                regions.body,
-                self.scroll,
-                animation,
-            ));
-        } else {
-            let text = if self.summary.is_empty() {
-                self.body.clone()
-            } else {
-                format!("{}\n\n{}", self.summary, self.body)
-            };
-            self.scroll_limit
-                .set(crate::modal::body(frame, regions.body, text, self.scroll));
-        }
+        draw_body(frame, regions.body);
         frame.render_widget(
             Paragraph::new(self.copy_status.as_deref().unwrap_or("")).wrap(Wrap { trim: false }),
             regions.status,

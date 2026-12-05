@@ -45,12 +45,12 @@ with tempfile.TemporaryDirectory(prefix='tracr-changes-') as tmp:
     git(main, 'add', 'mixed.txt')
     (main / 'mixed.txt').write_text('base-version\n')
     main_rows = [
-        'binary.dat · Untracked · Binary',
-        'mixed.txt · Staged, Unstaged · +0 −0',
-        'old.txt → new.txt · Staged · +0 −0',
-        'one/same.txt · Untracked · +1 −0',
-        'project-only.txt · Untracked · +24 −0',
-        'two/same.txt · Untracked · +1 −0',
+        'binary.dat Untracked Binary',
+        'mixed.txt Staged, Unstaged +0 −0',
+        'old.txt → new.txt Staged +0 −0',
+        'one/same.txt Untracked +1 −0',
+        'project-only.txt Untracked +24 −0',
+        'two/same.txt Untracked +1 −0',
     ]
     (linked / 'linked-only.txt').write_text('linked-only-content\n')
     (peer / 'peer-only.txt').write_text('peer-only-content\n')
@@ -165,6 +165,42 @@ os.execv(git, [git, *args])
     def expect_dialog(text):
         terminal.wait(lambda: text in dialog_text())
 
+    def check_columns(narrow_width):
+        long_name = 'renamed-' + 'long-path-' * 8 + 'tail.txt'
+        git(main, 'mv', 'new.txt', long_name)
+        original_width = terminal.dimensions[1]
+        try:
+            for width in (original_width, narrow_width):
+                terminal.resize(40, width)
+
+                def aligned():
+                    pos = locate('binary.da')
+                    if pos is None:
+                        return False
+                    row, path_col = pos
+                    line = terminal.line(row)
+                    header = terminal.line(row - 1)
+                    state_col = header.find('State', path_col)
+                    changes_col = header.find('Changes', state_col + 1)
+                    if not (header.startswith('Path', path_col) and path_col < state_col < changes_col):
+                        return False
+                    mixed_pos = locate('mixed.txt')
+                    if mixed_pos is None:
+                        return False
+                    mixed = terminal.line(mixed_pos[0])
+                    return (line.startswith('Untracked', state_col)
+                            and line.startswith('Binary', changes_col)
+                            and mixed.startswith('mixed.txt', path_col)
+                            and mixed.startswith('Staged,', state_col)
+                            and mixed.startswith('+0 −0', changes_col)
+                            and locate('old.txt') is not None
+                            and 'tail.txt' in ''.join(terminal.line(i)[path_col:state_col].strip()
+                                                      for i in range(row + 2, 39)))
+                terminal.wait(aligned)
+        finally:
+            terminal.resize(40, original_width)
+            git(main, 'mv', long_name, 'new.txt')
+
     def close_dialog():
         terminal.send(b'\x1b')
         terminal.wait(lambda: '╭ Working changes ' not in terminal.text())
@@ -192,6 +228,7 @@ os.execv(git, [git, *args])
         select_node(main)
         open_dialog()
         expect_dialog(' '.join(main_rows))
+        check_columns(66)
         close_dialog()
 
         terminal.workspace_tab('Git')
@@ -199,7 +236,7 @@ os.execv(git, [git, *args])
         terminal.send(b'\x1b[F')
         expect_selected_node(peer)
         open_dialog(b'\r')
-        expect_dialog('peer-only.txt · Untracked · +1 −0')
+        expect_dialog('peer-only.txt Untracked +1 −0')
         assert 'linked-only.txt' not in dialog_text()
         close_dialog()
         expect_selected_node(peer)
@@ -207,7 +244,7 @@ os.execv(git, [git, *args])
         select_node(linked)
         terminal.action('Working changes information')
         terminal.expect('╭ Working changes ')
-        expect_dialog('linked-only.txt · Untracked · +1 −0 mixed.txt · Staged, Unstaged · +1 −1')
+        expect_dialog('linked-only.txt Untracked +1 −0 mixed.txt Staged, Unstaged +1 −1')
         assert 'peer-only.txt' not in dialog_text()
         assert 'project-only.txt' not in dialog_text()
         click('mixed.txt')
@@ -224,7 +261,7 @@ os.execv(git, [git, *args])
         expect_dialog('while-open.txt')
         (linked / 'while-open.txt').unlink()
         terminal.wait(lambda: 'while-open.txt' not in dialog_text())
-        expect_dialog('linked-only.txt · Untracked · +1 −0 mixed.txt · Staged, Unstaged · +1 −1')
+        expect_dialog('linked-only.txt Untracked +1 −0 mixed.txt Staged, Unstaged +1 −1')
         close_dialog()
         # The background status monitor can observe the same injected error.
         # Refresh the graph before selecting the recovered checkout again.
@@ -233,16 +270,17 @@ os.execv(git, [git, *args])
 
         # Switch away from a checkout with an outstanding status read while
         # keeping the browsed folder on main.
+        terminal.resize(40, 220)
         (root / 'delay-status').touch()
         terminal.send(b'z')
         terminal.wait(lambda: (root / 'status-delayed').exists())
         terminal.expect('Loading working changes')
         select_node(peer)
-        expect_details('> peer-only.txt · Untracked · +1 −0')
+        expect_details('> peer-only.txt Untracked +1 −0')
         (root / 'delay-status').unlink()
         terminal.send(b'\r')
         terminal.wait(lambda: '┏Working changes' in terminal.text())
-        expect_details('> peer-only.txt · Untracked · +1 −0')
+        expect_details('> peer-only.txt Untracked +1 −0')
         assert 'mixed.txt' not in details_text()
         # A held Return reports a repeat before the next deliberate press.
         terminal.send(b'\x1b[13;1:2u')
@@ -254,13 +292,21 @@ os.execv(git, [git, *args])
         terminal.send(b'\r')
         expect_details('+peer-only-content')
         terminal.send(b'\x1b')
-        expect_details('> peer-only.txt · Untracked · +1 −0')
+        expect_details('> peer-only.txt Untracked +1 −0')
 
         select_node(main)
-        expect_details(' '.join(main_rows))
+        # Read the path column independently: both names of a rename can wrap.
+        expect_details('two/same.txt Untracked +1 −0')
+        row, col = locate('binary.dat')
+        state_col = terminal.line(row - 1).index('State', col)
+        paths = ''.join(terminal.line(i)[col:state_col].strip() for i in range(row, row + 12))
+        assert paths.replace(' ', '') == (
+            'binary.datmixed.txtold.txt→new.txtone/same.txtproject-only.txttwo/same.txt'
+        ), paths
+        check_columns(125)
 
         select_node(linked)
-        expect_details('> linked-only.txt · Untracked · +1 −0 mixed.txt · Staged, Unstaged · +1 −1')
+        expect_details('> linked-only.txt Untracked +1 −0 mixed.txt Staged, Unstaged +1 −1')
         terminal.send(b'i\x1b[B\r')
         expect_details('-base-version +staged-version')
         terminal.send(b'\x1b[C')
@@ -271,7 +317,7 @@ os.execv(git, [git, *args])
         expect_details('-staged-version +third-worktree-version')
 
         git(linked, 'add', 'mixed.txt', 'linked-only.txt')
-        expect_details('linked-only.txt · Staged · +1 −0 > mixed.txt · Staged · +1 −1')
+        expect_details('linked-only.txt Staged +1 −0 > mixed.txt Staged +1 −1')
         terminal.wait(lambda: 'Unstaged · mixed.txt' not in terminal.text())
         terminal.send(b'\r')
         expect_details('-base-version +third-worktree-version')
