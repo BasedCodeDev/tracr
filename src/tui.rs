@@ -1135,26 +1135,20 @@ impl View {
         ));
     }
 
-    fn record_stop_updates(
-        &mut self,
-        browser: &Browser,
-        updates: Vec<crate::session_release_ui::StopUpdate>,
-    ) {
-        let mut stopped = Vec::new();
-        for (session, status) in updates {
-            if status == StopStatus::Stopped {
-                stopped.push(session.key.clone());
-            }
-            self.stop_rows.update((session, status));
+    fn expire_stop_rows(&mut self, browser: &Browser, now: std::time::Instant) -> bool {
+        if self
+            .stop_rows
+            .deadline()
+            .is_none_or(|deadline| deadline > now)
+        {
+            return false;
         }
-        self.advance_after_stop(browser, &stopped);
-    }
-
-    fn advance_after_stop(&mut self, browser: &Browser, stopped: &[crate::domain::SessionKey]) {
-        if stopped.is_empty() {
-            return;
-        }
-        let rows = activity::rows(browser, &self.stop_rows);
+        let before = activity::rows(browser, &self.stop_rows);
+        self.stop_rows.expire(now);
+        let remaining: std::collections::HashSet<_> = activity::rows(browser, &self.stop_rows)
+            .into_iter()
+            .map(|row| row.session.key)
+            .collect();
         for picker in [
             &mut self.open_sessions,
             &mut self.hidden_dialogs.open_sessions,
@@ -1162,14 +1156,22 @@ impl View {
         .into_iter()
         .flatten()
         {
-            if picker
-                .selected
-                .as_ref()
-                .is_some_and(|key| stopped.contains(key))
-            {
-                picker.selected = picker.after_stop(&rows, stopped);
+            let Some(index) = before
+                .iter()
+                .position(|row| Some(&row.session.key) == picker.selected.as_ref())
+            else {
+                continue;
+            };
+            if !remaining.contains(&before[index].session.key) {
+                picker.selected = before[..index]
+                    .iter()
+                    .rev()
+                    .chain(&before[index + 1..])
+                    .find(|row| remaining.contains(&row.session.key))
+                    .map(|row| row.session.key.clone());
             }
         }
+        true
     }
 
     fn stop_error(&mut self, browser: &Browser, reason: String) {
@@ -3372,19 +3374,6 @@ impl OpenSessionPicker {
         rows.iter()
             .position(|row| Some(&row.session.key) == self.selected.as_ref())
             .unwrap_or(0)
-    }
-
-    fn after_stop(
-        &self,
-        rows: &[OpenSessionRow],
-        stopped: &[crate::domain::SessionKey],
-    ) -> Option<crate::domain::SessionKey> {
-        let index = self.selection(rows);
-        rows.iter()
-            .skip(index + 1)
-            .chain(rows.iter().take(index).rev())
-            .find(|row| row.is_open && !stopped.contains(&row.session.key))
-            .map(|row| row.session.key.clone())
     }
 
     fn navigate(&self, rows: &[OpenSessionRow], index: usize, key: KeyEvent) -> usize {
@@ -10572,24 +10561,22 @@ pub async fn run_with_browser_settings(
                 browser.invalidate_git();
                 if !stopping_terminal { discovery.refresh(&mut browser); }
             }
-            if view.stop_rows.expire(std::time::Instant::now()) {
+            if view.expire_stop_rows(&browser, std::time::Instant::now()) {
                 idle.wake();
             }
             if let Some((_, stop)) = &mut view.single_stop
                 && stop.poll(view.terminals.get_mut(), &terminal_exits) {
-                let updates = stop.updates().collect();
-                view.record_stop_updates(&browser, updates);
+                for update in stop.updates() { view.stop_rows.update(update); }
                 idle.wake();
             }
             if view.single_stop.as_ref().is_some_and(|(_, stop)| stop.finished()) {
                 let (owner, mut stop) = view.single_stop.take().expect("finished stop");
                 let outcome = stop.result().await;
-                view.record_stop_updates(&browser, stop.updates().collect());
+                for update in stop.updates() { view.stop_rows.update(update); }
                 match outcome {
                     Ok(crate::session_release_ui::SingleOutcome::Stopped(keys)) => {
                         view.stop_rows.clear_progress();
                         view.stop_rows.update((stop.session, StopStatus::Stopped));
-                        view.advance_after_stop(&browser, &keys);
                         discovery.refresh_after_stop(&mut browser, &keys);
                     }
                     Ok(crate::session_release_ui::SingleOutcome::Review(state, target, plan)) => {
@@ -13565,13 +13552,6 @@ mod cleanup_tests {
             StopStatus::Progress("Stopping command cargo test…".into()),
         ));
         let picker = view.open_sessions.as_ref().unwrap();
-        assert_eq!(
-            picker.after_stop(
-                &OpenSessionPicker::rows(&browser),
-                std::slice::from_ref(&other)
-            ),
-            Some(key.clone())
-        );
         assert_eq!(picker.selected.as_ref(), Some(&other));
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 12)).unwrap();
         terminal
@@ -13587,7 +13567,7 @@ mod cleanup_tests {
         assert_eq!(rendered.matches("Input · Shared title").count(), 1);
         assert_eq!(
             rendered
-                .matches("Shared title · Stopping command cargo test…")
+                .matches("Stopping command cargo test… · Shared title")
                 .count(),
             1
         );

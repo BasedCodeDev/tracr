@@ -129,27 +129,25 @@ def expect_stop_row(t, title, step, *, activity=False):
     def visible():
         if activity:
             rows = t.activity_items()
-            for index, row in enumerate(rows):
-                prefix, separator, status = row.partition(f'{title} · ')
-                if not separator:
-                    continue
-                column = len(prefix + separator)
-                parts = [status.strip()]
-                # Activity aligns wrapped feedback with the first status character.
-                # The next session starts a new row with its own title and separator.
-                for line in rows[index + 1:]:
-                    if line[:column].strip() or not line[column:].strip() or ' · ' in line:
-                        break
-                    parts.append(line[column:].strip())
-                if step in ' '.join(parts):
-                    return True
-            return False
-        if '╭ Workspace' not in t.text():
-            return False
-        height, width = t.dimensions
-        rows = (''.join(t.cells.get((y, x), ' ') for x in range(width))
-                for y in range(height))
-        return any(step in row.partition(f'{title} · ')[2] for row in rows)
+        else:
+            if '╭ Workspace' not in t.text():
+                return False
+            height, width = t.dimensions
+            rows = [''.join(t.cells.get((y, x), ' ') for x in range(width))
+                    for y in range(height)]
+        for index, row in enumerate(rows):
+            status, separator, _ = row.partition(f' · {title}')
+            if not separator:
+                continue
+            parts = [status.strip(' │┃>')]
+            for line in rows[index + 1:]:
+                text = line.strip(' │┃>')
+                if not text or ' · ' in line:
+                    break
+                parts.append(text)
+            if step in ' '.join(parts):
+                return True
+        return False
 
     t.wait(visible)
 

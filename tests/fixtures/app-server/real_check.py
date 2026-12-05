@@ -116,7 +116,7 @@ def exit_session(terminal):
 
 def stop_selected_session(terminal):
     terminal.send(b'\x1b[3~')
-    terminal.wait(lambda: any(' · Stopped' in row for row in terminal.activity_items()), timeout=40)
+    terminal.wait(lambda: any('Stopped · ' in row for row in terminal.activity_items()), timeout=40)
     terminal.expect('No open sessions')
 
 

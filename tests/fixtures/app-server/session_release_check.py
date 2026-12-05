@@ -12,7 +12,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-picker-stop-') as tmp:
     project = root / 'project'
     project.mkdir()
     homes = [fixture(root, project, f'Idle {name}', release_delay=1)
-             for name in ('alpha', 'beta', 'gamma')]
+             for name in ('alpha', 'beta', 'gamma', 'delta')]
     state_dir = root / 'state' / 'tracr'
     state_dir.mkdir(parents=True)
     browser_state = state_dir / 'browser-state.json'
@@ -23,12 +23,12 @@ with tempfile.TemporaryDirectory(prefix='tracr-picker-stop-') as tmp:
         t.expect('Idle')
         saved = snapshots(homes)
         t.send(b'\x1b~')
-        t.expect('Activity panel (3)')
+        t.expect('Activity panel (4)')
         def visible_homes():
             return [item for row in t.activity_items() for item in homes if item.name in row]
 
         t.wait(lambda: len(visible_homes()) == len(homes))
-        first, home, other = visible_homes()
+        top, first, home, other = visible_homes()
         t.select_open_session(home.name)
         t.send(b'\x1b[3~')
         expect_stop_row(t, home.name, 'Checking session activity', activity=True)
@@ -37,15 +37,23 @@ with tempfile.TemporaryDirectory(prefix='tracr-picker-stop-') as tmp:
         t.wait(lambda: any('> ' in row and first.name in row for row in t.activity_items()))
         expect_stop_row(t, home.name, 'Releasing', activity=True)
         expect_stop_row(t, home.name, 'Stopped', activity=True)
-        t.expect('Activity panel (2)')
+        t.expect('Activity panel (3)')
         t.wait(lambda: any('> ' in row and first.name in row for row in t.activity_items()))
         assert not state(home)['loaded'] and state(other)['loaded'] and state(first)['loaded']
         assert (state_dir / 'relocation.lock').is_file()
         assert browser_state.is_file()
 
+        # Select the retained result again. When it disappears the cursor goes
+        # to its immediate predecessor, which is neither the top nor the next row.
+        t.select_open_session(home.name)
+        t.wait(lambda: not any(home.name in row for row in t.activity_items()))
+        t.wait(lambda: any('> ' in row and first.name in row for row in t.activity_items()))
         t.send(b'x')
         expect_stop_row(t, first.name, 'Stopped', activity=True)
-        t.expect('Activity panel (1)')
+        t.expect('Activity panel (2)')
+        t.wait(lambda: any('> ' in row and top.name in row for row in t.activity_items()))
+        t.send(b'x')
+        expect_stop_row(t, top.name, 'Stopped', activity=True)
         t.wait(lambda: any('> ' in row and other.name in row for row in t.activity_items()))
         t.send(b'U')
         expect_stop_row(t, other.name, 'Stopped', activity=True)

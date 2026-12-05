@@ -58,11 +58,9 @@ impl StopRows {
         self.0.retain(|_, row| row.expires.is_some());
     }
 
-    pub(super) fn expire(&mut self, now: Instant) -> bool {
-        let before = self.0.len();
+    pub(super) fn expire(&mut self, now: Instant) {
         self.0
             .retain(|_, row| row.expires.is_none_or(|end| end > now));
-        self.0.len() != before
     }
 
     pub(super) fn deadline(&self) -> Option<Instant> {
@@ -87,13 +85,22 @@ impl Feedback {
         (label, Style::default().fg(color))
     }
 
+    fn title_and_status_width(title: &str, width: usize) -> (Span<'static>, usize) {
+        let title = Span::styled(
+            ellipsize(title.to_owned(), (width / 2).max(1)),
+            Style::default().add_modifier(Modifier::BOLD),
+        );
+        let status_width = width.saturating_sub(title.width() + 3).max(1);
+        (title, status_width)
+    }
+
     pub(super) fn spans(&self, title: &str, width: usize) -> Vec<Span<'static>> {
         let (label, style) = self.label();
-        let title = ellipsize(title.to_owned(), (width / 2).max(1));
+        let (title, status_width) = Self::title_and_status_width(title, width);
         vec![
-            Span::styled(title, Style::default().add_modifier(Modifier::BOLD)),
-            Span::styled(" · ", Style::default().add_modifier(Modifier::DIM)),
-            Span::styled(label.to_owned(), style),
+            Span::styled(ellipsize(label.to_owned(), status_width), style),
+            Span::raw(" · "),
+            title,
         ]
     }
 
@@ -104,22 +111,20 @@ impl Feedback {
         width: usize,
     ) -> Vec<Line<'static>> {
         let indent: usize = prefix.iter().map(Span::width).sum();
-        let mut spans = self.spans(title, width.saturating_sub(indent));
-        let label = spans.pop().expect("status span");
-        prefix.extend(spans);
-        let start: usize = prefix.iter().map(Span::width).sum();
-        let mut wrapped =
-            crate::info_content::wrap(&label.content, width.saturating_sub(start).max(1))
-                .into_iter();
-        prefix.push(Span::styled(
-            wrapped.next().unwrap_or_default(),
-            label.style,
-        ));
+        let (label, style) = self.label();
+        let (title, status_width) =
+            Self::title_and_status_width(title, width.saturating_sub(indent));
+        let mut wrapped = crate::info_content::wrap(label, status_width).into_iter();
+        prefix.extend([
+            Span::styled(wrapped.next().unwrap_or_default(), style),
+            Span::raw(" · "),
+            title,
+        ]);
         let mut lines = vec![Line::from(prefix)];
         lines.extend(wrapped.map(|text| {
             Line::from(vec![
-                Span::raw(" ".repeat(start)),
-                Span::styled(text, label.style),
+                Span::raw(" ".repeat(indent)),
+                Span::styled(text, style),
             ])
         }));
         lines
@@ -166,10 +171,10 @@ mod tests {
             selected: Some(next.clone()),
             ..Default::default()
         });
-        view.record_stop_updates(&browser, vec![(child, StopStatus::Stopped)]);
+        view.stop_rows.update((child, StopStatus::Stopped));
         assert_eq!(
             view.open_sessions.as_ref().unwrap().selected.as_ref(),
-            Some(&next)
+            Some(&key)
         );
         assert_eq!(
             view.hidden_dialogs
@@ -187,11 +192,13 @@ mod tests {
                 .any(|row| row.session.key == key && !row.is_open)
         );
         let until = view.stop_rows.deadline().unwrap();
-        view.record_stop_updates(
-            &browser,
-            vec![(sibling, StopStatus::Failed("Command still running".into()))],
+        view.stop_rows
+            .update((sibling, StopStatus::Failed("Command still running".into())));
+        assert!(view.expire_stop_rows(&browser, until));
+        assert_eq!(
+            view.open_sessions.as_ref().unwrap().selected.as_ref(),
+            Some(&next)
         );
-        assert!(view.stop_rows.expire(until));
         assert!(
             !activity::rows(&browser, &view.stop_rows)
                 .iter()
@@ -199,7 +206,7 @@ mod tests {
         );
         let reason = view.stop_rows.get(&next).unwrap();
         let lines = reason.lines(Vec::new(), "A very long session title", 22);
-        assert!(lines[0].to_string().contains("… · Command"));
+        assert!(lines[0].to_string().starts_with("Command · "));
         assert!(
             lines
                 .iter()

@@ -501,11 +501,12 @@ With an open session selected in Folders, Git, Search, or the **Activity panel**
 authorizes Tracr to interrupt its active turn, stop its background commands, and close its
 Tracr-managed terminal as needed.
 
-The session row shows the current step beside its title in Activity and Workspace.
-You can move to another session while the stop runs. After a successful stop, Activity
-briefly shows **Stopped** on that row before removing it. If you're still on the row,
-Activity selects the next open session. This also works when Activity covers the
-session’s terminal.
+In Activity and Workspace, the current Stop step replaces the status to the left of
+the session title. You can move to another session while the stop runs. Activity
+briefly shows **Stopped** on that row after a successful stop. When the row disappears,
+Activity keeps your selection or, if you were on that row, selects the session immediately
+above it. Removing the first row selects the session below it. This also works when
+Activity covers the session’s terminal.
 
 Stopping a parent includes its idle child agents, even when the parent is already
 unloaded. The parent row names the child being stopped, and each child shows its own

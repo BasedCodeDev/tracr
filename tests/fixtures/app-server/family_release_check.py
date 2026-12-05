@@ -86,7 +86,7 @@ def agent_family(condition):
                     ):
                         expect_stop_row(t, current, 'Releasing', activity=True)
                         rows = t.activity_items()
-                        assert any(f'Agent parent · Stopping {current}' in row for row in rows), rows
+                        assert any(f'Stopping {current}… · Agent parent' in row for row in rows), rows
                         assert any(sibling in row and sibling_state in row for row in rows), rows
                     expect_stop_row(t, home.name, 'Stopped', activity=True)
                 t.expect('No open sessions')
@@ -98,13 +98,13 @@ def agent_family(condition):
                 final = state(home)['members']
                 assert not final[side]['loaded'] and final[third]['loaded']
             else:
-                t.wait(lambda: any('Agent parent · ' in row and 'Second child' in row
+                t.wait(lambda: any(' · Agent parent' in row and 'Second child' in row
                                    for row in t.activity_items()))
                 expect_stop_row(t, 'Second child', 'needs attention', activity=True)
                 assert state(home)['members'] == members and not mutations(home)
                 if condition == 'running':
                     # The parent's reason also contains the child's title.
-                    t.select_open_session('Second child · ')
+                    t.select_open_session(' · Second child')
                     t.send(delete)
                     expect_stop_row(t, 'Second child', 'Stopped', activity=True)
                     assert ('turn/interrupt', third) in mutations(home)
