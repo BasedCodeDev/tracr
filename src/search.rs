@@ -636,6 +636,7 @@ mod tests {
             branch: None,
             bare: false,
             locked: false,
+            branch_status: None,
             prunable: false,
         };
         browser.install_repository(crate::git::Repository {

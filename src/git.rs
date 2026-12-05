@@ -9,10 +9,17 @@ use tokio::process::Command;
 pub const WORKTREE_MARKER: &str = "◇ ";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BranchStatus {
+    Open,
+    MergedOrDefault,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Worktree {
     pub path: PathBuf,
     pub head: Option<String>,
     pub branch: Option<String>,
+    pub branch_status: Option<BranchStatus>,
     pub bare: bool,
     pub locked: bool,
     pub prunable: bool,
@@ -356,6 +363,7 @@ pub fn parse_worktrees(bytes: &[u8]) -> Result<Vec<Worktree>, String> {
                 branch: None,
                 bare: false,
                 locked: false,
+                branch_status: None,
                 prunable: false,
             });
         } else {
@@ -411,6 +419,38 @@ pub async fn inventory(common_dir: &Path) -> Result<Repository, String> {
         worktrees,
     })
 }
+/// Enrich the discovery snapshot. Failed ancestry reads leave the branch name available.
+pub(crate) async fn classify_branches(repo: &mut Repository) {
+    let path = &repo.common_dir;
+    let Ok(Some(main)) = mainline(path).await else {
+        return;
+    };
+    for worktree in &mut repo.worktrees {
+        let (Some(branch), Some(head)) = (&worktree.branch, &worktree.head) else {
+            continue;
+        };
+        if head.bytes().all(|b| b == b'0') {
+            continue; // Unborn branch reported by worktree list.
+        }
+        worktree.branch_status = if branch == &main.reference {
+            (head == &main.tip).then_some(BranchStatus::MergedOrDefault)
+        } else if main.ancestry.contains(head) {
+            Some(BranchStatus::Open)
+        } else {
+            let args = ["merge-base", "--is-ancestor", head, &main.tip];
+            match read_output(path, &args, None)
+                .await
+                .ok()
+                .and_then(|out| out.status.code())
+            {
+                Some(0) => Some(BranchStatus::MergedOrDefault),
+                Some(1) => Some(BranchStatus::Open),
+                _ => None,
+            }
+        };
+    }
+}
+
 pub async fn discover(path: &Path) -> Result<Repository, String> {
     let directory = resolve_directory(path).await?;
     inventory(&directory.common_dir).await

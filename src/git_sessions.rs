@@ -963,6 +963,7 @@ pub(crate) mod tests {
                     branch: Some(format!("refs/heads/{branch}")),
                     bare: false,
                     locked: false,
+                    branch_status: None,
                     prunable: false,
                 })
                 .collect(),

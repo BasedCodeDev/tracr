@@ -1,7 +1,7 @@
 use super::{Browser, OpenSessionRow, open_session_labels};
 use std::{
     cmp::Reverse,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
@@ -33,6 +33,43 @@ fn checkout_root<'a>(browser: &'a Browser, row: &OpenSessionRow) -> Option<&'a P
     match browser.ownership.get(cwd)?.effective()? {
         crate::git_discovery::Outcome::Repository { root, .. } => root.as_deref(),
         _ => None,
+    }
+}
+
+/// The selected folder and terminal have their own monitors. Watch the other
+/// repositories represented by Activity for as long as the panel is open.
+#[derive(Default)]
+pub(super) struct RepositoryWatches {
+    revision: Option<u64>,
+    projects: BTreeSet<PathBuf>,
+    pub monitors: BTreeMap<PathBuf, crate::git_watch::Monitor>,
+}
+
+impl RepositoryWatches {
+    pub fn update(&mut self, browser: &Browser, open: bool, covered: [Option<&Path>; 2]) {
+        let revision = open.then_some(browser.view_revision);
+        if self.revision != revision {
+            self.revision = revision;
+            self.projects.clear();
+            if open {
+                for (session, _) in browser.activity_sessions().0 {
+                    if let Project::Repository(id) = project(browser, session.cwd.as_deref()) {
+                        self.projects.insert(id);
+                    }
+                }
+            }
+        }
+        self.monitors
+            .retain(|id, _| self.projects.contains(id) && !covered.contains(&Some(id.as_path())));
+        for id in &self.projects {
+            if !covered.contains(&Some(id.as_path())) {
+                self.monitors.entry(id.clone()).or_default().context(
+                    Some(id.clone()),
+                    browser.git_generation,
+                    true,
+                );
+            }
+        }
     }
 }
 

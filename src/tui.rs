@@ -3457,27 +3457,41 @@ fn open_session_labels(browser: &Browser, cwd: Option<&std::path::Path>) -> (Str
     let Some(cwd) = cwd else {
         return Default::default();
     };
-    if let Some(crate::git_discovery::Outcome::Repository { repository, root }) = browser
-        .ownership
-        .get(cwd)
-        .and_then(|owner| owner.effective())
+    if let Some(owner) = browser.ownership.get(cwd)
+        && let Some(crate::git_discovery::Outcome::Repository { repository, root }) =
+            owner.effective()
         && let Some(inventory) = browser.repositories.get(&repository.common_dir)
     {
-        let branch = inventory
+        let mut branch = String::new();
+        if let Some(tree) = inventory
             .worktrees
             .iter()
-            .skip(1)
-            .find(|worktree| Some(&worktree.path) == root.as_ref())
-            .and_then(|worktree| worktree.branch.as_deref())
-            .and_then(|branch| branch.strip_prefix("refs/heads/"))
-            .unwrap_or_default();
+            .find(|tree| Some(&tree.path) == root.as_ref())
+            && let Some(name) = tree
+                .branch
+                .as_deref()
+                .and_then(|name| name.strip_prefix("refs/heads/"))
+        {
+            if !owner.stale()
+                && !browser
+                    .repository_errors
+                    .contains_key(&repository.common_dir)
+            {
+                match tree.branch_status {
+                    Some(crate::git::BranchStatus::Open) => branch.push_str("⑂ "),
+                    Some(crate::git::BranchStatus::MergedOrDefault) => branch.push_str("⑃ "),
+                    None => {}
+                }
+            }
+            branch.push_str(&safe_text(name));
+        }
         let folder = inventory
             .worktrees
             .first()
             .and_then(|tree| tree.path.file_name())
             .map(|name| safe_text(&name.to_string_lossy()))
             .unwrap_or_default();
-        return (safe_text(branch), folder);
+        return (branch, folder);
     }
     let folder = cwd
         .file_name()
@@ -10089,6 +10103,7 @@ pub async fn run_with_browser_settings(
     let mut git_discovery = crate::git_discovery::Controller::default();
     let mut status_monitor = crate::worktree_status::Monitor::default();
     let mut git_watch = crate::git_watch::Monitor::default();
+    let mut activity_watches = activity::RepositoryWatches::default();
     let mut terminal_git_watch = crate::git_watch::Monitor::default();
     let mut terminal_folder = None;
     let mut history_folder = None;
@@ -10327,7 +10342,8 @@ pub async fn run_with_browser_settings(
             });
             let watch_poll = trace.span("ui_git_watch_poll");
             terminal_git_watch.context(terminal_repository.filter(|id| git_watch.repository() != Some(id)), browser.git_generation, terminal_folder.is_some());
-            for watcher in [&mut git_watch, &mut terminal_git_watch] {
+            activity_watches.update(&browser, view.open_sessions.is_some(), [git_watch.repository(), terminal_git_watch.repository()]);
+            for watcher in [&mut git_watch, &mut terminal_git_watch].into_iter().chain(activity_watches.monitors.values_mut()) {
                 if let Some(change) = watcher.poll(now, git_discovery.pending() || view.history.loading()) {
                     watcher.reconcile();
                     if let Some(id) = watcher.repository() {
@@ -10870,7 +10886,7 @@ pub async fn run_with_browser_settings(
             if let Some(deadline) = idle.deadline { wait = wait.min(deadline.saturating_duration_since(std::time::Instant::now())); }
             if let Some(deadline) = view.folder_navigation.deadline { wait = wait.min(deadline.saturating_duration_since(std::time::Instant::now())); }
             if !git_discovery.pending() && !view.history.loading() {
-                for watcher in [&git_watch, &terminal_git_watch] {
+                for watcher in [&git_watch, &terminal_git_watch].into_iter().chain(activity_watches.monitors.values()) {
                     if let Some(deadline) = watcher.deadline() { wait = wait.min(deadline.saturating_duration_since(std::time::Instant::now())); }
                 }
             }
@@ -11530,6 +11546,7 @@ pub async fn run_with_browser_settings(
     view.terminals.get_mut().shutdown().await;
     git_watch.stop();
     terminal_git_watch.stop();
+    drop(activity_watches);
     view.history.shutdown().await;
     status_monitor.shutdown().await;
     git_discovery.shutdown().await;
@@ -11641,12 +11658,9 @@ mod cleanup_tests {
 
         let (mut browser, _) = fixture().await;
         let id = "/repo/.git";
-        browser
-            .repositories
-            .get_mut(Path::new(id))
-            .unwrap()
-            .worktrees[1]
-            .branch = Some("refs/heads/fix/menu".into());
+        let repo = browser.repositories.get_mut(Path::new(id)).unwrap();
+        repo.worktrees[0].branch_status = Some(crate::git::BranchStatus::MergedOrDefault);
+        repo.worktrees[1].branch = Some("refs/heads/fix/menu".into());
         for (cwd, root) in [
             ("/repo", "/repo"),
             ("/repo/src", "/repo"),
@@ -11656,7 +11670,14 @@ mod cleanup_tests {
             add_session(&mut browser, cwd, cwd, root, id, RuntimeStatus::Idle, 1);
             let (branch, project) = open_session_labels(&browser, Some(Path::new(cwd)));
             assert_eq!(project, "repo");
-            assert_eq!(branch, if root == "/worktree" { "fix/menu" } else { "" });
+            assert_eq!(
+                branch,
+                if root == "/worktree" {
+                    "fix/menu"
+                } else {
+                    "⑃ main"
+                }
+            );
         }
         browser
             .repositories
@@ -11667,6 +11688,13 @@ mod cleanup_tests {
         assert_eq!(
             open_session_labels(&browser, Some(Path::new("/worktree/src"))),
             (String::new(), "repo".into())
+        );
+        browser
+            .repository_errors
+            .insert(id.into(), "Unavailable".into());
+        assert_eq!(
+            open_session_labels(&browser, Some(Path::new("/repo/src"))).0,
+            "main"
         );
         for (cwd, project) in [
             (Some("/Clients/Sketches"), "Sketches"),
@@ -11691,6 +11719,7 @@ mod cleanup_tests {
         let id = "/repo/.git";
         let repo = browser.repositories.get_mut(Path::new(id)).unwrap();
         repo.worktrees[1].branch = Some("refs/heads/fix/界".into());
+        repo.worktrees[1].branch_status = Some(crate::git::BranchStatus::Open);
         add_session(
             &mut browser,
             "A very long title that needs to be shortened",
@@ -11724,7 +11753,7 @@ mod cleanup_tests {
         assert!(root.starts_with("     Idle · "));
         let wide = render(&browser, &row, 60);
         assert!(wide.starts_with("   └─   Idle · "));
-        assert!(wide.ends_with("fix/界    —"));
+        assert!(wide.ends_with("⑂ fix/界    —"));
         assert_eq!(wide.width(), 60);
         let project = "界".repeat(30);
         for width in [49, 50, 60] {
@@ -11737,18 +11766,20 @@ mod cleanup_tests {
                 assert!(heading.ends_with("Worktree"));
                 assert!(heading.contains('…'));
                 let (through_branch, _) = session.split_once("    —").unwrap();
-                assert!(through_branch.ends_with("fix/界"));
+                assert!(through_branch.ends_with("⑂ fix/界"));
                 assert_eq!(heading.width(), through_branch.width());
             }
         }
         row.inherits_worktree = true;
         let inherited = render(&browser, &row, 60);
         assert!(!inherited.contains("fix/界"));
+        assert!(!inherited.contains('⑂'));
         assert_eq!(inherited.width(), wide.width());
         assert!(inherited.ends_with("    —"));
         row.inherits_worktree = false;
         let narrow = render(&browser, &row, 42);
         assert!(!narrow.contains("fix/界"));
+        assert!(!narrow.contains('⑂'));
         assert!(narrow.ends_with("    —"));
         assert_eq!(narrow.width(), 42);
         browser
@@ -11757,7 +11788,7 @@ mod cleanup_tests {
             .unwrap()
             .worktrees[1]
             .branch = Some("refs/heads/very-long-branch-name".into());
-        assert!(render(&browser, &row, 60).ends_with(" very-long-branc…    —"));
+        assert!(render(&browser, &row, 60).ends_with(" ⑂ very-long-bra…    —"));
 
         row.status = RuntimeStatus::Unknown;
         assert!(render(&browser, &row, 42).starts_with("   └─   Open · "));
@@ -12762,6 +12793,7 @@ mod cleanup_tests {
             branch: Some(format!("refs/heads/{branch}")),
             bare: false,
             locked: false,
+            branch_status: None,
             prunable: false,
         };
         let mut browser = Browser::new(vec![crate::browser::SourceSpec::Fixture(main.clone())]);
@@ -15702,6 +15734,7 @@ mod cleanup_tests {
                     branch: (i == 0).then(|| "refs/heads/main".into()),
                     bare: false,
                     locked: false,
+                    branch_status: None,
                     prunable: false,
                 })
                 .collect(),
@@ -16088,6 +16121,7 @@ mod cleanup_tests {
             branch: None,
             bare: false,
             locked: false,
+            branch_status: None,
             prunable: false,
         };
         browser.install_repository(crate::git::Repository {

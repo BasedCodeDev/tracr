@@ -1346,6 +1346,7 @@ async fn linked_checkout_is_projected_under_repository_and_aggregates_sessions()
         branch: Some("refs/heads/main".into()),
         bare: false,
         locked: false,
+        branch_status: None,
         prunable: false,
     };
     browser.install_repository(tracr::git::Repository {
@@ -1485,6 +1486,7 @@ fn worktrees_follow_graph_order_without_moving_the_project_or_selection() {
         branch: Some(format!("refs/heads/{head}")),
         bare: false,
         locked: false,
+        branch_status: None,
         prunable: false,
     };
     browser.install_repository(tracr::git::Repository {
@@ -1630,6 +1632,7 @@ async fn inventory_failure_and_recovery_render_staleness_without_losing_worktree
         branch: None,
         bare: false,
         locked: false,
+        branch_status: None,
         prunable: false,
     };
     let repo = tracr::git::Repository {
@@ -1706,6 +1709,7 @@ async fn removed_worktree_recovers_physical_session_or_project() {
             branch: None,
             bare: false,
             locked: false,
+            branch_status: None,
             prunable: false,
         };
         let mut repo = tracr::git::Repository {
@@ -1812,6 +1816,7 @@ async fn inventory_refresh_preserves_collapsed_projects_and_session_focus() {
         branch: None,
         bare: false,
         locked: false,
+        branch_status: None,
         prunable: false,
     };
     let repos: Vec<_> = ["/project", "/other"]
@@ -1869,6 +1874,7 @@ async fn worktree_labels_and_scope_titles_use_repository_identity() {
         branch: branch.map(str::to_owned),
         bare: false,
         locked: false,
+        branch_status: None,
         prunable: false,
     };
     browser.install_repository(tracr::git::Repository {
@@ -2151,6 +2157,7 @@ async fn focused_tree_and_search_follow_worktree_projection() {
         branch: None,
         bare: false,
         locked: false,
+        branch_status: None,
         prunable: false,
     };
     browser.install_repository(tracr::git::Repository {
@@ -2438,6 +2445,7 @@ fn install_linked_checkout(browser: &mut Browser, main: &str, linked: &str, name
         branch: Some(format!("refs/heads/{branch}")),
         bare: false,
         locked: false,
+        branch_status: None,
         prunable: false,
     };
     browser.install_repository(tracr::git::Repository {

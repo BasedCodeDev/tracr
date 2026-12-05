@@ -2242,6 +2242,7 @@ mod tests {
             branch: name.map(str::to_owned),
             bare: false,
             locked: false,
+            branch_status: None,
             prunable: false,
         };
         let mut repo = Repository {
@@ -2348,6 +2349,7 @@ mod tests {
                 head: None,
                 bare: false,
                 locked: false,
+                branch_status: None,
                 prunable: false,
             }],
         };
