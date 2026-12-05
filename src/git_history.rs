@@ -549,14 +549,8 @@ impl History {
     }
 
     pub(crate) fn reference_labels(&self, oid: &str) -> Vec<&crate::git::RefLabel> {
-        use crate::git::RefKind;
-
         let mut labels: Vec<_> = self.references.get(oid).into_iter().flatten().collect();
-        labels.sort_by_key(|label| match (&label.kind, label.name.as_str()) {
-            (RefKind::Local, "main") => 0,
-            (RefKind::Local, "master") => 1,
-            _ => 2,
-        });
+        labels.sort_by_key(|label| label.branch_display_order());
         labels
     }
 
@@ -2304,7 +2298,7 @@ mod tests {
         let text = |h: &History| refs(h).to_string();
         assert!(
             text(&h).contains(
-                "[main] [◇ feature/界] [ordinary] [remote: feature/界] [tag: feature/界]"
+                "[◇ feature/界] [ordinary] [remote: feature/界] [tag: feature/界] [main]"
             )
         );
         let spans = h
@@ -2335,7 +2329,7 @@ mod tests {
             assert_eq!(
                 text(&h),
                 format!(
-                    "[⑃ main] [{glyph} feature/界] [ordinary] [remote: feature/界] [tag: feature/界]"
+                    "[{glyph} feature/界] [ordinary] [remote: feature/界] [tag: feature/界] [⑃ main]"
                 )
             );
             let lines = h.reference_lines(h.rows[0].oid.as_deref().unwrap(), h.graph_width + 5);
@@ -2347,11 +2341,11 @@ mod tests {
                 .collect();
             assert_eq!(icons.len(), 2);
             assert_eq!(
-                icons[0].style,
+                icons[1].style,
                 Style::default().fg(Color::Red).add_modifier(Modifier::DIM)
             );
             assert_eq!(
-                icons[1].style,
+                icons[0].style,
                 if status == BranchStatus::Open {
                     Style::default().fg(crate::activity_animation::LAVENDER)
                 } else {
@@ -2363,7 +2357,7 @@ mod tests {
             .repository_errors
             .insert(repo.common_dir.clone(), "unavailable".into());
         h.set_worktrees(Some(&repo), &browser);
-        assert!(text(&h).starts_with("[main] [◇ feature/界]"));
+        assert!(text(&h).starts_with("[◇ feature/界]"));
         browser.repository_errors.clear();
         repo.worktrees[0].branch_status = None;
         repo.worktrees[1].branch_status = None;
@@ -2430,7 +2424,7 @@ mod tests {
             .remove(0)
             .spans;
         let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
-        assert!(text.contains("[main *] [remote: main]"));
+        assert!(text.contains("[remote: main] [main *]"));
         assert!(!text.contains('◇'));
         assert!(
             spans
@@ -2443,7 +2437,7 @@ mod tests {
     }
 
     #[test]
-    fn reference_wrapping_lists_local_main_and_master_first() {
+    fn reference_wrapping_lists_local_main_and_master_last() {
         use crate::git::{RefKind, RefLabel};
         let mut h = History::default();
         let labels: Vec<_> = [
@@ -2476,14 +2470,14 @@ mod tests {
         assert_eq!(
             lines("both"),
             [
-                "[main] [master]",
                 "[alpha] [zeta]",
                 "[remote: origin",
                 "/main]",
-                "[tag: main]"
+                "[tag: main]",
+                "[main] [master]"
             ]
         );
-        assert_eq!(lines("master-only"), ["[master]", "[alpha]"]);
+        assert_eq!(lines("master-only"), ["[alpha]", "[master]"]);
     }
 
     #[test]
@@ -2550,7 +2544,7 @@ mod tests {
             .remove(0)
             .spans;
         let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
-        assert_eq!(text, "[main] [remote: origin/main] [tag: v1]");
+        assert_eq!(text, "[remote: origin/main] [tag: v1] [main]");
         assert!(
             spans
                 .iter()

@@ -74,6 +74,17 @@ pub struct RefLabel {
     pub kind: RefKind,
     pub name: String,
 }
+
+impl RefLabel {
+    pub(crate) fn branch_display_order(&self) -> u8 {
+        match (&self.kind, self.name.as_str()) {
+            (RefKind::Local, "master") => 2,
+            (RefKind::Local, "main") => 1,
+            _ => 0,
+        }
+    }
+}
+
 pub type References = std::collections::BTreeMap<String, Vec<RefLabel>>;
 pub fn parse_references(bytes: &[u8]) -> Result<References, String> {
     let mut refs = std::collections::BTreeMap::new();

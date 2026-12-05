@@ -15501,25 +15501,26 @@ mod cleanup_tests {
             );
             lines.iter().position(|line| line.contains(needle)).unwrap()
         };
-        let master = row("[master]");
-        assert_eq!(row("[docs]"), master + 1);
-        assert_eq!(row("[release]"), master + 2);
-        assert_eq!(row("[tag: v1]"), master + 3);
-        let main = row("[main]");
-        assert_eq!(main, master + 4);
-        assert_eq!(row("Main session"), main + 1);
-        assert!(lines[main + 1].contains("└─"));
+        let docs = row("[docs]");
+        assert_eq!(row("[release]"), docs + 1);
+        assert_eq!(row("[tag: v1]"), docs + 2);
         let feature = row("[feature]");
-        assert_eq!(feature, main + 2);
+        assert_eq!(feature, docs + 3);
         assert_eq!(row("Feature input"), feature + 1);
         assert!(lines[feature + 1].contains("├─"));
         assert_eq!(row("Feature runner"), feature + 2);
         assert!(lines[feature + 2].contains("└─"));
+        let main = row("[main]");
+        assert_eq!(main, feature + 3);
+        assert_eq!(row("Main session"), main + 1);
+        assert!(lines[main + 1].contains("└─"));
+        let master = row("[master]");
+        assert_eq!(master, main + 2);
         for index in [main + 1, feature + 1, feature + 2] {
             assert!(lines[index].contains('·'));
         }
         let detached = row("[Detached HEAD] /detached");
-        assert_eq!(detached, feature + 3);
+        assert_eq!(detached, master + 1);
         assert_eq!(row("Detached session"), detached + 1);
         assert_eq!(row("[Detached HEAD] /empty-detached"), detached + 2);
         let presentation = view.git_sessions.get_mut();
