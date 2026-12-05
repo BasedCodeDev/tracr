@@ -231,6 +231,11 @@ class Terminal:
         self.wait(lambda: any('> ' in row and title in row for row in self.activity_items()))
     def workspace_tab(self, tab):
         self.expect('╭ Workspace')
+        if tab == 'Folders':
+            # Clicking the folder disclosure twice collapses it back to Search.
+            self.send(b'\x1b1')
+            self.expect_focus('Folders')
+            return
         pane = 'Git Worktrees' if tab == 'Git' else tab
         retry_at = 0
         def select():
@@ -242,14 +247,8 @@ class Terminal:
             if time.monotonic() >= retry_at:
                 for row in range(self.dimensions[0]):
                     line = ''.join(self.cells.get((row, col), ' ') for col in range(self.dimensions[1]))
-                    if tab == 'Folders':
-                        marker = '▸'
-                        selectable = marker in line
-                    else:
-                        marker = tab
-                        selectable = 'Search' in line and 'Git' in line
-                    if selectable:
-                        col = line.index(marker) + 1
+                    if 'Search' in line and 'Git' in line:
+                        col = line.index(tab) + 1
                         self.send(f'\x1b[<0;{col};{row + 1}M\x1b[<0;{col};{row + 1}m'.encode())
                         retry_at = time.monotonic() + .3
                         break
