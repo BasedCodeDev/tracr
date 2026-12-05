@@ -363,11 +363,11 @@ An open dialog handles its own keyboard input.
   Home / End select the first / last item.
 - A hollow **Working changes** node appears directly below each dirty checkout’s
   heading in the commit’s section.
-  Select a node and press `i` to see each changed file in project-relative path
+  Select a node and press `Enter` or `i` to see each changed file in project-relative path
   order. Each row shows its staging labels and lines added and removed against
   HEAD, or a binary label. Renames show both paths. In zoomed Git, select the
   node to show the same overview on the right.
-  Press `i` or `Tab` to focus that pane, then press `Enter` on a file or click it
+  Press `Enter`, `i`, or `Tab` to focus that pane, then press `Enter` on a file or click it
   to see its diff. Use `←` or `→` to switch between a file’s patches. `Esc` returns from the diff to the file list. When a selected
   checkout becomes clean, the node disappears and selection moves to its HEAD.
 - Git Worktrees anchors the default branch's first-parent history in the leftmost

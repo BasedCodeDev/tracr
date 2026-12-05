@@ -4661,23 +4661,29 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
                     "Commit information"
                 },
             ));
-            entries.push((
-                GitSelectWorktree,
-                "Git",
-                "Enter",
-                if git_conversation.is_some() {
-                    "Open session"
-                } else if view
-                    .history
-                    .rows
-                    .get(view.history.selected)
-                    .is_some_and(|row| row.stash.is_some())
-                {
-                    "Describe saved stash"
-                } else {
-                    "Select worktree folder"
-                },
-            ));
+            if changes_selected {
+                if !view.git_details_focused {
+                    entries.push((CommitInfo, "Git", "Enter", "Open working changes"));
+                }
+            } else {
+                entries.push((
+                    GitSelectWorktree,
+                    "Git",
+                    "Enter",
+                    if git_conversation.is_some() {
+                        "Open session"
+                    } else if view
+                        .history
+                        .rows
+                        .get(view.history.selected)
+                        .is_some_and(|row| row.stash.is_some())
+                    {
+                        "Describe saved stash"
+                    } else {
+                        "Select worktree folder"
+                    },
+                ));
+            }
             entries.push((
                 CreateWorktree,
                 "Git",
@@ -9140,6 +9146,12 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
             _ if view.git_hidden || view.git_size_limited || view.folder_navigation.pending() => {
                 return Action::Continue;
             }
+            KeyCode::Enter
+                if key.kind == KeyEventKind::Press
+                    && selected_working_changes(browser, view).is_some() =>
+            {
+                Command::CommitInfo
+            }
             KeyCode::Enter if key.kind != KeyEventKind::Repeat => Command::GitSelectWorktree,
             KeyCode::Char('w') => Command::CreateWorktree,
             KeyCode::Char('F') => Command::ForkSession,
@@ -11971,6 +11983,8 @@ mod cleanup_tests {
         assert!(worktree_unavailable(&browser, &view).is_some());
         press(&mut browser, &mut view, KeyCode::Enter);
         assert!(view.worktree_picker.is_none());
+        assert!(view.working_changes_dialog.is_some());
+        press(&mut browser, &mut view, KeyCode::Esc);
         press(&mut browser, &mut view, KeyCode::Char('f'));
         assert_eq!(selected_commit(&browser, &view).unwrap().1, "head");
         press(&mut browser, &mut view, KeyCode::End);

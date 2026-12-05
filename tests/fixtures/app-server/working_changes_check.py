@@ -144,8 +144,8 @@ os.execv(git, [git, *args])
     def expect_details(text):
         terminal.wait(lambda: text in details_text())
 
-    def open_dialog():
-        terminal.send(b'i')
+    def open_dialog(key=b'i'):
+        terminal.send(key)
         terminal.expect('╭ Working changes ')
 
     def dialog_text():
@@ -198,7 +198,7 @@ os.execv(git, [git, *args])
         terminal.expect_focus('Git Worktrees')
         terminal.send(b'\x1b[F')
         expect_selected_node(peer)
-        open_dialog()
+        open_dialog(b'\r')
         expect_dialog('peer-only.txt · Untracked · +1 −0')
         assert 'linked-only.txt' not in dialog_text()
         close_dialog()
@@ -240,10 +240,17 @@ os.execv(git, [git, *args])
         select_node(peer)
         expect_details('> peer-only.txt · Untracked · +1 −0')
         (root / 'delay-status').unlink()
-        terminal.send(b'i')
+        terminal.send(b'\r')
         terminal.wait(lambda: '┏Working changes' in terminal.text())
         expect_details('> peer-only.txt · Untracked · +1 −0')
         assert 'mixed.txt' not in details_text()
+        # A held Return reports a repeat before the next deliberate press.
+        terminal.send(b'\x1b[13;1:2u')
+        terminal.send(b'\x1b')
+        terminal.expect_focus('Git Worktrees')
+        expect_selected_node(peer)
+        terminal.send(b'\r')
+        terminal.wait(lambda: '┏Working changes' in terminal.text())
         terminal.send(b'\r')
         expect_details('+peer-only-content')
         terminal.send(b'\x1b')
