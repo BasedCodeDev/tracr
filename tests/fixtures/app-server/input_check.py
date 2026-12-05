@@ -65,7 +65,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-real-input-') as temp:
         terminal.expect('No open sessions')
         terminal.send(b'\x1b~')
         terminal.wait(lambda: 'Open sessions (' not in terminal.text())
-        terminal.send(b'q')
+        terminal.send(b'\x03')
         terminal.wait(lambda: terminal.child.poll() is not None)
         assert b'\x1b[<u' in terminal.output
         print('Real Codex: enhanced negotiation, Ctrl+Backspace deletes a word, Ctrl+U, wheel up/down and protocol cleanup passed; no prompt submitted')

@@ -440,8 +440,8 @@ def check_writer_recovery(root, binary, scenario):
             expect_selected_worktree(t, 'unrelated')
             t.expect_focus('Folders')
             t.send(b'\x1b[3~')
-            t.expect('Press D to review the unfinished discard for ')
-            t.send(b'D')
+            t.expect('Choose Review unfinished discard from Actions for ')
+            t.action('Review unfinished discard')
             expect_tip_review(original_tip, refreshed_tip)
             t.send(b'\x1b')
             t.wait(lambda: 'Type the branch name' not in t.text())
@@ -461,7 +461,7 @@ def check_writer_recovery(root, binary, scenario):
             t.wait(lambda: 'Type the branch name' not in t.text())
 
             git('switch', '-qc', 'different', cwd=worktree)
-            t.send(b'D')
+            t.action('Review unfinished discard')
             t.expect('The worktree has switched branches.')
             assert journal.read_bytes() == original_journal
             still_paused()
@@ -475,7 +475,7 @@ def check_writer_recovery(root, binary, scenario):
             worktree.mkdir()
             for item in original_directory.iterdir():
                 item.rename(worktree / item.name)
-            t.send(b'D')
+            t.action('Review unfinished discard')
             t.expect('The worktree directory or Git metadata was replaced.')
             assert journal.read_bytes() == original_journal
             still_paused()
@@ -486,7 +486,7 @@ def check_writer_recovery(root, binary, scenario):
             worktree.rmdir()
             original_directory.rename(worktree)
 
-            t.send(b'D')
+            t.action('Review unfinished discard')
             expect_tip_review(original_tip, refreshed_tip)
             git('commit', '--allow-empty', '--only', '-qm', 'New tip during review', cwd=worktree)
             last_tip = git('rev-parse', 'feature')
@@ -813,7 +813,7 @@ def check_fake(root, binary):
     t = launch(worktree)
     try:
         t.expect('Unfinished discard')
-        t.send(b'D')
+        t.action('Review unfinished discard')
         t.expect('Type the branch name')
         t.send(b'\x1b[6~\x1b[6~')
         t.expect('2 Codex conversations remaining')
@@ -843,7 +843,7 @@ def check_fake(root, binary):
     t = launch(main)
     try:
         t.expect('Unfinished discard')
-        t.send(b'D')
+        t.action('Review unfinished discard')
         t.expect('local branch changed after worktree removal')
         t.send(b'\x1b')
         t.wait(lambda: 'local branch changed after worktree removal' not in t.text())

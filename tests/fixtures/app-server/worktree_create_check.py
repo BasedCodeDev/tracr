@@ -11,7 +11,7 @@ from pty_support import Terminal, fixture_daemon
 
 binary = str(Path(sys.argv[1]).resolve())
 
-def open_worktree(terminal, expected='Starting commit:', menu=False):
+def open_worktree(terminal, expected='Starting commit:', menu=False, key=b'w'):
     # Discovery can invalidate ownership between a rendered shortcut and a key.
     # Retry only opening this non-mutating form; never retry creation.
     deadline = time.monotonic() + 15
@@ -25,7 +25,7 @@ def open_worktree(terminal, expected='Starting commit:', menu=False):
                               timeout=.5)
                 terminal.send(b'\r')
             else:
-                terminal.send(b'w')
+                terminal.send(key)
             terminal.wait(lambda: expected in terminal.text(), timeout=.5)
             return
         except AssertionError:
@@ -56,9 +56,11 @@ with tempfile.TemporaryDirectory(prefix='tracr-create-worktree-') as directory:
     fake = home / 'fake'
     shutil.copyfile(Path(__file__).with_name('fake.py'), fake)
     fake.chmod(0o755)
+    config = home / 'config.toml'
+    config.write_text('[keybindings]\n"worktree.create" = ["w", "F10"]\n')
     fixture_daemon(home)
     (home / 'fake.json').write_text(json.dumps({'read_cwd': str(project)}))
-    t = Terminal([binary, '--codex-home', str(home), '--codex-bin', str(fake), str(project)], env, start_tab='Folders')
+    t = Terminal([binary, '--config', str(config), '--codex-home', str(home), '--codex-bin', str(fake), str(project)], env, start_tab='Folders')
     try:
         t.expect('Search')
         t.resize(80, 119)  # Full-width graph keeps commit subjects visible.
@@ -73,7 +75,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-create-worktree-') as directory:
         t.send(b'\x1b')
         t.wait(lambda: 'Create worktree' not in t.text())
         assert not (project / '.worktrees').exists()
-        open_worktree(t)
+        open_worktree(t, key=b'\x1b[21~')
         t.send(b'feature/from-folder\r\r')
         t.expect('>[ Create worktree ]')
         assert 'this repository will require Git' not in t.text()
@@ -128,14 +130,14 @@ with tempfile.TemporaryDirectory(prefix='tracr-create-worktree-') as directory:
     wrapper.write_text('#!/usr/bin/env python3\nimport os, sys\nif "--version" in sys.argv:\n print("git version 2.47.0")\nelse:\n os.execv(' + repr(real_git) + ', [' + repr(real_git) + '] + sys.argv[1:])\n')
     wrapper.chmod(0o755)
     old_env = {**env, 'PATH': str(bindir) + os.pathsep + env['PATH']}
-    t = Terminal([binary, '--codex-home', str(home), '--codex-bin', str(fake), str(project)], old_env, start_tab='Folders')
+    t = Terminal([binary, '--config', str(config), '--codex-home', str(home), '--codex-bin', str(fake), str(project)], old_env, start_tab='Folders')
     try:
         t.expect('Search')
         t.resize(80, 119)
         t.expect_focus('Folders')
         # The menu snapshots availability while Git discovery is still updating.
         # This case checks version gating; the retrying shortcut waits for ownership.
-        t.expect_focus('Folders');open_worktree(t, expected='requires Git 2.48 or newer')
+        t.expect_focus('Folders');open_worktree(t, expected='requires Git 2.48 or newer', key=b'\x1b[21~')
         t.send(b'\x1b')
         t.wait(lambda: 'Create worktree' not in t.text())
         t.finish()

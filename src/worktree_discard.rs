@@ -1575,7 +1575,7 @@ pub(crate) async fn preview(
 
 fn session_operations_clear(state: &Path) -> Result<()> {
     if pending(state)?.is_some() {
-        return Err("Press D to review the unfinished worktree discard first.".into());
+        return Err("Choose Review unfinished discard from Actions first.".into());
     }
     if crate::folder_move::pending(state)?.is_some() || !relocation::pending(state)?.is_empty() {
         return Err("Recover unfinished relocations before deleting a session.".into());

@@ -276,6 +276,12 @@ pub enum FolderFilter {
     Unknown,
     Path(PathBuf),
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectResult {
+    pub name: String,
+    pub root: PathBuf,
+}
+
 #[derive(Clone, Debug)]
 pub struct FolderRow {
     pub has_children: bool,
@@ -342,6 +348,7 @@ struct BrowserCache {
     catalog: Option<Arc<Vec<SessionSummary>>>,
     visible: Option<(SessionScope, Arc<Vec<SessionSummary>>)>,
     folders: Option<(FolderScope, Arc<Vec<FolderRow>>)>,
+    projects: Option<(bool, Arc<Vec<ProjectResult>>)>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -492,6 +499,7 @@ impl Browser {
             let cache = cache.get_mut();
             cache.visible = None;
             cache.folders = None;
+            cache.projects = None;
         }
     }
 
@@ -1487,6 +1495,84 @@ impl Browser {
 
     pub(crate) fn terminal_folders(&self) -> impl Iterator<Item = &PathBuf> {
         self.terminal_folders.iter()
+    }
+
+    /// Search project names and local root names across the entire inventory.
+    pub fn project_results(&self, query: &str) -> Vec<ProjectResult> {
+        let projects = if let Some(cache) = &self.cache {
+            let cached = cache
+                .borrow()
+                .projects
+                .as_ref()
+                .filter(|(archived, _)| *archived == self.include_archived)
+                .map(|(_, projects)| projects.clone());
+            cached.unwrap_or_else(|| {
+                let projects = Arc::new(self.build_projects());
+                cache.borrow_mut().projects = Some((self.include_archived, projects.clone()));
+                projects
+            })
+        } else {
+            Arc::new(self.build_projects())
+        };
+        let query = query.to_lowercase();
+        projects
+            .iter()
+            .filter(|project| {
+                project.name.to_lowercase().contains(&query)
+                    || project.root.file_name().is_some_and(|alias| {
+                        alias.to_string_lossy().to_lowercase().contains(&query)
+                    })
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn build_projects(&self) -> Vec<ProjectResult> {
+        let mut checkouts = BTreeSet::new();
+        let mut projects = BTreeMap::new();
+        for repository in self.repositories.values() {
+            if let Some(main) = repository.worktrees.first() {
+                projects.insert(main.path.clone(), crate::project::name(repository));
+                checkouts.extend(repository.worktrees.iter().map(|w| w.path.as_path()));
+            }
+        }
+
+        let catalog = self.catalog();
+        let workspaces: BTreeSet<&Path> = catalog
+            .iter()
+            .chain(self.unsaved_live_sessions())
+            .filter(|s| self.include_archived || !s.archived)
+            .filter_map(|s| s.cwd.as_deref())
+            .filter(|path| path.is_absolute())
+            .collect();
+        for path in workspaces {
+            let in_repository = match self
+                .ownership
+                .get(path)
+                .and_then(|record| record.effective())
+            {
+                Some(crate::git_discovery::Outcome::Repository { .. }) => true,
+                Some(crate::git_discovery::Outcome::NotRepository) => false,
+                _ => path
+                    .ancestors()
+                    .any(|ancestor| checkouts.contains(ancestor)),
+            };
+            if in_repository {
+                continue;
+            }
+            let name = path
+                .file_name()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy()
+                .into_owned();
+            projects.entry(path.to_owned()).or_insert(name);
+        }
+        let mut rows: Vec<_> = projects
+            .into_iter()
+            .map(|(root, name)| ProjectResult { name, root })
+            .collect();
+        rows.sort_by_cached_key(|row| row.name.to_lowercase());
+        rows
     }
 
     pub fn folder_rows(&self) -> Vec<FolderRow> {

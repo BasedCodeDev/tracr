@@ -1004,6 +1004,18 @@ impl Bindings {
         names.join(" / ")
     }
 }
+pub(super) fn folder_shortcuts(hint: &str) -> String {
+    hint.split(" / ")
+        .filter(|part| {
+            !parse(part).is_some_and(|key| {
+                matches!(key.code, KeyCode::Char(c) if super::project_filter::text_char(c, false))
+                    && (key.modifiers - KeyModifiers::SHIFT).is_empty()
+            })
+        })
+        .collect::<Vec<_>>()
+        .join(" / ")
+}
+
 fn scope_for_menu(browser: &Browser, v: &View) -> Scope {
     match v.context() {
         0 if v.folder_child(browser).is_some() => CHILD,

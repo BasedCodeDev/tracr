@@ -944,6 +944,7 @@ pub(crate) mod tests {
     pub async fn fixture() -> (Browser, History) {
         let mut browser = Browser::new(vec![SourceSpec::Fixture("/fixture".into())]);
         browser.install_repository(Repository {
+            remote_name: None,
             common_dir: "/repo/.git".into(),
             git_dir: "/repo/.git".into(),
             worktrees: [("/repo", "main"), ("/worktree", "feature")]

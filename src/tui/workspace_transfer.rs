@@ -55,6 +55,7 @@ struct MenuState {
     groups: std::collections::BTreeMap<SessionKey, bool>,
     selected: Option<SessionKey>,
     navigation: FolderNavigation,
+    project_filter: project_filter::Filter,
     git_sessions: crate::git_sessions::Presentation,
     history: crate::git_history::History,
     zoomed: bool,
@@ -87,6 +88,7 @@ impl MenuState {
             groups: browser.subagent_groups.clone(),
             selected: browser.selected.clone(),
             navigation: std::mem::take(&mut view.folder_navigation),
+            project_filter: std::mem::take(&mut view.project_filter),
             git_sessions: std::mem::take(view.git_sessions.get_mut()),
             history: std::mem::take(&mut view.history),
             zoomed: view.git_zoomed,
@@ -117,6 +119,7 @@ impl MenuState {
         view.history = self.history;
         view.show_workspace_tab(self.content);
         view.show_workspace_tab(self.tab);
+        view.project_filter = self.project_filter;
         view.transferred_workspace.git_row = self.pending_git;
         view.workspace_keyboard = self.keyboard;
         view.workspace_keyboard.alt_down = 0;

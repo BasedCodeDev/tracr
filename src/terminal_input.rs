@@ -643,16 +643,19 @@ impl Reader {
     /// Read a main-list navigation run without replaying stale held-key input.
     /// Other consumers (especially child terminals) must use `read` unchanged.
     pub fn read_navigation(&mut self) -> io::Result<Input> {
+        self.read_list_navigation(true)
+    }
+
+    pub(crate) fn read_list_navigation(&mut self, vim_keys: bool) -> io::Result<Input> {
         self.navigation_release = None;
         let mut packet = self.read()?;
         let Event::Key(first) = packet.event else {
             return Ok(packet);
         };
-        if first.modifiers != KeyModifiers::NONE
-            || !matches!(
-                first.code,
-                KeyCode::Up | KeyCode::Down | KeyCode::Char('j' | 'k')
-            )
+        let navigation = matches!(first.code, KeyCode::Up | KeyCode::Down)
+            || (vim_keys && matches!(first.code, KeyCode::Char('j' | 'k')));
+        if !navigation
+            || first.modifiers != KeyModifiers::NONE
             || first.kind == KeyEventKind::Release
         {
             return Ok(packet);
@@ -1245,6 +1248,30 @@ mod tests {
             assert!(matches!(reader.read().unwrap().event, Event::FocusLost));
         }
     }
+    #[test]
+    fn folder_filter_receives_every_j_and_k_packet() {
+        for enhanced in [false, true] {
+            for code in [KeyCode::Char('j'), KeyCode::Char('k')] {
+                let events: Vec<_> = [
+                    KeyEventKind::Press,
+                    KeyEventKind::Press,
+                    KeyEventKind::Repeat,
+                    KeyEventKind::Release,
+                ]
+                .into_iter()
+                .map(|kind| navigation_key(code, kind))
+                .collect();
+                let mut reader = navigation_reader(events.clone(), enhanced);
+                for expected in events {
+                    assert_eq!(
+                        reader.read_list_navigation(false).unwrap().event,
+                        expected.event
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn navigation_preserves_distinct_taps_and_collapses_held_repeats() {
         let press = navigation_key(KeyCode::Down, KeyEventKind::Press);

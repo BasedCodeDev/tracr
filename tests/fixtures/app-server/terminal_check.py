@@ -40,7 +40,7 @@ for action in ('q', 'ctrl-c', 'sigterm', 'reload'):
             # Wait until the signal handler is installed (the first frame follows setup).
             child.send_signal(signal.SIGTERM)
         else:
-            os.write(master, b'q' if action == 'q' else b'\x03')
+            os.write(master, b'\x1b2q' if action == 'q' else b'\x03')
         deadline = time.monotonic() + 10
         while child.poll() is None:
             if time.monotonic() > deadline:

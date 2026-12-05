@@ -109,9 +109,9 @@ fn path_error(path: &Path, error: io::Error) -> String {
     format!("{}: {error}", path.display())
 }
 
-pub async fn name(repository: &git::Repository) -> String {
-    let remote = git::read(
-        &repository.common_dir,
+pub(crate) async fn remote_project_name(common_dir: &Path) -> Option<String> {
+    git::read(
+        common_dir,
         &["config", "--get-regexp", "^remote[.].*[.]url$"],
     )
     .await
@@ -125,8 +125,11 @@ pub async fn name(repository: &git::Repository) -> String {
             })
             .min_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)))
             .map(|(_, _, name)| name)
-    });
-    remote.unwrap_or_else(|| {
+    })
+}
+
+pub fn name(repository: &git::Repository) -> String {
+    repository.remote_name.clone().unwrap_or_else(|| {
         repository
             .worktrees
             .first()
@@ -215,7 +218,7 @@ pub(crate) mod tests {
         assert_ne!(main.common_dir, independent.common_dir);
 
         let repo = git::inventory(&worktree.common_dir).await.unwrap();
-        assert_eq!(name(&repo).await, "checkout");
+        assert_eq!(name(&repo), "checkout");
         git_fixture(
             &primary,
             &[
@@ -225,8 +228,22 @@ pub(crate) mod tests {
                 "git@example.test:team/Project.git",
             ],
         );
-        assert_eq!(name(&repo).await, "Project");
+        let repo = git::inventory(&worktree.common_dir).await.unwrap();
+        assert_eq!(name(&repo), "Project");
         assert_eq!(repo.worktrees.len(), 2);
+
+        let mut browser = crate::browser::Browser::new(vec![]);
+        browser.install_repository(repo);
+        let clone = git::inventory(&independent.common_dir).await.unwrap();
+        browser.install_repository(clone);
+        let projects = browser.project_results("CHECK");
+        // The original matches its local alias and the clone matches its origin.
+        assert_eq!(projects.len(), 2);
+        assert_eq!(projects[0].root, cloned);
+        assert_eq!(projects[1].root, primary);
+        assert_eq!(browser.project_results("oJe")[0], projects[1]);
+        assert!(browser.project_results("linked").is_empty());
+
         assert!(!worktree.initialized().unwrap());
         assert!(!main.initialized().unwrap());
         worktree.create().unwrap();

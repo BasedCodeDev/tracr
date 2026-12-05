@@ -1349,6 +1349,7 @@ async fn linked_checkout_is_projected_under_repository_and_aggregates_sessions()
         prunable: false,
     };
     browser.install_repository(tracr::git::Repository {
+        remote_name: None,
         common_dir: "/projects/app/.git".into(),
         git_dir: "/projects/app/.git".into(),
         worktrees: vec![wt("/projects/app"), wt("/scratch/feature")],
@@ -1487,6 +1488,7 @@ fn worktrees_follow_graph_order_without_moving_the_project_or_selection() {
         prunable: false,
     };
     browser.install_repository(tracr::git::Repository {
+        remote_name: None,
         common_dir: id.clone(),
         git_dir: id.clone(),
         worktrees: vec![
@@ -1537,6 +1539,7 @@ async fn ownership_refresh_preserves_stale_membership_and_rejects_old_results() 
     let mut browser = loaded().await;
     let path: PathBuf = "/project".into();
     let repo = tracr::git::Repository {
+        remote_name: None,
         common_dir: "/project/.git".into(),
         git_dir: "/project/.git".into(),
         worktrees: vec![],
@@ -1588,6 +1591,7 @@ async fn retirement_requires_conclusive_results_and_rejects_late_inventory() {
     let root: PathBuf = "/work/project".into();
     let id: PathBuf = "/work/project/.git".into();
     let repo = tracr::git::Repository {
+        remote_name: None,
         common_dir: id.clone(),
         git_dir: id.clone(),
         worktrees: vec![],
@@ -1629,6 +1633,7 @@ async fn inventory_failure_and_recovery_render_staleness_without_losing_worktree
         prunable: false,
     };
     let repo = tracr::git::Repository {
+        remote_name: None,
         common_dir: id.clone(),
         git_dir: id.clone(),
         worktrees: vec![wt("/projects/app"), wt("/scratch/feature")],
@@ -1704,6 +1709,7 @@ async fn removed_worktree_recovers_physical_session_or_project() {
             prunable: false,
         };
         let mut repo = tracr::git::Repository {
+            remote_name: None,
             common_dir: id.clone(),
             git_dir: id.clone(),
             worktrees: vec![wt("/projects/app"), wt("/scratch/feature")],
@@ -1755,6 +1761,7 @@ async fn mixed_checkout_results_keep_repository_until_all_paths_are_conclusive()
             root: Some(path.clone()),
         };
         browser.install_repository(tracr::git::Repository {
+            remote_name: None,
             common_dir: id.clone(),
             git_dir: id.clone(),
             worktrees: vec![],
@@ -1810,6 +1817,7 @@ async fn inventory_refresh_preserves_collapsed_projects_and_session_focus() {
     let repos: Vec<_> = ["/project", "/other"]
         .into_iter()
         .map(|path| tracr::git::Repository {
+            remote_name: None,
             common_dir: PathBuf::from(path).join(".git"),
             git_dir: PathBuf::from(path).join(".git"),
             worktrees: vec![wt(path), wt(&format!("{path}-linked"))],
@@ -1864,6 +1872,7 @@ async fn worktree_labels_and_scope_titles_use_repository_identity() {
         prunable: false,
     };
     browser.install_repository(tracr::git::Repository {
+        remote_name: None,
         common_dir: id.clone(),
         git_dir: id.clone(),
         worktrees: vec![
@@ -2145,6 +2154,7 @@ async fn focused_tree_and_search_follow_worktree_projection() {
         prunable: false,
     };
     browser.install_repository(tracr::git::Repository {
+        remote_name: None,
         common_dir: "/project/.git".into(),
         git_dir: "/project/.git".into(),
         worktrees: vec![wt("/project"), wt("/external/work")],
@@ -2216,8 +2226,14 @@ async fn focused_folder_ui_shows_scope_and_blocks_navigation_above_root() {
         KeyEvent::new(KeyCode::Char('f'), KeyModifiers::ALT),
     );
     assert!(browser.focus_root.is_none()); // Alt+F is no longer folder zoom.
-    let zoom = KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE);
-    handle_key(&mut browser, &mut view, zoom);
+    let choose_zoom = |browser: &mut Browser, view: &mut View, label: &str| {
+        handle_key(browser, view, KeyCode::Char('?').into());
+        for c in label.chars() {
+            handle_key(browser, view, KeyCode::Char(c).into());
+        }
+        handle_key(browser, view, KeyCode::Enter.into());
+    };
+    choose_zoom(&mut browser, &mut view, "Zoom into selected folder");
     assert!(browser.focus_root.is_some());
     for _ in 0..3 {
         handle_key(
@@ -2255,7 +2271,7 @@ async fn focused_folder_ui_shows_scope_and_blocks_navigation_above_root() {
     terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
     assert!(view.workspace_sessions);
     assert!(text(&terminal).contains("Folder search · New session in /focused/project"));
-    handle_key(&mut browser, &mut view, zoom);
+    handle_key(&mut browser, &mut view, KeyCode::Char('z').into());
     assert_eq!(view.search_query, "z");
     assert!(browser.focus_root.is_some()); // Dialog input must not toggle focus.
     view.terminals.get_mut().active = Some(7);
@@ -2276,10 +2292,10 @@ async fn focused_folder_ui_shows_scope_and_blocks_navigation_above_root() {
         KeyEvent::new(KeyCode::Left, KeyModifiers::ALT),
     );
     assert_eq!(view.focus, 0);
-    handle_key(&mut browser, &mut view, zoom);
+    choose_zoom(&mut browser, &mut view, "Zoom out of folder");
     assert!(browser.focus_root.is_none());
     terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
-    assert!(!text(&terminal).contains("Folders ·"));
+    assert!(text(&terminal).contains("Folders · Type to filter"));
 }
 
 #[tokio::test]
@@ -2425,10 +2441,94 @@ fn install_linked_checkout(browser: &mut Browser, main: &str, linked: &str, name
         prunable: false,
     };
     browser.install_repository(tracr::git::Repository {
+        remote_name: None,
         common_dir: Path::new(main).join(".git"),
         git_dir: Path::new(main).join(".git"),
         worktrees: vec![wt(main, "main"), wt(linked, name)],
     });
+}
+
+#[tokio::test]
+async fn project_results_group_git_checkouts_and_preserve_exact_non_git_workspaces() {
+    let mut browser = loaded().await;
+    let template = browser.all()[0].clone();
+    let sessions = [
+        ("/parent/backend/nested", false),
+        ("/other/linked/session-dir", false),
+        ("/outside/workspace", false),
+        ("/outside/workspace", true),
+        ("/outside/workspace/subspace", true),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, (path, archived))| {
+        let mut session = template.clone();
+        session.key.native_id = i.to_string();
+        session.title = "session-title".into();
+        session.cwd = Some(path.into());
+        session.archived = archived;
+        session
+    })
+    .collect();
+    browser.begin_refresh();
+    browser.apply(Update::Page {
+        generation: browser.generation,
+        source: 0,
+        sessions,
+        warnings: vec![],
+    });
+    browser.apply(Update::Finished {
+        generation: browser.generation,
+        source: 0,
+        error: None,
+    });
+    install_linked_checkout(
+        &mut browser,
+        "/parent/backend",
+        "/other/linked",
+        "topic-branch",
+    );
+    install_linked_checkout(
+        &mut browser,
+        "/empty/no-remote",
+        "/other/second",
+        "topic-branch",
+    );
+    browser.expanded.clear();
+    browser.focus_root = Some("/unrelated".into());
+    let paths = |browser: &Browser, query: &str| {
+        browser
+            .project_results(query)
+            .into_iter()
+            .map(|row| row.root)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        paths(&browser, ""),
+        [
+            Path::new("/parent/backend"),
+            Path::new("/empty/no-remote"),
+            Path::new("/outside/workspace")
+        ]
+    );
+    for excluded in [
+        "nested",
+        "parent",
+        "topic-branch",
+        "linked",
+        "outside",
+        "session",
+    ] {
+        assert!(paths(&browser, excluded).is_empty(), "{excluded}");
+    }
+    browser.include_archived = true;
+    assert_eq!(
+        paths(&browser, "PACE"),
+        [
+            Path::new("/outside/workspace/subspace"),
+            Path::new("/outside/workspace")
+        ]
+    );
 }
 
 #[test]
