@@ -156,12 +156,10 @@ def main():
         result['checks'].append('Enter takes control before a second Enter resolves the approval')
         joining.send(b'\x02\x1b~')
         joining.expect('Activity panel (1)')
-        joining.send(b'\x1b[3~')
         stop_selected_session(joining)
-        joining.expect('No open sessions')
         first.wait(lambda: 'Read-only' not in first.text()
                    and 'SHARED_APPROVAL_DONE' not in first.text())
-        result['checks'].append('confirmed closure reaches both windows')
+        result['checks'].append('single-action stop reaches both windows')
         result['status'] = 'passed'
     except Exception as error:
         result['error'] = str(error)

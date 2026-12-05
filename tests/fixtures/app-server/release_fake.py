@@ -92,9 +92,13 @@ if sys.argv[1:]==['app-server','proxy']:
                     )}
             elif method == 'thread/turns/list':
                 turn = settings.get('active_turn')
+                if 'replace_turn' in settings:
+                    settings['active_turn'] = settings.pop('replace_turn')
+                    save_settings(settings)
                 result = {'data': [{'id': turn, 'status': 'inProgress'}] if turn else []}
             elif method == 'turn/interrupt':
                 assert params == {'threadId': 'session', 'turnId': settings['active_turn']}, params
+                time.sleep(settings.get('interrupt_delay', 0))
                 settings.pop('active_turn')
                 settings['status'] = {'type': 'idle'}
                 save_settings(settings)
@@ -106,12 +110,16 @@ if sys.argv[1:]==['app-server','proxy']:
                 if entries is False: entries=[]
                 start=int(params.get('cursor') or 0);size=settings.get('terminal_page_size',100)
                 result={'data':entries[start:start+size], 'nextCursor':str(start+size) if start+size<len(entries) else None}
+                if 'replace_terminals' in settings:
+                    settings[field] = settings.pop('replace_terminals')
+                    save_settings(settings)
                 if settings.get('malformed_terminals'): result={'data':None}
                 if settings.get('repeated_cursor'): result={'data':[], 'nextCursor':'1'}
             elif method == 'thread/backgroundTerminals/terminate':
                 field = 'side_terminals' if params['threadId'] == 'side-fixture' else 'terminals'
                 entries=settings.get(field, [])
                 if entries is True: entries=[dict(processId='p1',itemId='i1',command='sleep 300',cwd=settings['cwd'])]
+                time.sleep(settings.get('terminate_delay', 0))
                 mode=settings.get('terminate_mode','success')
                 if mode != 'remains': entries=[e for e in entries if e['processId']!=params['processId']]
                 if settings.get('new_terminal'): entries.append(settings.pop('new_terminal'))
