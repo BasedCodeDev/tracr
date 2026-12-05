@@ -501,19 +501,23 @@ With an open session selected in Folders, Git, Search, or the **Activity panel**
 authorizes Tracr to interrupt its active turn, stop its background commands, and close its
 Tracr-managed terminal as needed.
 
-The panel shows progress and briefly displays **Stopped** with the session title on success.
-Activity selects the next open session so you can continue without dismissing a dialog,
-even when the panel covers the session’s terminal. Stopping a parent includes its idle
-child agents, even if the parent is already unloaded. If a child is running, waiting
-for input, or has background commands, Tracr names the child and leaves the family open.
-Select that child directly to authorize stopping its work. Saved conversations remain
-available after Stop.
+The session row shows the current step beside its title in Activity and Workspace.
+You can move to another session while the stop runs. After a successful stop, Activity
+briefly shows **Stopped** on that row before removing it. If you're still on the row,
+Activity selects the next open session. This also works when Activity covers the
+session’s terminal.
+
+Stopping a parent includes its idle child agents, even when the parent is already
+unloaded. The parent row names the child being stopped, and each child shows its own
+progress and outcome. If a child is running, waiting for input, or has background
+commands, Tracr names the child and leaves the family open. Select that child directly
+to authorize stopping its work. Saved conversations remain available after Stop.
 
 If closing a terminal also requires closing other chats, Tracr lists those chats and
 the work that would be interrupted. Choose **Stop both chats** or **Stop all N chats**
 to approve the listed group, or cancel to keep them running. If the group or its work
 changes, review the updated list before confirming. A chat in its own terminal can
-be stopped independently. If Tracr cannot complete a stop, the panel reports the outcome.
+be stopped independently. If Tracr cannot complete a stop, the affected row shows the reason.
 
 Choose **Stop sessions…** from Actions on a folder header to review stopping the open
 sessions in that folder and its displayed descendants. Saved conversations stay in folder

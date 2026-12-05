@@ -125,9 +125,23 @@ def git(project, *args):
                    env=environment(project.parent))
 
 
+def expect_stop_row(t, title, step, *, activity=False):
+    def visible():
+        if activity:
+            rows = t.activity_items()
+        else:
+            if '╭ Workspace' not in t.text():
+                return False
+            height, width = t.dimensions
+            rows = (''.join(t.cells.get((y, x), ' ') for x in range(width))
+                    for y in range(height))
+        return any(step in row.partition(f'{title} · ')[2] for row in rows)
+
+    t.wait(visible)
+
+
 def expect_workspace_message(t, message):
-    # A Git watch warning can precede Stop feedback and wrap it onto another
-    # row. Strip the Workspace side borders before joining its rendered lines.
+    # Match a complete reason even when the Workspace wraps its text.
     def visible():
         t.text()
         lines = []

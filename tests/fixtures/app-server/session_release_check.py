@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 import tempfile
 
-from release_support import (active, expect_workspace_message, fixture, git, repo, resumes,
+from release_support import (active, expect_stop_row, expect_workspace_message, fixture, git, repo, resumes,
                              scroll_pages, settings, snapshots, state, terminal, verify_conversations)
 
 
@@ -11,7 +11,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-picker-stop-') as tmp:
     root = Path(tmp)
     project = root / 'project'
     project.mkdir()
-    homes = [fixture(root, project, f'Idle {name}', release_delay=.5)
+    homes = [fixture(root, project, f'Idle {name}', release_delay=1)
              for name in ('alpha', 'beta', 'gamma')]
     state_dir = root / 'state' / 'tracr'
     state_dir.mkdir(parents=True)
@@ -31,21 +31,24 @@ with tempfile.TemporaryDirectory(prefix='tracr-picker-stop-') as tmp:
         first, home, other = visible_homes()
         t.select_open_session(home.name)
         t.send(b'\x1b[3~')
-        t.wait(lambda: any('Checking session activity' in row for row in t.activity_items()))
-        t.wait(lambda: any('Releasing' in row for row in t.activity_items()))
-        t.wait(lambda: any(f'Stopped {home.name}' in row for row in t.activity_items()))
+        expect_stop_row(t, home.name, 'Checking session activity', activity=True)
+        expect_stop_row(t, home.name, 'Releasing', activity=True)
+        t.send(b'\x1b[A')
+        t.wait(lambda: any('> ' in row and first.name in row for row in t.activity_items()))
+        expect_stop_row(t, home.name, 'Releasing', activity=True)
+        expect_stop_row(t, home.name, 'Stopped', activity=True)
         t.expect('Activity panel (2)')
-        t.wait(lambda: any('> ' in row and other.name in row for row in t.activity_items()))
+        t.wait(lambda: any('> ' in row and first.name in row for row in t.activity_items()))
         assert not state(home)['loaded'] and state(other)['loaded'] and state(first)['loaded']
         assert (state_dir / 'relocation.lock').is_file()
         assert browser_state.is_file()
 
         t.send(b'x')
-        t.wait(lambda: any(f'Stopped {other.name}' in row for row in t.activity_items()))
+        expect_stop_row(t, first.name, 'Stopped', activity=True)
         t.expect('Activity panel (1)')
-        t.wait(lambda: any('> ' in row and first.name in row for row in t.activity_items()))
+        t.wait(lambda: any('> ' in row and other.name in row for row in t.activity_items()))
         t.send(b'U')
-        t.wait(lambda: any(f'Stopped {first.name}' in row for row in t.activity_items()))
+        expect_stop_row(t, other.name, 'Stopped', activity=True)
         t.expect('No open sessions')
         t.send(b'\x1b')
         t.wait(lambda: 'Activity panel (' not in t.text())
@@ -79,8 +82,8 @@ with tempfile.TemporaryDirectory(prefix='tracr-session-release-') as tmp:
         t.send(b'\x1b[B')
         t.expect_action('Stop session')
         t.send(b'\x1b[3~')
-        expect_workspace_message(t, 'Releasing')
-        t.expect('Stopped Selected idle conversation')
+        expect_stop_row(t, home.name, 'Releasing')
+        expect_stop_row(t, home.name, 'Stopped')
         t.expect_focus('Git Worktrees')
         t.workspace_tab('Search')
         t.expect('Unloaded')
@@ -269,14 +272,14 @@ def check_active_stop(command_remains):
             t.inspect('ID: session')
             saved = snapshots([home])
             t.action('Stop session')
-            expect_workspace_message(t, 'Interrupting turn active-turn')
-            expect_workspace_message(t, 'Stopping command sleep 300')
+            expect_stop_row(t, home.name, 'Interrupting turn active-turn')
+            expect_stop_row(t, home.name, 'Stopping command sleep 300')
             if command_remains:
-                expect_workspace_message(t, 'Turn interrupted')
+                expect_stop_row(t, home.name, 'Turn interrupted')
                 expect_workspace_message(t, 'Could not verify that the command stopped.')
                 assert state(home)['terminals'] and state(home)['loaded']
             else:
-                t.expect('Stopped Active work')
+                expect_stop_row(t, home.name, 'Stopped')
                 assert not state(home)['terminals'] and not state(home)['loaded']
             assert 'active_turn' not in state(home)
             verify_conversations(saved, {home: project})
@@ -303,10 +306,10 @@ def check_changed_work(turn_changed):
                 settings(home, replace_terminals=[replacement])
             t.action('Stop session')
             if turn_changed:
-                t.expect('The active turn changed.')
+                expect_stop_row(t, home.name, 'The active turn changed.')
                 assert state(home)['active_turn'] == 'new-turn'
             else:
-                t.expect('The background command list changed.')
+                expect_stop_row(t, home.name, 'The background command list changed.')
                 assert state(home)['terminals'] == [replacement]
             methods = {json.loads(line)['method'] for line in
                        (home / 'live_requests.jsonl').read_text().splitlines()}

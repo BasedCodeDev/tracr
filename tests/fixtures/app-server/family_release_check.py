@@ -5,7 +5,7 @@ import sys
 import tempfile
 
 from pty_support import stop_terminal_host
-from release_support import (active, expect_workspace_message, fixture, repo, scroll_pages,
+from release_support import (active, expect_stop_row, fixture, repo, scroll_pages,
                              settings, state, terminal)
 
 
@@ -33,10 +33,6 @@ def change_member(home, tid, **updates):
     settings(home, members=members)
 
 
-def activity_result(t, message):
-    t.wait(lambda: any(message in row for row in t.activity_items()))
-
-
 def agent_family(condition):
     with tempfile.TemporaryDirectory(prefix='tracr-agents-') as tmp:
         root = Path(tmp)
@@ -54,8 +50,11 @@ def agent_family(condition):
                                   active_turn='waiting-turn')
         elif condition == 'command':
             members[third]['terminals'] = True
+        elif condition == 'partial':
+            # An independent client keeps only the second child loaded.
+            members[third]['attached'] = True
         home = fixture(root, project, 'Agent parent', session_id=parent, members=members)
-        settings(home, loaded=False)
+        settings(home, loaded=False, release_delay=1 if condition in ('idle', 'workspace-shortcut') else 0)
         t = terminal(root, project, [home])
         try:
             workspace = condition.startswith('workspace-')
@@ -72,22 +71,42 @@ def agent_family(condition):
             else:
                 t.send(b'x' if workspace else delete)
             if condition == 'idle' or workspace:
-                if workspace:
-                    expect_workspace_message(t, 'Stopped Agent parent')
+                if condition == 'workspace-shortcut':
+                    expect_stop_row(t, home.name, 'Stopping First child')
+                    t.send(activity)
+                    expect_stop_row(t, 'First child', 'Releasing', activity=True)
+                    expect_stop_row(t, home.name, 'Stopped', activity=True)
+                elif workspace:
+                    expect_stop_row(t, home.name, 'Stopped')
                     t.send(activity)
                 else:
-                    activity_result(t, 'Stopped Agent parent')
+                    for current, sibling, sibling_state in (
+                        ('First child', 'Second child', 'Idle'),
+                        ('Second child', 'First child', 'Stopped'),
+                    ):
+                        expect_stop_row(t, current, 'Releasing', activity=True)
+                        rows = t.activity_items()
+                        assert any(f'Agent parent · Stopping {current}' in row for row in rows), rows
+                        assert any(sibling in row and sibling_state in row for row in rows), rows
+                    expect_stop_row(t, home.name, 'Stopped', activity=True)
                 t.expect('No open sessions')
                 assert not any(m['loaded'] for m in state(home)['members'].values())
+            elif condition == 'partial':
+                expect_stop_row(t, 'First child', 'Stopped', activity=True)
+                expect_stop_row(t, 'Second child', 'still loaded', activity=True)
+                expect_stop_row(t, home.name, 'Stopped First child', activity=True)
+                final = state(home)['members']
+                assert not final[side]['loaded'] and final[third]['loaded']
             else:
-                # Look only in the message area: the child is also listed in the picker.
-                t.wait(lambda: any('Second child' in row and ' · ' not in row
+                t.wait(lambda: any('Agent parent · ' in row and 'Second child' in row
                                    for row in t.activity_items()))
+                expect_stop_row(t, 'Second child', 'needs attention', activity=True)
                 assert state(home)['members'] == members and not mutations(home)
                 if condition == 'running':
-                    t.select_open_session('Second child')
+                    # The parent's reason also contains the child's title.
+                    t.select_open_session('Second child · ')
                     t.send(delete)
-                    activity_result(t, 'Stopped Second child')
+                    expect_stop_row(t, 'Second child', 'Stopped', activity=True)
                     assert ('turn/interrupt', third) in mutations(home)
                     assert not state(home)['members'][third]['loaded']
                     assert state(home)['members'][side]['loaded']
@@ -128,9 +147,9 @@ def terminal_family(case):
         try:
             if case == 'separate':
                 launch(t, 'Build chat')
-                assert (home / ('terminal-started-' + side)).exists()
+                t.wait((home / ('terminal-started-' + side)).exists)
             launch(t, 'Main chat')
-            assert (home / 'terminal-started').exists()
+            t.wait((home / 'terminal-started').exists)
             saved = chats(home)
             if case not in ('separate', 'overlay'):
                 for key, tid in switches.items():
@@ -178,7 +197,7 @@ def terminal_family(case):
                         assert 'Review chat' in scroll_pages(t, 0, 'Stop session')
                     assert not mutations(home) and not (home / 'terminal-closed').exists()
                     t.send(b'\t\r')
-            activity_result(t, 'Stopped Main chat')
+            expect_stop_row(t, home.name, 'Stopped', activity=True)
             assert (home / 'terminal-closed').exists() and not state(home)['loaded']
             if case == 'separate':
                 t.expect('Activity panel (1)')
@@ -200,7 +219,7 @@ def terminal_family(case):
             stop_terminal_host()
 
 
-agent_cases = ('idle', 'running', 'waiting', 'command', 'workspace-menu', 'workspace-shortcut')
+agent_cases = ('idle', 'running', 'waiting', 'command', 'partial', 'workspace-menu', 'workspace-shortcut')
 terminal_cases = ('overlay', 'separate', 'two', 'three', 'work', 'membership', 'joining')
 for scenario in sys.argv[2:] or (*agent_cases, *terminal_cases):
     if scenario in agent_cases:
