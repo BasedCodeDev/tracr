@@ -61,6 +61,21 @@ impl CachedContent {
     }
 }
 
+// Live titles and activity metadata can change between polls without changing history.
+fn same_history(a: &SessionSummary, b: &SessionSummary) -> bool {
+    a.key == b.key
+        && ((a.created_at == b.created_at && a.updated_at == b.updated_at)
+        // Codex can stamp both times with the poll time for a live thread
+        // without saved turns. Neither timestamp then identifies a new turn.
+        || (a.key.provider.0 == "codex" && a.created_at == a.updated_at && b.created_at == b.updated_at))
+}
+
+impl CachedContent {
+    pub(crate) fn current_for(&self, session: &SessionSummary) -> bool {
+        same_history(&self.session, session)
+    }
+}
+
 pub(crate) fn extract_turns(value: &Value) -> Result<Vec<Content>, ProviderError> {
     let turns = value
         .as_array()
@@ -148,7 +163,7 @@ pub fn excerpt(browser: &Browser, session: &SessionSummary, query: &str) -> Opti
     let cached = browser
         .search_cache
         .get(&session.key)
-        .filter(|c| c.session == *session)?;
+        .filter(|c| c.current_for(session))?;
     let terms: Vec<_> = query.split_whitespace().map(str::to_lowercase).collect();
     for item in cached.content.as_ref().ok()? {
         let chars: Vec<char> = item.text.chars().collect();
@@ -218,13 +233,20 @@ impl Search {
         active: bool,
         scope: Scope<'_>,
     ) -> bool {
-        let candidates = if active && !browser.loading() {
+        let mut candidates = if active && !browser.loading() {
             browser.search_results_in("", scope)
         } else {
             Vec::new()
         };
         let mut changed = false;
-        if self.generation != browser.generation || candidates != self.candidates {
+        candidates.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+        if self.generation != browser.generation
+            || candidates.len() != self.candidates.len()
+            || !candidates
+                .iter()
+                .zip(&self.candidates)
+                .all(|(a, b)| same_history(a, b))
+        {
             self.cancel();
             self.generation = browser.generation;
             self.candidates = candidates;
@@ -242,7 +264,7 @@ impl Search {
                         browser
                             .search_cache
                             .get(&s.key)
-                            .is_none_or(|c| c.session != **s)
+                            .is_none_or(|c| !c.current_for(s))
                     })
                     .cloned()
                     .collect();
@@ -321,7 +343,7 @@ pub(crate) fn pending_in(browser: &Browser, scope: Scope<'_>) -> bool {
         browser
             .search_cache
             .get(&s.key)
-            .is_none_or(|c| c.session != *s)
+            .is_none_or(|c| !c.current_for(s))
     })
 }
 
@@ -333,31 +355,25 @@ pub(crate) fn progress_in(browser: &Browser, scope: Scope<'_>) -> String {
     let sessions = browser.search_results_in("", scope);
     let mut done = 0;
     let mut errors = 0;
-    let mut first_error = None;
     for session in &sessions {
+        // Report the last completed check while a newer revision is being read.
+        // Its replacement updates the outcome atomically; refresh clears both.
         if let Some(cached) = browser
             .search_cache
             .get(&session.key)
-            .filter(|c| c.session == *session)
+            .filter(|c| c.session.created_at == session.created_at || c.current_for(session))
         {
             done += 1;
-            if let Err(error) = &cached.content {
+            if cached.content.is_err() {
                 errors += 1;
-                first_error.get_or_insert(error);
             }
         }
     }
-    let suffix = first_error
-        .map(|e| {
-            format!(
-                " · {errors} unavailable: {}",
-                crate::browser::safe_text(e)
-                    .chars()
-                    .take(100)
-                    .collect::<String>()
-            )
-        })
-        .unwrap_or_default();
+    let suffix = if errors > 0 {
+        format!(" · {errors} unavailable")
+    } else {
+        String::new()
+    };
     format!("Content: {done}/{} checked{suffix}", sessions.len())
 }
 
@@ -485,6 +501,24 @@ mod tests {
         assert!(browser.search_cache.is_empty());
     }
     #[test]
+    fn progress_keeps_the_previous_outcome_during_revalidation() {
+        let s = session("unavailable", "/project");
+        let mut browser = browser(vec![s.clone()]);
+        let mut previous = s.clone();
+        previous.title = "Earlier title".into();
+        let mut cached = CachedContent::new(previous, Err("unavailable".into()));
+        assert!(cached.current_for(&s));
+        cached.session.updated_at -= 1;
+        assert!(!cached.current_for(&s));
+        browser.search_cache.insert(s.key.clone(), cached);
+        assert!(pending(&browser));
+        assert_eq!(progress(&browser), "Content: 1/1 checked · 1 unavailable");
+        cache(&mut browser, &s, "readable");
+        assert!(!pending(&browser));
+        assert_eq!(progress(&browser), "Content: 1/1 checked");
+    }
+
+    #[test]
     fn terms_can_span_messages_and_metadata_and_excerpt_is_safe() {
         let a = session("id", "/sysadmin");
         let mut browser = browser(vec![a.clone()]);
@@ -515,6 +549,40 @@ mod tests {
         assert!(!snippet.contains('\u{1b}'));
         assert!(snippet.contains("AltTab"));
     }
+    #[tokio::test]
+    async fn polling_an_unavailable_thread_with_advancing_timestamps_keeps_progress_stable() {
+        let mut browser = browser(vec![]);
+        let mut search = Search::default();
+        let mut row = session("live", "/project");
+        for timestamp in [101, 103, 105] {
+            row.created_at = timestamp;
+            row.updated_at = timestamp;
+            browser.apply(Update::StandaloneLive {
+                generation: 0,
+                source: 0,
+                poll_started: std::time::Instant::now(),
+                threads: [(
+                    row.key.clone(),
+                    (crate::domain::RuntimeStatus::Running, Some(row.clone())),
+                )]
+                .into(),
+                waiting: Default::default(),
+            });
+            if timestamp == 101 {
+                browser.search_cache.insert(
+                    row.key.clone(),
+                    CachedContent::new(row.clone(), Err("thread not loaded".into())),
+                );
+            }
+            assert_eq!(search.tick(&mut browser, true), timestamp == 101);
+            assert!(!pending(&browser));
+            assert_eq!(progress(&browser), "Content: 1/1 checked · 1 unavailable");
+        }
+        let mut saved = row.clone();
+        saved.updated_at += 1;
+        assert!(!same_history(&row, &saved));
+    }
+
     #[tokio::test]
     async fn scoped_deep_search_schedules_only_sessions_in_its_active_scope() {
         let exact = session("exact", "/project");

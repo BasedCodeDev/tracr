@@ -1422,7 +1422,7 @@ impl Browser {
                         let content = if deep {
                             self.search_cache
                                 .get(&s.key)
-                                .filter(|c| &c.session == *s)
+                                .filter(|c| c.current_for(s))
                                 .map(|c| c.searchable.as_str())
                                 .unwrap_or("")
                         } else {

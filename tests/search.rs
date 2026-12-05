@@ -32,6 +32,8 @@ for line in sys.stdin:
   assert p['itemsView']=='full'
   if mode=='fallback':
    print(json.dumps({'id':r['id'],'error':{'code':-32601,'message':'Method not found'}}),flush=True); continue
+  if mode=='unloaded':
+   print(json.dumps({'id':r['id'],'error':{'code':-32600,'message':'thread not loaded: '+p['threadId']}}),flush=True); continue
   if mode=='failure':
    print(json.dumps({'id':r['id'],'error':{'code':-32000,'message':'Unreadable history'}}),flush=True); continue
   if mode=='oversize':
@@ -50,7 +52,9 @@ for line in sys.stdin:
 }
 #[tokio::test]
 async fn paginated_history_and_unsupported_method_fallback_are_read_only() {
-    for mode in ["pages", "fallback", "repeat", "failure", "oversize"] {
+    for mode in [
+        "pages", "fallback", "unloaded", "repeat", "failure", "oversize",
+    ] {
         let root = tempfile::tempdir().unwrap();
         let binary = fake(root.path(), mode);
         let provider = CodexProvider::connect(
@@ -68,7 +72,7 @@ async fn paginated_history_and_unsupported_method_fallback_are_read_only() {
             assert_eq!(content.len(), 2);
             assert_eq!(content[0].kind, ContentKind::User);
             assert_eq!(content[1].text, "Ninja One");
-        } else if mode == "fallback" {
+        } else if matches!(mode, "fallback" | "unloaded") {
             assert_eq!(content.unwrap().len(), 1);
         } else {
             assert!(content.is_err(), "{mode}");
@@ -77,7 +81,10 @@ async fn paginated_history_and_unsupported_method_fallback_are_read_only() {
         let requests = std::fs::read_to_string(root.path().join("requests")).unwrap();
         assert!(!requests.contains("thread/resume"));
         assert!(!requests.contains("turn/start"));
-        assert_eq!(requests.contains("thread/read"), mode == "fallback");
+        assert_eq!(
+            requests.contains("thread/read"),
+            matches!(mode, "fallback" | "unloaded")
+        );
     }
 }
 
