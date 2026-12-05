@@ -22,7 +22,7 @@ pub(crate) struct Palette {
 
 pub(crate) const LAVENDER: Color = Color::Rgb(190, 160, 255);
 pub(crate) const VIOLET: Color = Color::Rgb(112, 70, 173);
-const INDICATOR_PERIOD: Duration = Duration::from_millis(2400);
+const INDICATOR_PERIOD: Duration = Duration::from_millis(2080);
 const INDICATOR_FRAME: Duration = Duration::from_millis(80);
 const IDLE_YELLOW: Rgb = [255, 255, 170];
 pub(crate) const IDLE_COLOR: Color = Color::Rgb(IDLE_YELLOW[0], IDLE_YELLOW[1], IDLE_YELLOW[2]);
@@ -152,7 +152,7 @@ impl ActivityAnimation {
                         unreachable!()
                     };
                     let target = if cell.fg == LAVENDER { 255 } else { 0 };
-                    let tint = |v| interpolate_channel(v, target, 0.25 * intensity);
+                    let tint = |v| interpolate_channel(v, target, 0.32 * intensity);
                     cell.fg = Color::Rgb(tint(r), tint(g), tint(b));
                     visible = true;
                 }
@@ -303,16 +303,16 @@ mod tests {
     fn indicator_pulse_preserves_the_glyph_and_stops_when_hidden() {
         let start = Instant::now();
         for (base, peak) in [
-            (LAVENDER, Color::Rgb(206, 184, 255)),
-            (VIOLET, Color::Rgb(84, 53, 130)),
+            (LAVENDER, Color::Rgb(211, 190, 255)),
+            (VIOLET, Color::Rgb(76, 48, 118)),
         ] {
             let animation = ActivityAnimation::default();
             animation.set_palette(Some(Palette { green: None }));
             let mut terminal = Terminal::new(TestBackend::new(2, 1)).unwrap();
             for (ms, symbol, expected, scheduled) in [
                 (0, "↗", base, true),
-                (1200, "↗", peak, true),
-                (2400, "↗", base, true),
+                (1040, "↗", peak, true),
+                (2080, "↗", base, true),
                 (2500, "x", base, false),
             ] {
                 terminal
