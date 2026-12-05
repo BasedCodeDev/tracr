@@ -15,6 +15,7 @@ pub(super) enum Target {
     TerminalRow(u64),
     CreateSession(FolderFilter),
     Folder(FolderFilter),
+    Project(PathBuf),
     FolderTerminals(PathBuf),
     Child(FolderFilter, SessionKey),
     Disclosure(FolderFilter),
@@ -66,6 +67,7 @@ pub(super) enum Surface {
     WorkingChanges,
     Bindings,
     Folders,
+    Projects,
     Git,
     Sessions,
     Menu,
@@ -606,6 +608,10 @@ impl Router {
                         t == target && at.elapsed() <= Duration::from_millis(400)
                     })
                 {
+                    if matches!(target, Target::Project(_)) {
+                        super::project_filter::activate(browser, view);
+                        return Some(Action::Continue);
+                    }
                     return Some(super::handle_mapped_key(
                         browser,
                         view,
@@ -850,6 +856,7 @@ impl Target {
             || matches!(
                 self,
                 Self::CreateSession(_)
+                    | Self::Project(_)
                     | Self::FolderTerminals(_)
                     | Self::Disclosure(_)
                     | Self::GitPane
@@ -867,7 +874,8 @@ impl Target {
 fn select_target(target: &Target, browser: &mut Browser, view: &mut View) -> bool {
     let drawer = match target {
         Target::Session(_) | Target::TerminalRow(_) | Target::CreateSession(_) => Some(false),
-        Target::Folder(_)
+        Target::Project(_)
+        | Target::Folder(_)
         | Target::FolderTerminals(_)
         | Target::Child(..)
         | Target::Disclosure(_)
@@ -949,10 +957,24 @@ fn select_target(target: &Target, browser: &mut Browser, view: &mut View) -> boo
             view.session_create_folder = None;
             view.selected_session_terminal = Some(*id)
         }
+        Target::Project(path) => {
+            if !view.project_filter.active()
+                || !browser
+                    .project_results(&view.project_filter.query)
+                    .iter()
+                    .any(|row| &row.root == path)
+            {
+                return false;
+            }
+            view.project_filter.selected = Some(path.clone());
+        }
         Target::Folder(_)
         | Target::FolderTerminals(_)
         | Target::Child(..)
         | Target::Disclosure(_) => {
+            if view.project_filter.active() {
+                return false;
+            }
             view.folder_rows_snapshot = None;
             let wanted = match target {
                 Target::Disclosure(f) => Target::Folder(f.clone()),
@@ -1070,6 +1092,50 @@ mod tests {
             .draw(|frame| draw_frame(frame, browser, view, &mut hits))
             .unwrap();
         hits
+    }
+
+    #[test]
+    fn project_click_highlights_and_double_click_selects_the_root() {
+        let mut browser = entry_fixture(1, 1);
+        browser.open_folder("/elsewhere".into());
+        let original = browser.folder.clone();
+        let mut view = View::default();
+        view.show_workspace_tab(0);
+        super::super::handle_key(
+            &mut browser,
+            &mut view,
+            crossterm::event::KeyCode::Char('t').into(),
+        );
+        let mut display = Terminal::new(TestBackend::new(80, 28)).unwrap();
+        let mut router = Router::default();
+        router.publish(render(&mut display, &browser, &view), &mut view);
+        let rect = router
+            .hits
+            .targets
+            .iter()
+            .find(|(_, target)| *target == Target::Project("/tmp".into()))
+            .unwrap()
+            .0;
+        let down = event(Kind::Down(MouseButton::Left), rect.x + 1, rect.y);
+        router.dispatch(down, &mut browser, &mut view);
+        assert_eq!(
+            view.project_filter.selected.as_deref(),
+            Some(Path::new("/tmp"))
+        );
+        assert_eq!(browser.folder, original);
+        router.dispatch(
+            event(Kind::Up(MouseButton::Left), down.column, down.row),
+            &mut browser,
+            &mut view,
+        );
+        assert_eq!(
+            router.dispatch(down, &mut browser, &mut view),
+            Some(Action::Continue)
+        );
+        assert_eq!(browser.folder, FolderFilter::Path("/tmp".into()));
+        assert_eq!(view.context(), 0);
+        assert!(!view.project_filter.active());
+        assert!(view.resume_selection.is_none());
     }
 
     #[test]

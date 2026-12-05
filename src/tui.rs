@@ -30,6 +30,7 @@ const TERMINAL_UPDATE_WARNING: &str =
 
 pub(crate) mod bindings;
 pub(crate) mod mouse;
+mod project_filter;
 mod project_transcripts;
 mod session_navigation;
 mod working_changes;
@@ -75,7 +76,7 @@ pub fn relink_error(
         &failure.detail
     };
     let outcome = if needs_recovery {
-        "The folder may already have changed. Close this dialog and press u to inspect/recover the operation."
+        "The folder may already have changed. Close this dialog and choose Inspect/recover relocation from Actions."
     } else if failure.kind == crate::relocation::FailureKind::PermissionProfile {
         "Its folder was not changed. Your session remains available, but tracr cannot move it with its current permission settings."
     } else {
@@ -165,7 +166,7 @@ fn show_folder_failure(view: &mut View, message: String, recovery: bool) {
             "Folder was not moved"
         };
         let outcome = if recovery {
-            "Files may already be at the destination. Close this dialog and press u to inspect and finish the move."
+            "Files may already be at the destination. Close this dialog and choose Inspect/recover relocation from Actions to finish the move."
         } else {
             "tracr did not move the folder during this attempt."
         };
@@ -645,6 +646,7 @@ pub struct View {
     #[doc(hidden)]
     pub open_sessions: Option<OpenSessionPicker>,
     pub folder_navigation: FolderNavigation,
+    pub project_filter: project_filter::Filter,
     /// Scoped to the displayed frame and its next input; cleared before updates.
     #[doc(hidden)]
     pub folder_rows_snapshot: Option<std::rc::Rc<Vec<FolderPaneRow>>>,
@@ -769,6 +771,7 @@ impl Default for View {
             actions_hit: Default::default(),
             open_sessions: None,
             folder_navigation: Default::default(),
+            project_filter: Default::default(),
             checkout_preview: Default::default(),
             folder_rows_snapshot: Default::default(),
             browser_rows: Default::default(),
@@ -1172,6 +1175,9 @@ impl View {
     }
 
     fn show_workspace_tab(&mut self, tab: usize) {
+        if tab != 0 {
+            self.project_filter = Default::default();
+        }
         self.drawer_open = true;
         self.select_dialog_area(true);
         self.tree_over_git = tab == 0 && self.content_tab() == 2;
@@ -1357,6 +1363,7 @@ impl View {
             }
             None if self.git_details_focused => return None,
             None => match self.context() {
+                0 if self.project_filter.active() => Surface::Projects,
                 0 => Surface::Folders,
                 1 => Surface::Sessions,
                 _ => Surface::Git,
@@ -1587,7 +1594,15 @@ fn panel_layout(
     }
     let mut area = area;
     if view.context() == 0 {
-        let rows = view.folder_rows(browser).len().saturating_add(2);
+        let rows = if view.project_filter.active() {
+            browser
+                .project_results(&view.project_filter.query)
+                .len()
+                .max(1)
+        } else {
+            view.folder_rows(browser).len()
+        }
+        .saturating_add(2);
         // The frame needs three lines to show even one selectable directory.
         let height = (area.height / 2)
             .max(3)
@@ -1974,7 +1989,17 @@ fn draw_action_hint(frame: &mut Frame<'_>, area: Rect, terminal: bool, git: bool
     } else {
         view.bindings.hint("actions.open", "?")
     };
-    let full = format!(" {short} {} ", if terminal { "Browser" } else { "Actions" });
+    let short = if project_filter::focused(view) {
+        bindings::folder_shortcuts(&short)
+    } else {
+        short
+    };
+    let label = if terminal { "Browser" } else { "Actions" };
+    let full = if short.is_empty() {
+        format!(" {label} ")
+    } else {
+        format!(" {short} {label} ")
+    };
     let hint = if available >= full.len() as u16 {
         full.as_str()
     } else {
@@ -4138,6 +4163,7 @@ pub struct MenuEntry {
     pub label: &'static str,
 }
 fn open_help(browser: &Browser, view: &mut View) {
+    view.project_filter = Default::default();
     view.help = false;
     let entries = menu_entries(browser, view);
     view.help_selected = entries
@@ -4628,6 +4654,11 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
         }
     });
     entries.extend(navigation_entries);
+    if view.context() == 0 && !view.workspace_actions_focused() {
+        for entry in &mut entries {
+            entry.shortcut = bindings::folder_shortcuts(&entry.shortcut);
+        }
+    }
     entries
 }
 
@@ -5937,10 +5968,19 @@ fn draw_pane_targets(
     hits: &mut mouse::HitMap,
 ) {
     match pane {
+        0 if view.project_filter.active() => project_filter::draw(frame, area, browser, view, hits),
         0 => {
             let folders = view.folder_rows(browser);
             let selected = view.folder_selection(browser, &folders);
-            let title = folder_title(browser, area.width.saturating_sub(2));
+            let mut title = folder_title(browser, area.width.saturating_sub(2));
+            let hint = " · Type to filter";
+            if project_filter::focused(view)
+                && unicode_width::UnicodeWidthStr::width(title.as_str())
+                    + unicode_width::UnicodeWidthStr::width(hint)
+                    <= usize::from(area.width.saturating_sub(2))
+            {
+                title.push_str(hint);
+            }
             let block = workspace_block(view.context() == 0).title(title);
             let list_body = block.inner(area);
             let visible_rows = usize::from(list_body.height);
@@ -7958,6 +7998,9 @@ pub fn handle_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Acti
         }
         return Action::Continue;
     }
+    if project_filter::input(browser, view, &Event::Key(key)) {
+        return Action::Continue;
+    }
     match view.bindings.translate(browser, view, key) {
         Some(key) => handle_mapped_key(browser, view, key),
         None => Action::Continue,
@@ -9233,6 +9276,7 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
             } else if view.drawer_open {
                 if let Some(focus) = view.actions_focus_mut() {
                     *focus = !*focus;
+                    view.project_filter = Default::default();
                 }
             } else if view.terminals.borrow().active.is_none() {
                 view.show_workspace_tab(0);
@@ -9551,10 +9595,12 @@ pub async fn run_with_browser_settings(
     let recovery = trace.span("ui_recovery_check");
     if let Some((count, folder)) = refresh_recovery(relocation_state.as_deref(), &mut view) {
         if folder {
-            view.message = Some("Unfinished folder move. Press u to inspect/recover.".into());
+            view.message = Some(
+                "Unfinished folder move. Choose Inspect/recover relocation from Actions.".into(),
+            );
         } else if count > 0 {
             view.message = Some(format!(
-                "{count} unfinished relocation(s). Press u to inspect/recover."
+                "{count} unfinished relocation(s). Choose Inspect/recover relocation from Actions."
             ));
         }
     }
@@ -9564,7 +9610,7 @@ pub async fn run_with_browser_settings(
             Ok(Some(journal)) => {
                 view.discard_recovery_root = Some(journal.root().to_owned());
                 view.message = Some(format!(
-                    "Unfinished discard. Press D to review. {}",
+                    "Unfinished discard. Choose Review unfinished discard from Actions. {}",
                     journal.progress()
                 ));
             }
@@ -10029,7 +10075,7 @@ pub async fn run_with_browser_settings(
                             let progress = match pending {
                                 Ok(Some(Some(journal))) => {
                                     view.discard_recovery_root = Some(journal.root().to_owned());
-                                    format!("{} Press D to review remaining cleanup.", journal.progress())
+                                    format!("{} Choose Review unfinished discard from Actions for remaining cleanup.", journal.progress())
                                 }
                                 Ok(_) => {
                                     view.discard_recovery_root = None;
@@ -10367,7 +10413,7 @@ pub async fn run_with_browser_settings(
             let notification_fd = host.borrow().notification_fd();
             if backlogged && notification_fd.is_none() {tokio::time::sleep(wait).await;}
             else if input_reader.poll_with_display(wait, notification_fd, !backlogged)? {
-                let packet=if view.coalesce_navigation() { input_reader.read_navigation()? } else { input_reader.read()? };
+                let packet=if view.coalesce_navigation() { input_reader.read_list_navigation(!project_filter::focused(&view))? } else { input_reader.read()? };
                 let mut incoming = packet.event;
                 if view.workspace_input(&browser, &incoming) {
                     idle.wake();
@@ -10388,6 +10434,10 @@ pub async fn run_with_browser_settings(
                     action
                 } else {
                     pointer.clear_click();
+                    if project_filter::input(&mut browser, &mut view, &incoming) {
+                        idle.wake();
+                        continue;
+                    }
                     if matches!(incoming, Event::Key(key)
                         if !matches!(key.code, KeyCode::Enter | KeyCode::Char(' ' | '?'))
                             && !open_sessions_shortcut(&view, key))
@@ -10618,7 +10668,7 @@ pub async fn run_with_browser_settings(
                                 && Some(journal.root()) != selected
                             {
                                 view.message = Some(format!(
-                                    "Press D to review the unfinished discard for {}.",
+                                    "Choose Review unfinished discard from Actions for {}.",
                                     crate::browser::safe_text(&journal.root().display().to_string())
                                 ));
                                 continue;
@@ -12392,9 +12442,10 @@ mod cleanup_tests {
             } else {
                 other.clone()
             });
-            for shortcut in stop {
+            let folders = view.context() == 0;
+            for shortcut in stop.iter().take(if folders { 1 } else { stop.len() }) {
                 assert_eq!(
-                    handle_key(&mut browser, view, shortcut),
+                    handle_key(&mut browser, view, *shortcut),
                     Action::OpenSessionRelease
                 );
                 assert_eq!(
@@ -12403,7 +12454,11 @@ mod cleanup_tests {
                 );
             }
             assert_eq!(
-                handle_key(&mut browser, view, key(KeyCode::Char('i'))),
+                if folders {
+                    choose_action(&mut browser, view, Command::Info)
+                } else {
+                    handle_key(&mut browser, view, key(KeyCode::Char('i')))
+                },
                 Action::Continue
             );
             assert_eq!(view.info.as_ref().unwrap().session.key, selected);
@@ -12420,14 +12475,16 @@ mod cleanup_tests {
                 }
             );
             let entries = menu_entries(&browser, view);
-            assert!(
-                entries
-                    .iter()
-                    .any(|e| e.command == Command::Info && e.shortcut == "i")
-            );
             assert!(entries.iter().any(
-                |e| e.command == Command::ReleaseSession && e.shortcut == STOP_SESSION_SHORTCUT
+                |e| e.command == Command::Info && e.shortcut == if folders { "" } else { "i" }
             ));
+            assert!(entries.iter().any(|e| e.command == Command::ReleaseSession
+                && e.shortcut
+                    == if folders {
+                        "Del"
+                    } else {
+                        STOP_SESSION_SHORTCUT
+                    }));
             assert_eq!(
                 entries
                     .iter()
@@ -12644,7 +12701,7 @@ mod cleanup_tests {
         press(&mut browser, &mut view, KeyCode::Down);
         let selected = &keys[1];
         let expanded = browser.expanded.clone();
-        press(&mut browser, &mut view, KeyCode::Char('h'));
+        press(&mut browser, &mut view, KeyCode::Left);
         assert_eq!(browser.folder, parent);
         assert_eq!(browser.expanded, expanded);
         assert!(view.folder_child(&browser).is_none());
@@ -12822,11 +12879,7 @@ mod cleanup_tests {
         view.help_selected = 0;
         assert_eq!(enter(&mut browser, &mut view), Action::OpenSessionRelease);
         assert_eq!(
-            handle_key(
-                &mut browser,
-                &mut view,
-                KeyEvent::new(KeyCode::Char('U'), KeyModifiers::SHIFT)
-            ),
+            handle_key(&mut browser, &mut view, KeyEvent::from(KeyCode::Delete)),
             Action::OpenSessionRelease,
         );
         press(&mut browser, &mut view, KeyCode::Left);
@@ -12859,6 +12912,15 @@ mod cleanup_tests {
         assert!(!view.coalesce_navigation());
         view.focus = 0;
         assert!(view.coalesce_navigation());
+    }
+
+    fn choose_action(browser: &mut Browser, view: &mut View, command: Command) -> Action {
+        open_help(browser, view);
+        view.help_selected = menu_entries(browser, view)
+            .iter()
+            .position(|entry| entry.command == command)
+            .unwrap();
+        enter(browser, view)
     }
 
     fn folder_view() -> View {
@@ -13381,7 +13443,7 @@ mod cleanup_tests {
     }
 
     #[test]
-    fn folder_new_session_shortcut_and_menu_ignore_session_count() {
+    fn folder_new_session_action_ignores_session_count() {
         for count in 0..=2 {
             let mut browser = entry_fixture(count, 1);
             let mut view = folder_view();
@@ -13389,38 +13451,16 @@ mod cleanup_tests {
                 .into_iter()
                 .find(|entry| entry.command == Command::Create)
                 .unwrap();
-            assert_eq!(entry.shortcut, "n");
+            assert!(entry.shortcut.is_empty());
             assert_eq!(entry.label, "Create new session");
             assert_eq!(
-                handle_key(
-                    &mut browser,
-                    &mut view,
-                    KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE)
-                ),
+                choose_action(&mut browser, &mut view, Command::Create),
                 Action::Continue
             );
             assert_eq!(view.context(), 0);
             assert!(view.drawer_open);
             assert!(view.dialog_area);
             assert_eq!(view.source_control, 2);
-            press(&mut browser, &mut view, KeyCode::Esc);
-            assert_eq!(
-                handle_key(
-                    &mut browser,
-                    &mut view,
-                    KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE)
-                ),
-                Action::Continue
-            );
-
-            press(&mut browser, &mut view, KeyCode::Esc);
-            open_help(&browser, &mut view);
-            view.help_selected = menu_entries(&browser, &view)
-                .iter()
-                .position(|entry| entry.command == Command::Create)
-                .unwrap();
-            assert_eq!(enter(&mut browser, &mut view), Action::Continue);
-            assert!(view.drawer_open);
             assert!(view.new_session_dialog);
             assert_eq!(enter(&mut browser, &mut view), Action::CreateNew(0));
             assert_eq!(view.context(), 0);
@@ -13431,7 +13471,7 @@ mod cleanup_tests {
     fn folder_new_session_selects_source_and_cancels() {
         let mut browser = entry_fixture(2, 2);
         let mut view = folder_view();
-        press(&mut browser, &mut view, KeyCode::Char('n'));
+        choose_action(&mut browser, &mut view, Command::Create);
         assert_eq!(view.source_picker, Some(0));
         assert!(view.drawer_open);
         assert!(view.dialog_area);
@@ -13439,7 +13479,7 @@ mod cleanup_tests {
         press(&mut browser, &mut view, KeyCode::Down);
         assert_eq!(enter(&mut browser, &mut view), Action::CreateNew(1));
 
-        press(&mut browser, &mut view, KeyCode::Char('n'));
+        choose_action(&mut browser, &mut view, Command::Create);
         assert_eq!(
             handle_key(
                 &mut browser,
@@ -13461,7 +13501,7 @@ mod cleanup_tests {
         let mut browser = entry_fixture(1, 1);
         browser.open_folder(root.path().to_owned());
         let mut view = folder_view();
-        press(&mut browser, &mut view, KeyCode::Char('n'));
+        choose_action(&mut browser, &mut view, Command::Create);
         assert_eq!(view.creation_folder.as_deref(), Some(root.path()));
         press(&mut browser, &mut view, KeyCode::Tab);
         enter(&mut browser, &mut view);
@@ -13490,7 +13530,7 @@ mod cleanup_tests {
         assert_eq!(enter(&mut browser, &mut view), Action::CreateNew(0));
         press(&mut browser, &mut view, KeyCode::Esc);
         assert_eq!(browser.folder, FolderFilter::Path(root.path().into()));
-        press(&mut browser, &mut view, KeyCode::Char('n'));
+        choose_action(&mut browser, &mut view, Command::Create);
         assert_eq!(view.creation_folder.as_deref(), Some(root.path()));
     }
 
@@ -13511,11 +13551,7 @@ mod cleanup_tests {
                     .any(|entry| entry.command == Command::Create)
             );
             assert_eq!(
-                handle_key(
-                    &mut browser,
-                    &mut view,
-                    KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE)
-                ),
+                execute_command(Command::Create, &mut browser, &mut view),
                 Action::Continue
             );
             assert!(view.message.is_some());
@@ -15311,79 +15347,75 @@ mod cleanup_tests {
     }
 
     #[test]
-    fn l_expands_without_leaving_drawer_and_left_follows_displayed_parent() {
-        for (left, right) in [
-            (KeyCode::Left, KeyCode::Char('l')),
-            (KeyCode::Char('h'), KeyCode::Char('l')),
-        ] {
-            let mut browser = Browser::new(vec![]);
-            browser.open_folder("/project/child/leaf".into());
-            browser.select_folder(FolderFilter::Path("/project".into()));
-            let mut view = folder_view();
-            let press = |browser: &mut Browser, view: &mut View, code| {
-                handle_key(browser, view, KeyEvent::new(code, KeyModifiers::NONE))
-            };
-            press(&mut browser, &mut view, left);
-            assert!(!browser.expanded.contains(std::path::Path::new("/project")));
-            assert!(
-                browser
-                    .expanded
-                    .contains(std::path::Path::new("/project/child"))
-            );
-            let selected = browser.selected.clone();
-            press(&mut browser, &mut view, right);
-            assert_eq!(browser.folder, FolderFilter::Path("/project".into()));
-            assert!(browser.expanded.contains(std::path::Path::new("/project")));
-            assert_eq!(view.focus, 0);
-            press(&mut browser, &mut view, right);
-            assert_eq!(browser.folder, FolderFilter::Path("/project".into()));
-            assert_eq!(browser.selected, selected);
-            assert_eq!(view.focus, 0);
-            press(&mut browser, &mut view, KeyCode::Down);
-            assert_eq!(browser.folder, FolderFilter::Path("/project/child".into()));
-            press(&mut browser, &mut view, left);
-            assert_eq!(browser.folder, FolderFilter::Path("/project/child".into()));
-            press(&mut browser, &mut view, left);
-            assert_eq!(browser.folder, FolderFilter::Path("/project".into()));
-            browser.open_folder("/project/child/leaf".into());
+    fn expand_action_keeps_drawer_and_left_follows_displayed_parent() {
+        let left = KeyCode::Left;
+        let mut browser = Browser::new(vec![]);
+        browser.open_folder("/project/child/leaf".into());
+        browser.select_folder(FolderFilter::Path("/project".into()));
+        let mut view = folder_view();
+        let press = |browser: &mut Browser, view: &mut View, code| {
+            handle_key(browser, view, KeyEvent::new(code, KeyModifiers::NONE))
+        };
+        press(&mut browser, &mut view, left);
+        assert!(!browser.expanded.contains(std::path::Path::new("/project")));
+        assert!(
             browser
                 .expanded
-                .remove(std::path::Path::new("/project/child/leaf"));
-            press(&mut browser, &mut view, right);
-            assert!(
-                browser
-                    .expanded
-                    .contains(std::path::Path::new("/project/child/leaf"))
-            );
+                .contains(std::path::Path::new("/project/child"))
+        );
+        let selected = browser.selected.clone();
+        execute_command(Command::FolderRight, &mut browser, &mut view);
+        assert_eq!(browser.folder, FolderFilter::Path("/project".into()));
+        assert!(browser.expanded.contains(std::path::Path::new("/project")));
+        assert_eq!(view.focus, 0);
+        execute_command(Command::FolderRight, &mut browser, &mut view);
+        assert_eq!(browser.folder, FolderFilter::Path("/project".into()));
+        assert_eq!(browser.selected, selected);
+        assert_eq!(view.focus, 0);
+        press(&mut browser, &mut view, KeyCode::Down);
+        assert_eq!(browser.folder, FolderFilter::Path("/project/child".into()));
+        press(&mut browser, &mut view, left);
+        assert_eq!(browser.folder, FolderFilter::Path("/project/child".into()));
+        press(&mut browser, &mut view, left);
+        assert_eq!(browser.folder, FolderFilter::Path("/project".into()));
+        browser.open_folder("/project/child/leaf".into());
+        browser
+            .expanded
+            .remove(std::path::Path::new("/project/child/leaf"));
+        execute_command(Command::FolderRight, &mut browser, &mut view);
+        assert!(
+            browser
+                .expanded
+                .contains(std::path::Path::new("/project/child/leaf"))
+        );
+        assert_eq!(view.focus, 0);
+        assert_eq!(
+            browser.folder,
+            FolderFilter::Path("/project/child/leaf".into())
+        );
+        execute_command(Command::FolderRight, &mut browser, &mut view);
+        assert_eq!(view.focus, 0);
+        assert_eq!(
+            browser.folder,
+            FolderFilter::Path("/project/child/leaf".into())
+        );
+        press(&mut browser, &mut view, left);
+        press(&mut browser, &mut view, left);
+        assert_eq!(browser.folder, FolderFilter::Path("/project/child".into()));
+        browser.select_folder(FolderFilter::Path("/".into()));
+        press(&mut browser, &mut view, left);
+        press(&mut browser, &mut view, left);
+        assert_eq!(browser.folder, FolderFilter::Path("/".into()));
+        for filter in [FolderFilter::Unlinked, FolderFilter::Unknown] {
+            browser.select_folder(filter.clone());
+            let expanded = browser.expanded.clone();
+            press(&mut browser, &mut view, left);
+            execute_command(Command::FolderRight, &mut browser, &mut view);
+            assert_eq!(browser.folder, filter);
+            assert_eq!(browser.expanded, expanded);
+            press(&mut browser, &mut view, KeyCode::Enter);
             assert_eq!(view.focus, 0);
-            assert_eq!(
-                browser.folder,
-                FolderFilter::Path("/project/child/leaf".into())
-            );
-            press(&mut browser, &mut view, right);
             assert_eq!(view.focus, 0);
-            assert_eq!(
-                browser.folder,
-                FolderFilter::Path("/project/child/leaf".into())
-            );
-            press(&mut browser, &mut view, left);
-            press(&mut browser, &mut view, left);
-            assert_eq!(browser.folder, FolderFilter::Path("/project/child".into()));
-            browser.select_folder(FolderFilter::Path("/".into()));
-            press(&mut browser, &mut view, left);
-            press(&mut browser, &mut view, left);
-            assert_eq!(browser.folder, FolderFilter::Path("/".into()));
-            for filter in [FolderFilter::Unlinked, FolderFilter::Unknown] {
-                browser.select_folder(filter.clone());
-                let expanded = browser.expanded.clone();
-                press(&mut browser, &mut view, left);
-                press(&mut browser, &mut view, right);
-                assert_eq!(browser.folder, filter);
-                assert_eq!(browser.expanded, expanded);
-                press(&mut browser, &mut view, KeyCode::Enter);
-                assert_eq!(view.focus, 0);
-                assert_eq!(view.focus, 0);
-            }
         }
     }
 
@@ -15559,11 +15591,14 @@ mod cleanup_tests {
     #[test]
     fn recovery_menu_and_shortcut_follow_availability() {
         let mut browser = Browser::new(vec![]);
-        let mut view = folder_view();
         for available in [false, true, false] {
-            view.recovery_available = available;
             for focus in [0, 1] {
-                view.focus = focus;
+                let mut view = if focus == 0 {
+                    folder_view()
+                } else {
+                    View::default()
+                };
+                view.recovery_available = available;
                 assert_eq!(
                     menu_entries(&browser, &view)
                         .iter()
@@ -15572,11 +15607,15 @@ mod cleanup_tests {
                 );
                 assert_eq!(
                     matches!(
-                        handle_key(
-                            &mut browser,
-                            &mut view,
-                            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE)
-                        ),
+                        if focus == 0 && available {
+                            choose_action(&mut browser, &mut view, Command::Recover)
+                        } else {
+                            handle_key(
+                                &mut browser,
+                                &mut view,
+                                KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE),
+                            )
+                        },
                         Action::RecoverRelink
                     ),
                     available
@@ -17100,7 +17139,7 @@ mod action_discovery_tests {
             .iter()
             .position(|entry| entry.command == Command::FolderFocus)
             .unwrap();
-        assert_eq!(reopened[zoom].shortcut, "z");
+        assert!(reopened[zoom].shortcut.is_empty());
         assert_eq!(reopened[zoom].label, "Zoom out of folder");
         let create = reopened
             .iter()
