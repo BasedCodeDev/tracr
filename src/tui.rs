@@ -2758,12 +2758,29 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
             // Commit subjects, session annotations, and labels in very narrow panes can pan.
             let requested = view.history.horizontal.get();
             view.history.clamp_horizontal(width);
+            let working_changes_spans = |anchor, label: &str, checkout: &Path| {
+                let mut spans = view.history.working_changes_spans(anchor, label);
+                if let Some(Ok(counts)) = browser.worktree_status.get(checkout) {
+                    let files = counts.files;
+                    let unit = if files == 1 { "file" } else { "files" };
+                    spans.push(Span::styled(
+                        format!(" · {files} {unit}"),
+                        Style::default().fg(crate::git_render::WORKING_CHANGES_COLOR),
+                    ));
+                }
+                spans
+            };
             let annotation_max = presentation
                 .rows
                 .iter()
                 .filter_map(|row| match row {
-                    Row::WorkingChanges { anchor, label, .. } => Some(
-                        Line::from(view.history.working_changes_spans(*anchor, label))
+                    Row::WorkingChanges {
+                        anchor,
+                        label,
+                        checkout,
+                        ..
+                    } => Some(
+                        Line::from(working_changes_spans(*anchor, label, checkout))
                             .width()
                             .saturating_sub(width),
                     ),
@@ -2810,9 +2827,12 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
                 .map(|(index, row)| {
                     let spans = match row {
                         Row::Graph(i) => view.history.row_spans(&view.history.rows[*i]),
-                        Row::WorkingChanges { anchor, label, .. } => {
-                            view.history.working_changes_spans(*anchor, label)
-                        }
+                        Row::WorkingChanges {
+                            anchor,
+                            label,
+                            checkout,
+                            ..
+                        } => working_changes_spans(*anchor, label, checkout),
                         Row::References { anchor, line } => {
                             let mut spans = view.history.continuation_spans(*anchor);
                             spans.extend(line.spans.iter().cloned());
@@ -11902,11 +11922,12 @@ mod cleanup_tests {
             ..repo.worktrees[1].clone()
         };
         repo.worktrees.push(detached);
-        for path in ["/repo", "/worktree", "/detached"] {
+        for (path, files) in [("/repo", 1), ("/worktree", 2), ("/detached", 1)] {
             browser.worktree_status.insert(
                 path.into(),
                 Ok(Counts {
-                    modified: 1,
+                    files,
+                    modified: files,
                     ..Counts::default()
                 }),
             );
@@ -11978,14 +11999,14 @@ mod cleanup_tests {
                 .collect();
             let row = rendered
                 .iter()
-                .position(|line| line.contains("Working changes · worktree"))
+                .position(|line| line.contains("Working changes · worktree · 2 files"))
                 .unwrap();
             assert!(rendered[row - 2].contains("older"));
             assert!(rendered[row - 1].contains("[feature]"));
             assert!(rendered[row + 1].contains("Waiting session"));
             let detached_row = rendered
                 .iter()
-                .position(|line| line.contains("Working changes · detached"))
+                .position(|line| line.contains("Working changes · detached · 1 file"))
                 .unwrap();
             assert!(rendered[detached_row - 1].contains("[Detached HEAD] /detached"));
             let label_col = unicode_width::UnicodeWidthStr::width(

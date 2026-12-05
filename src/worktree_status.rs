@@ -10,6 +10,7 @@ use tokio::{sync::oneshot, task::JoinHandle};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Counts {
+    pub files: usize,
     pub staged: usize,
     pub modified: usize,
     pub untracked: usize,
@@ -37,9 +38,9 @@ pub(crate) struct StatusRecord<'a> {
     pub source: Option<&'a [u8]>,
 }
 
-pub(crate) fn visit_status(
-    data: &[u8],
-    mut visit: impl FnMut(StatusRecord<'_>) -> Result<(), String>,
+pub(crate) fn visit_status<'a>(
+    data: &'a [u8],
+    mut visit: impl FnMut(StatusRecord<'a>) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut records = data.split(|b| *b == 0).filter(|record| !record.is_empty());
     while let Some(record) = records.next() {
@@ -67,7 +68,9 @@ pub(crate) fn visit_status(
 
 fn parse(data: &[u8]) -> Status {
     let mut counts = Counts::default();
+    let mut paths = BTreeSet::new();
     visit_status(data, |record| {
+        paths.insert(record.path);
         if (record.index, record.worktree) == (b'?', b'?') {
             counts.untracked += 1;
         } else {
@@ -76,6 +79,7 @@ fn parse(data: &[u8]) -> Status {
         }
         Ok(())
     })?;
+    counts.files = paths.len();
     Ok(counts)
 }
 
@@ -388,6 +392,7 @@ mod tests {
         assert_eq!(
             counts,
             Counts {
+                files: 5,
                 staged: 3,
                 modified: 2,
                 untracked: 1
@@ -483,6 +488,7 @@ mod tests {
             &mut browser,
             &linked,
             Counts {
+                files: 1,
                 modified: 1,
                 ..Counts::default()
             },
@@ -519,11 +525,40 @@ mod tests {
             &mut browser,
             &linked,
             Counts {
+                files: 1,
                 staged: 1,
                 ..Counts::default()
             },
         )
         .await;
+        std::fs::write(linked.join("tracked"), "edited again").unwrap();
+        std::fs::create_dir(main.join("nested")).unwrap();
+        for name in ["first", "second"] {
+            std::fs::write(main.join("nested").join(name), "new").unwrap();
+        }
+        assert_eq!(read(&main).await.unwrap().files, 2);
+        assert_eq!(
+            read(&linked).await.unwrap(),
+            Counts {
+                files: 1,
+                staged: 1,
+                modified: 1,
+                untracked: 0,
+            }
+        );
+        git(&linked, &["rm", "--cached", "-f", "tracked"]);
+        assert_eq!(
+            read(&linked).await.unwrap(),
+            Counts {
+                files: 1,
+                staged: 1,
+                modified: 0,
+                untracked: 1,
+            }
+        );
+        for name in ["first", "second"] {
+            std::fs::remove_file(main.join("nested").join(name)).unwrap();
+        }
         git(&linked, &["reset", "--hard", "HEAD"]);
         expect(&mut monitor, &mut browser, &linked, Counts::default()).await;
         let before = crate::git::head(&linked).await.unwrap().oid.unwrap();
@@ -534,6 +569,7 @@ mod tests {
             &mut browser,
             &linked,
             Counts {
+                files: 1,
                 modified: 1,
                 ..Counts::default()
             },
@@ -562,6 +598,7 @@ mod tests {
             &mut browser,
             &main,
             Counts {
+                files: 1,
                 untracked: 1,
                 ..Counts::default()
             },
