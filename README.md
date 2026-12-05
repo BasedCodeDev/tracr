@@ -232,8 +232,9 @@ the Workspace menu with that directory selected for folder-scoped actions. Witho
 Tracr restores the last visited folder. The first launch starts in the current
 directory.
 
-In Folders or the Search results list, press **n** to start a session, even
-when the folder already contains sessions. The **New session** button in Search
+In Folders, choose **Create new session** from Actions. In the Search results
+list, press **n** to start a session. Both work even when the folder already
+contains sessions. The **New session** button in Search
 uses the directory selected in Workspace. The **New session** dialog opens over
 Workspace. Use **Choose folder…** to browse to or enter another existing
 directory, including one that has never appeared in the tree. Cancel returns
@@ -262,7 +263,8 @@ labels in Git history. The main checkout and branches without linked worktrees s
 unmarked. An amber `*` after a checkout or branch name means it has staged,
 unstaged, or untracked changes (ignored files are excluded). This also applies to
 the main checkout. File notifications refresh status without reloading history;
-press `i` on a folder for counts, or view them in session information. Counts can
+select the checkout and choose **Worktree information** from Actions for counts,
+or view them in session information. Counts can
 overlap when a file has both staged and unstaged changes.
 
 Git branches, worktree rows and history update automatically for the active
@@ -293,8 +295,34 @@ tab and row. **Shift+F5** edits the launcher command.
 Click the working path or press **Alt+1** to expand the directory selector.
 The tree sits above Search or Git and scrolls when it reaches half the available
 height. Moving to a directory updates the panel underneath immediately.
-Press **Escape** to fold the tree and return to that panel. Selecting a
+With the filter clear, press **Escape** to fold the tree and return to that panel. Selecting a
 content tab also folds the tree. The path at the top shows the selected checkout.
+
+### Find a project in Folders
+
+With Folders focused, type part of a project name or its local root folder name.
+The first character replaces the tree with matching names and local paths.
+Matching ignores case. For example, a project named `Atlas-API` checked out in
+`~/work/backend` matches both `api` and `back`. Parent paths, branch names and
+session titles do not contribute to a match.
+
+The filter searches beyond the current zoomed folder and includes collapsed branches.
+Each known local Git repository appears once, including repositories with no sessions
+or remote. Its subdirectories and linked worktrees belong to that project. Separate
+clones appear separately. Outside Git, each exact working directory recorded by an
+AI session qualifies as a workspace. Parent and child directories need sessions
+of their own. A workspace with only archived sessions appears when archives are shown.
+
+Use Up and Down to highlight a result. Enter clears the filter and selects its root
+in Folders, even if it has just one session. From there, choose a worktree or session.
+Backspace edits the query. Deleting the last character or pressing Escape restores
+the previous tree and selection. If “No matching projects” appears, Enter does nothing.
+
+Letter keys such as **q**, **j** and **n** type into the filter while Folders has
+focus. To run a command there, clear the filter and press **?** to open Actions,
+then choose the command by name.
+
+### Workspace shortcuts
 
 Workspace has three navigation shortcuts.
 
@@ -312,20 +340,20 @@ available tabs while Alt is held. Tab and Shift+Tab move forward and backward
 through controls within the current tab. Use the arrow keys to select rows.
 An open dialog handles its own keyboard input.
 
-- In Folders, **Right Arrow** expands a collapsed folder with children and keeps
+- In the unfiltered Folders tree, **Right Arrow** expands a collapsed folder with children and keeps
   it selected. Press Right again to focus Search. On a leaf or an aggregate
   row such as Unlinked folders, Right focuses Search immediately. In Git
   Worktrees, Right focuses Search, or commit details in expanded Git history.
 - A plain **backtick** performs the **Escape** action in Workspace and its dialogs. It types a literal backtick in text fields and in the coding terminal. Escape dismisses a child dialog. With a terminal underneath, Escape or **Alt+backtick** closes Workspace and restores terminal input. Reopening Workspace restores the last tab and row.
 
-- In Folders, Up / Down or `k/j` visits every visible folder and open session.
-  Left / `h` selects the owning folder from a session. On a
-  folder header, Left collapses it or selects its parent, and `l` expands it.
+- In the unfiltered Folders tree, Up and Down visit every visible folder and open
+  session. Left selects the owning folder from a session. On a folder header,
+  Left collapses it or selects its parent.
   Right from a session focuses its item in Search when available.
 - On a folder header, Enter opens a sole running session or a sole saved
   session. With multiple choices, focus moves to Search. A new session can
   appear there while Codex is still saving it. Enter starts a new session
-  automatically after discovery confirms the folder is empty. Press **n**
+  automatically after discovery confirms the folder is empty. Choose **Create new session** from Actions
   to start another session.
 - Workspace tab selections and scroll positions survive toggles and terminal resizes.
   Dialogs belong to the area that opened them: toggling preserves unfinished
@@ -389,8 +417,8 @@ An open dialog handles its own keyboard input.
   HEAD commits become available in loaded history.
 - Enter on a Search result resumes it or offers relinking when its folder is missing.
 - `n` in Search: create a new session in the selected folder.
-- `w` (shown and enabled only when the selection supports creation) in Folders or expanded Git history: create a new worktree from checkout HEAD
-  or the selected commit, respectively.
+- In Folders, choose **Create worktree** from Actions to start from checkout HEAD.
+  In expanded Git history, **w** starts from the selected commit when available.
 - `m` in Search: move the selected session. Choose an existing destination,
   press Enter to preview, then Enter again to confirm. Escape cancels before execution. If background
   commands block the move, Tracr lists them and offers **Stop listed commands and
@@ -402,19 +430,20 @@ An open dialog handles its own keyboard input.
   loaded after release, a Retry/Cancel dialog keeps the approved destination.
   Retry repeats all relocation checks; it does not force-detach clients or retry
   automatically. You can retry even if you already closed the client.
-- `u`: inspect/recover an unfinished relocation or folder move. Only shown and enabled
+- Choose **Inspect/recover relocation** from Actions to inspect or recover an unfinished relocation or folder move. Only shown and enabled
   when unfinished work exists. Recovery never recreates the old folder.
 - `/` focuses the search field in Search. Type to filter by title, ID, path,
   provider, or branch. Up and Down move into the results list. Enter or a
   double-click opens the selected result. Ctrl+U clears the query. An empty
   query shows recent sessions within the active scope and archive setting.
 - `i` in Search: open session information; `c` copies it, and Enter/Esc/`i` closes it.
-- `a`: include archived sessions; `r`: refresh.
+- Choose **Show archived sessions** or **Refresh sessions** from Actions. In
+  the Search results list, **a** toggles archives and **r** refreshes.
 - `?`: open the grouped action menu. Up/Down or `j/k` selects a command; Enter
   closes the menu and runs it. Unavailable commands show a reason and remain
   disabled. Esc or `?` closes without changing the browser. Page Up / Page Down move
   one page in the menu. Home / End select the first / last command.
-- `q` or Ctrl-C: quit. While editing search, `q` is text.
+- Ctrl+C quits while browsing. In the Search results list, **q** also quits.
 
 Every search term must match. Folder search includes sessions recorded in
 the selected folder and its subtree. Linked worktrees belong to their owning
@@ -456,9 +485,11 @@ tracr tries to release detached idle sessions while the folder-move dialog is
 open and after you confirm an individual relink. Sessions still attached to another client remain protected;
 close that client and retry. Running or waiting sessions cannot be moved. Session details explain availability.
 
-With an open session selected in Folders, Git, Search, or the **Open sessions** picker, press **Del**, **x**, or **Shift+U** to review stopping it. The panel
-action menus also offer **Stop session…**.
-Use **Shift+U** on a folder header to review stopping the open sessions in
+With an open session selected in Folders, Git, Search, or the **Open sessions**
+picker, press **Del** to review stopping it. In Git, Search and the picker,
+**x** and **Shift+U** also open this review. The panel action menus offer
+**Stop session…**.
+Choose **Stop sessions…** from Actions on a folder header to review stopping the open sessions in
 that folder and its displayed descendants. Saved conversations stay in folder
 history and return to the open lists when reopened.
 
@@ -511,8 +542,8 @@ removes its override and restores the shipped bindings.
 Normal browsing reserves no shortcut footer rows. Feedback, diagnostics, and
 focused-folder status use one row when needed. Press **Ctrl+B** to open Search.
 
-Press **i** on a session in Folders, Git, Search, or the **Open sessions** picker
-to view its information. The panel action menus also offer **Session information**.
+In Folders, select a session and choose **Session information** from Actions.
+In Git, Search, or the **Open sessions** picker, press **i** to view its information.
 Use arrows, PageUp/PageDown, or Home/End to scroll, **c** to copy, and **i**, Enter,
 or Escape to close. Closing information returns to the selected session.
 
@@ -550,11 +581,12 @@ Enter opens the selected session from the list or the **Open sessions** picker.
 
 **Alt+F**, **Tab / Shift+Tab**, **Alt+arrow keys**, and **Alt+Enter** reach Codex
 when coding owns input. Tracr dialogs retain their own Tab navigation.
-In Folders, `z` zooms into the selected folder as the tree root, hiding ancestors
+In Folders, choose **Zoom into selected folder** from Actions to use it as the tree root, hiding ancestors
 and unrelated branches. Its descendants and displayed worktrees remain navigable,
-including worktrees outside that directory. The Folders title shows the focused path. Press `z` in Folders
-again to clear focus without changing the current selection. Navigation outside
-the context through another panel clears focus with a notice.
+including worktrees outside that directory. The Folders title shows the focused
+path. Choose **Zoom out of folder** from Actions to clear focus and keep the
+current selection. Navigation outside the context through another panel clears
+focus with a notice.
 
 Focus is remembered separately for each launch folder (the explicit path, or the
 current directory for plain `tracr`). A new explicit launch path starts focused
@@ -617,8 +649,7 @@ conversation in the same checkout. Groups start expanded. Click the disclosure
 or use **Expand subagents** and **Collapse subagents** in Actions to set the
 group state for this Tracr run.
 
-Select a Codex session and press **Shift+F**, or choose **Fork into worktree**
-from Actions. Choose an existing branch checkout and confirm its path to create
+Select a Codex session and choose **Fork into worktree** from Actions. Choose an existing branch checkout and confirm its path to create
 a new conversation with the original history. In Git Worktrees, detached
 checkouts have their own headings and paths. Select a detached session and
 press **m** to move its conversation to a branch checkout in the same repository.
@@ -936,7 +967,7 @@ to the terminal. When the command fails, Tracr shows the end of its output with
 
 ## Create a Git worktree
 
-In **Folders**, press **w** or choose **Create worktree** from `?` to start from
+In **Folders**, choose **Create worktree** from Actions to start from
 that checkout's HEAD. In expanded **Git history**, use **w** or **Create worktree
 from selected commit** to start from the highlighted commit. Both actions open
 the same dialog and show the source checkout and exact starting commit.
@@ -1024,13 +1055,12 @@ in the dialog. Tracr checks Codex readiness again after those terminals exit.
 If a conversation stays loaded, close its client and choose **Retry**, or choose
 **Release idle conversations** for eligible idle conversations. Review and
 confirm the discard after the blockers clear.
-If cleanup stops partway through, press **D** to review verified progress and
+If cleanup stops partway through, choose **Review unfinished discard** from Actions to review verified progress and
 confirm the remaining cleanup.
 
 ## Move a folder and its sessions
 
-Select an existing folder in the **Folders** pane and press **m**, or choose
-**Move folder** from `?`. Choose a destination folder using the same directory browser as relinking.
+Select an existing folder in the **Folders** pane and choose **Move folder** from Actions. Choose a destination folder using the same directory browser as relinking.
 End the path with `/` to preserve the original folder name: moving `project`
 to `/archive/` produces `/archive/project`. Without a trailing slash, the path
 is the exact new location, so `/archive/renamed` also renames the folder.
@@ -1064,7 +1094,7 @@ are recoverable but are not an atomic transaction across Codex and the filesyste
 Folder failures use the same scrollable error dialog as session relinking.
 Press **c** to copy the complete report, including both paths and all error
 details; Enter or Esc closes it. If interrupted, **Move needs recovery** explains
-the unfinished operation; close the dialog and press **R** to inspect and finish it. Recovery checks directory identities and session
+the unfinished operation. Close the dialog and choose **Inspect/recover relocation** from Actions to inspect and finish it. Recovery checks directory identities and session
 settings before continuing, and refuses conflicting external changes. It does
 not automatically move files back. Folder journals live under tracr's state
 directory in `folder-moves/`, alongside existing single-session journals.
