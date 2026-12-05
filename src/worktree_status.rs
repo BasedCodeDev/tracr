@@ -1,11 +1,11 @@
 //! Debounced, bounded status reads kept independent of history refreshes.
-use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+mod subscriptions;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+use subscriptions::{Mailbox, Targets, WatchSet};
 use tokio::{sync::oneshot, task::JoinHandle};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -102,68 +102,13 @@ pub async fn read(path: &Path) -> Status {
 }
 
 #[derive(Default)]
-struct WatchSet {
-    watcher: Option<RecommendedWatcher>,
-    paths: BTreeSet<PathBuf>,
-}
-
-impl WatchSet {
-    fn reconcile(
-        &mut self,
-        desired: &BTreeSet<PathBuf>,
-        events: Arc<Mutex<BTreeSet<PathBuf>>>,
-    ) -> bool {
-        if desired.is_empty() {
-            *self = Self::default();
-            return false;
-        }
-        if self.watcher.is_none() {
-            self.watcher =
-                notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-                    let mut pending = events.lock().unwrap();
-                    match event {
-                        Ok(event) if !matches!(event.kind, EventKind::Access(_)) => {
-                            if event.need_rescan() {
-                                pending.insert(PathBuf::new());
-                            }
-                            pending.extend(event.paths);
-                            if pending.len() > 1024 {
-                                pending.clear();
-                                pending.insert(PathBuf::new());
-                            }
-                        }
-                        Err(_) => {
-                            pending.insert(PathBuf::new());
-                        }
-                        _ => {}
-                    }
-                })
-                .ok();
-        }
-        let Some(watcher) = &mut self.watcher else {
-            return false;
-        };
-        for path in self.paths.difference(desired) {
-            let _ = watcher.unwatch(path);
-        }
-        self.paths.retain(|path| desired.contains(path));
-        let mut added = false;
-        for path in desired.difference(&self.paths).cloned().collect::<Vec<_>>() {
-            if watcher.watch(&path, RecursiveMode::Recursive).is_ok() {
-                self.paths.insert(path);
-                added = true;
-            }
-        }
-        added
-    }
-}
-
-#[derive(Default)]
 pub struct Monitor {
     watches: WatchSet,
-    watch_update: Option<oneshot::Receiver<(WatchSet, bool)>>,
-    watch_target: BTreeSet<PathBuf>,
-    events: Arc<Mutex<BTreeSet<PathBuf>>>,
+    watch_update: Option<oneshot::Receiver<(WatchSet, BTreeSet<PathBuf>, bool)>>,
+    cancel_update: Option<oneshot::Sender<()>>,
+    watch_target: Targets,
+    rebuild: bool,
+    events: Mailbox,
     roots: BTreeSet<PathBuf>,
     fallback: Option<Instant>,
     pending: BTreeMap<PathBuf, Instant>,
@@ -172,13 +117,17 @@ pub struct Monitor {
 }
 impl Monitor {
     pub fn sync(&mut self, browser: &mut crate::browser::Browser) {
-        let roots: BTreeSet<_> = browser
+        let desired: Targets = browser
             .repositories
-            .values()
-            .flat_map(|r| &r.worktrees)
-            .filter(|w| !w.bare)
-            .map(|w| w.path.clone())
+            .iter()
+            .flat_map(|(common, repo)| {
+                repo.worktrees
+                    .iter()
+                    .filter(|w| !w.bare)
+                    .map(move |w| (w.path.clone(), common.clone()))
+            })
             .collect();
+        let roots: BTreeSet<_> = desired.keys().cloned().collect();
         let now = Instant::now();
         for root in self.roots.difference(&roots) {
             if let Some(task) = self.tasks.remove(root) {
@@ -189,62 +138,69 @@ impl Monitor {
         for root in roots.difference(&self.roots) {
             self.pending.insert(root.clone(), now);
         }
-        let desired: BTreeSet<_> = roots
-            .iter()
-            .cloned()
-            .chain(browser.repositories.keys().cloned())
-            .collect();
+        if self.generation != Some(browser.git_generation) {
+            self.generation = Some(browser.git_generation);
+            self.rebuild = true;
+            self.pending
+                .extend(roots.iter().map(|root| (root.clone(), now)));
+        }
         if let Some(result) = self.watch_update.as_mut().map(oneshot::Receiver::try_recv) {
             match result {
-                Ok((watches, added)) => {
+                Ok((watches, dirty, complete)) => {
                     self.watch_update = None;
                     self.watches = watches;
-                    if added {
-                        // A change between the first status read and subscription may have been missed.
+                    if !complete {
+                        self.fallback.get_or_insert(now + Duration::from_secs(5));
+                    }
+                    for root in dirty.intersection(&roots) {
                         self.pending
-                            .extend(roots.iter().map(|root| (root.clone(), now)));
+                            .entry(root.clone())
+                            .or_insert(now + Duration::from_millis(300));
                     }
                 }
-                Err(oneshot::error::TryRecvError::Closed) => self.watch_update = None,
+                Err(oneshot::error::TryRecvError::Closed) => {
+                    self.watch_update = None;
+                    self.rebuild = true;
+                }
                 Err(oneshot::error::TryRecvError::Empty) => {}
             }
         }
-        if self.watch_update.is_none() && self.watches.paths == desired {
-            self.fallback = None;
-        }
-        let retry_due = self.fallback.is_some_and(|due| now >= due);
-        if retry_due {
-            for root in &roots {
-                self.pending.entry(root.clone()).or_insert(now);
-            }
-            self.fallback = Some(now + Duration::from_secs(5));
-        }
-        if self.watch_update.is_none()
-            && self.watches.paths != desired
-            && (self.watch_target != desired || self.fallback.is_none() || retry_due)
-        {
-            self.watch_target = desired.clone();
-            self.fallback.get_or_insert(now + Duration::from_secs(5));
-            let mut watches = std::mem::take(&mut self.watches);
-            let events = self.events.clone();
-            let (tx, rx) = oneshot::channel();
-            // notify waits for recursive directory registration to finish. Keep
-            // that wait off both the UI and the async runtime's shutdown path.
-            if std::thread::Builder::new()
-                .name("tracr-worktree-watches".into())
-                .spawn(move || {
-                    let added = watches.reconcile(&desired, events);
-                    let _ = tx.send((watches, added));
-                })
-                .is_ok()
-            {
-                self.watch_update = Some(rx);
-            }
-        }
-        if self.generation != Some(browser.git_generation) {
-            self.generation = Some(browser.git_generation);
-            for root in &roots {
-                self.pending.insert(root.clone(), now);
+        if self.watch_update.is_none() {
+            let events = std::mem::take(&mut *self.events.lock().unwrap());
+            let rebuild = self.rebuild
+                || desired != self.watch_target
+                || self.fallback.is_some_and(|due| now >= due);
+            if rebuild || !events.is_empty() {
+                self.rebuild = false;
+                if rebuild {
+                    self.fallback = None;
+                }
+                self.watch_target = desired.clone();
+                let mut watches = std::mem::take(&mut self.watches);
+                let mailbox = self.events.clone();
+                let (tx, rx) = oneshot::channel();
+                let (cancel, cancelled) = oneshot::channel();
+                let runtime = tokio::runtime::Handle::current();
+                // Native directory registration can block. Keep it off the UI
+                // and runtime threads while using the shared bounded Git reader.
+                if std::thread::Builder::new()
+                    .name("tracr-worktree-watches".into())
+                    .spawn(move || {
+                        let (dirty, complete) = runtime.block_on(async {
+                            tokio::select! {
+                                _ = cancelled => (BTreeSet::new(), false),
+                                result = watches.update(&desired, events, rebuild, mailbox) => result,
+                            }
+                        });
+                        let _ = tx.send((watches, dirty, complete));
+                    })
+                    .is_ok()
+                {
+                    self.watch_update = Some(rx);
+                    self.cancel_update = Some(cancel);
+                } else {
+                    self.fallback = Some(now + Duration::from_secs(5));
+                }
             }
         }
         self.roots = roots;
@@ -262,36 +218,6 @@ impl Monitor {
         let previous_count = browser.worktree_status.len();
         self.sync(browser);
         let now = Instant::now();
-        let events = std::mem::take(&mut *self.events.lock().unwrap());
-        for event in events {
-            let metadata = browser
-                .repositories
-                .keys()
-                .find(|common| event.starts_with(common));
-            if let Some(common) = metadata {
-                let relative = event.strip_prefix(common).unwrap();
-                if relative
-                    .components()
-                    .any(|c| matches!(c.as_os_str().to_str(), Some("objects" | "logs")))
-                    || event.extension().is_some_and(|e| e == "lock")
-                {
-                    continue;
-                }
-            }
-            for root in &self.roots {
-                let same_repo = metadata.is_some_and(|id| {
-                    browser.repositories[id]
-                        .worktrees
-                        .iter()
-                        .any(|w| &w.path == root)
-                });
-                if event.as_os_str().is_empty() || event.starts_with(root) || same_repo {
-                    self.pending
-                        .entry(root.clone())
-                        .or_insert(now + Duration::from_millis(300));
-                }
-            }
-        }
         let finished: Vec<_> = self
             .tasks
             .iter()
@@ -359,7 +285,10 @@ impl Monitor {
         changed
     }
     pub async fn shutdown(&mut self) {
-        self.watch_update = None;
+        self.cancel_update.take();
+        if let Some(update) = self.watch_update.take() {
+            let _ = update.await;
+        }
         self.watches = WatchSet::default();
         self.watch_target.clear();
         self.fallback = None;
@@ -448,8 +377,10 @@ mod tests {
             ],
         );
         let repository = crate::git::discover(&main).await.unwrap();
-        let watch_target =
-            BTreeSet::from([main.clone(), linked.clone(), repository.common_dir.clone()]);
+        let watch_target = Targets::from([
+            (main.clone(), repository.common_dir.clone()),
+            (linked.clone(), repository.common_dir.clone()),
+        ]);
         let mut browser = crate::browser::Browser::new(vec![]);
         browser
             .repositories
@@ -477,12 +408,20 @@ mod tests {
         let (subscribed, registering) = oneshot::channel();
         monitor.watch_update = Some(registering);
         monitor.watch_target = watch_target.clone();
+        monitor.generation = Some(browser.git_generation);
         expect(&mut monitor, &mut browser, &linked, Counts::default()).await;
         std::fs::write(linked.join("tracked"), "edited").unwrap();
         let mut watches = WatchSet::default();
-        let added = watches.reconcile(&watch_target, monitor.events.clone());
-        assert!(added);
-        assert!(subscribed.send((watches, added)).is_ok());
+        let (dirty, complete) = watches
+            .update(
+                &watch_target,
+                subscriptions::Events::new(),
+                true,
+                monitor.events.clone(),
+            )
+            .await;
+        assert!(complete);
+        assert!(subscribed.send((watches, dirty, complete)).is_ok());
         expect(
             &mut monitor,
             &mut browser,
@@ -536,7 +475,20 @@ mod tests {
         for name in ["first", "second"] {
             std::fs::write(main.join("nested").join(name), "new").unwrap();
         }
-        assert_eq!(read(&main).await.unwrap().files, 2);
+        expect(
+            &mut monitor,
+            &mut browser,
+            &main,
+            Counts {
+                files: 2,
+                untracked: 2,
+                ..Counts::default()
+            },
+        )
+        .await;
+        let revision = browser.worktree_status_revision(&main);
+        std::fs::write(main.join("nested/first"), "new contents").unwrap();
+        expect_revision(&mut monitor, &mut browser, &main, revision).await;
         assert_eq!(
             read(&linked).await.unwrap(),
             Counts {

@@ -230,6 +230,37 @@ async fn read_input(path: &Path, args: &[&str], input: Option<Vec<u8>>) -> Resul
     checked_output(output, false)
 }
 
+/// Ask Git about checkout-relative paths, including directory-only patterns.
+/// A ./ prefix protects filenames that begin with pathspec magic.
+pub(crate) async fn ignored_paths(
+    root: &Path,
+    paths: &[PathBuf],
+    no_index: bool,
+) -> Result<std::collections::BTreeSet<PathBuf>, String> {
+    use std::os::unix::ffi::OsStrExt;
+    if paths.is_empty() {
+        return Ok(Default::default());
+    }
+    let mut input = Vec::new();
+    for path in paths {
+        input.extend_from_slice(b"./");
+        input.extend_from_slice(path.as_os_str().as_bytes());
+        input.push(0);
+    }
+    let mut args = vec!["check-ignore", "-z", "--stdin"];
+    if no_index {
+        args.push("--no-index");
+    }
+    let output = read_output(root, &args, Some(input)).await?;
+    // Exit 1 means none of the supplied paths matched an ignore rule.
+    let bytes = checked_output(output, true)?;
+    Ok(bytes
+        .split(|b| *b == 0)
+        .filter_map(|p| p.strip_prefix(b"./"))
+        .map(path_bytes)
+        .collect())
+}
+
 pub(crate) async fn read_diff(
     path: &Path,
     args: &[&OsStr],
