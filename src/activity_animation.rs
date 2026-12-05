@@ -22,7 +22,7 @@ pub(crate) struct Palette {
 
 pub(crate) const LAVENDER: Color = Color::Rgb(190, 160, 255);
 pub(crate) const VIOLET: Color = Color::Rgb(112, 70, 173);
-const INDICATOR_PERIOD: Duration = Duration::from_millis(2080);
+const INDICATOR_PERIOD: Duration = Duration::from_millis(1040);
 const INDICATOR_FRAME: Duration = Duration::from_millis(80);
 const IDLE_YELLOW: Rgb = [255, 255, 170];
 pub(crate) const IDLE_COLOR: Color = Color::Rgb(IDLE_YELLOW[0], IDLE_YELLOW[1], IDLE_YELLOW[2]);
@@ -311,8 +311,8 @@ mod tests {
             let mut terminal = Terminal::new(TestBackend::new(2, 1)).unwrap();
             for (ms, symbol, expected, scheduled) in [
                 (0, "↗", base, true),
-                (1040, "↗", peak, true),
-                (2080, "↗", base, true),
+                (520, "↗", peak, true),
+                (1040, "↗", base, true),
                 (2500, "x", base, false),
             ] {
                 terminal
