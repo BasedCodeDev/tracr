@@ -262,8 +262,9 @@ Folders, Activity and Search use `⑂` for an open branch and `⑃` for a merged
 branch. In Search, Codex conversations show the checkout branch before the
 working path, for example `⑂ topic · /project/src`. The open-branch icon pulses purple, like the `↪` indicator for a
 session controlled by another view. A dim red `⑃` marks the default branch. When branch status is
-unavailable, Search shows any known branch name. In Folders, linked checkouts use `◇` and the primary checkout shows its
-folder name alone. Git history uses `◇` for linked worktree branch labels.
+unavailable, Search shows any known branch name. When status is unavailable in Folders, linked checkouts
+use `◇` and the primary checkout shows its folder name alone. Git history shows the same branch-status icons inside checked-out local branch labels.
+A linked checkout with unknown status keeps its `◇` marker.
 An amber `*` after a checkout or branch name means it has staged,
 unstaged, or untracked changes (ignored files are excluded). This also applies to
 the main checkout. File notifications refresh status without reloading history;

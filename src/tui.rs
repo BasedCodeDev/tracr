@@ -2874,7 +2874,15 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
                         } => working_changes_spans(*anchor, label, checkout),
                         Row::References { anchor, line } => {
                             let mut spans = view.history.continuation_spans(*anchor);
-                            spans.extend(line.spans.iter().cloned());
+                            spans.extend(line.spans.iter().map(|span| {
+                                if span.content == "⑂"
+                                    && span.style.fg == Some(crate::activity_animation::LAVENDER)
+                                {
+                                    pulsing_indicator(view, "⑂")
+                                } else {
+                                    span.clone()
+                                }
+                            }));
                             spans
                         }
                         Row::Session {
@@ -3461,17 +3469,9 @@ impl OpenSessionPicker {
 }
 
 fn branch_glyph(view: Option<&View>, status: &crate::git::BranchStatus) -> Span<'static> {
-    use crate::git::BranchStatus;
-    match status {
-        BranchStatus::Default => Span::styled(
-            "⑃",
-            Style::default().fg(Color::Red).add_modifier(Modifier::DIM),
-        ),
-        BranchStatus::Merged => Span::raw("⑃"),
-        BranchStatus::Open => {
-            view.map_or_else(|| Span::raw("⑂"), |view| pulsing_indicator(view, "⑂"))
-        }
-    }
+    crate::git_render::branch_glyph(status, |symbol| {
+        view.map_or_else(|| Span::raw(symbol), |view| pulsing_indicator(view, symbol))
+    })
 }
 
 struct SessionCheckout<'a> {
@@ -10582,7 +10582,7 @@ pub async fn run_with_browser_settings(
                 browser.order_worktrees(repository, view.history.revision(), view.history.rows.iter().filter_map(|row| row.oid.as_deref()));
             }
             let displayed_repository = view.history.repository();
-            view.history.set_worktrees(displayed_repository.as_ref().and_then(|id| browser.repositories.get(id)));
+            view.history.set_worktrees(displayed_repository.as_ref().and_then(|id| browser.repositories.get(id)), &browser);
             view.history.set_status(displayed_repository.as_ref().and_then(|id| browser.repositories.get(id)), &browser.worktree_status);
             view.normalize_focus();
             {
@@ -14308,6 +14308,59 @@ mod cleanup_tests {
         assert!(steady.contains("[unattached]"), "{steady}");
     }
 
+    #[tokio::test]
+    async fn git_reference_open_icon_pulses_with_the_current_palette() {
+        use crate::git::{BranchStatus, RefKind, RefLabel};
+        let (mut browser, mut history) = crate::git_sessions::tests::fixture().await;
+        select_git_fixture(&mut browser, "/repo/.git");
+        let repo = browser
+            .repositories
+            .get_mut(Path::new("/repo/.git"))
+            .unwrap();
+        repo.worktrees[1].branch_status = Some(BranchStatus::Open);
+        history.set_worktrees(browser.repositories.get(Path::new("/repo/.git")), &browser);
+        history.set_references(std::collections::BTreeMap::from([(
+            "head".into(),
+            vec![RefLabel {
+                kind: RefKind::Local,
+                name: "feature".into(),
+            }],
+        )]));
+        let mut view = View {
+            history,
+            git_focus: true,
+            drawer_git: true,
+            ..folder_view()
+        };
+        view.activity_animation
+            .set_palette(Some(crate::activity_animation::Palette { green: None }));
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 26)).unwrap();
+        let now = std::time::Instant::now();
+        for (background, base) in [
+            (None, crate::activity_animation::LAVENDER),
+            (Some([240; 3]), crate::activity_animation::VIOLET),
+        ] {
+            view.terminal_background = background;
+            for ms in [0, 520] {
+                terminal
+                    .draw(|frame| {
+                        draw(frame, &browser, &view);
+                        assert!(
+                            view.activity_animation
+                                .finish(frame, now + Duration::from_millis(ms))
+                                .is_some()
+                        );
+                    })
+                    .unwrap();
+                let cells = &terminal.backend().buffer().content;
+                let index = cells.iter().position(|cell| cell.symbol() == "⑂").unwrap();
+                assert_eq!(cells[index].fg == base, ms == 0);
+                assert_eq!(cells[index + 2].symbol(), "f");
+                assert_eq!(cells[index + 2].fg, crate::git_render::BRANCH_COLOR);
+            }
+        }
+    }
+
     #[test]
     fn sessions_create_row_uses_existing_launch_and_preserves_session_navigation() {
         for sources in 1..=2 {
@@ -17828,10 +17881,14 @@ mod graph_viewport_tests {
                 Style::default().fg(Color::Cyan).bg(Color::Rgb(40, 40, 40)),
             ),
             Span::raw("  "),
+            Span::styled("[", Style::default().fg(crate::git_render::BRANCH_COLOR)),
+            branch_glyph(None, &crate::git::BranchStatus::Default),
             Span::styled(
-                "[main] ",
+                " main ",
                 Style::default().fg(crate::git_render::BRANCH_COLOR),
             ),
+            Span::styled("*", Style::default().fg(crate::git_render::DIRTY_COLOR)),
+            Span::styled("] ", Style::default().fg(crate::git_render::BRANCH_COLOR)),
             Span::styled("[remote: origin/main] ", Style::default().fg(Color::Cyan)),
             Span::styled("[tag: v1] ", Style::default().fg(Color::Yellow)),
             Span::raw("long subject 界界"),
@@ -17881,6 +17938,21 @@ mod graph_viewport_tests {
             assert_eq!(buffer[(39, 1)].symbol(), "┃");
             assert!(buffer.content.iter().any(|cell| cell.fg == Color::Cyan));
             if offset == 0 {
+                let icon = buffer
+                    .content
+                    .iter()
+                    .find(|cell| cell.symbol() == "⑃")
+                    .unwrap();
+                assert_eq!(icon.fg, Color::Red);
+                assert!(icon.modifier.contains(Modifier::DIM));
+                assert!(
+                    buffer
+                        .content
+                        .iter()
+                        .any(|cell| cell.symbol() == "*"
+                            && cell.fg == crate::git_render::DIRTY_COLOR)
+                );
+
                 assert!(
                     buffer
                         .content

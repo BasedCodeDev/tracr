@@ -565,6 +565,23 @@ impl Browser {
         }
         self.invalidate_views();
     }
+    pub(crate) fn checkout_branch_status<'a>(
+        &self,
+        repo: &crate::git::Repository,
+        tree: &'a crate::git::Worktree,
+    ) -> Option<&'a crate::git::BranchStatus> {
+        if self.repository_errors.contains_key(&repo.common_dir)
+            || matches!(
+                self.folders.get(&tree.path),
+                Some(FolderStatus::Unlinked | FolderStatus::Inaccessible { .. })
+            )
+        {
+            None
+        } else {
+            tree.branch_status.as_ref()
+        }
+    }
+
     pub fn apply_inventory(
         &mut self,
         generation: u64,
@@ -1673,21 +1690,12 @@ impl Browser {
         let mut checkouts = BTreeMap::new();
         for repo in self.repositories.values() {
             for (index, worktree) in repo.worktrees.iter().enumerate() {
-                let available = !self.repository_errors.contains_key(&repo.common_dir)
-                    && !matches!(
-                        self.folders.get(&worktree.path),
-                        Some(FolderStatus::Unlinked | FolderStatus::Inaccessible { .. })
-                    );
                 checkouts.insert(
                     worktree.path.as_path(),
                     FolderCheckout {
                         repository: repo.common_dir.clone(),
                         linked: index != 0,
-                        status: if available {
-                            worktree.branch_status.clone()
-                        } else {
-                            None
-                        },
+                        status: self.checkout_branch_status(repo, worktree).cloned(),
                     },
                 );
                 if index == 0 {

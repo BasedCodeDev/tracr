@@ -1431,7 +1431,10 @@ pub(crate) mod tests {
             RuntimeStatus::Running,
             3,
         );
-        history.set_worktrees(browser.repositories.get(std::path::Path::new("/repo/.git")));
+        history.set_worktrees(
+            browser.repositories.get(std::path::Path::new("/repo/.git")),
+            &browser,
+        );
         history.set_references(BTreeMap::from([(
             "head".into(),
             [

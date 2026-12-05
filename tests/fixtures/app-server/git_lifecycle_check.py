@@ -93,7 +93,7 @@ os.execv(os.environ['GIT_TEST_REAL'], [os.environ['GIT_TEST_REAL'], *args])
         size = (48, 119) if action in ('presentation', 'follow', 'progressive', 'expansion-quit') else (80, 240)
         config = home / 'config.toml'
         config.write_text('[keybindings]\n"folder.expand" = ["F10"]\n"sessions.refresh" = ["r", "F11"]\n')
-        terminal = Terminal([binary, '--config', str(config), '--codex-home', str(home), '--codex-bin', str(executable), str(linked)],
+        terminal = Terminal([binary, '--config', str(config), '--codex-home', str(home), '--codex-bin', str(executable), str(project if action == 'presentation' else linked)],
                             env, start_tab=None, keep_project_prompt=True, size=size)
         try:
             terminal.expect('╭ Workspace')
@@ -111,18 +111,30 @@ os.execv(os.environ['GIT_TEST_REAL'], [os.environ['GIT_TEST_REAL'], *args])
             if action == 'presentation':
                 terminal.expect('[remote: origin/main]')
                 terminal.expect('[tag: light]'); terminal.expect('[tag: release]')
-                terminal.expect('[HEAD]'); terminal.expect('[◇ feature]')
+                terminal.expect('[HEAD]'); terminal.expect('[⑂ feature]')
                 terminal.send(b'l')
                 terminal.expect_action('Commit information')
                 terminal.send(b'r')
                 terminal.wait(lambda: 'loading more' not in terminal.text())
                 terminal.send(b'f')
                 terminal.expect('[HEAD]')
-                terminal.expect('[HEAD]'); terminal.expect('[◇ feature]')
+                terminal.expect('[HEAD]'); terminal.expect('[⑂ feature]')
+                terminal.expect(f'[⑃ {main_branch}]')
+                author = ('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid')
+                git('-C', str(linked), *author, 'commit', '--allow-empty', '-qm', 'Feature work')
+                git(*author, 'merge', '--no-ff', '-qm', 'Integrate feature', 'feature')
+                terminal.send(b'r')
+                terminal.expect('[⑃ feature]')
+                git('-C', str(linked), *author, 'commit', '--allow-empty', '-qm', 'Reopen feature')
+                terminal.send(b'r')
+                terminal.expect('[⑂ feature]')
+                git('worktree', 'remove', str(linked))
+                terminal.send(b'r')
+                terminal.expect('[feature]')
                 terminal.finish()
                 return
             if action == 'follow':
-                terminal.expect('[HEAD] History 099'); terminal.expect('[◇ feature]')
+                terminal.expect('[HEAD] History 099'); terminal.expect('[⑂ feature]')
                 terminal.send(b'\x1b[A')
                 oid = subprocess.check_output([real_git, '-C', str(project), 'rev-parse', 'HEAD~199'], env=env).decode().strip()[:7]
                 terminal.expect_selected_commit(subprocess.check_output([real_git, '-C', str(project), 'show', '-s', '--format=%s', oid], env=env).decode().strip())
@@ -140,17 +152,17 @@ os.execv(os.environ['GIT_TEST_REAL'], [os.environ['GIT_TEST_REAL'], *args])
                 terminal.send(b'\x1b[A')
                 terminal.workspace_tab('Git')
                 terminal.expect('[HEAD] History 299')
-                terminal.expect(f'[{main_branch}]')
+                terminal.expect(f'[⑃ {main_branch}]')
                 terminal.workspace_tab('Folders')
                 terminal.send(b'\x1b[21~\x1b[B')  # Expand the project and select its linked worktree.
                 terminal.workspace_tab('Git')
                 terminal.expect('[HEAD] History 099')
-                terminal.expect('[◇ feature]')
+                terminal.expect('[⑂ feature]')
                 terminal.finish()
                 return
             if action in ('progressive', 'expansion-quit'):
                 terminal.expect('History 299')
-                terminal.expect('[HEAD]'); terminal.expect('[◇ feature]')
+                terminal.expect('[HEAD]'); terminal.expect('[⑂ feature]')
                 terminal.send(b'\x1b[F')
                 if action == 'expansion-quit':
                     terminal.wait(lambda: bool(list(home.glob('pending-*'))))
@@ -185,7 +197,7 @@ os.execv(os.environ['GIT_TEST_REAL'], [os.environ['GIT_TEST_REAL'], *args])
             if operation:
                 terminal.wait(lambda: bool(list(home.glob('pending-*'))))
             else:
-                terminal.expect('◇ feature')
+                terminal.expect('[⑂ feature]')
                 terminal.expect('Lifecy')
                 terminal.expect_action('Commit information')
                 terminal.workspace_tab('Search')

@@ -24,9 +24,9 @@ with tempfile.TemporaryDirectory(prefix='tracr-dirty-') as directory:
     terminal = Terminal([binary, 'browse', '--fixture', str(fixture), str(project)], env)
     try:
         terminal.workspace_tab('Git')
-        terminal.expect('[main]')
+        terminal.expect('[⑃ main]')
         (project / 'new.txt').write_text('untracked\n')
-        terminal.expect('[main *]')
+        terminal.expect('[⑃ main *]')
         terminal.workspace_tab('Folders')
         terminal.expect('project *')
         terminal.expect_focus('Folders')
@@ -37,9 +37,9 @@ with tempfile.TemporaryDirectory(prefix='tracr-dirty-') as directory:
         git('add', 'new.txt')
         # Read count through a fresh detail view after the status notification.
         terminal.workspace_tab('Git')
-        terminal.wait(lambda: '[main *]' in terminal.text())
+        terminal.wait(lambda: '[⑃ main *]' in terminal.text())
         git('-c', 'user.name=Test', '-c', 'user.email=t@example.invalid', 'commit', '-qm', 'Clean again')
-        terminal.wait(lambda: '[main]' in terminal.text() and '[main *]' not in terminal.text())
+        terminal.wait(lambda: '[⑃ main]' in terminal.text() and '[⑃ main *]' not in terminal.text())
         terminal.workspace_tab('Folders')
         terminal.action('Worktree information')
         terminal.expect('Clean — no uncommitted changes')
