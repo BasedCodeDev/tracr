@@ -8432,7 +8432,7 @@ fn stop_session_key(key: KeyEvent) -> bool {
 }
 
 pub fn handle_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Action {
-    if view.workspace_input(browser, &Event::Key(key)) {
+    if view.workspace_input(browser, &Event::Key(key).into()) {
         return Action::Continue;
     }
     if view.continuation_input(&Event::Key(key)) {
@@ -10884,11 +10884,11 @@ pub async fn run_with_browser_settings(
             if backlogged && notification_fd.is_none() {tokio::time::sleep(wait).await;}
             else if input_reader.poll_with_display(wait, notification_fd, !backlogged)? {
                 let packet=if view.coalesce_navigation() { input_reader.read_list_navigation(!project_filter::focused(&view))? } else { input_reader.read()? };
-                let mut incoming = packet.event;
-                if view.workspace_input(&browser, &incoming) {
+                if view.workspace_input(&browser, &packet) {
                     idle.wake();
                     continue;
                 }
+                let mut incoming = packet.event;
                 if view.continuation_input(&incoming) {
                     idle.wake();
                     continue;
@@ -16556,7 +16556,8 @@ mod cleanup_tests {
                         KeyCode::Modifier(LeftAlt),
                         KeyModifiers::ALT,
                         kind,
-                    )),
+                    ))
+                    .into(),
                 );
                 terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
                 let buf = terminal.backend().buffer();
@@ -16603,6 +16604,57 @@ mod cleanup_tests {
     }
 
     #[test]
+    fn direct_shortcuts_preserve_search_and_respect_unavailable_git_and_dialogs() {
+        let mut browser = Browser::new(vec![]);
+        let mut view = View::default();
+        view.terminals.get_mut().active = Some(7);
+        let direct = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT | KeyModifiers::SHIFT);
+        let selected = crate::domain::SessionKey {
+            provider: crate::domain::ProviderId("codex".into()),
+            source_id: crate::domain::SourceId("fixture".into()),
+            native_id: "second-result".into(),
+        };
+        handle_key(&mut browser, &mut view, direct('3'));
+        assert!(view.terminal_focused());
+        for kind in [KeyEventKind::Release, KeyEventKind::Repeat] {
+            handle_key(
+                &mut browser,
+                &mut view,
+                KeyEvent {
+                    kind,
+                    ..direct('2')
+                },
+            );
+            assert!(view.terminal_focused());
+        }
+        handle_key(&mut browser, &mut view, direct('2'));
+        assert!(view.drawer_open && view.context() == 1);
+        view.search_query = "fixture".into();
+        view.search_selected = Some(selected.clone());
+        view.search_control = 4;
+        handle_key(&mut browser, &mut view, direct('1'));
+        assert_eq!(view.context(), 0);
+        handle_key(&mut browser, &mut view, direct('3'));
+        assert_eq!(view.context(), 0);
+        view.toggle_drawer();
+        for _ in 0..2 {
+            handle_key(&mut browser, &mut view, direct('2'));
+            assert_eq!(view.context(), 1);
+            assert_eq!(view.search_control, 4);
+            assert_eq!(view.search_query, "fixture");
+            assert_eq!(view.search_selected.as_ref(), Some(&selected));
+        }
+        view.help = true;
+        view.toggle_drawer();
+        handle_key(&mut browser, &mut view, direct('1'));
+        assert!(view.drawer_open && view.help);
+        assert_eq!(view.context(), 1);
+        for c in ['1', '2', '3'] {
+            assert!(!view.workspace_input(&browser, &Event::Key(direct(c)).into()));
+        }
+    }
+
+    #[test]
     fn workspace_hints_require_a_standalone_alt_and_clear_on_blur() {
         use crossterm::event::ModifierKeyCode::{LeftAlt, RightAlt};
         let browser = Browser::new(vec![]);
@@ -16614,6 +16666,7 @@ mod cleanup_tests {
                 KeyModifiers::ALT,
                 kind,
             ))
+            .into()
         };
         assert!(!view.show_tab_hints());
         view.workspace_input(&browser, &modifier(LeftAlt, KeyEventKind::Press));
@@ -16623,7 +16676,7 @@ mod cleanup_tests {
         view.workspace_input(&browser, &modifier(RightAlt, KeyEventKind::Release));
         assert!(!view.show_tab_hints());
         view.workspace_input(&browser, &modifier(RightAlt, KeyEventKind::Press));
-        view.workspace_input(&browser, &Event::FocusLost);
+        view.workspace_input(&browser, &Event::FocusLost.into());
         assert!(!view.show_tab_hints());
     }
 

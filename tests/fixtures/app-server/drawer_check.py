@@ -41,7 +41,8 @@ with tempfile.TemporaryDirectory(prefix='tracr-drawer-') as directory:
         t.send(toggle)
         t.send(b'\x1b')
         t.expect_focus('Search')
-        t.workspace_tab('Folders')
+        t.send(b'\x1b1')
+        t.expect_focus('Folders')
         t.send(b'\t\x1b[Z')
         t.expect_focus('Folders')
         t.expect('╭ Workspace')
@@ -85,7 +86,20 @@ with tempfile.TemporaryDirectory(prefix='tracr-drawer-') as directory:
         inputs = root / 'terminal-input.bin'
         t.send(toggle + toggle + b'v')
         t.wait(lambda: inputs.exists() and inputs.read_bytes() == b'v')
+        # Direct entry must consume each shortcut before it can reach the child.
+        for chord, pane in [(b'\x1b!', 'Folders'), (b'\x1b[50;4u', 'Search'),
+                            (b'\x1b[51:163;4u', 'Git Worktrees')]:
+            t.send(chord)
+            t.expect_focus(pane)
+            t.send(chord)
+            t.expect_focus(pane)
+            t.send(toggle)
+            t.wait(lambda: '╭ Workspace' not in t.text())
+        t.send(b'k')
+        t.wait(lambda: inputs.read_bytes() == b'vk')
         t.send(b'\x1b[96;4u')
+        t.expect('╭ Activity panel')
+        t.send(b'\x1b@')
         t.expect('╭ Activity panel')
         assert '╭ Workspace' not in t.text()
         t.send(b'\x1b')
@@ -104,7 +118,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-drawer-') as directory:
         t.send(b'`')
         t.wait(lambda: '╭ Workspace' not in t.text())
         t.send(b'a`')
-        t.wait(lambda: inputs.exists() and inputs.read_bytes() == b'va`')
+        t.wait(lambda: inputs.exists() and inputs.read_bytes() == b'vka`')
         for rows, cols in [(80, 240), (30, 100), (16, 40)]:
             t.resize(rows, cols)
             t.wait(lambda: size()['columns'] == cols and size()['rows'] == rows - 1)
