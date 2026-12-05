@@ -941,7 +941,7 @@ impl Browser {
         self.begin_refresh_after(None);
     }
 
-    fn begin_refresh_after(&mut self, stopped: Option<&SessionKey>) {
+    fn begin_refresh_after(&mut self, stopped: Option<&[SessionKey]>) {
         self.invalidate_catalog();
         self.search_cache.clear();
         self.generation += 1;
@@ -950,14 +950,16 @@ impl Browser {
         for source in &mut self.sources {
             // Preserve partial first-load observations through a cancelled refresh.
             source.committed.append(&mut source.staging);
-            if let Some(key) = stopped {
-                // Keep other Activity rows usable while the new generation is loading.
-                source.live.remove(key);
-                source.live_folders.remove(key);
-                source.live_sessions.remove(key);
-                source.unsaved_live_sessions.remove(key);
-                source.standalone.remove(key);
-                source.standalone_waiting.remove(key);
+            if let Some(keys) = stopped {
+                for key in keys {
+                    // Keep other Activity rows usable while the new generation is loading.
+                    source.live.remove(key);
+                    source.live_folders.remove(key);
+                    source.live_sessions.remove(key);
+                    source.unsaved_live_sessions.remove(key);
+                    source.standalone.remove(key);
+                    source.standalone_waiting.remove(key);
+                }
             } else {
                 source.live.clear();
                 source.live_folders.clear();
@@ -2068,11 +2070,11 @@ impl Discovery {
         self.restart_discovery(browser, None);
     }
 
-    pub(crate) fn refresh_after_stop(&mut self, browser: &mut Browser, stopped: &SessionKey) {
+    pub(crate) fn refresh_after_stop(&mut self, browser: &mut Browser, stopped: &[SessionKey]) {
         self.restart_discovery(browser, Some(stopped));
     }
 
-    fn restart_discovery(&mut self, browser: &mut Browser, stopped: Option<&SessionKey>) {
+    fn restart_discovery(&mut self, browser: &mut Browser, stopped: Option<&[SessionKey]>) {
         for task in self.tasks.drain(..) {
             task.abort();
         }

@@ -2209,12 +2209,14 @@ fn browser_footer(area: Rect, browser: &Browser, view: &View) -> (String, u16) {
             .map(safe_text)
             .unwrap_or_else(|| issues.join(" | "))
     };
-    let message =
-        if view.git_watch_error.is_some() && !message.contains("Git auto-update unavailable") {
-            format!("{} | {message}", issues[0])
-        } else {
-            message
-        };
+    let message = if view.stop_status().is_none()
+        && view.git_watch_error.is_some()
+        && !message.contains("Git auto-update unavailable")
+    {
+        format!("{} | {message}", issues[0])
+    } else {
+        message
+    };
     let height = if view.stop_status().is_some() {
         Paragraph::new(message.as_str())
             .wrap(Wrap { trim: false })
@@ -3261,7 +3263,6 @@ const STOP_SESSION_SHORTCUT: &str = "Del / x / Shift+U";
 
 #[derive(Default)]
 pub struct OpenSessionPicker {
-    next_after_stop: Option<crate::domain::SessionKey>,
     age_deadline: std::cell::Cell<Option<std::time::Instant>>,
     offset: std::cell::Cell<usize>,
     selected: Option<crate::domain::SessionKey>,
@@ -3289,12 +3290,16 @@ impl OpenSessionPicker {
             .unwrap_or(0)
     }
 
-    fn after_stop(&self, rows: &[OpenSessionRow]) -> Option<crate::domain::SessionKey> {
+    fn after_stop(
+        &self,
+        rows: &[OpenSessionRow],
+        stopped: &[crate::domain::SessionKey],
+    ) -> Option<crate::domain::SessionKey> {
         let index = self.selection(rows);
         rows.iter()
             .skip(index + 1)
             .chain(rows.iter().take(index).rev())
-            .find(|row| row.is_open)
+            .find(|row| row.is_open && !stopped.contains(&row.session.key))
             .map(|row| row.session.key.clone())
     }
 
@@ -3512,7 +3517,7 @@ impl OpenSessionPicker {
                     label,
                     enabled: match label {
                         "Close" | "Actions" => true,
-                        "Stop" => rows.get(selected).is_some_and(|row| row.is_open),
+                        "Stop" => rows.get(selected).is_some(),
                         _ => !rows.is_empty(),
                     },
                     primary: label == "Open",
@@ -5326,9 +5331,6 @@ fn unavailable(command: Command, browser: &Browser, view: &View) -> Option<Strin
             .find(|row| Some(&row.session.key) == selected)
         {
             None => Some("Select a session first.".into()),
-            Some(row) if key.code == KeyCode::Delete && !row.is_open => {
-                Some("Session is already closed.".into())
-            }
             _ => None,
         };
     }
@@ -7666,17 +7668,16 @@ fn release_targets(
         let rows = OpenSessionPicker::rows(browser);
         let row = rows
             .get(picker.selection(&rows))
-            .filter(|row| row.is_open)
             .ok_or("Select an open session first.")?;
         return Ok(vec![stop_target(browser, row.session.clone())?.1]);
     }
-    let sessions = browser.open_sessions();
     let key = panel_session_key(browser, view)?;
     if view.context() == 0 && key.is_none() {
         let FolderFilter::Path(root) = &browser.folder else {
             return Err("Select a concrete folder first.".into());
         };
-        let targets: Vec<_> = sessions
+        let targets: Vec<_> = browser
+            .open_sessions()
             .into_iter()
             .filter(|(session, _)| {
                 session
@@ -7692,7 +7693,9 @@ fn release_targets(
             Ok(targets)
         };
     }
-    let session = sessions
+    let session = browser
+        .activity_sessions()
+        .0
         .into_iter()
         .find(|(session, _)| Some(&session.key) == key.as_ref())
         .map(|(session, _)| session)
@@ -8887,7 +8890,7 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
                 return Action::Continue;
             }
             _ if stop_session_key(key) => {
-                if let Some(row) = selected.filter(|row| row.is_open) {
+                if let Some(row) = selected {
                     picker.selected = Some(row.session.key.clone());
                     view.open_sessions = Some(picker);
                     return Action::OpenSessionRelease;
@@ -9721,6 +9724,10 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
         Command::DeleteSession => {}
         Command::ReleaseSession | Command::ReleaseFolderSessions => {
             if let Some(reason) = unavailable(command, browser, view) {
+                view.stop_notice = Some((
+                    reason.clone(),
+                    Some(std::time::Instant::now() + Duration::from_secs(20)),
+                ));
                 view.message = Some(reason);
                 return Action::Continue;
             }
@@ -10401,12 +10408,17 @@ pub async fn run_with_browser_settings(
                 let title = stop.title.clone();
                 view.select_dialog_area(owner);
                 view.stop_notice = Some(match stop.result().await {
-                    Ok(()) => {
+                    Ok(crate::session_release_ui::SingleOutcome::Stopped(keys)) => {
                         if let Some(picker) = &mut view.open_sessions && picker.selected.as_ref() == Some(&key) {
-                            picker.selected = picker.next_after_stop.take();
+                            let rows = OpenSessionPicker::rows(&browser);
+                            picker.selected = picker.after_stop(&rows, &keys);
                         }
-                        discovery.refresh_after_stop(&mut browser, &key);
+                        discovery.refresh_after_stop(&mut browser, &keys);
                         (format!("Stopped {title}"), Some(std::time::Instant::now() + Duration::from_secs(4)))
+                    }
+                    Ok(crate::session_release_ui::SingleOutcome::Review(state, target, plan)) => {
+                        view.session_release = Some(crate::session_release_ui::Modal::group_review(state, *target, plan));
+                        ("Review the chats to stop.".into(), Some(std::time::Instant::now() + Duration::from_secs(4)))
                     }
                     Err(reason) => (safe_text(&reason), Some(std::time::Instant::now() + Duration::from_secs(20))),
                 });
@@ -11279,9 +11291,6 @@ pub async fn run_with_browser_settings(
                                     if mutation_running || pending.iter().any(Option::is_some) {
                                         return Err("Wait for the current operation to finish, then try again.".into());
                                     }
-                                    if let Some(picker) = &mut view.open_sessions {
-                                        picker.next_after_stop = picker.after_stop(&OpenSessionPicker::rows(&browser));
-                                    }
                                     view.start_single_stop(state, target);
                                 }
                                 Ok(())
@@ -11298,7 +11307,11 @@ pub async fn run_with_browser_settings(
                             } else if session_navigation::consume_stop_confirmation(&mut view)
                                 && let Some(modal) = view.session_release.as_mut()
                             {
-                                if let Some(target) = modal.pending_target().cloned() {
+                                if let Some((state, target, plan)) = modal.group_choice() {
+                                    view.session_release = None;
+                                    view.stop_notice = None;
+                                    view.single_stop = Some((view.dialog_area,crate::session_release_ui::SingleStop::reviewed(state,target,view.terminals.get_mut(),Some(plan))));
+                                } else if let Some(target) = modal.pending_target().cloned() {
                                     // A confirmation transferred from an older view carries its reviewed identity.
                                     let state = modal.state_dir().to_owned();
                                     view.session_release = None;
@@ -13368,7 +13381,10 @@ mod cleanup_tests {
         view.stop_notice = Some(("Stopping command cargo test…".into(), None));
         let picker = view.open_sessions.as_ref().unwrap();
         assert_eq!(
-            picker.after_stop(&OpenSessionPicker::rows(&browser)),
+            picker.after_stop(
+                &OpenSessionPicker::rows(&browser),
+                std::slice::from_ref(&other)
+            ),
             Some(key.clone())
         );
         assert_eq!(picker.selected.as_ref(), Some(&other));

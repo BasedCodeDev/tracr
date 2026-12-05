@@ -19,6 +19,7 @@ impl Session {
             waiting_sequence: 0,
             title: terminal.title,
             title_thread: terminal.title_thread,
+            observed_threads: terminal.observed_threads,
             conversation_revision: 0,
             tracks_title: terminal.tracks_title,
             switched_conversation: terminal.switched_conversation,
@@ -63,6 +64,7 @@ impl Session {
             key: self.key.clone(),
             title: self.title.clone(),
             title_thread: self.title_thread.clone(),
+            observed_threads: self.observed_threads.clone(),
             tracks_title: self.tracks_title,
             switched_conversation: self.switched_conversation,
             folder: self.folder.as_path().into(),
@@ -95,6 +97,7 @@ impl Session {
             || self.title_thread != terminal.title_thread
             || self.tracks_title != terminal.tracks_title
             || self.switched_conversation != terminal.switched_conversation;
+        self.observed_threads = terminal.observed_threads;
         self.title_thread = terminal.title_thread;
         self.tracks_title = terminal.tracks_title;
         self.switched_conversation = terminal.switched_conversation;

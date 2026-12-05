@@ -22,13 +22,19 @@ struct ReleaseContext {
     key: crate::domain::SessionKey,
     old: std::path::PathBuf,
     recovery_target: Option<std::path::PathBuf>,
-    side_parent: Option<String>,
+    parent: Option<(&'static str, String)>,
     archived: bool,
     created_at: i64,
     fingerprint: Value,
     profile: crate::relocation_profile::Profile,
 }
 impl ReleaseContext {
+    fn parent_filter(&self) -> Option<(&'static str, &str)> {
+        self.parent
+            .as_ref()
+            .map(|(field, id)| (*field, id.as_str()))
+    }
+
     fn matches(&self, thread: &Value) -> bool {
         thread["id"].as_str() == Some(&self.key.native_id)
             && thread["createdAt"].as_i64() == Some(self.created_at)
@@ -41,7 +47,7 @@ pub(crate) async fn release_idle(
     source: &SourceConfig,
     session: &crate::domain::SessionSummary,
 ) -> Result<ReleaseOutcome, String> {
-    release_idle_checked(binary, source, session, false).await
+    release_idle_checked(binary, source, session, None).await
 }
 
 pub(crate) async fn release_reviewed_idle(
@@ -49,7 +55,7 @@ pub(crate) async fn release_reviewed_idle(
     source: &SourceConfig,
     session: &crate::domain::SessionSummary,
 ) -> Result<ReleaseOutcome, String> {
-    release_idle_checked(binary, source, session, true).await
+    release_idle_checked(binary, source, session, Some(ReviewedFrom::Listing)).await
 }
 
 pub(crate) async fn release_standalone_idle(
@@ -57,12 +63,34 @@ pub(crate) async fn release_standalone_idle(
     source: &SourceConfig,
     session: &SessionSummary,
 ) -> Result<ReleaseOutcome, String> {
+    release_session_idle(binary, source, session, false).await
+}
+
+pub(crate) async fn release_session_idle(
+    binary: &Path,
+    source: &SourceConfig,
+    session: &SessionSummary,
+    include_agents: bool,
+) -> Result<ReleaseOutcome, String> {
     if session.archived {
         return Err("Codex must unload archived sessions when their client closes. Close the session in Codex.".into());
     }
-    let result = release_reviewed_idle(binary, source, session).await?;
-    let ReleaseOutcome::SideChat(parent) = result else {
-        return Ok(result);
+    let origin = if include_agents {
+        ReviewedFrom::ThreadRead
+    } else {
+        ReviewedFrom::Listing
+    };
+    let result = release_idle_checked(binary, source, session, Some(origin)).await?;
+    let (field, parent) = match result {
+        ReleaseOutcome::SideChat(parent) => ("attachedToThreadId", parent),
+        ReleaseOutcome::Spawned if include_agents => (
+            "parentThreadId",
+            session
+                .parent_key()
+                .ok_or("Unverified agent parent.")?
+                .native_id,
+        ),
+        other => return Ok(other),
     };
     timeout(Duration::from_secs(30), async {
         let id = &session.key.native_id;
@@ -71,39 +99,46 @@ pub(crate) async fn release_standalone_idle(
             .map_err(|e| e.to_string())?;
         let detail = r::read(&mut rpc, id).await?;
         verify_identity(&detail, session)?;
-        if parent_id(&detail, "attachedToThreadId")? != Some(parent.as_str()) {
-            return Err("Side chat parent changed before release.".into());
+        if include_agents && detail["updatedAt"].as_i64() != Some(session.updated_at) {
+            return Err("The conversation changed before release.".into());
+        }
+        if parent_id(&detail, field)? != Some(parent.as_str()) {
+            return Err("Conversation parent changed before release.".into());
         }
         let profile = match r::recorded_profile(source, &detail).await {
             Ok(profile) if profile != crate::relocation_profile::Profile::Unknown => profile,
-            _ => return Ok(ReleaseOutcome::SideChat(parent)),
+            _ if field == "attachedToThreadId" => return Ok(ReleaseOutcome::SideChat(parent)),
+            _ => return Err("Could not verify permissions for this conversation.".into()),
         };
-        let (thread, archived) = r::listed_with_parent(&mut rpc, id, Some(&parent)).await?;
+        let (thread, archived) =
+            r::listed_with_parent(&mut rpc, id, Some((field, parent.as_str()))).await?;
         verify_identity(&thread, session)?;
         if archived
-            || thread["updatedAt"].as_i64() != Some(session.updated_at)
-            || parent_id(&thread, "attachedToThreadId")? != Some(parent.as_str())
+            || (!include_agents && thread["updatedAt"].as_i64() != Some(session.updated_at))
+            || parent_id(&thread, field)? != Some(parent.as_str())
         {
-            return Err("Saved side chat changed before release.".into());
+            return Err("Saved conversation changed before release.".into());
         }
         rpc.close().await;
         let context = ReleaseContext {
             key: session.key.clone(),
             old: session.cwd.clone().ok_or("Missing session directory")?,
             recovery_target: None,
-            side_parent: Some(parent.clone()),
+            parent: Some((field, parent.clone())),
             archived,
             created_at: session.created_at,
             fingerprint: r::fingerprint(&thread),
             profile,
         };
         match release_inner(binary, source, &context, true).await? {
-            ReleaseOutcome::StillLoaded => Ok(ReleaseOutcome::SideChat(parent)),
+            ReleaseOutcome::StillLoaded if field == "attachedToThreadId" => {
+                Ok(ReleaseOutcome::SideChat(parent))
+            }
             outcome => Ok(outcome),
         }
     })
     .await
-    .map_err(|_| "Side chat release check timed out.".to_owned())?
+    .map_err(|_| "Conversation release check timed out.".to_owned())?
 }
 
 pub(crate) async fn refresh_reviewed_session(
@@ -127,11 +162,17 @@ pub(crate) async fn refresh_reviewed_session(
     .map_err(|_| "Timed out refreshing the interrupted session.".to_owned())?
 }
 
+#[derive(Clone, Copy)]
+enum ReviewedFrom {
+    Listing,
+    ThreadRead,
+}
+
 async fn release_idle_checked(
     binary: &Path,
     source: &SourceConfig,
     session: &crate::domain::SessionSummary,
-    reviewed: bool,
+    origin: Option<ReviewedFrom>,
 ) -> Result<ReleaseOutcome, String> {
     timeout(Duration::from_secs(30), async {
         let mut rpc = Rpc::start(binary, &source.home)
@@ -139,7 +180,7 @@ async fn release_idle_checked(
             .map_err(|e| e.to_string())?;
         let old = session.cwd.clone().ok_or("Missing session directory")?;
         let detail = r::read(&mut rpc, &session.key.native_id).await?;
-        if reviewed {
+        if origin.is_some() {
             if detail["id"].as_str() != Some(&session.key.native_id)
                 || detail["cwd"].as_str() != old.to_str()
                 || detail["createdAt"].as_i64() != Some(session.created_at)
@@ -151,9 +192,16 @@ async fn release_idle_checked(
             }
         }
         let (thread, archived) = r::listed(&mut rpc, &session.key.native_id).await?;
+        // Codex's indexed listing can have a later update timestamp than thread/read.
+        // Compare timestamps within the representation used to build this review.
+        let reviewed_timestamp = match origin {
+            Some(ReviewedFrom::ThreadRead) => &detail["updatedAt"],
+            _ => &thread["updatedAt"],
+        };
         if thread["cwd"].as_str() != old.to_str()
             || thread["createdAt"].as_i64() != Some(session.created_at)
-            || (reviewed && (archived || thread["updatedAt"].as_i64() != Some(session.updated_at)))
+            || (origin.is_some()
+                && (archived || reviewed_timestamp.as_i64() != Some(session.updated_at)))
         {
             return Err("Session changed before release".into());
         }
@@ -161,14 +209,14 @@ async fn release_idle_checked(
             key: session.key.clone(),
             old,
             recovery_target: None,
-            side_parent: None,
+            parent: None,
             archived,
             created_at: session.created_at,
             fingerprint: r::fingerprint(&thread),
             profile: r::recorded_profile(source, &detail).await?,
         };
         rpc.close().await;
-        release_inner(binary, source, &context, reviewed).await
+        release_inner(binary, source, &context, origin.is_some()).await
     })
     .await
     .map_err(|_| "Idle release check timed out".to_owned())?
@@ -243,7 +291,7 @@ pub async fn release(
                 key: preview.key.clone(),
                 old: preview.old.clone(),
                 recovery_target: recovery.then(|| preview.target.clone()),
-                side_parent: None,
+                parent: None,
                 archived: preview.archived,
                 created_at: preview.created_at,
                 fingerprint: preview.fingerprint.clone(),
@@ -323,9 +371,9 @@ async fn release_inner(
     if !p.matches(thread) {
         return Err("Release session identity changed".into());
     }
-    if let Some(parent) = p.side_parent.as_deref() {
-        if parent_id(thread, "attachedToThreadId")? != Some(parent) {
-            return Err("Side chat parent changed before release.".into());
+    if let Some((field, parent)) = p.parent_filter() {
+        if parent_id(thread, field)? != Some(parent) {
+            return Err("The conversation parent changed before release.".into());
         }
     } else if verify_home && let Some(outcome) = dependent(thread)? {
         return Ok(outcome);
@@ -347,11 +395,10 @@ async fn release_inner(
     let mut metadata = Rpc::start(binary, &source.home)
         .await
         .map_err(|e| e.to_string())?;
-    let (before, archived) =
-        r::listed_with_parent(&mut metadata, id, p.side_parent.as_deref()).await?;
-    if let Some(parent) = p.side_parent.as_deref() {
-        if parent_id(&before, "attachedToThreadId")? != Some(parent) {
-            return Err("Saved side chat parent changed before release.".into());
+    let (before, archived) = r::listed_with_parent(&mut metadata, id, p.parent_filter()).await?;
+    if let Some((field, parent)) = p.parent_filter() {
+        if parent_id(&before, field)? != Some(parent) {
+            return Err("The conversation parent changed before release.".into());
         }
     } else if verify_home && let Some(outcome) = dependent(&before)? {
         return Ok(outcome);
@@ -415,14 +462,14 @@ async fn release_inner(
         Err(_) => return Ok(ReleaseOutcome::StillLoaded),
     }
     let (after, after_archived) =
-        r::listed_with_parent(&mut metadata, id, p.side_parent.as_deref()).await?;
+        r::listed_with_parent(&mut metadata, id, p.parent_filter()).await?;
     let detail = r::read(&mut metadata, id).await?;
     if after_archived != archived
         || r::fingerprint(&before) != r::fingerprint(&after)
         || after["cwd"] != before["cwd"]
-        || (p.side_parent.is_some()
-            && (after["attachedToThreadId"] != before["attachedToThreadId"]
-                || detail["attachedToThreadId"] != before["attachedToThreadId"]))
+        || p.parent_filter().is_some_and(|(field, _)| {
+            after[field] != before[field] || detail[field] != before[field]
+        })
         || r::recorded_profile(source, &detail).await? != p.profile
     {
         return Err("Session metadata changed during release; refresh and review again.".into());
@@ -492,6 +539,85 @@ impl LiveFamily {
         }
         Err("Codex reports a cycle in the conversation family.".into())
     }
+}
+
+/// Read all loaded identities, including agents whose parent is no longer loaded.
+pub(crate) async fn stop_inventory(
+    binary: &Path,
+    source: &SourceConfig,
+    selected: &SessionSummary,
+) -> Result<Vec<(SessionSummary, Option<String>)>, String> {
+    timeout(Duration::from_secs(20), async {
+        let mut client = checked_client(binary, source, selected).await?;
+        let mut threads = LiveFamily::read(&mut client).await?.threads;
+        let local = source.clone();
+        let standalone =
+            tokio::task::spawn_blocking(move || super::codex_standalone::snapshot(&local))
+                .await
+                .map_err(|e| e.to_string())?;
+        let mut missing: Vec<_> = standalone.into_keys().map(|key| key.native_id).collect();
+        let mut sessions = Vec::new();
+        let mut seen = HashSet::new();
+        let mut metadata = None;
+        loop {
+            let (id, thread) = if let Some(entry) = threads.pop_first() {
+                entry
+            } else if let Some(id) = missing.pop() {
+                if seen.contains(&id) || id == selected.key.native_id {
+                    continue;
+                }
+                if metadata.is_none() {
+                    metadata = Some(
+                        Rpc::start(binary, &source.home)
+                            .await
+                            .map_err(|e| e.to_string())?,
+                    );
+                }
+                let thread = r::read(metadata.as_mut().expect("metadata connection"), &id).await?;
+                if thread["id"].as_str() != Some(&id) {
+                    return Err("Could not verify a child agent’s ancestry.".into());
+                }
+                (id, thread)
+            } else {
+                break;
+            };
+            seen.insert(id.clone());
+            if id == selected.key.native_id {
+                verify_identity(&thread, selected)?;
+            }
+            let attached = parent_id(&thread, "attachedToThreadId")?.map(str::to_owned);
+            let archived = thread["path"].as_str().is_some_and(|path| {
+                Path::new(path).starts_with(source.home.join("archived_sessions"))
+            });
+            let session =
+                CodexProvider::summary(source, thread, archived).map_err(|e| e.to_string())?;
+            if let Some(parent) = session.parent_key() {
+                missing.push(parent.native_id);
+            }
+            sessions.push((session, attached));
+        }
+        if let Some(mut rpc) = metadata {
+            rpc.close().await;
+        }
+        Ok(sessions)
+    })
+    .await
+    .map_err(|_| "Timed out verifying loaded conversations.".to_owned())?
+}
+
+pub(crate) async fn stop_commands_inventory(
+    binary: &Path,
+    source: &SourceConfig,
+    session: &SessionSummary,
+) -> Result<Vec<Terminal>, String> {
+    timeout(Duration::from_secs(15), async {
+        let mut client = checked_client(binary, source, session).await?;
+        let thread = live_thread(&mut client, &session.key.native_id).await?;
+        verify_identity(&thread, session)?;
+        codex_terminals::list(&mut client, &session.key.native_id).await
+    })
+    .await
+    .map_err(|_| "Timed out checking background commands.".to_owned())?
 }
 
 pub(crate) async fn terminal_close_scope(

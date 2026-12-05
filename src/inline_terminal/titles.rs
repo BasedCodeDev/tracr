@@ -77,7 +77,7 @@ impl Thread {
             && self.prefix.native_id == shortened.unwrap_or(title)
     }
 
-    pub(super) fn matches_key(&self, key: &SessionKey) -> bool {
+    pub(crate) fn matches_key(&self, key: &SessionKey) -> bool {
         key.provider == self.prefix.provider
             && key.source_id == self.prefix.source_id
             && key.native_id.starts_with(&self.prefix.native_id)

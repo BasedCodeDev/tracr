@@ -133,6 +133,8 @@ pub(crate) struct Terminal {
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title_thread: Option<crate::inline_terminal::titles::Thread>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub observed_threads: Vec<crate::inline_terminal::titles::Thread>,
     #[serde(default)]
     pub tracks_title: bool,
     #[serde(default)]
