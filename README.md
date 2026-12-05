@@ -324,13 +324,14 @@ then choose the command by name.
 
 ### Workspace shortcuts
 
-Workspace has three navigation shortcuts.
+Use the shifted shortcuts from a running session to open Workspace at a destination.
+They also work inside Workspace.
 
-| Shortcut | Destination |
-|---|---|
-| Alt+1 | Directory selector |
-| Alt+2 | Search |
-| Alt+3 | Git |
+| In Workspace | In a session or Workspace | Destination |
+|---|---|---|
+| Alt+1 | Alt+Shift+1 | Folders (directory selector) |
+| Alt+2 | Alt+Shift+2 | Search |
+| Alt+3 | Alt+Shift+3 | Git (when the selected folder is in a repository) |
 
 Search and Git use equal, compact tabs. Git keeps the third shortcut. If Git is
 visible while you move outside a repository, it shows an empty state. Click a tab or

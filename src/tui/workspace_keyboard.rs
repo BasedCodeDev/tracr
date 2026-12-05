@@ -9,6 +9,32 @@ pub struct State {
     git_actions: bool,
 }
 
+fn numbered_shortcut(
+    key: KeyEvent,
+    raw: Option<&crate::terminal_input::Key>,
+    workspace_open: bool,
+) -> Option<usize> {
+    let shifted_alt = KeyModifiers::ALT | KeyModifiers::SHIFT;
+    if key.modifiers != KeyModifiers::ALT && key.modifiers != shifted_alt {
+        return None;
+    }
+    // Kitty can report the unshifted digit alongside a layout-specific shifted character.
+    let code = raw
+        .and_then(|key| char::from_u32(key.code))
+        .map(KeyCode::Char)
+        .unwrap_or(key.code);
+    match code {
+        KeyCode::Char(c @ '1'..='3') if workspace_open || key.modifiers == shifted_alt => {
+            Some((c as u8 - b'1') as usize)
+        }
+        // Legacy terminals send ESC followed by the shifted character.
+        KeyCode::Char('!') => Some(0),
+        KeyCode::Char('@') => Some(1),
+        KeyCode::Char('#') => Some(2),
+        _ => None,
+    }
+}
+
 impl View {
     pub(super) fn default_workspace_key(&self, key: KeyEvent) -> KeyEvent {
         if key.code != KeyCode::Char('`') || !key.modifiers.is_empty() {
@@ -64,7 +90,12 @@ impl View {
         )
     }
 
-    pub(super) fn workspace_input(&mut self, browser: &Browser, event: &Event) -> bool {
+    pub(super) fn workspace_input(
+        &mut self,
+        browser: &Browser,
+        packet: &crate::terminal_input::Input,
+    ) -> bool {
+        let event = &packet.event;
         if matches!(event, Event::FocusLost) {
             self.workspace_keyboard.alt_down = 0;
         }
@@ -85,22 +116,35 @@ impl View {
             }
             return self.workspace_has_input();
         }
-        if let KeyCode::Char(c @ '1'..='3') = key.code
-            && key.modifiers == KeyModifiers::ALT
-            && self.workspace_has_input()
+        let Some(tab) = numbered_shortcut(*key, packet.key.as_ref(), self.drawer_open) else {
+            return false;
+        };
+        let accepts_shortcut = if self.drawer_open {
+            self.workspace_has_input()
+        } else {
+            self.terminal_focused()
+                && self.checkout_modal().is_none()
+                && self.terminals.borrow().active.is_some()
+        };
+        if !accepts_shortcut {
+            return false;
+        }
+        if key.kind == KeyEventKind::Press
+            && (tab != 2 || selected_git_repository(browser).is_some())
         {
-            let tab = (c as u8 - b'1') as usize;
-            if key.kind == KeyEventKind::Press
-                && (tab != 2 || selected_git_repository(browser).is_some())
-            {
-                self.show_workspace_tab(tab);
-                if tab == 0 {
-                    self.workspace_keyboard.folder_actions = false;
+            if !self.drawer_open {
+                self.toggle_drawer();
+                // Reopening Workspace may restore a dialog that still owns input.
+                if !self.workspace_has_input() {
+                    return true;
                 }
             }
-            return true;
+            self.show_workspace_tab(tab);
+            if tab == 0 {
+                self.workspace_keyboard.folder_actions = false;
+            }
         }
-        false
+        true
     }
 
     pub(super) fn actions_focus_mut(&mut self) -> Option<&mut bool> {
