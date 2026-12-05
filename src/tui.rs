@@ -578,7 +578,10 @@ fn session_terminal_rows(
         })
         .map(|terminal| SessionTerminalRow {
             id: terminal.id,
-            title: terminals.display_title(terminal, browser),
+            title: row_title(
+                terminals.display_title(terminal, browser),
+                terminals.terminal_focuses_elsewhere(terminal.id),
+            ),
             status: terminals.display_status(terminal, browser),
         })
         .collect()
@@ -2214,6 +2217,13 @@ fn git_session_status_span(status: crate::domain::RuntimeStatus) -> Span<'static
     )
 }
 
+fn row_title(mut title: String, focuses_elsewhere: bool) -> String {
+    if focuses_elsewhere {
+        title.insert_str(0, "↗ ");
+    }
+    title
+}
+
 fn conversation_spans(
     status: crate::domain::RuntimeStatus,
     title: &str,
@@ -2250,7 +2260,12 @@ fn git_session_spans(
     ));
     spans.extend(conversation_spans(
         annotation.status,
-        &safe_text(&annotation.session.title),
+        &row_title(
+            safe_text(&annotation.session.title),
+            view.terminals
+                .borrow()
+                .session_focuses_elsewhere(&annotation.session.key),
+        ),
         group.count,
     ));
     if let Some(label) = annotation.label.as_ref().filter(|_| !grouped) {
@@ -3125,13 +3140,7 @@ fn draw_modal(
         }
         Modal::SessionRelease(modal) => modal.draw_with_hints(frame, &hint),
         Modal::SessionJumpFailure(failure) => failure.draw(frame),
-        Modal::OpenSessions(picker) => picker.draw(
-            frame,
-            browser,
-            &view.bindings,
-            view.terminal_background,
-            hits,
-        ),
+        Modal::OpenSessions(picker) => picker.draw(frame, browser, view, hits),
         Modal::Discard(modal) => modal.draw_with_hints(frame, &hint),
         Modal::WorktreeCreate(modal) => modal.draw_with_hints(frame, &hint),
         Modal::FolderMove(modal) => {
@@ -3263,8 +3272,7 @@ impl OpenSessionPicker {
         &self,
         frame: &mut Frame<'_>,
         browser: &Browser,
-        bindings: &bindings::Bindings,
-        terminal_background: Option<[u8; 3]>,
+        view: &View,
         hits: &mut mouse::HitMap,
     ) {
         let rows = Self::rows(browser);
@@ -3287,7 +3295,7 @@ impl OpenSessionPicker {
             .saturating_add(5);
         let title = format!("Activity panel ({open_count})");
         let body = crate::modal::shell(frame, &title, 78, size.clamp(5, 100));
-        let shortcut = bindings.hint("actions.open", "?");
+        let shortcut = view.bindings.hint("actions.open", "?");
         let hints = Paragraph::new(if shortcut.is_empty() {
             String::new()
         } else {
@@ -3334,7 +3342,14 @@ impl OpenSessionPicker {
                     selected_line = items.len();
                 }
                 items.push(ListItem::new(open_session_line(
-                    browser, row, prefix, width, now,
+                    browser,
+                    row,
+                    prefix,
+                    width,
+                    now,
+                    view.terminals
+                        .borrow()
+                        .session_focuses_elsewhere(&row.session.key),
                 )));
                 targets.push(Some(&row.session.key));
             }
@@ -3344,7 +3359,7 @@ impl OpenSessionPicker {
                 mouse::ListViewport::new(list_area, track, mouse::Surface::OpenSessions),
                 &items,
                 Some(selected_line),
-                selection_style(true, terminal_background),
+                selection_style(true, view.terminal_background),
                 |i| targets[i].cloned().map(mouse::Target::OpenSession),
             ) {
                 let offset = if rows[selected].first_in_project {
@@ -3358,7 +3373,7 @@ impl OpenSessionPicker {
                 frame.render_stateful_widget(
                     List::new(items)
                         .highlight_symbol("> ")
-                        .highlight_style(selection_style(true, terminal_background)),
+                        .highlight_style(selection_style(true, view.terminal_background)),
                     list_area,
                     &mut state,
                 );
@@ -3453,6 +3468,7 @@ fn open_session_line(
     prefix: String,
     width: usize,
     now: i64,
+    focuses_elsewhere: bool,
 ) -> Line<'static> {
     use unicode_width::UnicodeWidthStr;
 
@@ -3461,7 +3477,11 @@ fn open_session_line(
     const AGE_WIDTH: usize = 4;
     const GAP: usize = 1;
 
-    let [mut status, title] = conversation_spans(row.status, &safe_text(&row.session.title), 0);
+    let [mut status, title] = conversation_spans(
+        row.status,
+        &row_title(safe_text(&row.session.title), focuses_elsewhere),
+        0,
+    );
     if !row.is_open && row.status == crate::domain::RuntimeStatus::Unknown {
         status.content = row.status.compact_label().into();
     }
@@ -5482,13 +5502,17 @@ pub(crate) fn session_status_color(status: crate::domain::RuntimeStatus) -> Colo
     }
 }
 fn session_title(
+    manager: &crate::inline_terminal::Manager,
     session: &crate::domain::SessionSummary,
     status: crate::domain::RuntimeStatus,
     width: u16,
     compact_status: bool,
 ) -> Line<'static> {
     session_label(
-        &safe_text(&session.title),
+        &row_title(
+            safe_text(&session.title),
+            manager.session_focuses_elsewhere(&session.key),
+        ),
         session.archived,
         status,
         width,
@@ -5628,7 +5652,10 @@ fn workspace_terminals(
         })
         .map(|terminal| SessionTerminalRow {
             id: terminal.id,
-            title: manager.display_title(terminal, browser),
+            title: row_title(
+                manager.display_title(terminal, browser),
+                manager.terminal_focuses_elsewhere(terminal.id),
+            ),
             status: manager.display_status(terminal, browser),
         })
         .collect()
@@ -5926,7 +5953,13 @@ fn draw_search_body(
     let mut items: Vec<_> = results
         .iter()
         .map(|s| {
-            let mut title = session_title(s, browser.runtime_status(&s.key), title_width, show_age);
+            let mut title = session_title(
+                &view.terminals.borrow(),
+                s,
+                browser.runtime_status(&s.key),
+                title_width,
+                show_age,
+            );
             if show_age {
                 let width = usize::from(title_width);
                 if title.width() > width {
@@ -6029,7 +6062,13 @@ fn draw_search_body(
             };
             let status = browser.runtime_status(&session.key);
             if view.activity_animation.supports(status) {
-                let title = session_title(session, status, title_width, show_age);
+                let title = session_title(
+                    &view.terminals.borrow(),
+                    session,
+                    status,
+                    title_width,
+                    show_age,
+                );
                 view.activity_animation.mark(
                     &title,
                     Rect::new(body.x + 2, body.y + y as u16, title_width, 1),
@@ -6329,13 +6368,21 @@ fn draw_pane_targets(
                     Style::default(),
                 ),
                 FolderPaneRow::Conversation {
+                    key,
                     title,
                     status,
                     family,
                     ..
-                } => {
-                    folder_conversation_line(prefix.to_owned(), *status, title, family.count, width)
-                }
+                } => folder_conversation_line(
+                    prefix.to_owned(),
+                    *status,
+                    &row_title(
+                        title.clone(),
+                        view.terminals.borrow().session_focuses_elsewhere(key),
+                    ),
+                    family.count,
+                    width,
+                ),
             };
             let items: Vec<_> = folders
                 .iter()
@@ -6574,6 +6621,7 @@ fn draw_pane_targets(
                         browser.runtime_status(&session.key),
                     )
                 };
+                let title = row_title(title, manager.session_focuses_elsewhere(&session.key));
                 let mut line = if family.in_family() {
                     let count = if family.group.count > 0 {
                         format!(" [{}]", family.group.count)
@@ -6621,7 +6669,9 @@ fn draw_pane_targets(
                     ListItem::new(vec![
                         title_line(s, *family).0,
                         {
-                            let mut metadata = if manager.owns(&s.key) {
+                            let mut metadata = if manager.session_focuses_elsewhere(&s.key) {
+                                Line::from("Open elsewhere · Enter → Open · Del → Stop")
+                            } else if manager.owns(&s.key) {
                                 Line::from("Open here · Enter → Open · Del → Stop")
                             } else {
                                 session_metadata(browser, s, now)
@@ -11582,9 +11632,9 @@ mod cleanup_tests {
         );
         let mut row = OpenSessionPicker::rows(&browser).remove(0);
         let render = |browser: &Browser, row: &OpenSessionRow, width| {
-            open_session_line(browser, row, "└─ ".into(), width, 4000).to_string()
+            open_session_line(browser, row, "└─ ".into(), width, 4000, false).to_string()
         };
-        let root = open_session_line(&browser, &row, String::new(), 60, 4000).to_string();
+        let root = open_session_line(&browser, &row, String::new(), 60, 4000, false).to_string();
         assert!(root.starts_with("   Idle · "));
         let wide = render(&browser, &row, 60);
         assert!(wide.starts_with("   └─ Idle · "));
@@ -12756,15 +12806,7 @@ mod cleanup_tests {
         assert_eq!(picker.selected.as_ref(), Some(&other));
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 12)).unwrap();
         terminal
-            .draw(|frame| {
-                picker.draw(
-                    frame,
-                    &browser,
-                    &Default::default(),
-                    None,
-                    &mut mouse::HitMap::default(),
-                )
-            })
+            .draw(|frame| picker.draw(frame, &browser, &view, &mut mouse::HitMap::default()))
             .unwrap();
         let rendered: String = terminal
             .backend()
@@ -17061,7 +17103,7 @@ mod cleanup_tests {
             });
             assert_eq!(browser.runtime_status(&session.key), status);
             for width in [18, 80] {
-                let line = session_title(&session, status, width, false);
+                let line = session_title(&Default::default(), &session, status, width, false);
                 let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
                 assert!(text.contains(label), "{text}");
                 assert_eq!(line.spans.last().unwrap().style.fg, Some(color));

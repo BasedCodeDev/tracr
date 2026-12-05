@@ -584,12 +584,17 @@ impl Manager {
         let (terminals, display, exits, exit_cursor, swap, workspace) = match reply {
             Ok(Reply::Poll {
                 terminals,
+                focus_elsewhere,
                 display,
                 exits,
                 exit_cursor,
                 swap,
                 workspace,
-            }) => (terminals, display, exits, exit_cursor, swap, workspace),
+            }) => {
+                changed |= self.focus_elsewhere != focus_elsewhere;
+                self.focus_elsewhere = focus_elsewhere;
+                (terminals, display, exits, exit_cursor, swap, workspace)
+            }
             Err(error) => {
                 self.input_error = Some(error.to_string());
                 self.clear_remote();
@@ -660,6 +665,7 @@ impl Manager {
 
     fn clear_remote(&mut self) -> bool {
         let changed = !self.sessions.is_empty();
+        self.focus_elsewhere.clear();
         self.sessions.clear();
         self.active = None;
         self.folder_views.clear();

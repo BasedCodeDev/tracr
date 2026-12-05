@@ -580,6 +580,121 @@ pub(super) mod tests {
         });
     }
 
+    #[tokio::test]
+    async fn session_row_indicator_follows_the_open_destination_on_refresh() {
+        let (_, history) = crate::git_sessions::tests::fixture().await;
+        paired_session(|browser, view, owner, _, id, key| {
+            view.history = history;
+            let assert_row = |view: &View, marked: bool| {
+                let mut display =
+                    ratatui::Terminal::new(ratatui::backend::TestBackend::new(88, 24)).unwrap();
+                let session = browser.saved_session(&key).unwrap();
+                let expected = if marked {
+                    format!("↗ {}", session.title)
+                } else {
+                    session.title.clone()
+                };
+                let mut hits = super::super::mouse::HitMap::default();
+                for surface in ["Folders", "Sessions", "Search", "Activity"] {
+                    display
+                        .draw(|frame| match surface {
+                            "Folders" => {
+                                super::super::draw_pane(frame, frame.area(), 0, browser, view)
+                            }
+                            "Sessions" => {
+                                super::super::draw_pane(frame, frame.area(), 1, browser, view)
+                            }
+                            "Search" => super::super::draw_search_body(
+                                frame,
+                                frame.area(),
+                                browser,
+                                view,
+                                &mut hits,
+                                false,
+                            ),
+                            _ => OpenSessionPicker::default().draw(frame, browser, view, &mut hits),
+                        })
+                        .unwrap();
+                    let text: String = display
+                        .backend()
+                        .buffer()
+                        .content
+                        .iter()
+                        .map(|cell| cell.symbol())
+                        .collect();
+                    assert!(text.contains(&expected), "{surface}: {text}");
+                    assert_eq!(text.contains('↗'), marked, "{surface}");
+                }
+                let annotation = crate::git_sessions::Annotation {
+                    session,
+                    status: crate::domain::RuntimeStatus::Idle,
+                    oid: "commit".into(),
+                    root: "/tmp".into(),
+                    label: None,
+                    branch: None,
+                    family: crate::subagents::Row {
+                        depth: 1,
+                        ..Default::default()
+                    },
+                };
+                let line = ratatui::text::Line::from(super::super::git_session_spans(
+                    view,
+                    0,
+                    None,
+                    &annotation,
+                    "└─ ",
+                    false,
+                ))
+                .to_string();
+                assert!(line.contains(&format!("└─ Idle · {expected}")));
+            };
+            assert!(!owner.session_focuses_elsewhere(&key));
+            assert_row(view, true);
+            for (displayed, registered, expected) in [
+                (None, true, false),
+                (Some(id), false, false),
+                (Some(id), true, true),
+            ] {
+                owner
+                    .register_view(registered.then(|| PlatformRegistration::test_raw(1, "{}")))
+                    .unwrap();
+                owner.publish_display(displayed).unwrap();
+                let manager = view.terminals.get_mut();
+                manager.wake_display_poll();
+                let (changed, _) = manager.poll();
+                assert_eq!(manager.session_focuses_elsewhere(&key), expected);
+                if displayed.is_none() || expected {
+                    assert!(changed);
+                }
+                assert_row(view, expected);
+            }
+
+            // Without a platform registration, ordinary activation takes control here.
+            owner.register_view(None).unwrap();
+            let other = view.terminals.get_mut();
+            other
+                .register_view(Some(PlatformRegistration::test_raw(1, "{}")))
+                .unwrap();
+            assert!(
+                other
+                    .open_existing(NavigationTarget::new(id, Some(&key)), false)
+                    .unwrap()
+                    .is_none()
+            );
+            other.publish_display(Some(id)).unwrap();
+            other.wake_display_poll();
+            other.poll();
+            owner.wake_display_poll();
+            owner.poll();
+            assert!(owner.session_focuses_elsewhere(&key));
+            assert!(!other.session_focuses_elsewhere(&key));
+            assert!(!owner.session_focuses_elsewhere(&SessionKey {
+                native_id: "saved-only".into(),
+                ..key
+            }));
+        });
+    }
+
     #[test]
     fn platform_registration_retries_transient_discovery_on_idle_redraw() {
         paired_session(|_, view, owner, _, id, _| {

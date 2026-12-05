@@ -7,7 +7,7 @@ use crate::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     cell::RefCell,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
@@ -190,6 +190,10 @@ pub(crate) struct Destination {
 }
 
 impl Destination {
+    fn focuses_elsewhere(&self, client: u64) -> bool {
+        self.view != client && self.platform.is_some()
+    }
+
     pub(crate) fn navigation_target(&self) -> NavigationTarget {
         NavigationTarget {
             id: self.terminal,
@@ -379,6 +383,8 @@ pub(crate) enum Reply {
     Error(String),
     Poll {
         terminals: Vec<Terminal>,
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        focus_elsewhere: BTreeSet<u64>,
         display: Option<Box<Display>>,
         exits: Vec<ExitNotice>,
         exit_cursor: u64,
@@ -1399,7 +1405,7 @@ impl Host {
                 match self.destination(id) {
                     Some(destination) if destination.view == client => (),
                     Some(_) if fallback => (),
-                    Some(destination) if destination.platform.is_some() => {
+                    Some(destination) if destination.focuses_elsewhere(client) => {
                         return Ok(Reply::Destination(DestinationLookup::Elsewhere(
                             destination,
                         )));
@@ -1433,6 +1439,23 @@ impl Host {
                 } else {
                     self.take_workspace_handoff(client, active)
                 };
+                let mut focus_elsewhere = BTreeSet::new();
+                if !preview {
+                    for (&other, client_state) in &self.clients {
+                        if other != client
+                            && let Some(id) = client_state
+                                .view
+                                .as_ref()
+                                .and_then(|view| view.display.terminal)
+                            && self
+                                .destination(id)
+                                .is_some_and(|destination| destination.focuses_elsewhere(client))
+                            && !self.swap_in_progress(id)
+                        {
+                            focus_elsewhere.insert(id);
+                        }
+                    }
+                }
                 let manager = &mut self.manager;
                 let swap = (!preview)
                     .then(|| self.clients[&client].view.as_ref())
@@ -1473,6 +1496,7 @@ impl Host {
                 }
                 Ok(Reply::Poll {
                     terminals: manager.host_catalog(client, preview),
+                    focus_elsewhere,
                     display: active
                         .and_then(|id| manager.host_display(client, preview, id, cursor, &rows))
                         .map(Box::new),
@@ -2042,8 +2066,14 @@ pub(crate) mod tests {
             first.poll();
             assert_eq!(first.take_workspace_handoff(), Some(handoff));
             assert_eq!(first.take_workspace_handoff(), None);
+            second.wake_display_poll();
+            second.poll();
+            assert!(second.terminal_focuses_elsewhere(terminal));
             drop(first);
             first_worker.join().unwrap();
+            second.wake_display_poll();
+            assert!(second.poll().0);
+            assert!(!second.terminal_focuses_elsewhere(terminal));
             assert_eq!(
                 second.destination(terminal).unwrap(),
                 DestinationLookup::Absent
