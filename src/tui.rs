@@ -3344,10 +3344,7 @@ impl OpenSessionPicker {
                     } else {
                         folder
                     };
-                    items.push(ListItem::new(Span::styled(
-                        ellipsize(folder, width),
-                        Style::default().add_modifier(Modifier::BOLD),
-                    )));
+                    items.push(ListItem::new(open_session_heading(folder, width)));
                     targets.push(None);
                 }
                 if index == selected {
@@ -3477,6 +3474,32 @@ fn open_session_labels(browser: &Browser, cwd: Option<&std::path::Path>) -> (Str
     (String::new(), folder)
 }
 
+const OPEN_SESSION_WORKTREE_WIDTH: usize = 16;
+const OPEN_SESSION_AGE_WIDTH: usize = 4;
+const OPEN_SESSION_GAP: usize = 1;
+
+fn open_session_worktree_end(width: usize) -> Option<usize> {
+    const MIN_TITLE_WIDTH: usize = 28;
+    let end = width.saturating_sub(OPEN_SESSION_AGE_WIDTH + OPEN_SESSION_GAP);
+    (end >= MIN_TITLE_WIDTH + OPEN_SESSION_GAP + OPEN_SESSION_WORKTREE_WIDTH).then_some(end)
+}
+
+fn open_session_heading(folder: String, width: usize) -> Line<'static> {
+    let mut line = if let Some(end) = open_session_worktree_end(width) {
+        let folder = Span::raw(ellipsize(
+            folder,
+            end - OPEN_SESSION_WORKTREE_WIDTH - OPEN_SESSION_GAP,
+        ));
+        let label = Span::raw("Worktree");
+        let padding = Span::raw(" ".repeat(end - folder.width() - label.width()));
+        Line::from(vec![folder, padding, label])
+    } else {
+        Line::from(ellipsize(folder, width))
+    };
+    line.style = Style::default().add_modifier(Modifier::BOLD);
+    line
+}
+
 fn open_session_line(
     browser: &Browser,
     row: &OpenSessionRow,
@@ -3486,11 +3509,6 @@ fn open_session_line(
     indicator: [Span<'static>; 2],
 ) -> Line<'static> {
     use unicode_width::UnicodeWidthStr;
-
-    const MIN_SESSION_WIDTH: usize = 28;
-    const WORKTREE_WIDTH: usize = 16;
-    const AGE_WIDTH: usize = 4;
-    const GAP: usize = 1;
 
     let [mut status, title] = conversation_spans(row.status, &safe_text(&row.session.title), 0);
     if !row.is_open && row.status == crate::domain::RuntimeStatus::Unknown {
@@ -3509,34 +3527,36 @@ fn open_session_line(
         || "—".into(),
         |time| compact_elapsed(now.saturating_sub(time)),
     );
-    let age = ellipsize(age, AGE_WIDTH.min(width));
-    if width <= AGE_WIDTH + GAP {
+    let age = ellipsize(age, OPEN_SESSION_AGE_WIDTH.min(width));
+    if width <= OPEN_SESSION_AGE_WIDTH + OPEN_SESSION_GAP {
         return Line::from(format!("{age:>width$}"));
     }
-    let show_branch = width >= MIN_SESSION_WIDTH + GAP + WORKTREE_WIDTH + GAP + AGE_WIDTH;
-    let mut title_width = width - AGE_WIDTH - GAP;
+    let show_branch = open_session_worktree_end(width).is_some();
+    let mut title_width = width - OPEN_SESSION_AGE_WIDTH - OPEN_SESSION_GAP;
     if show_branch {
-        title_width -= WORKTREE_WIDTH + GAP;
+        title_width -= OPEN_SESSION_WORKTREE_WIDTH + OPEN_SESSION_GAP;
     }
     let mut line = clip_folder_line(line, title_width, Style::default());
-    line.spans
-        .push(Span::raw(" ".repeat(title_width - line.width() + GAP)));
+    line.spans.push(Span::raw(
+        " ".repeat(title_width - line.width() + OPEN_SESSION_GAP),
+    ));
     if show_branch {
         let branch = if row.inherits_worktree {
             String::new()
         } else {
             ellipsize(
                 open_session_labels(browser, row.session.cwd.as_deref()).0,
-                WORKTREE_WIDTH,
+                OPEN_SESSION_WORKTREE_WIDTH,
             )
         };
-        line.spans
-            .push(Span::raw(" ".repeat(WORKTREE_WIDTH - branch.width())));
+        line.spans.push(Span::raw(
+            " ".repeat(OPEN_SESSION_WORKTREE_WIDTH - branch.width()),
+        ));
         line.spans.push(Span::raw(branch));
         line.spans.push(Span::raw(" "));
     }
     line.spans.push(Span::styled(
-        format!("{age:>AGE_WIDTH$}"),
+        format!("{age:>OPEN_SESSION_AGE_WIDTH$}"),
         Style::default().add_modifier(Modifier::DIM),
     ));
     line
@@ -11694,6 +11714,21 @@ mod cleanup_tests {
         assert!(wide.starts_with("   └─   Idle · "));
         assert!(wide.ends_with("fix/界    —"));
         assert_eq!(wide.width(), 60);
+        let project = "界".repeat(30);
+        for width in [49, 50, 60] {
+            let heading = open_session_heading(project.clone(), width).to_string();
+            let session = render(&browser, &row, width);
+            if width == 49 {
+                assert_eq!(heading, ellipsize(project.clone(), width));
+                assert!(!session.contains("fix/界"));
+            } else {
+                assert!(heading.ends_with("Worktree"));
+                assert!(heading.contains('…'));
+                let (through_branch, _) = session.split_once("    —").unwrap();
+                assert!(through_branch.ends_with("fix/界"));
+                assert_eq!(heading.width(), through_branch.width());
+            }
+        }
         row.inherits_worktree = true;
         let inherited = render(&browser, &row, 60);
         assert!(!inherited.contains("fix/界"));
