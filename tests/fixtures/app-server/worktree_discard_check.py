@@ -19,7 +19,7 @@ from pty_support import Terminal, fixture_daemon
 
 
 def expect_selected_worktree(terminal, label):
-    pattern = re.compile(r'┃>[▾▸│ ]*[├└]─ ◇ ' + re.escape(label) + r'(?= )')
+    pattern = re.compile(r'┃>[▾▸│ ]*[├└]─ ⑂ ' + re.escape(label) + r'(?= )')
     terminal.wait(lambda: pattern.search(terminal.text()))
 
 

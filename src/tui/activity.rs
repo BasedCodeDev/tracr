@@ -37,20 +37,40 @@ fn checkout_root<'a>(browser: &'a Browser, row: &OpenSessionRow) -> Option<&'a P
 }
 
 /// The selected folder and terminal have their own monitors. Watch the other
-/// repositories represented by Activity for as long as the panel is open.
+/// repositories represented in the open Activity or Folders view.
 #[derive(Default)]
 pub(super) struct RepositoryWatches {
-    revision: Option<u64>,
+    revision: Option<(u64, bool, Option<crate::browser::FolderScope>)>,
     projects: BTreeSet<PathBuf>,
     pub monitors: BTreeMap<PathBuf, crate::git_watch::Monitor>,
 }
 
 impl RepositoryWatches {
-    pub fn update(&mut self, browser: &Browser, open: bool, covered: [Option<&Path>; 2]) {
-        let revision = open.then_some(browser.view_revision);
+    pub fn update(
+        &mut self,
+        browser: &Browser,
+        open: bool,
+        folders: bool,
+        covered: [Option<&Path>; 2],
+    ) {
+        let revision = (open || folders).then(|| {
+            (
+                browser.view_revision,
+                open,
+                folders.then(|| browser.folder_scope()),
+            )
+        });
         if self.revision != revision {
             self.revision = revision;
             self.projects.clear();
+            if folders {
+                self.projects
+                    .extend(browser.folder_tree().iter().filter_map(|row| {
+                        row.checkout
+                            .as_ref()
+                            .map(|checkout| checkout.repository.clone())
+                    }));
+            }
             if open {
                 for (session, _) in browser.activity_sessions().0 {
                     if let Project::Repository(id) = project(browser, session.cwd.as_deref()) {

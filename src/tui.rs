@@ -3453,6 +3453,18 @@ impl OpenSessionPicker {
     }
 }
 
+fn branch_glyph(status: &crate::git::BranchStatus) -> Span<'static> {
+    use crate::git::BranchStatus;
+    match status {
+        BranchStatus::Default => Span::styled(
+            "⑃",
+            Style::default().fg(Color::Red).add_modifier(Modifier::DIM),
+        ),
+        BranchStatus::Merged => Span::raw("⑃"),
+        BranchStatus::Open => Span::raw("⑂"),
+    }
+}
+
 fn open_session_labels(
     browser: &Browser,
     cwd: Option<&std::path::Path>,
@@ -3480,17 +3492,7 @@ fn open_session_labels(
                     .repository_errors
                     .contains_key(&repository.common_dir)
             {
-                use crate::git::BranchStatus;
-                let glyph = match tree.branch_status {
-                    Some(BranchStatus::Default) => Some(Span::styled(
-                        "⑃",
-                        Style::default().fg(Color::Red).add_modifier(Modifier::DIM),
-                    )),
-                    Some(BranchStatus::Merged) => Some(Span::raw("⑃")),
-                    Some(BranchStatus::Open) => Some(Span::raw("⑂")),
-                    None => None,
-                };
-                if let Some(glyph) = glyph {
+                if let Some(glyph) = tree.branch_status.as_ref().map(branch_glyph) {
                     branch.spans.extend([glyph, Span::raw(" ")]);
                 }
             }
@@ -6268,15 +6270,23 @@ fn folder_tree_name(row: &FolderRow, prefix: String, style: Style) -> Line<'stat
     let (name, dirty) = safe_label
         .strip_suffix(" *")
         .map_or((safe_label.as_str(), false), |s| (s, true));
-    if let Some(name) = name.strip_prefix(crate::git::WORKTREE_MARKER) {
-        spans.push(Span::styled(
-            "◇",
-            Style::default().fg(crate::git_render::WORKTREE_COLOR),
-        ));
-        spans.push(Span::styled(format!(" {name}"), style));
-    } else {
-        spans.push(Span::styled(name.to_owned(), style));
+    let mut name = name;
+    if let Some(checkout) = &row.checkout {
+        if checkout.linked {
+            name = name
+                .strip_prefix(crate::git::WORKTREE_MARKER)
+                .unwrap_or(name);
+        }
+        let glyph = checkout.status.as_ref().map(branch_glyph).or_else(|| {
+            checkout
+                .linked
+                .then(|| Span::styled("◇", Style::default().fg(crate::git_render::WORKTREE_COLOR)))
+        });
+        if let Some(glyph) = glyph {
+            spans.extend([glyph, Span::raw(" ")]);
+        }
     }
+    spans.push(Span::styled(name.to_owned(), style));
     if dirty {
         spans.push(Span::raw(" "));
         spans.push(Span::styled(
@@ -10351,7 +10361,8 @@ pub async fn run_with_browser_settings(
             });
             let watch_poll = trace.span("ui_git_watch_poll");
             terminal_git_watch.context(terminal_repository.filter(|id| git_watch.repository() != Some(id)), browser.git_generation, terminal_folder.is_some());
-            activity_watches.update(&browser, view.open_sessions.is_some(), [git_watch.repository(), terminal_git_watch.repository()]);
+            let folders_visible = view.drawer_open && view.context() == 0 && !view.folders_hidden && !view.project_filter.active();
+            activity_watches.update(&browser, view.open_sessions.is_some(), folders_visible, [git_watch.repository(), terminal_git_watch.repository()]);
             for watcher in [&mut git_watch, &mut terminal_git_watch].into_iter().chain(activity_watches.monitors.values_mut()) {
                 if let Some(change) = watcher.poll(now, git_discovery.pending() || view.history.loading()) {
                     watcher.reconcile();
@@ -17458,6 +17469,11 @@ mod folder_viewport_tests {
         use crate::browser::{FolderFilter, FolderRow, FolderStatusCounts};
         use ratatui::style::Color;
         let row = FolderRow {
+            checkout: Some(crate::browser::FolderCheckout {
+                repository: "/project/.git".into(),
+                linked: true,
+                status: None,
+            }),
             has_children: false,
             filter: FolderFilter::Path("/project".into()),
             label: "◇ project *".into(),
@@ -17482,7 +17498,8 @@ mod folder_viewport_tests {
             [
                 ("│  └─ ", Some(Color::White)),
                 ("◇", Some(crate::git_render::WORKTREE_COLOR)),
-                (" project", Some(super::WAITING_COLOR)),
+                (" ", None),
+                ("project", Some(super::WAITING_COLOR)),
                 (" ", None),
                 ("*", Some(crate::git_render::DIRTY_COLOR)),
             ],
@@ -17498,6 +17515,7 @@ mod folder_viewport_tests {
         use crate::browser::{FolderFilter, FolderRow};
         let row = |label: &str, depth| {
             super::FolderPaneRow::Folder(FolderRow {
+                checkout: None,
                 has_children: false,
                 label: label.into(),
                 depth,

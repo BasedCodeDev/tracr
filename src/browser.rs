@@ -283,7 +283,15 @@ pub struct ProjectResult {
 }
 
 #[derive(Clone, Debug)]
+pub struct FolderCheckout {
+    pub repository: PathBuf,
+    pub linked: bool,
+    pub status: Option<crate::git::BranchStatus>,
+}
+
+#[derive(Clone, Debug)]
 pub struct FolderRow {
+    pub checkout: Option<FolderCheckout>,
     pub has_children: bool,
     pub filter: FolderFilter,
     pub label: String,
@@ -1648,6 +1656,7 @@ impl Browser {
                 FolderFilter::All => FolderStatusCounts::default(),
             };
             FolderRow {
+                checkout: None,
                 has_children: false,
                 filter,
                 label,
@@ -1661,8 +1670,29 @@ impl Browser {
             row(FolderFilter::Unknown, "Unknown folders".into(), 0),
         ];
         let mut linked = BTreeMap::new();
+        let mut checkouts = BTreeMap::new();
         for repo in self.repositories.values() {
-            for (index, worktree) in repo.worktrees.iter().enumerate().skip(1) {
+            for (index, worktree) in repo.worktrees.iter().enumerate() {
+                let available = !self.repository_errors.contains_key(&repo.common_dir)
+                    && !matches!(
+                        self.folders.get(&worktree.path),
+                        Some(FolderStatus::Unlinked | FolderStatus::Inaccessible { .. })
+                    );
+                checkouts.insert(
+                    worktree.path.as_path(),
+                    FolderCheckout {
+                        repository: repo.common_dir.clone(),
+                        linked: index != 0,
+                        status: if available {
+                            worktree.branch_status.clone()
+                        } else {
+                            None
+                        },
+                    },
+                );
+                if index == 0 {
+                    continue;
+                }
                 let rank = self
                     .worktree_order
                     .get(&repo.common_dir)
@@ -1766,6 +1796,7 @@ impl Browser {
                 label.push_str(" *");
             }
             let mut folder = row(FolderFilter::Path(path.to_owned()), label, depth);
+            folder.checkout = checkouts.remove(path);
             if let Some(descendants) = children.get(&Some(path)) {
                 folder.has_children = true;
                 if self.tree_expanded(path) {

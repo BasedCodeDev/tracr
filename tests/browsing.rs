@@ -1340,20 +1340,27 @@ async fn linked_checkout_is_projected_under_repository_and_aggregates_sessions()
         sessions: Default::default(),
         error: None,
     });
-    let wt = |path: &str| tracr::git::Worktree {
+    let wt = |path: &str, branch: &str, status| tracr::git::Worktree {
         path: path.into(),
         head: None,
-        branch: Some("refs/heads/main".into()),
+        branch: Some(format!("refs/heads/{branch}")),
         bare: false,
         locked: false,
-        branch_status: None,
+        branch_status: Some(status),
         prunable: false,
     };
     browser.install_repository(tracr::git::Repository {
         remote_name: None,
         common_dir: "/projects/app/.git".into(),
         git_dir: "/projects/app/.git".into(),
-        worktrees: vec![wt("/projects/app"), wt("/scratch/feature")],
+        worktrees: vec![
+            wt("/projects/app", "topic", tracr::git::BranchStatus::Open),
+            wt(
+                "/scratch/feature",
+                "master",
+                tracr::git::BranchStatus::Default,
+            ),
+        ],
     });
     for (path, root) in [
         ("/scratch/feature", "/scratch/feature"),
@@ -1420,26 +1427,35 @@ async fn linked_checkout_is_projected_under_repository_and_aggregates_sessions()
         assert!(
             lines.iter().any(|line| line
                 .trim_end_matches([' ', '┃', '│', '🮇'])
-                .ends_with(" app")),
+                .ends_with("⑂ app")),
             "{}",
             lines.join("\n")
         );
         assert!(lines.iter().any(|line| {
             line.trim_end_matches([' ', '┃', '│', '🮇'])
-                .ends_with("◇ main")
+                .ends_with("⑃ master")
         }));
-        for label in [" app", "◇ main"] {
+        for label in ["⑂ app", "⑃ master"] {
             let (line, _) = lines
                 .iter()
                 .enumerate()
                 .find(|(_, line)| line.trim_end_matches([' ', '┃', '│', '🮇']).ends_with(label))
                 .unwrap();
+            let glyph = buffer.content[line * 100..(line + 1) * 100]
+                .iter()
+                .find(|cell| label.starts_with(cell.symbol()) && cell.symbol() != " ")
+                .unwrap();
+            assert_eq!(glyph.fg == Color::Red, label == "⑃ master");
+            assert_eq!(
+                glyph.modifier.contains(ratatui::style::Modifier::DIM),
+                label == "⑃ master"
+            );
             let orange_text: String = buffer.content[line * 100..(line + 1) * 100]
                 .iter()
                 .filter(|cell| cell.fg == Color::Rgb(255, 165, 0))
                 .map(|cell| cell.symbol())
                 .collect();
-            assert_eq!(orange_text.trim(), label.trim_start_matches(['◇', ' ']));
+            assert_eq!(orange_text.trim(), label.split_once(' ').unwrap().1);
         }
     }
     browser.expanded.insert("/scratch/feature".into());

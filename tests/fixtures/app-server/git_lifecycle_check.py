@@ -232,7 +232,7 @@ os.execv(os.environ['GIT_TEST_REAL'], [os.environ['GIT_TEST_REAL'], *args])
                 terminal.expect('Task first')
                 if action == 'walkthrough':
                     terminal.workspace_tab('Folders')
-                    terminal.wait(lambda: '─ ◇ feature' not in terminal.text())
+                    terminal.wait(lambda: all(f'─ {mark} feature' not in terminal.text() for mark in '◇⑂⑃'))
                 else:
                     if operation == 'history':
                         terminal.workspace_tab('Git')

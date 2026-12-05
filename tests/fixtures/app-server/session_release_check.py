@@ -60,8 +60,8 @@ def scroll_pages(t, pages):
     screenshots = [t.text()]
     for _ in range(pages):
         t.send(b'\x1b[6~')
-        settle = time.monotonic() + .12
-        t.wait(lambda: time.monotonic() >= settle)
+        settle = time.monotonic() + 1
+        t.wait(lambda: t.text() != screenshots[-1] or time.monotonic() >= settle)
         screenshots.append(t.text())
     return ' '.join(screenshots)
 
@@ -219,7 +219,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-folder-release-') as tmp:
         t.inspect('ID: session')
         t.workspace_tab('Folders')
         t.expect_focus('Folders')
-        t.expect('◇ feature')
+        t.expect('⑂ feature')
         saved = snapshots(locations)
         t.action('Stop sessions…')
         t.expect('Esc cancels')

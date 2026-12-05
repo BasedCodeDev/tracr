@@ -258,9 +258,11 @@ The dev script builds inside the repository and launches from your caller direct
 so relative fixture and configuration arguments also resolve there.
 
 
-Linked worktrees use `◇` before their names in Folders and before their local branch
-labels in Git history. The main checkout and branches without linked worktrees stay
-unmarked. An amber `*` after a checkout or branch name means it has staged,
+In Folders, checkout rows use `⑂` for an open branch and `⑃` for a merged
+branch. A dim red `⑃` marks the default branch. When branch status is
+unavailable, linked checkouts use `◇` and the primary checkout shows its
+folder name alone. Git history uses `◇` for linked worktree branch labels.
+An amber `*` after a checkout or branch name means it has staged,
 unstaged, or untracked changes (ignored files are excluded). This also applies to
 the main checkout. File notifications refresh status without reloading history;
 select the checkout and choose **Worktree information** from Actions for counts,
