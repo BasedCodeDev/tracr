@@ -27,6 +27,12 @@ state, output and Stop confirmations can follow the session. Select
 attention items in the same host, with visits keyed by session and event
 and acknowledgements keyed by session and completed turn.
 
+Session rows use the same destination selection as activation. The host includes
+the terminals that would focus another view in its catalog poll, so drawing
+a row requires no host request. With an older v7 host that omits this field,
+the client periodically looks up eligible terminals and caches the results.
+An explicitly empty set from an updated host needs no further lookup.
+
 ## Consequences
 
 Keyboard and mouse activation can focus the existing controlling view

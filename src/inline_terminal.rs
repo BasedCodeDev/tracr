@@ -421,8 +421,10 @@ pub struct Manager {
     pub input_error: Option<String>,
     remote: Option<host::Shared>,
     known: std::collections::BTreeSet<u64>,
+    focus_elsewhere: std::collections::BTreeSet<u64>,
     preview: bool,
     last_poll: Option<Instant>,
+    last_destination_lookup: Option<Instant>,
     last_polled_active: Option<u64>,
     swap_epoch: u64,
     published_view: Option<(host::ViewDisplay, u64)>,
@@ -525,6 +527,17 @@ impl Manager {
                 ))
             })
             .collect()
+    }
+
+    pub(crate) fn terminal_focuses_elsewhere(&self, id: u64) -> bool {
+        self.focus_elsewhere.contains(&id)
+    }
+
+    pub(crate) fn session_focuses_elsewhere(&self, key: &SessionKey) -> bool {
+        !self.focus_elsewhere.is_empty()
+            && self
+                .hosted_session_id(key)
+                .is_some_and(|id| self.terminal_focuses_elsewhere(id))
     }
 
     pub(crate) fn hosted_session_id(&self, key: &SessionKey) -> Option<u64> {

@@ -580,6 +580,227 @@ pub(super) mod tests {
         });
     }
 
+    #[tokio::test]
+    async fn session_row_indicator_follows_the_open_destination_on_refresh() {
+        let (_, history) = crate::git_sessions::tests::fixture().await;
+        paired_session(|browser, view, owner, _, id, key| {
+            view.history = history;
+            let mut columns = std::collections::BTreeMap::new();
+            let mut assert_row = |view: &View, marked: bool| {
+                use ratatui::style::Color;
+                let color = match view.terminal_background {
+                    Some([255, 255, 255]) => Color::Rgb(112, 70, 173),
+                    _ => Color::Rgb(190, 160, 255),
+                };
+                let slot = if marked { "↗ " } else { "  " };
+                let mut display =
+                    ratatui::Terminal::new(ratatui::backend::TestBackend::new(88, 24)).unwrap();
+                let session = browser.saved_session(&key).unwrap();
+                let mut hits = super::super::mouse::HitMap::default();
+                for surface in ["Folders", "Sessions", "Search", "Activity"] {
+                    display
+                        .draw(|frame| match surface {
+                            "Folders" => {
+                                super::super::draw_pane(frame, frame.area(), 0, browser, view)
+                            }
+                            "Sessions" => {
+                                super::super::draw_pane(frame, frame.area(), 1, browser, view)
+                            }
+                            "Search" => super::super::draw_search_body(
+                                frame,
+                                frame.area(),
+                                browser,
+                                view,
+                                &mut hits,
+                                false,
+                            ),
+                            _ => OpenSessionPicker::default().draw(frame, browser, view, &mut hits),
+                        })
+                        .unwrap();
+                    let cells = display
+                        .backend()
+                        .buffer()
+                        .content
+                        .chunks(88)
+                        .find(|cells| {
+                            cells
+                                .iter()
+                                .map(|c| c.symbol())
+                                .collect::<String>()
+                                .contains(&session.title)
+                        })
+                        .unwrap_or_else(|| panic!("missing session on {surface}"));
+                    let line: String = cells.iter().map(|c| c.symbol()).collect();
+                    let title = line.find(&session.title).unwrap();
+                    let info = if matches!(surface, "Folders" | "Activity") {
+                        let before_status = line[..title].strip_suffix(" · ").unwrap();
+                        before_status.rfind(' ').unwrap() + 1
+                    } else {
+                        title
+                    };
+                    assert!(line[..info].ends_with(slot), "{surface}: {line}");
+                    let x = unicode_width::UnicodeWidthStr::width(&line[..info]);
+                    if let Some(previous) = columns.insert(surface, x) {
+                        assert_eq!(x, previous, "{surface}: {line}");
+                    }
+                    assert_eq!(cells[x - 2].fg == color, marked, "{surface}: {line}");
+                    assert_ne!(cells[x - 1].fg, color);
+                    assert_ne!(cells[x].fg, color);
+                    if surface == "Activity" {
+                        assert_eq!(cells[x - 2].bg, cells[x].bg);
+                        assert!(
+                            cells[x - 2]
+                                .modifier
+                                .contains(ratatui::style::Modifier::BOLD)
+                        );
+                    }
+                }
+                let annotation = crate::git_sessions::Annotation {
+                    session,
+                    status: crate::domain::RuntimeStatus::Idle,
+                    oid: "commit".into(),
+                    root: "/tmp".into(),
+                    label: None,
+                    branch: None,
+                    family: crate::subagents::Row {
+                        depth: 1,
+                        ..Default::default()
+                    },
+                };
+                let line = ratatui::text::Line::from(super::super::git_session_spans(
+                    view,
+                    0,
+                    None,
+                    &annotation,
+                    "└─ ",
+                    false,
+                ));
+                assert!(
+                    line.to_string()
+                        .contains(&format!("└─ {slot}Idle · {}", annotation.session.title))
+                );
+                assert_eq!(
+                    line.spans
+                        .iter()
+                        .any(|span| span.content == "↗" && span.style.fg == Some(color)),
+                    marked
+                );
+            };
+            assert!(!owner.session_focuses_elsewhere(&key));
+            for background in [None, Some([24; 3]), Some([255; 3])] {
+                view.terminal_background = background;
+                assert_row(view, true);
+            }
+            for (displayed, registered, expected) in [
+                (None, true, false),
+                (Some(id), false, false),
+                (Some(id), true, true),
+            ] {
+                owner
+                    .register_view(registered.then(|| PlatformRegistration::test_raw(1, "{}")))
+                    .unwrap();
+                owner.publish_display(displayed).unwrap();
+                let manager = view.terminals.get_mut();
+                manager.wake_display_poll();
+                let (changed, _) = manager.poll();
+                assert_eq!(manager.session_focuses_elsewhere(&key), expected);
+                if displayed.is_none() || expected {
+                    assert!(changed);
+                }
+                assert_row(view, expected);
+            }
+
+            // Without a platform registration, ordinary activation takes control here.
+            owner.register_view(None).unwrap();
+            let other = view.terminals.get_mut();
+            other
+                .register_view(Some(PlatformRegistration::test_raw(1, "{}")))
+                .unwrap();
+            assert!(
+                other
+                    .open_existing(NavigationTarget::new(id, Some(&key)), false)
+                    .unwrap()
+                    .is_none()
+            );
+            other.publish_display(Some(id)).unwrap();
+            other.wake_display_poll();
+            other.poll();
+            owner.wake_display_poll();
+            owner.poll();
+            assert!(owner.session_focuses_elsewhere(&key));
+            assert!(!other.session_focuses_elsewhere(&key));
+            assert!(!owner.session_focuses_elsewhere(&SessionKey {
+                native_id: "saved-only".into(),
+                ..key
+            }));
+        });
+    }
+
+    #[test]
+    fn raw_terminal_row_indicator_follows_its_exact_terminal() {
+        paired_session(|browser, view, owner, command, session_id, _| {
+            let title = "Unattached terminal";
+            owner.launch(command, None, title.into()).unwrap();
+            let raw_id = owner.active.unwrap();
+            view.selected_session_terminal = Some(raw_id);
+            view.terminal_background = Some([255; 3]);
+            let mut columns = std::collections::BTreeMap::new();
+            for displayed in [raw_id, session_id] {
+                owner.publish_display(Some(displayed)).unwrap();
+                view.terminals.get_mut().wake_display_poll();
+                view.terminals.get_mut().poll();
+                for surface in ["Sessions", "Search"] {
+                    view.show_workspace_tab(usize::from(surface == "Search"));
+                    let mut display =
+                        ratatui::Terminal::new(ratatui::backend::TestBackend::new(88, 24)).unwrap();
+                    display
+                        .draw(|frame| {
+                            if surface == "Sessions" {
+                                super::super::draw_pane(frame, frame.area(), 1, browser, view);
+                            } else {
+                                super::super::draw_workspace_sessions(
+                                    frame,
+                                    frame.area(),
+                                    browser,
+                                    view,
+                                    &mut Default::default(),
+                                );
+                            }
+                        })
+                        .unwrap();
+                    let buffer = display.backend().buffer();
+                    let cells = buffer
+                        .content
+                        .chunks(88)
+                        .find(|cells| {
+                            cells
+                                .iter()
+                                .map(|c| c.symbol())
+                                .collect::<String>()
+                                .contains(title)
+                        })
+                        .unwrap_or_else(|| panic!("missing raw terminal in {surface}"));
+                    let line: String = cells.iter().map(|c| c.symbol()).collect();
+                    let prefix = line.split_once(title).unwrap().0;
+                    let marked = displayed == raw_id;
+                    assert!(
+                        prefix.ends_with(if marked { "> ↗ " } else { ">   " }),
+                        "{surface}: {line}"
+                    );
+                    let x = unicode_width::UnicodeWidthStr::width(prefix);
+                    if let Some(previous) = columns.insert(surface, x) {
+                        assert_eq!(x, previous);
+                    }
+                    let purple = ratatui::style::Color::Rgb(112, 70, 173);
+                    assert_eq!(cells[x - 2].fg == purple, marked);
+                    assert_ne!(cells[x - 1].fg, purple);
+                    assert_ne!(cells[x].fg, purple);
+                    assert_eq!(cells[x - 2].bg, cells[x].bg);
+                }
+            }
+        });
+    }
+
     #[test]
     fn platform_registration_retries_transient_discovery_on_idle_redraw() {
         paired_session(|_, view, owner, _, id, _| {

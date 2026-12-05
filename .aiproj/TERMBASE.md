@@ -11,3 +11,7 @@ Outside Git, a workspace is the exact working directory recorded by an AI sessio
 ## Activity panel
 
 The Activity panel is the Tracr panel for finding and switching among open sessions across projects. Earlier versions call it the “Open sessions” picker.
+
+## Controlling view
+
+The Tracr view that holds input control for a session and displays it, including when its Workspace or Activity panel covers the terminal. Activating that session from another view attempts to focus its controlling view.
