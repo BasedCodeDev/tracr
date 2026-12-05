@@ -571,6 +571,7 @@ mod tests {
             prunable: false,
         };
         browser.install_repository(crate::git::Repository {
+            remote_name: None,
             common_dir: "/projects/app/.git".into(),
             git_dir: "/projects/app/.git".into(),
             worktrees: vec![worktree("/projects/app"), worktree("/scratch/feature")],

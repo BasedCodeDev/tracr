@@ -666,6 +666,7 @@ mod lifecycle_tests {
         let id = PathBuf::from("/project/.git");
         let path = PathBuf::from("/project");
         browser.install_repository(git::Repository {
+            remote_name: None,
             common_dir: id.clone(),
             git_dir: id.clone(),
             worktrees: vec![],
@@ -814,6 +815,7 @@ mod lifecycle_tests {
                 token: controller.tokens[&(true, id.clone())],
                 id: id.clone(),
                 result: Ok(git::Repository {
+                    remote_name: None,
                     common_dir: id.clone(),
                     git_dir: id.clone(),
                     worktrees: vec![],

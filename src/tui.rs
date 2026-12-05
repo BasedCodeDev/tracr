@@ -7620,7 +7620,7 @@ async fn handle_project_action(action: Action, browser: &mut Browser, view: &mut
             .iter()
             .position(|w| w.path == checkout.root)
             .unwrap_or_default();
-        let name = crate::project::name(&repository).await;
+        let name = crate::project::name(&repository);
         browser.repository_errors.remove(&checkout.common_dir);
         browser.install_repository(repository);
         Ok(Some(WorktreePicker {
@@ -12157,6 +12157,7 @@ mod cleanup_tests {
         let mut browser = Browser::new(vec![crate::browser::SourceSpec::Fixture(main.clone())]);
         browser.open_folder(main.clone());
         browser.install_repository(crate::git::Repository {
+            remote_name: None,
             common_dir: main.join(".git"),
             git_dir: main.join(".git"),
             worktrees: vec![
@@ -14990,6 +14991,7 @@ mod cleanup_tests {
         let mut browser = Browser::new(vec![]);
         let repository = std::path::PathBuf::from("/project/.git");
         browser.install_repository(crate::git::Repository {
+            remote_name: None,
             common_dir: repository.clone(),
             git_dir: repository.clone(),
             worktrees: heads
@@ -15398,6 +15400,7 @@ mod cleanup_tests {
             prunable: false,
         };
         browser.install_repository(crate::git::Repository {
+            remote_name: None,
             common_dir: "/project/.git".into(),
             git_dir: "/project/.git".into(),
             worktrees: vec![worktree("/project"), worktree("/elsewhere/feature")],

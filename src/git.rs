@@ -19,6 +19,7 @@ pub struct Worktree {
 }
 #[derive(Clone, Debug)]
 pub struct Repository {
+    pub remote_name: Option<String>,
     pub common_dir: PathBuf,
     pub git_dir: PathBuf,
     pub worktrees: Vec<Worktree>,
@@ -398,9 +399,13 @@ pub async fn resolve_directory(path: &Path) -> Result<Directory, String> {
     })
 }
 pub async fn inventory(common_dir: &Path) -> Result<Repository, String> {
-    let worktrees =
-        parse_worktrees(&read(common_dir, &["worktree", "list", "--porcelain", "-z"]).await?)?;
+    let (inventory, remote_name) = tokio::join!(
+        read(common_dir, &["worktree", "list", "--porcelain", "-z"]),
+        crate::project::remote_project_name(common_dir),
+    );
+    let worktrees = parse_worktrees(&inventory?)?;
     Ok(Repository {
+        remote_name,
         common_dir: common_dir.to_owned(),
         git_dir: common_dir.to_owned(),
         worktrees,

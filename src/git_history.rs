@@ -2245,6 +2245,7 @@ mod tests {
             prunable: false,
         };
         let mut repo = Repository {
+            remote_name: None,
             common_dir: "/repo/.git".into(),
             git_dir: "/repo/.git".into(),
             worktrees: vec![
@@ -2338,6 +2339,7 @@ mod tests {
             ],
         );
         let repository = Repository {
+            remote_name: None,
             common_dir: "/main/.git".into(),
             git_dir: "/main/.git".into(),
             worktrees: vec![Worktree {
