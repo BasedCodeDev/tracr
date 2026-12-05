@@ -258,10 +258,11 @@ The dev script builds inside the repository and launches from your caller direct
 so relative fixture and configuration arguments also resolve there.
 
 
-In Folders and Activity, `⑂` marks an open branch and `⑃` marks a merged
-branch. The open-branch icon pulses purple, like the `↪` indicator for a
+Folders, Activity and Search use `⑂` for an open branch and `⑃` for a merged
+branch. In Search, Codex conversations show the checkout branch before the
+working path, for example `⑂ topic · /project/src`. The open-branch icon pulses purple, like the `↪` indicator for a
 session controlled by another view. A dim red `⑃` marks the default branch. When branch status is
-unavailable, linked checkouts use `◇` and the primary checkout shows its
+unavailable, Search shows any known branch name. In Folders, linked checkouts use `◇` and the primary checkout shows its
 folder name alone. Git history uses `◇` for linked worktree branch labels.
 An amber `*` after a checkout or branch name means it has staged,
 unstaged, or untracked changes (ignored files are excluded). This also applies to

@@ -51,6 +51,7 @@ impl RepositoryWatches {
         browser: &Browser,
         open: bool,
         folders: bool,
+        search: &BTreeSet<PathBuf>,
         covered: [Option<&Path>; 2],
     ) {
         let revision = (open || folders).then(|| {
@@ -79,9 +80,11 @@ impl RepositoryWatches {
                 }
             }
         }
-        self.monitors
-            .retain(|id, _| self.projects.contains(id) && !covered.contains(&Some(id.as_path())));
-        for id in &self.projects {
+        self.monitors.retain(|id, _| {
+            (self.projects.contains(id) || search.contains(id))
+                && !covered.contains(&Some(id.as_path()))
+        });
+        for id in self.projects.union(search) {
             if !covered.contains(&Some(id.as_path())) {
                 self.monitors.entry(id.clone()).or_default().context(
                     Some(id.clone()),
