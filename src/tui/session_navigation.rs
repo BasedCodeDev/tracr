@@ -592,7 +592,7 @@ pub(super) mod tests {
                     Some([255, 255, 255]) => Color::Rgb(112, 70, 173),
                     _ => Color::Rgb(190, 160, 255),
                 };
-                let slot = if marked { "↗ " } else { "  " };
+                let slot = if marked { "↪ " } else { "  " };
                 let mut display =
                     ratatui::Terminal::new(ratatui::backend::TestBackend::new(88, 24)).unwrap();
                 let session = browser.saved_session(&key).unwrap();
@@ -682,7 +682,7 @@ pub(super) mod tests {
                 assert_eq!(
                     line.spans
                         .iter()
-                        .any(|span| span.content == "↗" && span.style.fg == Some(color)),
+                        .any(|span| span.content == "↪" && span.style.fg == Some(color)),
                     marked
                 );
             };
@@ -784,7 +784,7 @@ pub(super) mod tests {
                     let prefix = line.split_once(title).unwrap().0;
                     let marked = displayed == raw_id;
                     assert!(
-                        prefix.ends_with(if marked { "> ↗ " } else { ">   " }),
+                        prefix.ends_with(if marked { "> ↪ " } else { ">   " }),
                         "{surface}: {line}"
                     );
                     let x = unicode_width::UnicodeWidthStr::width(prefix);

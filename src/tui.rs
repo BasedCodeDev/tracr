@@ -2220,15 +2220,19 @@ fn git_session_status_span(status: crate::domain::RuntimeStatus) -> Span<'static
     )
 }
 
+fn pulsing_indicator(view: &View, symbol: &'static str) -> Span<'static> {
+    view.activity_animation.note_indicator();
+    let color = if view.terminal_background.is_some_and(light_background) {
+        crate::activity_animation::VIOLET
+    } else {
+        crate::activity_animation::LAVENDER
+    };
+    Span::styled(symbol, Style::default().fg(color))
+}
+
 fn session_indicator(view: &View, focuses_elsewhere: bool) -> [Span<'static>; 2] {
     let arrow = if focuses_elsewhere {
-        view.activity_animation.note_indicator();
-        let color = if view.terminal_background.is_some_and(light_background) {
-            crate::activity_animation::VIOLET
-        } else {
-            crate::activity_animation::LAVENDER
-        };
-        Span::styled("↗", Style::default().fg(color))
+        pulsing_indicator(view, "↪")
     } else {
         Span::raw(" ")
     };
@@ -3347,7 +3351,7 @@ impl OpenSessionPicker {
                 .zip(crate::subagents::tree_prefixes(&depths))
             {
                 if row.first_in_project {
-                    let folder = open_session_labels(browser, row.session.cwd.as_deref()).1;
+                    let folder = open_session_labels(None, browser, row.session.cwd.as_deref()).1;
                     let folder = if folder.is_empty() {
                         "Unknown folder".to_owned()
                     } else {
@@ -3363,6 +3367,7 @@ impl OpenSessionPicker {
                     selected_line = items.len();
                 }
                 items.push(ListItem::new(open_session_line(
+                    view,
                     browser,
                     row,
                     prefix,
@@ -3453,7 +3458,7 @@ impl OpenSessionPicker {
     }
 }
 
-fn branch_glyph(status: &crate::git::BranchStatus) -> Span<'static> {
+fn branch_glyph(view: Option<&View>, status: &crate::git::BranchStatus) -> Span<'static> {
     use crate::git::BranchStatus;
     match status {
         BranchStatus::Default => Span::styled(
@@ -3461,11 +3466,14 @@ fn branch_glyph(status: &crate::git::BranchStatus) -> Span<'static> {
             Style::default().fg(Color::Red).add_modifier(Modifier::DIM),
         ),
         BranchStatus::Merged => Span::raw("⑃"),
-        BranchStatus::Open => Span::raw("⑂"),
+        BranchStatus::Open => {
+            view.map_or_else(|| Span::raw("⑂"), |view| pulsing_indicator(view, "⑂"))
+        }
     }
 }
 
 fn open_session_labels(
+    view: Option<&View>,
     browser: &Browser,
     cwd: Option<&std::path::Path>,
 ) -> (Line<'static>, String) {
@@ -3492,7 +3500,11 @@ fn open_session_labels(
                     .repository_errors
                     .contains_key(&repository.common_dir)
             {
-                if let Some(glyph) = tree.branch_status.as_ref().map(branch_glyph) {
+                if let Some(glyph) = tree
+                    .branch_status
+                    .as_ref()
+                    .map(|status| branch_glyph(view, status))
+                {
                     branch.spans.extend([glyph, Span::raw(" ")]);
                 }
             }
@@ -3543,6 +3555,7 @@ fn open_session_heading(folder: String, width: usize) -> Line<'static> {
 }
 
 fn open_session_line(
+    view: &View,
     browser: &Browser,
     row: &OpenSessionRow,
     prefix: String,
@@ -3584,7 +3597,7 @@ fn open_session_line(
         let branch = if row.inherits_worktree {
             Line::default()
         } else {
-            open_session_labels(browser, row.session.cwd.as_deref()).0
+            open_session_labels(Some(view), browser, row.session.cwd.as_deref()).0
         };
         line.spans.push(Span::raw(
             " ".repeat(OPEN_SESSION_WORKTREE_WIDTH - branch.width()),
@@ -6264,7 +6277,7 @@ fn folder_name_style(row: &FolderRow) -> Style {
     activity_color(status).map_or_else(Style::default, |color| Style::default().fg(color))
 }
 
-fn folder_tree_name(row: &FolderRow, prefix: String, style: Style) -> Line<'static> {
+fn folder_tree_name(view: &View, row: &FolderRow, prefix: String, style: Style) -> Line<'static> {
     let mut spans = vec![Span::styled(prefix, Style::default().fg(Color::White))];
     let safe_label = safe_text(&row.label);
     let (name, dirty) = safe_label
@@ -6277,11 +6290,15 @@ fn folder_tree_name(row: &FolderRow, prefix: String, style: Style) -> Line<'stat
                 .strip_prefix(crate::git::WORKTREE_MARKER)
                 .unwrap_or(name);
         }
-        let glyph = checkout.status.as_ref().map(branch_glyph).or_else(|| {
-            checkout
-                .linked
-                .then(|| Span::styled("◇", Style::default().fg(crate::git_render::WORKTREE_COLOR)))
-        });
+        let glyph = checkout
+            .status
+            .as_ref()
+            .map(|status| branch_glyph(Some(view), status))
+            .or_else(|| {
+                checkout.linked.then(|| {
+                    Span::styled("◇", Style::default().fg(crate::git_render::WORKTREE_COLOR))
+                })
+            });
         if let Some(glyph) = glyph {
             spans.extend([glyph, Span::raw(" ")]);
         }
@@ -6455,7 +6472,7 @@ fn draw_pane_targets(
             let folder_line = |row: &FolderPaneRow, prefix: &str| match row {
                 FolderPaneRow::Folder(row) => {
                     let style = folder_name_style(row);
-                    let name = folder_tree_name(row, prefix.to_owned(), style);
+                    let name = folder_tree_name(view, row, prefix.to_owned(), style);
                     clip_folder_line(name, width, style)
                 }
                 FolderPaneRow::OpenTerminals { .. } => clip_folder_line(
@@ -11688,7 +11705,7 @@ mod cleanup_tests {
             ("/worktree/src", "/worktree"),
         ] {
             add_session(&mut browser, cwd, cwd, root, id, RuntimeStatus::Idle, 1);
-            let (branch, project) = open_session_labels(&browser, Some(Path::new(cwd)));
+            let (branch, project) = open_session_labels(None, &browser, Some(Path::new(cwd)));
             assert_eq!(project, "repo");
             assert_eq!(
                 branch.to_string(),
@@ -11706,14 +11723,14 @@ mod cleanup_tests {
             .worktrees[1]
             .branch = None;
         assert_eq!(
-            open_session_labels(&browser, Some(Path::new("/worktree/src"))),
+            open_session_labels(None, &browser, Some(Path::new("/worktree/src"))),
             (Line::default(), "repo".into())
         );
         browser
             .repository_errors
             .insert(id.into(), "Unavailable".into());
         assert_eq!(
-            open_session_labels(&browser, Some(Path::new("/repo/src")))
+            open_session_labels(None, &browser, Some(Path::new("/repo/src")))
                 .0
                 .to_string(),
             "main"
@@ -11724,14 +11741,14 @@ mod cleanup_tests {
             (None, ""),
         ] {
             assert_eq!(
-                open_session_labels(&browser, cwd.map(Path::new)),
+                open_session_labels(None, &browser, cwd.map(Path::new)),
                 (Line::default(), project.into())
             );
         }
     }
 
     #[tokio::test]
-    async fn open_session_tints_only_the_default_branch_glyph() {
+    async fn open_session_colors_only_the_branch_glyph() {
         use crate::git::BranchStatus;
         use crate::git_sessions::tests::{add_session, fixture};
         use ratatui::{buffer::Buffer, widgets::Widget};
@@ -11761,7 +11778,12 @@ mod cleanup_tests {
                 ordinary.fg(Color::Red).add_modifier(Modifier::DIM),
             ),
             ("merged", BranchStatus::Merged, "⑃", ordinary),
-            ("open", BranchStatus::Open, "⑂", ordinary),
+            (
+                "open",
+                BranchStatus::Open,
+                "⑂",
+                ordinary.fg(crate::activity_animation::LAVENDER),
+            ),
         ] {
             let tree = &mut browser
                 .repositories
@@ -11771,6 +11793,7 @@ mod cleanup_tests {
             tree.branch = Some(format!("refs/heads/{name}"));
             tree.branch_status = Some(status);
             let line = open_session_line(
+                &View::default(),
                 &browser,
                 &row,
                 String::new(),
@@ -11815,6 +11838,7 @@ mod cleanup_tests {
         let mut row = OpenSessionPicker::rows(&browser).remove(0);
         let render = |browser: &Browser, row: &OpenSessionRow, width| {
             open_session_line(
+                &View::default(),
                 browser,
                 row,
                 "└─ ".into(),
@@ -11825,6 +11849,7 @@ mod cleanup_tests {
             .to_string()
         };
         let root = open_session_line(
+            &View::default(),
             &browser,
             &row,
             String::new(),
@@ -17489,7 +17514,7 @@ mod folder_viewport_tests {
             },
         };
         let style = super::folder_name_style(&row);
-        let name = super::folder_tree_name(&row, "│  └─ ".into(), style);
+        let name = super::folder_tree_name(&super::View::default(), &row, "│  └─ ".into(), style);
         assert_eq!(
             name.spans
                 .iter()

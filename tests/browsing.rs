@@ -1445,7 +1445,14 @@ async fn linked_checkout_is_projected_under_repository_and_aggregates_sessions()
                 .iter()
                 .find(|cell| label.starts_with(cell.symbol()) && cell.symbol() != " ")
                 .unwrap();
-            assert_eq!(glyph.fg == Color::Red, label == "⑃ master");
+            assert_eq!(
+                glyph.fg,
+                if label == "⑃ master" {
+                    Color::Red
+                } else {
+                    Color::Rgb(190, 160, 255)
+                }
+            );
             assert_eq!(
                 glyph.modifier.contains(ratatui::style::Modifier::DIM),
                 label == "⑃ master"

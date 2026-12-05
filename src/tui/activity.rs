@@ -153,7 +153,7 @@ pub(super) fn rows(browser: &Browser) -> Vec<OpenSessionRow> {
         let head = roots[0];
         (
             Reverse(newest[head]),
-            open_session_labels(browser, rows[head].session.cwd.as_deref())
+            open_session_labels(None, browser, rows[head].session.cwd.as_deref())
                 .1
                 .to_lowercase(),
         )
