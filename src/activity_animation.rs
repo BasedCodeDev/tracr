@@ -144,10 +144,10 @@ impl ActivityAnimation {
             let phase =
                 now.saturating_duration_since(start).as_secs_f64() / INDICATOR_PERIOD.as_secs_f64();
             let intensity = (1.0 - (std::f64::consts::TAU * phase).cos()) * 0.5;
-            // Inspect the composed frame so clipped rows and covered arrows cannot
+            // Inspect the composed frame so clipped rows and covered indicators cannot
             // keep the redraw timer awake. Only change the indicator foreground.
             for cell in &mut frame.buffer_mut().content {
-                if cell.symbol() == "↗" && matches!(cell.fg, LAVENDER | VIOLET) {
+                if matches!(cell.symbol(), "↪" | "⑂") && matches!(cell.fg, LAVENDER | VIOLET) {
                     let Color::Rgb(r, g, b) = cell.fg else {
                         unreachable!()
                     };
@@ -310,9 +310,9 @@ mod tests {
             animation.set_palette(Some(Palette { green: None }));
             let mut terminal = Terminal::new(TestBackend::new(2, 1)).unwrap();
             for (ms, symbol, expected, scheduled) in [
-                (0, "↗", base, true),
-                (520, "↗", peak, true),
-                (1040, "↗", base, true),
+                (0, "↪", base, true),
+                (520, "⑂", peak, true),
+                (1040, "↪", base, true),
                 (2500, "x", base, false),
             ] {
                 terminal

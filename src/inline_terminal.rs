@@ -2222,6 +2222,7 @@ os.read(0, 1)
                         branch: Some(format!("refs/heads/{branch}")),
                         bare: false,
                         locked: false,
+                        branch_status: None,
                         prunable: false,
                     })
                     .collect(),

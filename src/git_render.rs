@@ -33,6 +33,25 @@ pub const WORKING_CHANGES_COLOR: ratatui::style::Color = ratatui::style::Color::
 
 pub const WORKTREE_COLOR: ratatui::style::Color = ratatui::style::Color::Rgb(129, 151, 181);
 
+pub(crate) fn branch_glyph(
+    status: &crate::git::BranchStatus,
+    open: impl FnOnce(&'static str) -> ratatui::text::Span<'static>,
+) -> ratatui::text::Span<'static> {
+    use crate::git::BranchStatus;
+    use ratatui::{
+        style::{Color, Modifier, Style},
+        text::Span,
+    };
+    match status {
+        BranchStatus::Default => Span::styled(
+            "⑃",
+            Style::default().fg(Color::Red).add_modifier(Modifier::DIM),
+        ),
+        BranchStatus::Merged => Span::raw("⑃"),
+        BranchStatus::Open => open("⑂"),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RenderedRow {
     pub spans: Vec<GraphSpan>,

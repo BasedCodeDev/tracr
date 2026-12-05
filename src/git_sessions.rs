@@ -417,8 +417,6 @@ impl Presentation {
             line
         };
         let mut groups = Vec::new();
-        let mut sections = Vec::new();
-        let mut references = Vec::new();
         let mut other_refs = Vec::new();
         for label in labels {
             let local = (label.kind == RefKind::Local).then_some(label.name.as_str());
@@ -438,15 +436,7 @@ impl Presentation {
                     let sessions = dirty_sessions.remove(path.as_path()).unwrap_or_default();
                     let has_sessions = !sessions.is_empty();
                     let section = checkout_section(path, heading, sessions);
-                    if !has_sessions {
-                        if !references.is_empty() {
-                            sections
-                                .push(CommitSection::References(std::mem::take(&mut references)));
-                        }
-                        sections.push(section);
-                    } else {
-                        groups.push(section);
-                    }
+                    groups.push((label.branch_display_order(), has_sessions, section));
                 }
                 if !other_sessions {
                     continue;
@@ -454,23 +444,31 @@ impl Presentation {
             }
             let Some(sessions) = local.and_then(|name| attached.remove(name)) else {
                 if local.is_some() {
-                    references.extend(history.wrap_reference_labels(width, [line]));
+                    groups.push((
+                        label.branch_display_order(),
+                        false,
+                        CommitSection::References(history.wrap_reference_labels(width, [line])),
+                    ));
                 } else {
                     other_refs.push(line);
                 }
                 continue;
             };
-            groups.push(CommitSection::Checkout {
-                dirty_checkout: None,
-                heading: history.wrap_reference_labels(width, [line]),
-                sessions,
-            });
+            groups.push((
+                label.branch_display_order(),
+                true,
+                CommitSection::Checkout {
+                    dirty_checkout: None,
+                    heading: history.wrap_reference_labels(width, [line]),
+                    sessions,
+                },
+            ));
         }
-        references.extend(history.wrap_reference_labels(width, other_refs));
+        let references = history.wrap_reference_labels(width, other_refs);
         if !references.is_empty() {
-            sections.push(CommitSection::References(references));
+            groups.push((0, false, CommitSection::References(references)));
         }
-        sections.extend(groups);
+
         for (branch, paths) in dirty_branches {
             let Some(branch) = branch else { continue };
             for path in paths {
@@ -480,13 +478,19 @@ impl Presentation {
                 };
                 let line = history
                     .reference_label(&label, branch_colors.get(branch).map(|&(_, color)| color));
-                sections.push(checkout_section(
-                    path,
-                    path_heading(&line, path),
-                    dirty_sessions.remove(path.as_path()).unwrap_or_default(),
+                groups.push((
+                    label.branch_display_order(),
+                    true,
+                    checkout_section(
+                        path,
+                        path_heading(&line, path),
+                        dirty_sessions.remove(path.as_path()).unwrap_or_default(),
+                    ),
                 ));
             }
         }
+        groups.sort_by_key(|&(branch_order, deferred, _)| (branch_order, deferred));
+        let mut sections: Vec<_> = groups.into_iter().map(|(_, _, section)| section).collect();
         for (root, sessions) in detached {
             let heading = path_heading(&Line::from("[Detached HEAD]"), root);
             sections.push(checkout_section(
@@ -963,6 +967,7 @@ pub(crate) mod tests {
                     branch: Some(format!("refs/heads/{branch}")),
                     bare: false,
                     locked: false,
+                    branch_status: None,
                     prunable: false,
                 })
                 .collect(),
@@ -1430,7 +1435,10 @@ pub(crate) mod tests {
             RuntimeStatus::Running,
             3,
         );
-        history.set_worktrees(browser.repositories.get(std::path::Path::new("/repo/.git")));
+        history.set_worktrees(
+            browser.repositories.get(std::path::Path::new("/repo/.git")),
+            &browser,
+        );
         history.set_references(BTreeMap::from([(
             "head".into(),
             [

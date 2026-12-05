@@ -206,7 +206,7 @@ pub struct History {
     head_task: Option<JoinHandle<Result<crate::git::Head, String>>>,
     pub rows: Vec<GraphRow>,
     references: crate::git::References,
-    linked_branches: std::collections::BTreeSet<String>,
+    checkout_branches: std::collections::BTreeMap<String, Option<crate::git::BranchStatus>>,
     dirty_branches: std::collections::BTreeSet<String>,
     pub reference_error: Option<String>,
     pub horizontal: Cell<usize>,
@@ -256,7 +256,7 @@ impl History {
             reference_revision: 0,
             tails: Default::default(),
             references: crate::git::References::new(),
-            linked_branches: Default::default(),
+            checkout_branches: Default::default(),
             dirty_branches: Default::default(),
             reference_error: None,
             horizontal: Cell::new(0),
@@ -355,15 +355,31 @@ impl History {
         }
     }
     /// Synchronize decoration from the displayed repository's discovery snapshot.
-    pub(crate) fn set_worktrees(&mut self, repository: Option<&crate::git::Repository>) {
+    pub(crate) fn set_worktrees(
+        &mut self,
+        repository: Option<&crate::git::Repository>,
+        browser: &crate::browser::Browser,
+    ) {
         let branches = repository
             .into_iter()
-            .flat_map(|repo| repo.worktrees.iter().skip(1))
-            .filter(|worktree| !worktree.bare)
-            .filter_map(|worktree| worktree.branch.clone())
+            .flat_map(|repo| {
+                repo.worktrees
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, tree)| {
+                        if tree.bare || tree.prunable {
+                            return None;
+                        }
+                        let status = browser.checkout_branch_status(repo, tree);
+                        let name = tree.branch.as_deref()?.strip_prefix("refs/heads/")?;
+                        // A linked checkout keeps its diamond until classification is available.
+                        (index > 0 || status.is_some())
+                            .then(|| (crate::browser::safe_text(name), status.cloned()))
+                    })
+            })
             .collect();
-        if self.linked_branches != branches {
-            self.linked_branches = branches;
+        if self.checkout_branches != branches {
+            self.checkout_branches = branches;
             self.reference_revision = self.reference_revision.wrapping_add(1);
         }
     }
@@ -393,18 +409,6 @@ impl History {
             && self
                 .dirty_branches
                 .contains(&format!("refs/heads/{}", label.name))
-    }
-
-    fn worktree_prefix(&self, label: &crate::git::RefLabel) -> &'static str {
-        if label.kind == crate::git::RefKind::Local
-            && self
-                .linked_branches
-                .contains(&format!("refs/heads/{}", label.name))
-        {
-            crate::git::WORKTREE_MARKER
-        } else {
-            ""
-        }
     }
 
     pub(crate) fn row_background(&self, row: &GraphRow) -> Option<ratatui::style::Color> {
@@ -509,17 +513,26 @@ impl History {
         });
         let style =
             Style::default().fg(activity.unwrap_or(if main_label { Color::Cyan } else { color }));
-        let linked = !self.worktree_prefix(label).is_empty();
+        let checkout = (label.kind == crate::git::RefKind::Local)
+            .then(|| self.checkout_branches.get(&label.name))
+            .flatten();
         let dirty = self.is_dirty(label);
-        if !linked && !dirty {
+        if checkout.is_none() && !dirty {
             spans.push(Span::styled(format!("[{prefix}{}]", label.name), style));
         } else {
             spans.push(Span::styled(format!("[{prefix}"), style));
-            if linked {
-                spans.push(Span::styled(
-                    "◇",
-                    Style::default().fg(crate::git_render::WORKTREE_COLOR),
-                ));
+            if let Some(status) = checkout {
+                spans.push(match status {
+                    Some(status) => crate::git_render::branch_glyph(status, |symbol| {
+                        Span::styled(
+                            symbol,
+                            Style::default().fg(crate::activity_animation::LAVENDER),
+                        )
+                    }),
+                    None => {
+                        Span::styled("◇", Style::default().fg(crate::git_render::WORKTREE_COLOR))
+                    }
+                });
                 spans.push(Span::styled(" ", style));
             }
             spans.push(Span::styled(label.name.clone(), style));
@@ -536,14 +549,8 @@ impl History {
     }
 
     pub(crate) fn reference_labels(&self, oid: &str) -> Vec<&crate::git::RefLabel> {
-        use crate::git::RefKind;
-
         let mut labels: Vec<_> = self.references.get(oid).into_iter().flatten().collect();
-        labels.sort_by_key(|label| match (&label.kind, label.name.as_str()) {
-            (RefKind::Local, "main") => 0,
-            (RefKind::Local, "master") => 1,
-            _ => 2,
-        });
+        labels.sort_by_key(|label| label.branch_display_order());
         labels
     }
 
@@ -958,7 +965,7 @@ impl History {
                 self.max_width.set(None);
                 self.references.clear();
                 self.mainline = None;
-                self.linked_branches.clear();
+                self.checkout_branches.clear();
                 self.dirty_branches.clear();
                 self.reference_error = None;
                 self.horizontal.set(0);
@@ -1437,7 +1444,8 @@ mod tests {
                 },
             ],
         );
-        h.linked_branches.insert("refs/heads/main".into());
+        h.checkout_branches
+            .insert("main".into(), Some(crate::git::BranchStatus::Default));
         h.dirty_branches.insert("refs/heads/main".into());
         let spans = h
             .reference_lines(h.rows[0].oid.as_deref().unwrap(), 200)
@@ -1448,11 +1456,9 @@ mod tests {
                 .iter()
                 .any(|s| s.content == "main" && s.style.fg == Some(Color::Cyan))
         );
-        assert!(
-            spans
-                .iter()
-                .any(|s| s.content == "◇" && s.style.fg == Some(crate::git_render::WORKTREE_COLOR))
-        );
+        assert!(spans.iter().any(|s| s.content == "⑃"
+            && s.style.fg == Some(Color::Red)
+            && s.style.add_modifier.contains(Modifier::DIM)));
         assert!(
             spans
                 .iter()
@@ -2234,6 +2240,7 @@ mod tests {
     #[test]
     fn worktree_markers_follow_branch_identity_and_invalidate_width() {
         use crate::git::{RefKind, RefLabel, Repository, Worktree};
+        let mut browser = crate::browser::Browser::new(vec![]);
         let mut h = History::default();
         h.replace(rows(1), 128);
         let wt = |name: Option<&str>| Worktree {
@@ -2242,6 +2249,7 @@ mod tests {
             branch: name.map(str::to_owned),
             bare: false,
             locked: false,
+            branch_status: None,
             prunable: false,
         };
         let mut repo = Repository {
@@ -2285,12 +2293,12 @@ mod tests {
         };
         let original_width = refs(&h).width();
         let revision = h.reference_revision;
-        h.set_worktrees(Some(&repo));
+        h.set_worktrees(Some(&repo), &browser);
         assert_ne!(h.reference_revision, revision);
         let text = |h: &History| refs(h).to_string();
         assert!(
             text(&h).contains(
-                "[main] [◇ feature/界] [ordinary] [remote: feature/界] [tag: feature/界]"
+                "[◇ feature/界] [ordinary] [remote: feature/界] [tag: feature/界] [main]"
             )
         );
         let spans = h
@@ -2307,16 +2315,62 @@ mod tests {
                 && s.style.fg == Some(crate::git_render::BRANCH_COLOR))
         );
         assert_eq!(refs(&h).width(), original_width + 2);
+        use crate::git::BranchStatus;
+        repo.worktrees[0].branch_status = Some(BranchStatus::Default);
+        for (status, glyph) in [
+            (BranchStatus::Open, "⑂"),
+            (BranchStatus::Merged, "⑃"),
+            (BranchStatus::Open, "⑂"),
+        ] {
+            repo.worktrees[1].branch_status = Some(status.clone());
+            let revision = h.reference_revision;
+            h.set_worktrees(Some(&repo), &browser);
+            assert_ne!(revision, h.reference_revision);
+            assert_eq!(
+                text(&h),
+                format!(
+                    "[{glyph} feature/界] [ordinary] [remote: feature/界] [tag: feature/界] [⑃ main]"
+                )
+            );
+            let lines = h.reference_lines(h.rows[0].oid.as_deref().unwrap(), h.graph_width + 5);
+            assert!(lines.iter().all(|line| line.width() <= 3));
+            let narrow_spans: Vec<_> = lines.iter().flat_map(|line| &line.spans).collect();
+            let icons: Vec<_> = narrow_spans
+                .iter()
+                .filter(|s| matches!(s.content.as_ref(), "⑂" | "⑃"))
+                .collect();
+            assert_eq!(icons.len(), 2);
+            assert_eq!(
+                icons[1].style,
+                Style::default().fg(Color::Red).add_modifier(Modifier::DIM)
+            );
+            assert_eq!(
+                icons[0].style,
+                if status == BranchStatus::Open {
+                    Style::default().fg(crate::activity_animation::LAVENDER)
+                } else {
+                    Style::default()
+                }
+            );
+        }
+        browser
+            .repository_errors
+            .insert(repo.common_dir.clone(), "unavailable".into());
+        h.set_worktrees(Some(&repo), &browser);
+        assert!(text(&h).starts_with("[◇ feature/界]"));
+        browser.repository_errors.clear();
+        repo.worktrees[0].branch_status = None;
+        repo.worktrees[1].branch_status = None;
         repo.worktrees[1].branch = Some("refs/heads/ordinary".into());
-        h.set_worktrees(Some(&repo));
+        h.set_worktrees(Some(&repo), &browser);
         assert!(text(&h).contains("[feature/界] [◇ ordinary]"));
         repo.worktrees.truncate(1);
-        h.set_worktrees(Some(&repo));
+        h.set_worktrees(Some(&repo), &browser);
         assert!(!text(&h).contains('◇'));
         assert_eq!(refs(&h).width(), original_width);
         repo.worktrees.push(wt(Some("refs/heads/ordinary")));
-        h.set_worktrees(Some(&repo));
-        h.set_worktrees(None);
+        h.set_worktrees(Some(&repo), &browser);
+        h.set_worktrees(None, &browser);
         assert!(!text(&h).contains('◇'));
     }
 
@@ -2348,6 +2402,7 @@ mod tests {
                 head: None,
                 bare: false,
                 locked: false,
+                branch_status: None,
                 prunable: false,
             }],
         };
@@ -2369,7 +2424,7 @@ mod tests {
             .remove(0)
             .spans;
         let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
-        assert!(text.contains("[main *] [remote: main]"));
+        assert!(text.contains("[remote: main] [main *]"));
         assert!(!text.contains('◇'));
         assert!(
             spans
@@ -2382,7 +2437,7 @@ mod tests {
     }
 
     #[test]
-    fn reference_wrapping_lists_local_main_and_master_first() {
+    fn reference_wrapping_lists_local_main_and_master_last() {
         use crate::git::{RefKind, RefLabel};
         let mut h = History::default();
         let labels: Vec<_> = [
@@ -2415,14 +2470,14 @@ mod tests {
         assert_eq!(
             lines("both"),
             [
-                "[main] [master]",
                 "[alpha] [zeta]",
                 "[remote: origin",
                 "/main]",
-                "[tag: main]"
+                "[tag: main]",
+                "[main] [master]"
             ]
         );
-        assert_eq!(lines("master-only"), ["[master]", "[alpha]"]);
+        assert_eq!(lines("master-only"), ["[alpha]", "[master]"]);
     }
 
     #[test]
@@ -2489,7 +2544,7 @@ mod tests {
             .remove(0)
             .spans;
         let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
-        assert_eq!(text, "[main] [remote: origin/main] [tag: v1]");
+        assert_eq!(text, "[remote: origin/main] [tag: v1] [main]");
         assert!(
             spans
                 .iter()

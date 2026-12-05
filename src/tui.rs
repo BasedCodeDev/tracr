@@ -711,6 +711,7 @@ pub struct View {
     pub workspace_startup_folder: Option<PathBuf>,
     pub pending_worktree_target: Option<(PathBuf, Option<String>)>,
     pub search_selected: Option<crate::domain::SessionKey>,
+    pub search_repositories: std::cell::RefCell<BTreeSet<PathBuf>>,
     pub search_age_deadline: std::cell::Cell<Option<std::time::Instant>>,
     pub help: bool,
     pub help_selected: usize,
@@ -823,6 +824,7 @@ impl Default for View {
             workspace_startup_folder: None,
             pending_worktree_target: None,
             search_selected: Default::default(),
+            search_repositories: Default::default(),
             search_age_deadline: Default::default(),
             help: Default::default(),
             help_selected: Default::default(),
@@ -2220,15 +2222,19 @@ fn git_session_status_span(status: crate::domain::RuntimeStatus) -> Span<'static
     )
 }
 
+fn pulsing_indicator(view: &View, symbol: &'static str) -> Span<'static> {
+    view.activity_animation.note_indicator();
+    let color = if view.terminal_background.is_some_and(light_background) {
+        crate::activity_animation::VIOLET
+    } else {
+        crate::activity_animation::LAVENDER
+    };
+    Span::styled(symbol, Style::default().fg(color))
+}
+
 fn session_indicator(view: &View, focuses_elsewhere: bool) -> [Span<'static>; 2] {
     let arrow = if focuses_elsewhere {
-        view.activity_animation.note_indicator();
-        let color = if view.terminal_background.is_some_and(light_background) {
-            crate::activity_animation::VIOLET
-        } else {
-            crate::activity_animation::LAVENDER
-        };
-        Span::styled("↗", Style::default().fg(color))
+        pulsing_indicator(view, "↪")
     } else {
         Span::raw(" ")
     };
@@ -2868,7 +2874,15 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
                         } => working_changes_spans(*anchor, label, checkout),
                         Row::References { anchor, line } => {
                             let mut spans = view.history.continuation_spans(*anchor);
-                            spans.extend(line.spans.iter().cloned());
+                            spans.extend(line.spans.iter().map(|span| {
+                                if span.content == "⑂"
+                                    && span.style.fg == Some(crate::activity_animation::LAVENDER)
+                                {
+                                    pulsing_indicator(view, "⑂")
+                                } else {
+                                    span.clone()
+                                }
+                            }));
                             spans
                         }
                         Row::Session {
@@ -3347,7 +3361,7 @@ impl OpenSessionPicker {
                 .zip(crate::subagents::tree_prefixes(&depths))
             {
                 if row.first_in_project {
-                    let folder = open_session_labels(browser, row.session.cwd.as_deref()).1;
+                    let folder = open_session_labels(None, browser, row.session.cwd.as_deref()).1;
                     let folder = if folder.is_empty() {
                         "Unknown folder".to_owned()
                     } else {
@@ -3363,6 +3377,7 @@ impl OpenSessionPicker {
                     selected_line = items.len();
                 }
                 items.push(ListItem::new(open_session_line(
+                    view,
                     browser,
                     row,
                     prefix,
@@ -3453,37 +3468,86 @@ impl OpenSessionPicker {
     }
 }
 
-fn open_session_labels(browser: &Browser, cwd: Option<&std::path::Path>) -> (String, String) {
+fn branch_glyph(view: Option<&View>, status: &crate::git::BranchStatus) -> Span<'static> {
+    crate::git_render::branch_glyph(status, |symbol| {
+        view.map_or_else(|| Span::raw(symbol), |view| pulsing_indicator(view, symbol))
+    })
+}
+
+struct SessionCheckout<'a> {
+    inventory: &'a crate::git::Repository,
+    tree: Option<&'a crate::git::Worktree>,
+    current: bool,
+}
+
+fn session_checkout<'a>(browser: &'a Browser, cwd: &Path) -> Option<SessionCheckout<'a>> {
+    let owner = browser.ownership.get(cwd)?;
+    let crate::git_discovery::Outcome::Repository { repository, root } = owner.effective()? else {
+        return None;
+    };
+    let inventory = browser.repositories.get(&repository.common_dir)?;
+    let tree = inventory
+        .worktrees
+        .iter()
+        .find(|tree| Some(&tree.path) == root.as_ref());
+    let current = !owner.stale()
+        && !browser
+            .repository_errors
+            .contains_key(&repository.common_dir);
+    Some(SessionCheckout {
+        inventory,
+        tree,
+        current,
+    })
+}
+
+impl SessionCheckout<'_> {
+    fn branch(&self, view: Option<&View>, width: usize) -> Line<'static> {
+        let mut line = Line::default();
+        if let Some(tree) = self.tree
+            && let Some(name) = tree
+                .branch
+                .as_deref()
+                .and_then(|name| name.strip_prefix("refs/heads/"))
+        {
+            if self.current
+                && let Some(status) = &tree.branch_status
+            {
+                line.spans
+                    .extend([branch_glyph(view, status), Span::raw(" ")]);
+            }
+            let name_width = width.saturating_sub(line.width());
+            line.spans
+                .push(Span::raw(ellipsize(safe_text(name), name_width)));
+        }
+        line
+    }
+}
+
+fn open_session_labels(
+    view: Option<&View>,
+    browser: &Browser,
+    cwd: Option<&Path>,
+) -> (Line<'static>, String) {
     let Some(cwd) = cwd else {
         return Default::default();
     };
-    if let Some(crate::git_discovery::Outcome::Repository { repository, root }) = browser
-        .ownership
-        .get(cwd)
-        .and_then(|owner| owner.effective())
-        && let Some(inventory) = browser.repositories.get(&repository.common_dir)
-    {
-        let branch = inventory
-            .worktrees
-            .iter()
-            .skip(1)
-            .find(|worktree| Some(&worktree.path) == root.as_ref())
-            .and_then(|worktree| worktree.branch.as_deref())
-            .and_then(|branch| branch.strip_prefix("refs/heads/"))
-            .unwrap_or_default();
-        let folder = inventory
-            .worktrees
-            .first()
-            .and_then(|tree| tree.path.file_name())
-            .map(|name| safe_text(&name.to_string_lossy()))
-            .unwrap_or_default();
-        return (safe_text(branch), folder);
-    }
-    let folder = cwd
-        .file_name()
+    let (branch, project) = match session_checkout(browser, cwd) {
+        Some(checkout) => (
+            checkout.branch(view, OPEN_SESSION_WORKTREE_WIDTH),
+            checkout
+                .inventory
+                .worktrees
+                .first()
+                .map(|tree| tree.path.as_path()),
+        ),
+        None => (Line::default(), Some(cwd)),
+    };
+    let folder = project
+        .and_then(Path::file_name)
         .map(|name| safe_text(&name.to_string_lossy()))
         .unwrap_or_default();
-    (String::new(), folder)
+    (branch, folder)
 }
 
 const OPEN_SESSION_WORKTREE_WIDTH: usize = 16;
@@ -3513,6 +3577,7 @@ fn open_session_heading(folder: String, width: usize) -> Line<'static> {
 }
 
 fn open_session_line(
+    view: &View,
     browser: &Browser,
     row: &OpenSessionRow,
     prefix: String,
@@ -3520,8 +3585,6 @@ fn open_session_line(
     now: i64,
     indicator: [Span<'static>; 2],
 ) -> Line<'static> {
-    use unicode_width::UnicodeWidthStr;
-
     let [mut status, title] = conversation_spans(row.status, &safe_text(&row.session.title), 0);
     if !row.is_open && row.status == crate::domain::RuntimeStatus::Unknown {
         status.content = row.status.compact_label().into();
@@ -3554,17 +3617,14 @@ fn open_session_line(
     ));
     if show_branch {
         let branch = if row.inherits_worktree {
-            String::new()
+            Line::default()
         } else {
-            ellipsize(
-                open_session_labels(browser, row.session.cwd.as_deref()).0,
-                OPEN_SESSION_WORKTREE_WIDTH,
-            )
+            open_session_labels(Some(view), browser, row.session.cwd.as_deref()).0
         };
         line.spans.push(Span::raw(
             " ".repeat(OPEN_SESSION_WORKTREE_WIDTH - branch.width()),
         ));
-        line.spans.push(Span::raw(branch));
+        line.spans.extend(branch.spans);
         line.spans.push(Span::raw(" "));
     }
     line.spans.push(Span::styled(
@@ -5358,11 +5418,25 @@ fn draw_help(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mut m
             })),
         search_area,
     );
+    let mut header_height = 1;
+    if view.context() == 2 {
+        use crate::git::BranchStatus;
+        let key = Line::from(vec![
+            branch_glyph(Some(view), &BranchStatus::Open),
+            Span::raw(" Open  "),
+            branch_glyph(Some(view), &BranchStatus::Merged),
+            Span::raw(" Merged  "),
+            branch_glyph(Some(view), &BranchStatus::Default),
+            Span::raw(" Default branch"),
+        ]);
+        frame.render_widget(key, Rect::new(inner.x, inner.y + 1, inner.width, 1));
+        header_height += 1;
+    }
     let regions = crate::modal::regions(Rect::new(
         inner.x,
-        inner.y + 1,
+        inner.y + header_height,
         inner.width,
-        inner.height - 1,
+        inner.height - header_height,
     ));
     let sections = [regions.body, regions.status, regions.hints];
     let entries = filtered_menu_entries(browser, view);
@@ -5774,6 +5848,42 @@ fn draw_workspace_sessions(
     }
 }
 
+fn search_location(
+    browser: &Browser,
+    view: &View,
+    session: &crate::domain::SessionSummary,
+    workspace: bool,
+) -> Line<'static> {
+    let mut spans = if workspace {
+        session_folder_notices(browser, session)
+    } else {
+        Vec::new()
+    };
+    if workspace
+        && session.key.provider.0 == "codex"
+        && let Some(cwd) = &session.cwd
+        && let Some(mut checkout) = session_checkout(browser, cwd)
+    {
+        checkout.current &= !matches!(
+            browser.folders.get(cwd),
+            Some(
+                crate::domain::FolderStatus::Unlinked
+                    | crate::domain::FolderStatus::Inaccessible { .. }
+            )
+        );
+        let branch = checkout.branch(Some(view), usize::MAX);
+        if !branch.spans.is_empty() {
+            spans.extend(branch.spans);
+            spans.push(Span::raw(" · "));
+        }
+    }
+    spans.push(Span::raw(session.cwd.as_ref().map_or_else(
+        || "Unknown folder".into(),
+        |path| safe_text(&path.display().to_string()),
+    )));
+    Line::from(spans)
+}
+
 fn draw_search_body(
     frame: &mut Frame<'_>,
     inner: Rect,
@@ -6031,18 +6141,7 @@ fn draw_search_body(
                     width = width - title.width() + 1 + usize::from(AGE_WIDTH),
                 )));
             }
-            let mut location = if workspace {
-                session_folder_notices(browser, s)
-            } else {
-                Vec::new()
-            };
-            location.push(Span::raw(safe_text(
-                &s.cwd
-                    .as_ref()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| "Unknown folder".into()),
-            )));
-            let mut lines = vec![title, Line::from(location)];
+            let mut lines = vec![title, search_location(browser, view, s, workspace)];
             if let Some(excerpt) = crate::search::excerpt(browser, s, &view.search_query) {
                 lines.push(Line::from(excerpt));
             }
@@ -6069,6 +6168,15 @@ fn draw_search_body(
     let target = |i: usize| {
         if let Some(session) = results.get(i) {
             if workspace {
+                if result_height > 1
+                    && session.key.provider.0 == "codex"
+                    && let Some(cwd) = &session.cwd
+                    && let Some(checkout) = session_checkout(browser, cwd)
+                {
+                    view.search_repositories
+                        .borrow_mut()
+                        .insert(checkout.inventory.common_dir.clone());
+                }
                 mouse::Target::Session(session.key.clone())
             } else {
                 mouse::Target::Search(session.key.clone())
@@ -6239,21 +6347,33 @@ fn folder_name_style(row: &FolderRow) -> Style {
     activity_color(status).map_or_else(Style::default, |color| Style::default().fg(color))
 }
 
-fn folder_tree_name(row: &FolderRow, prefix: String, style: Style) -> Line<'static> {
+fn folder_tree_name(view: &View, row: &FolderRow, prefix: String, style: Style) -> Line<'static> {
     let mut spans = vec![Span::styled(prefix, Style::default().fg(Color::White))];
     let safe_label = safe_text(&row.label);
     let (name, dirty) = safe_label
         .strip_suffix(" *")
         .map_or((safe_label.as_str(), false), |s| (s, true));
-    if let Some(name) = name.strip_prefix(crate::git::WORKTREE_MARKER) {
-        spans.push(Span::styled(
-            "◇",
-            Style::default().fg(crate::git_render::WORKTREE_COLOR),
-        ));
-        spans.push(Span::styled(format!(" {name}"), style));
-    } else {
-        spans.push(Span::styled(name.to_owned(), style));
+    let mut name = name;
+    if let Some(checkout) = &row.checkout {
+        if checkout.linked {
+            name = name
+                .strip_prefix(crate::git::WORKTREE_MARKER)
+                .unwrap_or(name);
+        }
+        let glyph = checkout
+            .status
+            .as_ref()
+            .map(|status| branch_glyph(Some(view), status))
+            .or_else(|| {
+                checkout.linked.then(|| {
+                    Span::styled("◇", Style::default().fg(crate::git_render::WORKTREE_COLOR))
+                })
+            });
+        if let Some(glyph) = glyph {
+            spans.extend([glyph, Span::raw(" ")]);
+        }
     }
+    spans.push(Span::styled(name.to_owned(), style));
     if dirty {
         spans.push(Span::raw(" "));
         spans.push(Span::styled(
@@ -6422,7 +6542,7 @@ fn draw_pane_targets(
             let folder_line = |row: &FolderPaneRow, prefix: &str| match row {
                 FolderPaneRow::Folder(row) => {
                     let style = folder_name_style(row);
-                    let name = folder_tree_name(row, prefix.to_owned(), style);
+                    let name = folder_tree_name(view, row, prefix.to_owned(), style);
                     clip_folder_line(name, width, style)
                 }
                 FolderPaneRow::OpenTerminals { .. } => clip_folder_line(
@@ -10089,6 +10209,8 @@ pub async fn run_with_browser_settings(
     let mut git_discovery = crate::git_discovery::Controller::default();
     let mut status_monitor = crate::worktree_status::Monitor::default();
     let mut git_watch = crate::git_watch::Monitor::default();
+    let mut next_search_retry = std::time::Instant::now();
+    let mut activity_watches = activity::RepositoryWatches::default();
     let mut terminal_git_watch = crate::git_watch::Monitor::default();
     let mut terminal_folder = None;
     let mut history_folder = None;
@@ -10327,7 +10449,21 @@ pub async fn run_with_browser_settings(
             });
             let watch_poll = trace.span("ui_git_watch_poll");
             terminal_git_watch.context(terminal_repository.filter(|id| git_watch.repository() != Some(id)), browser.git_generation, terminal_folder.is_some());
-            for watcher in [&mut git_watch, &mut terminal_git_watch] {
+            let folders_visible = view.drawer_open && view.context() == 0 && !view.folders_hidden && !view.project_filter.active();
+            activity_watches.update(&browser, view.open_sessions.is_some(), folders_visible, view.search_repositories.get_mut(), [git_watch.repository(), terminal_git_watch.repository()]);
+            // If the OS cannot subscribe (for example, inotify limits), keep just the
+            // repositories on the visible Search page current via background discovery.
+            if now >= next_search_retry && !git_discovery.pending() {
+                next_search_retry = now + Duration::from_secs(5);
+                for watcher in [&git_watch, &terminal_git_watch].into_iter().chain(activity_watches.monitors.values()) {
+                    if watcher.error.is_some() && let Some(id) = watcher.repository()
+                        && view.search_repositories.get_mut().contains(id)
+                    {
+                        git_discovery.refresh_repository(id, false);
+                    }
+                }
+            }
+            for watcher in [&mut git_watch, &mut terminal_git_watch].into_iter().chain(activity_watches.monitors.values_mut()) {
                 if let Some(change) = watcher.poll(now, git_discovery.pending() || view.history.loading()) {
                     watcher.reconcile();
                     if let Some(id) = watcher.repository() {
@@ -10446,7 +10582,7 @@ pub async fn run_with_browser_settings(
                 browser.order_worktrees(repository, view.history.revision(), view.history.rows.iter().filter_map(|row| row.oid.as_deref()));
             }
             let displayed_repository = view.history.repository();
-            view.history.set_worktrees(displayed_repository.as_ref().and_then(|id| browser.repositories.get(id)));
+            view.history.set_worktrees(displayed_repository.as_ref().and_then(|id| browser.repositories.get(id)), &browser);
             view.history.set_status(displayed_repository.as_ref().and_then(|id| browser.repositories.get(id)), &browser.worktree_status);
             view.normalize_focus();
             {
@@ -10816,6 +10952,7 @@ pub async fn run_with_browser_settings(
             view.folder_rows_snapshot = Some(folder_rows);
             view.session_rows_drawn.set(false);
             view.search_age_deadline.set(None);
+            view.search_repositories.get_mut().clear();
             if let Some(picker) = &view.open_sessions {
                 picker.age_deadline.set(None);
             }
@@ -10870,7 +11007,7 @@ pub async fn run_with_browser_settings(
             if let Some(deadline) = idle.deadline { wait = wait.min(deadline.saturating_duration_since(std::time::Instant::now())); }
             if let Some(deadline) = view.folder_navigation.deadline { wait = wait.min(deadline.saturating_duration_since(std::time::Instant::now())); }
             if !git_discovery.pending() && !view.history.loading() {
-                for watcher in [&git_watch, &terminal_git_watch] {
+                for watcher in [&git_watch, &terminal_git_watch].into_iter().chain(activity_watches.monitors.values()) {
                     if let Some(deadline) = watcher.deadline() { wait = wait.min(deadline.saturating_duration_since(std::time::Instant::now())); }
                 }
             }
@@ -11530,6 +11667,7 @@ pub async fn run_with_browser_settings(
     view.terminals.get_mut().shutdown().await;
     git_watch.stop();
     terminal_git_watch.stop();
+    drop(activity_watches);
     view.history.shutdown().await;
     status_monitor.shutdown().await;
     git_discovery.shutdown().await;
@@ -11641,12 +11779,9 @@ mod cleanup_tests {
 
         let (mut browser, _) = fixture().await;
         let id = "/repo/.git";
-        browser
-            .repositories
-            .get_mut(Path::new(id))
-            .unwrap()
-            .worktrees[1]
-            .branch = Some("refs/heads/fix/menu".into());
+        let repo = browser.repositories.get_mut(Path::new(id)).unwrap();
+        repo.worktrees[0].branch_status = Some(crate::git::BranchStatus::Default);
+        repo.worktrees[1].branch = Some("refs/heads/fix/menu".into());
         for (cwd, root) in [
             ("/repo", "/repo"),
             ("/repo/src", "/repo"),
@@ -11654,9 +11789,16 @@ mod cleanup_tests {
             ("/worktree/src", "/worktree"),
         ] {
             add_session(&mut browser, cwd, cwd, root, id, RuntimeStatus::Idle, 1);
-            let (branch, project) = open_session_labels(&browser, Some(Path::new(cwd)));
+            let (branch, project) = open_session_labels(None, &browser, Some(Path::new(cwd)));
             assert_eq!(project, "repo");
-            assert_eq!(branch, if root == "/worktree" { "fix/menu" } else { "" });
+            assert_eq!(
+                branch.to_string(),
+                if root == "/worktree" {
+                    "fix/menu"
+                } else {
+                    "⑃ main"
+                }
+            );
         }
         browser
             .repositories
@@ -11665,8 +11807,17 @@ mod cleanup_tests {
             .worktrees[1]
             .branch = None;
         assert_eq!(
-            open_session_labels(&browser, Some(Path::new("/worktree/src"))),
-            (String::new(), "repo".into())
+            open_session_labels(None, &browser, Some(Path::new("/worktree/src"))),
+            (Line::default(), "repo".into())
+        );
+        browser
+            .repository_errors
+            .insert(id.into(), "Unavailable".into());
+        assert_eq!(
+            open_session_labels(None, &browser, Some(Path::new("/repo/src")))
+                .0
+                .to_string(),
+            "main"
         );
         for (cwd, project) in [
             (Some("/Clients/Sketches"), "Sketches"),
@@ -11674,9 +11825,76 @@ mod cleanup_tests {
             (None, ""),
         ] {
             assert_eq!(
-                open_session_labels(&browser, cwd.map(Path::new)),
-                (String::new(), project.into())
+                open_session_labels(None, &browser, cwd.map(Path::new)),
+                (Line::default(), project.into())
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn open_session_colors_only_the_branch_glyph() {
+        use crate::git::BranchStatus;
+        use crate::git_sessions::tests::{add_session, fixture};
+        use ratatui::{buffer::Buffer, widgets::Widget};
+        use std::path::Path;
+
+        let (mut browser, _) = fixture().await;
+        let id = "/repo/.git";
+        add_session(
+            &mut browser,
+            "session",
+            "/repo",
+            "/repo",
+            id,
+            RuntimeStatus::Idle,
+            1,
+        );
+        let row = OpenSessionPicker::rows(&browser).remove(0);
+        let ordinary = ratatui::buffer::Cell::default()
+            .style()
+            .fg(Color::Cyan)
+            .bg(Color::Blue);
+        for (name, status, glyph, glyph_style) in [
+            (
+                "master",
+                BranchStatus::Default,
+                "⑃",
+                ordinary.fg(Color::Red).add_modifier(Modifier::DIM),
+            ),
+            ("merged", BranchStatus::Merged, "⑃", ordinary),
+            (
+                "open",
+                BranchStatus::Open,
+                "⑂",
+                ordinary.fg(crate::activity_animation::LAVENDER),
+            ),
+        ] {
+            let tree = &mut browser
+                .repositories
+                .get_mut(Path::new(id))
+                .unwrap()
+                .worktrees[0];
+            tree.branch = Some(format!("refs/heads/{name}"));
+            tree.branch_status = Some(status);
+            let line = open_session_line(
+                &View::default(),
+                &browser,
+                &row,
+                String::new(),
+                60,
+                4000,
+                [Span::default(), Span::default()],
+            );
+            let area = Rect::new(0, 0, 60, 1);
+            let mut buffer = Buffer::empty(area);
+            line.style(ordinary).render(area, &mut buffer);
+            let cells = &buffer.content;
+            let start = cells.iter().position(|c| c.symbol() == glyph).unwrap();
+            assert_eq!(cells[start].style(), glyph_style);
+            for (cell, expected) in cells[start + 1..].iter().zip(format!(" {name}").chars()) {
+                assert_eq!(cell.symbol(), expected.to_string());
+                assert_eq!(cell.style(), ordinary);
+            }
         }
     }
 
@@ -11691,6 +11909,7 @@ mod cleanup_tests {
         let id = "/repo/.git";
         let repo = browser.repositories.get_mut(Path::new(id)).unwrap();
         repo.worktrees[1].branch = Some("refs/heads/fix/界".into());
+        repo.worktrees[1].branch_status = Some(crate::git::BranchStatus::Open);
         add_session(
             &mut browser,
             "A very long title that needs to be shortened",
@@ -11703,6 +11922,7 @@ mod cleanup_tests {
         let mut row = OpenSessionPicker::rows(&browser).remove(0);
         let render = |browser: &Browser, row: &OpenSessionRow, width| {
             open_session_line(
+                &View::default(),
                 browser,
                 row,
                 "└─ ".into(),
@@ -11713,6 +11933,7 @@ mod cleanup_tests {
             .to_string()
         };
         let root = open_session_line(
+            &View::default(),
             &browser,
             &row,
             String::new(),
@@ -11724,7 +11945,7 @@ mod cleanup_tests {
         assert!(root.starts_with("     Idle · "));
         let wide = render(&browser, &row, 60);
         assert!(wide.starts_with("   └─   Idle · "));
-        assert!(wide.ends_with("fix/界    —"));
+        assert!(wide.ends_with("⑂ fix/界    —"));
         assert_eq!(wide.width(), 60);
         let project = "界".repeat(30);
         for width in [49, 50, 60] {
@@ -11737,18 +11958,20 @@ mod cleanup_tests {
                 assert!(heading.ends_with("Worktree"));
                 assert!(heading.contains('…'));
                 let (through_branch, _) = session.split_once("    —").unwrap();
-                assert!(through_branch.ends_with("fix/界"));
+                assert!(through_branch.ends_with("⑂ fix/界"));
                 assert_eq!(heading.width(), through_branch.width());
             }
         }
         row.inherits_worktree = true;
         let inherited = render(&browser, &row, 60);
         assert!(!inherited.contains("fix/界"));
+        assert!(!inherited.contains('⑂'));
         assert_eq!(inherited.width(), wide.width());
         assert!(inherited.ends_with("    —"));
         row.inherits_worktree = false;
         let narrow = render(&browser, &row, 42);
         assert!(!narrow.contains("fix/界"));
+        assert!(!narrow.contains('⑂'));
         assert!(narrow.ends_with("    —"));
         assert_eq!(narrow.width(), 42);
         browser
@@ -11757,7 +11980,7 @@ mod cleanup_tests {
             .unwrap()
             .worktrees[1]
             .branch = Some("refs/heads/very-long-branch-name".into());
-        assert!(render(&browser, &row, 60).ends_with(" very-long-branc…    —"));
+        assert!(render(&browser, &row, 60).ends_with(" ⑂ very-long-bra…    —"));
 
         row.status = RuntimeStatus::Unknown;
         assert!(render(&browser, &row, 42).starts_with("   └─   Open · "));
@@ -11961,6 +12184,134 @@ mod cleanup_tests {
         browser.open_folder("/empty".into());
         press(&mut browser, &mut view, KeyCode::PageUp);
         assert!(browser.selected.is_none());
+    }
+
+    #[tokio::test]
+    async fn search_location_uses_checkout_branch_and_preserves_folder_notices() {
+        use crate::git::BranchStatus;
+        use crate::git_sessions::tests::{add_session, fixture};
+        let (mut browser, _) = fixture().await;
+        let id = Path::new("/repo/.git");
+        let cwd = Path::new("/worktree/src");
+        let key = add_session(
+            &mut browser,
+            "Topic",
+            "/worktree/src",
+            "/worktree",
+            "/repo/.git",
+            RuntimeStatus::Idle,
+            1,
+        );
+        let mut session = browser.saved_session(&key).unwrap();
+        let view = View::default();
+        for (status, glyph, style) in [
+            (
+                BranchStatus::Open,
+                "⑂",
+                Style::default().fg(crate::activity_animation::LAVENDER),
+            ),
+            (BranchStatus::Merged, "⑃", Style::default()),
+            (
+                BranchStatus::Default,
+                "⑃",
+                Style::default().fg(Color::Red).add_modifier(Modifier::DIM),
+            ),
+        ] {
+            let tree = &mut browser.repositories.get_mut(id).unwrap().worktrees[1];
+            tree.branch = Some("refs/heads/a/long/branch/for/the/search/panel".into());
+            tree.branch_status = Some(status);
+            let line = search_location(&browser, &view, &session, true);
+            assert_eq!(
+                line.to_string(),
+                format!("{glyph} a/long/branch/for/the/search/panel · /worktree/src")
+            );
+            assert_eq!(line.spans[0].style, style);
+            assert!(
+                line.spans[1..]
+                    .iter()
+                    .all(|span| span.style == Style::default())
+            );
+        }
+        browser
+            .folders
+            .insert(cwd.into(), crate::domain::FolderStatus::Unlinked);
+        assert_eq!(
+            search_location(&browser, &view, &session, true).to_string(),
+            "Unlinked · a/long/branch/for/the/search/panel · /worktree/src"
+        );
+        browser.folders.remove(cwd);
+        browser
+            .repository_errors
+            .insert(id.into(), "unavailable".into());
+        assert_eq!(
+            search_location(&browser, &view, &session, true).to_string(),
+            "a/long/branch/for/the/search/panel · /worktree/src"
+        );
+        session.key.provider.0 = "other".into();
+        assert_eq!(
+            search_location(&browser, &view, &session, true).to_string(),
+            "/worktree/src"
+        );
+        session.key.provider.0 = "codex".into();
+        browser.repositories.get_mut(id).unwrap().worktrees[1].branch = None;
+        assert_eq!(
+            search_location(&browser, &view, &session, true).to_string(),
+            "/worktree/src"
+        );
+        session.cwd = Some("/plain".into());
+        assert_eq!(
+            search_location(&browser, &view, &session, true).to_string(),
+            "/plain"
+        );
+        session.cwd = None;
+        assert_eq!(
+            search_location(&browser, &view, &session, true).to_string(),
+            "Unknown folder"
+        );
+    }
+
+    #[tokio::test]
+    async fn compact_search_keeps_the_conversation_title_and_status() {
+        use crate::git_sessions::tests::{add_session, fixture};
+        let (mut browser, _) = fixture().await;
+        add_session(
+            &mut browser,
+            "Compact result",
+            "/worktree/src",
+            "/worktree",
+            "/repo/.git",
+            RuntimeStatus::Idle,
+            1,
+        );
+        browser.open_folder("/worktree".into());
+        let view = View::default();
+        let mut display = Terminal::new(ratatui::backend::TestBackend::new(80, 6)).unwrap();
+        display
+            .draw(|frame| {
+                draw_search_body(
+                    frame,
+                    frame.area(),
+                    &browser,
+                    &view,
+                    &mut Default::default(),
+                    true,
+                )
+            })
+            .unwrap();
+        let screen: String = display
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert_eq!(view.search_page.borrow().height, 1);
+        assert!(
+            screen.contains("Compact result") && screen.contains("Idle"),
+            "{screen}"
+        );
+        assert!(!screen.contains("feature · ") && !screen.contains("/worktree/src"));
+        assert!(view.search_repositories.borrow().is_empty());
     }
 
     #[test]
@@ -12762,6 +13113,7 @@ mod cleanup_tests {
             branch: Some(format!("refs/heads/{branch}")),
             bare: false,
             locked: false,
+            branch_status: None,
             prunable: false,
         };
         let mut browser = Browser::new(vec![crate::browser::SourceSpec::Fixture(main.clone())]);
@@ -13956,6 +14308,59 @@ mod cleanup_tests {
         assert!(steady.contains("[unattached]"), "{steady}");
     }
 
+    #[tokio::test]
+    async fn git_reference_open_icon_pulses_with_the_current_palette() {
+        use crate::git::{BranchStatus, RefKind, RefLabel};
+        let (mut browser, mut history) = crate::git_sessions::tests::fixture().await;
+        select_git_fixture(&mut browser, "/repo/.git");
+        let repo = browser
+            .repositories
+            .get_mut(Path::new("/repo/.git"))
+            .unwrap();
+        repo.worktrees[1].branch_status = Some(BranchStatus::Open);
+        history.set_worktrees(browser.repositories.get(Path::new("/repo/.git")), &browser);
+        history.set_references(std::collections::BTreeMap::from([(
+            "head".into(),
+            vec![RefLabel {
+                kind: RefKind::Local,
+                name: "feature".into(),
+            }],
+        )]));
+        let mut view = View {
+            history,
+            git_focus: true,
+            drawer_git: true,
+            ..folder_view()
+        };
+        view.activity_animation
+            .set_palette(Some(crate::activity_animation::Palette { green: None }));
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 26)).unwrap();
+        let now = std::time::Instant::now();
+        for (background, base) in [
+            (None, crate::activity_animation::LAVENDER),
+            (Some([240; 3]), crate::activity_animation::VIOLET),
+        ] {
+            view.terminal_background = background;
+            for ms in [0, 520] {
+                terminal
+                    .draw(|frame| {
+                        draw(frame, &browser, &view);
+                        assert!(
+                            view.activity_animation
+                                .finish(frame, now + Duration::from_millis(ms))
+                                .is_some()
+                        );
+                    })
+                    .unwrap();
+                let cells = &terminal.backend().buffer().content;
+                let index = cells.iter().position(|cell| cell.symbol() == "⑂").unwrap();
+                assert_eq!(cells[index].fg == base, ms == 0);
+                assert_eq!(cells[index + 2].symbol(), "f");
+                assert_eq!(cells[index + 2].fg, crate::git_render::BRANCH_COLOR);
+            }
+        }
+    }
+
     #[test]
     fn sessions_create_row_uses_existing_launch_and_preserves_session_navigation() {
         for sources in 1..=2 {
@@ -15096,25 +15501,26 @@ mod cleanup_tests {
             );
             lines.iter().position(|line| line.contains(needle)).unwrap()
         };
-        let master = row("[master]");
-        assert_eq!(row("[docs]"), master + 1);
-        assert_eq!(row("[release]"), master + 2);
-        assert_eq!(row("[tag: v1]"), master + 3);
-        let main = row("[main]");
-        assert_eq!(main, master + 4);
-        assert_eq!(row("Main session"), main + 1);
-        assert!(lines[main + 1].contains("└─"));
+        let docs = row("[docs]");
+        assert_eq!(row("[release]"), docs + 1);
+        assert_eq!(row("[tag: v1]"), docs + 2);
         let feature = row("[feature]");
-        assert_eq!(feature, main + 2);
+        assert_eq!(feature, docs + 3);
         assert_eq!(row("Feature input"), feature + 1);
         assert!(lines[feature + 1].contains("├─"));
         assert_eq!(row("Feature runner"), feature + 2);
         assert!(lines[feature + 2].contains("└─"));
+        let main = row("[main]");
+        assert_eq!(main, feature + 3);
+        assert_eq!(row("Main session"), main + 1);
+        assert!(lines[main + 1].contains("└─"));
+        let master = row("[master]");
+        assert_eq!(master, main + 2);
         for index in [main + 1, feature + 1, feature + 2] {
             assert!(lines[index].contains('·'));
         }
         let detached = row("[Detached HEAD] /detached");
-        assert_eq!(detached, feature + 3);
+        assert_eq!(detached, master + 1);
         assert_eq!(row("Detached session"), detached + 1);
         assert_eq!(row("[Detached HEAD] /empty-detached"), detached + 2);
         let presentation = view.git_sessions.get_mut();
@@ -15702,6 +16108,7 @@ mod cleanup_tests {
                     branch: (i == 0).then(|| "refs/heads/main".into()),
                     bare: false,
                     locked: false,
+                    branch_status: None,
                     prunable: false,
                 })
                 .collect(),
@@ -16088,6 +16495,7 @@ mod cleanup_tests {
             branch: None,
             bare: false,
             locked: false,
+            branch_status: None,
             prunable: false,
         };
         browser.install_repository(crate::git::Repository {
@@ -17352,6 +17760,11 @@ mod folder_viewport_tests {
         use crate::browser::{FolderFilter, FolderRow, FolderStatusCounts};
         use ratatui::style::Color;
         let row = FolderRow {
+            checkout: Some(crate::browser::FolderCheckout {
+                repository: "/project/.git".into(),
+                linked: true,
+                status: None,
+            }),
             has_children: false,
             filter: FolderFilter::Path("/project".into()),
             label: "◇ project *".into(),
@@ -17367,7 +17780,7 @@ mod folder_viewport_tests {
             },
         };
         let style = super::folder_name_style(&row);
-        let name = super::folder_tree_name(&row, "│  └─ ".into(), style);
+        let name = super::folder_tree_name(&super::View::default(), &row, "│  └─ ".into(), style);
         assert_eq!(
             name.spans
                 .iter()
@@ -17376,7 +17789,8 @@ mod folder_viewport_tests {
             [
                 ("│  └─ ", Some(Color::White)),
                 ("◇", Some(crate::git_render::WORKTREE_COLOR)),
-                (" project", Some(super::WAITING_COLOR)),
+                (" ", None),
+                ("project", Some(super::WAITING_COLOR)),
                 (" ", None),
                 ("*", Some(crate::git_render::DIRTY_COLOR)),
             ],
@@ -17392,6 +17806,7 @@ mod folder_viewport_tests {
         use crate::browser::{FolderFilter, FolderRow};
         let row = |label: &str, depth| {
             super::FolderPaneRow::Folder(FolderRow {
+                checkout: None,
                 has_children: false,
                 label: label.into(),
                 depth,
@@ -17467,10 +17882,14 @@ mod graph_viewport_tests {
                 Style::default().fg(Color::Cyan).bg(Color::Rgb(40, 40, 40)),
             ),
             Span::raw("  "),
+            Span::styled("[", Style::default().fg(crate::git_render::BRANCH_COLOR)),
+            branch_glyph(None, &crate::git::BranchStatus::Default),
             Span::styled(
-                "[main] ",
+                " main ",
                 Style::default().fg(crate::git_render::BRANCH_COLOR),
             ),
+            Span::styled("*", Style::default().fg(crate::git_render::DIRTY_COLOR)),
+            Span::styled("] ", Style::default().fg(crate::git_render::BRANCH_COLOR)),
             Span::styled("[remote: origin/main] ", Style::default().fg(Color::Cyan)),
             Span::styled("[tag: v1] ", Style::default().fg(Color::Yellow)),
             Span::raw("long subject 界界"),
@@ -17520,6 +17939,21 @@ mod graph_viewport_tests {
             assert_eq!(buffer[(39, 1)].symbol(), "┃");
             assert!(buffer.content.iter().any(|cell| cell.fg == Color::Cyan));
             if offset == 0 {
+                let icon = buffer
+                    .content
+                    .iter()
+                    .find(|cell| cell.symbol() == "⑃")
+                    .unwrap();
+                assert_eq!(icon.fg, Color::Red);
+                assert!(icon.modifier.contains(Modifier::DIM));
+                assert!(
+                    buffer
+                        .content
+                        .iter()
+                        .any(|cell| cell.symbol() == "*"
+                            && cell.fg == crate::git_render::DIRTY_COLOR)
+                );
+
                 assert!(
                     buffer
                         .content
@@ -17769,6 +18203,87 @@ mod action_discovery_tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn git_help_shows_a_one_line_branch_key_in_the_shared_pulse_phase() {
+        let browser = Browser::new(vec![]);
+        let start = std::time::Instant::now();
+        for context in 0..3 {
+            let mut view = View {
+                git_focus: context == 2,
+                focus: usize::from(context == 1),
+                ..View::default()
+            };
+            open_help(&browser, &mut view);
+            view.activity_animation
+                .set_palette(Some(crate::activity_animation::Palette { green: None }));
+            let mut terminal = Terminal::new(TestBackend::new(100, 35)).unwrap();
+            for ms in [0, 520] {
+                terminal
+                    .draw(|frame| {
+                        draw_help(frame, &browser, &view, &mut mouse::HitMap::default());
+                        let deadline = view
+                            .activity_animation
+                            .finish(frame, start + std::time::Duration::from_millis(ms));
+                        assert_eq!(deadline.is_some(), context == 2);
+                    })
+                    .unwrap();
+                let rows = lines(&terminal);
+                let key = rows
+                    .iter()
+                    .position(|row| row.contains("⑂ Open  ⑃ Merged  ⑃ Default branch"));
+                assert_eq!(key.is_some(), context == 2);
+                if let Some(y) = key {
+                    let glyphs: Vec<_> = terminal
+                        .backend()
+                        .buffer()
+                        .content
+                        .chunks_exact(100)
+                        .nth(y)
+                        .unwrap()
+                        .iter()
+                        .filter(|cell| matches!(cell.symbol(), "⑂" | "⑃"))
+                        .collect();
+                    assert_eq!(
+                        glyphs[0].fg,
+                        if ms == 0 {
+                            crate::activity_animation::LAVENDER
+                        } else {
+                            Color::Rgb(211, 190, 255)
+                        }
+                    );
+                    assert_eq!(glyphs[1].fg, Color::Reset);
+                    assert_eq!(glyphs[2].fg, Color::Red);
+                    assert!(glyphs[2].modifier.contains(Modifier::DIM));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_git_help_clips_the_key_and_keeps_the_filtered_action_selected() {
+        let browser = Browser::new(vec![]);
+        let mut view = View {
+            git_focus: true,
+            ..View::default()
+        };
+        open_help(&browser, &mut view);
+        view.help_query = "quit".into();
+        let mut terminal = Terminal::new(TestBackend::new(32, 20)).unwrap();
+        terminal
+            .draw(|frame| draw_help(frame, &browser, &view, &mut mouse::HitMap::default()))
+            .unwrap();
+        let rows = lines(&terminal);
+        assert!(rows.iter().any(|row| row.contains("⑂ Open  ⑃ Merged  ⑃")));
+        assert!(!rows.iter().any(|row| row.contains("Default branch")));
+        let selected = filtered_menu_entries(&browser, &view);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].command, Command::Quit);
+        assert!(
+            rows.iter()
+                .any(|row| row.contains(&format!("> {}", selected[0].shortcut)))
+        );
     }
 
     #[test]

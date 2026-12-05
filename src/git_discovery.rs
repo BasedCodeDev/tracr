@@ -56,7 +56,11 @@ impl Backend for Native {
         Box::pin(resolve(path))
     }
     fn inventory(&self, path: PathBuf) -> BackendFuture<Result<git::Repository, String>> {
-        Box::pin(async move { git::inventory(&path).await })
+        Box::pin(async move {
+            let mut repository = git::inventory(&path).await?;
+            git::classify_branches(&mut repository).await;
+            Ok(repository)
+        })
     }
 }
 #[derive(Clone, Debug)]
@@ -370,6 +374,81 @@ impl Drop for Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn activity_inventory_tracks_branch_identity_and_merged_side_history() {
+        use git::BranchStatus::{Default, Merged, Open};
+        use std::path::Path;
+
+        fn git(path: &Path, args: &[&str]) {
+            let output = std::process::Command::new("git")
+                .current_dir(path)
+                .args([
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "commit.gpgSign=false",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        async fn states(id: &Path) -> Vec<Option<git::BranchStatus>> {
+            Native
+                .inventory(id.to_owned())
+                .await
+                .unwrap()
+                .worktrees
+                .into_iter()
+                .map(|tree| tree.branch_status)
+                .collect()
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let primary = tmp.path().join("primary");
+        let linked = tmp.path().join("linked");
+        std::fs::create_dir(&primary).unwrap();
+        let id = primary.join(".git");
+        git(&primary, &["init", "-qb", "topic"]);
+        assert_eq!(states(&id).await, [None]);
+        git(&primary, &["commit", "--allow-empty", "-qm", "root"]);
+        assert_eq!(states(&id).await, [None]);
+        git(
+            &primary,
+            &["worktree", "add", "-qb", "main", linked.to_str().unwrap()],
+        );
+        assert_eq!(states(&id).await, [Some(Open), Some(Default)]);
+        git(&linked, &["commit", "--allow-empty", "-qm", "advance main"]);
+        assert_eq!(states(&id).await, [Some(Open), Some(Default)]);
+        git(&primary, &["commit", "--allow-empty", "-qm", "side commit"]);
+        git(&linked, &["merge", "--no-ff", "-qm", "integrate", "topic"]);
+        std::fs::write(primary.join("untracked"), "dirty").unwrap();
+        assert_eq!(states(&id).await, [Some(Merged), Some(Default)]);
+        git(&primary, &["commit", "--allow-empty", "-qm", "reopen"]);
+        assert_eq!(states(&id).await, [Some(Open), Some(Default)]);
+        git(&primary, &["merge", "--no-edit", "main"]);
+        git(&linked, &["merge", "--ff-only", "topic"]);
+        assert_eq!(states(&id).await, [Some(Open), Some(Default)]);
+        std::fs::write(primary.join("tracked"), "change").unwrap();
+        git(&primary, &["add", "tracked"]);
+        git(&primary, &["commit", "-qm", "to squash"]);
+        git(&linked, &["merge", "--squash", "topic"]);
+        git(&linked, &["commit", "-qm", "squash"]);
+        assert_eq!(states(&id).await, [Some(Open), Some(Default)]);
+        git(&primary, &["checkout", "-q", "--detach"]);
+        assert_eq!(states(&id).await, [None, Some(Default)]);
+        git(&linked, &["branch", "-m", "master"]);
+        assert_eq!(states(&id).await, [None, Some(Default)]);
+    }
+
     #[tokio::test]
     async fn limits_jobs_and_caches_negative_results() {
         let dir = tempfile::tempdir().unwrap();

@@ -1,7 +1,7 @@
 use super::{Browser, OpenSessionRow, open_session_labels};
 use std::{
     cmp::Reverse,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
@@ -33,6 +33,66 @@ fn checkout_root<'a>(browser: &'a Browser, row: &OpenSessionRow) -> Option<&'a P
     match browser.ownership.get(cwd)?.effective()? {
         crate::git_discovery::Outcome::Repository { root, .. } => root.as_deref(),
         _ => None,
+    }
+}
+
+/// The selected folder and terminal have their own monitors. Watch the other
+/// repositories represented in the open Activity or Folders view.
+#[derive(Default)]
+pub(super) struct RepositoryWatches {
+    revision: Option<(u64, bool, Option<crate::browser::FolderScope>)>,
+    projects: BTreeSet<PathBuf>,
+    pub monitors: BTreeMap<PathBuf, crate::git_watch::Monitor>,
+}
+
+impl RepositoryWatches {
+    pub fn update(
+        &mut self,
+        browser: &Browser,
+        open: bool,
+        folders: bool,
+        search: &BTreeSet<PathBuf>,
+        covered: [Option<&Path>; 2],
+    ) {
+        let revision = (open || folders).then(|| {
+            (
+                browser.view_revision,
+                open,
+                folders.then(|| browser.folder_scope()),
+            )
+        });
+        if self.revision != revision {
+            self.revision = revision;
+            self.projects.clear();
+            if folders {
+                self.projects
+                    .extend(browser.folder_tree().iter().filter_map(|row| {
+                        row.checkout
+                            .as_ref()
+                            .map(|checkout| checkout.repository.clone())
+                    }));
+            }
+            if open {
+                for (session, _) in browser.activity_sessions().0 {
+                    if let Project::Repository(id) = project(browser, session.cwd.as_deref()) {
+                        self.projects.insert(id);
+                    }
+                }
+            }
+        }
+        self.monitors.retain(|id, _| {
+            (self.projects.contains(id) || search.contains(id))
+                && !covered.contains(&Some(id.as_path()))
+        });
+        for id in self.projects.union(search) {
+            if !covered.contains(&Some(id.as_path())) {
+                self.monitors.entry(id.clone()).or_default().context(
+                    Some(id.clone()),
+                    browser.git_generation,
+                    true,
+                );
+            }
+        }
     }
 }
 
@@ -96,7 +156,7 @@ pub(super) fn rows(browser: &Browser) -> Vec<OpenSessionRow> {
         let head = roots[0];
         (
             Reverse(newest[head]),
-            open_session_labels(browser, rows[head].session.cwd.as_deref())
+            open_session_labels(None, browser, rows[head].session.cwd.as_deref())
                 .1
                 .to_lowercase(),
         )

@@ -9,10 +9,18 @@ use tokio::process::Command;
 pub const WORKTREE_MARKER: &str = "◇ ";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BranchStatus {
+    Open,
+    Default,
+    Merged,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Worktree {
     pub path: PathBuf,
     pub head: Option<String>,
     pub branch: Option<String>,
+    pub branch_status: Option<BranchStatus>,
     pub bare: bool,
     pub locked: bool,
     pub prunable: bool,
@@ -66,6 +74,17 @@ pub struct RefLabel {
     pub kind: RefKind,
     pub name: String,
 }
+
+impl RefLabel {
+    pub(crate) fn branch_display_order(&self) -> u8 {
+        match (&self.kind, self.name.as_str()) {
+            (RefKind::Local, "master") => 2,
+            (RefKind::Local, "main") => 1,
+            _ => 0,
+        }
+    }
+}
+
 pub type References = std::collections::BTreeMap<String, Vec<RefLabel>>;
 pub fn parse_references(bytes: &[u8]) -> Result<References, String> {
     let mut refs = std::collections::BTreeMap::new();
@@ -356,6 +375,7 @@ pub fn parse_worktrees(bytes: &[u8]) -> Result<Vec<Worktree>, String> {
                 branch: None,
                 bare: false,
                 locked: false,
+                branch_status: None,
                 prunable: false,
             });
         } else {
@@ -411,6 +431,38 @@ pub async fn inventory(common_dir: &Path) -> Result<Repository, String> {
         worktrees,
     })
 }
+/// Enrich the discovery snapshot. Failed ancestry reads leave the branch name available.
+pub(crate) async fn classify_branches(repo: &mut Repository) {
+    let path = &repo.common_dir;
+    let Ok(Some(main)) = mainline(path).await else {
+        return;
+    };
+    for worktree in &mut repo.worktrees {
+        let (Some(branch), Some(head)) = (&worktree.branch, &worktree.head) else {
+            continue;
+        };
+        if head.bytes().all(|b| b == b'0') {
+            continue; // Unborn branch reported by worktree list.
+        }
+        worktree.branch_status = if branch == &main.reference {
+            (head == &main.tip).then_some(BranchStatus::Default)
+        } else if main.ancestry.contains(head) {
+            Some(BranchStatus::Open)
+        } else {
+            let args = ["merge-base", "--is-ancestor", head, &main.tip];
+            match read_output(path, &args, None)
+                .await
+                .ok()
+                .and_then(|out| out.status.code())
+            {
+                Some(0) => Some(BranchStatus::Merged),
+                Some(1) => Some(BranchStatus::Open),
+                _ => None,
+            }
+        };
+    }
+}
+
 pub async fn discover(path: &Path) -> Result<Repository, String> {
     let directory = resolve_directory(path).await?;
     inventory(&directory.common_dir).await

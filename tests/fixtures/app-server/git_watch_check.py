@@ -75,7 +75,7 @@ os.execv(os.environ['WATCH_GIT'], [os.environ['WATCH_GIT'], *sys.argv[1:]])
         t.workspace_tab('Git'); t.expect('Watch hidden commit'); settle()
         mark = len(read_calls()); before = len(t.output)
         (project/'ordinary.txt').write_text('Source change is not metadata\n')
-        t.expect('[main *]'); settle()
+        t.expect('[⑃ main *]'); settle()
         before = len(t.output)
         git('status', '--porcelain'); git('log', '-1')
         git('-C', str(other), 'branch', 'inactive-change'); settle(2)
@@ -93,6 +93,19 @@ os.execv(os.environ['WATCH_GIT'], [os.environ['WATCH_GIT'], *sys.argv[1:]])
         assert len(read_calls()) == mark, read_calls()[mark:]
         assert len(t.output) == before, 'Old repository still wakes UI'
         git('-C', str(other), 'tag', 'active-other-tag'); t.expect('tag: active-other-tag')
+        # Keep "other" selected while the project checkout changes under Folders.
+        t.workspace_tab('Folders')
+        t.expect('⑃ project')
+        git('switch', '-qc', 'topic')
+        t.expect('⑂ project')
+        main_tree = root / 'main-checkout'
+        git('worktree', 'add', str(main_tree), 'main')
+        commit('Topic change')
+        git('-C', str(main_tree), '-c', 'user.name=Test', '-c', 'user.email=t@example.invalid',
+            'merge', '--no-ff', '-qm', 'Integrate topic', 'topic')
+        t.expect('⑃ project')
+        commit('New topic change')
+        t.expect('⑂ project')
         # Quit releases the native inotify descriptor as well as Git children.
         t.finish()
     finally: t.close()
