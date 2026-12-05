@@ -96,16 +96,31 @@ impl RepositoryWatches {
     }
 }
 
-pub(super) fn rows(browser: &Browser) -> Vec<OpenSessionRow> {
-    let (sessions, open_count) = browser.activity_sessions();
+pub(super) fn rows(
+    browser: &Browser,
+    feedback: &super::stop_rows::StopRows,
+) -> Vec<OpenSessionRow> {
+    let (mut sessions, open_count) = browser.activity_sessions();
+    for row in feedback.iter() {
+        if !sessions
+            .iter()
+            .any(|(session, _)| session.key == row.session.key)
+        {
+            sessions.push((
+                row.session.clone(),
+                browser.runtime_status(&row.session.key),
+            ));
+        }
+    }
     let mut rows: Vec<_> = sessions
         .into_iter()
         .enumerate()
         .map(|(index, (session, status))| OpenSessionRow {
             last_input: browser.last_user_input(&session.key),
+            is_open: index < open_count
+                && !feedback.get(&session.key).is_some_and(|row| row.stopped()),
             session,
             status,
-            is_open: index < open_count,
             depth: 0,
             first_in_project: false,
             inherits_worktree: false,
@@ -294,7 +309,7 @@ mod tests {
                 });
             }
         }
-        let rows = rows(&browser);
+        let rows = rows(&browser, &Default::default());
         for row in &rows {
             assert_eq!(row.inherits_worktree, row.session.title == "Sibling");
         }
@@ -367,7 +382,7 @@ mod tests {
                 warnings: vec![],
             });
         }
-        let rows = rows(&browser);
+        let rows = rows(&browser, &Default::default());
         let order: Vec<_> = rows
             .iter()
             .map(|r| (r.session.key.native_id.as_str(), r.first_in_project))

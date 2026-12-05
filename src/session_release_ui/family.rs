@@ -19,6 +19,7 @@ struct Member {
 pub(crate) struct StopPlan {
     members: Vec<Member>,
     terminals: BTreeMap<SessionKey, Vec<DiscardTerminal>>,
+    terminal_sessions: BTreeMap<SessionKey, BTreeSet<SessionKey>>,
 }
 
 impl StopPlan {
@@ -65,7 +66,7 @@ type Inventory = Vec<(SessionSummary, Option<String>)>;
 
 #[derive(Debug)]
 struct Impact {
-    hosted: BTreeSet<SessionKey>,
+    hosted: BTreeMap<SessionKey, BTreeSet<SessionKey>>,
     affected: BTreeSet<SessionKey>,
     agents: BTreeSet<SessionKey>,
     closing: BTreeMap<SessionKey, Vec<DiscardTerminal>>,
@@ -80,7 +81,7 @@ fn impact(
     // among loaded conversations from that source. A separately hosted chat keeps its client.
     let mut affected = BTreeSet::from([selected.key.clone()]);
     let mut agents = BTreeSet::new();
-    let mut hosted = BTreeSet::new();
+    let mut hosted = BTreeMap::<SessionKey, BTreeSet<SessionKey>>::new();
     let mut closing = BTreeMap::<SessionKey, Vec<DiscardTerminal>>::new();
     let mut associations = Vec::new();
     for (current, handles, history) in terminals {
@@ -147,7 +148,10 @@ fn impact(
                 }
                 closing.entry((*current).clone()).or_default();
                 affected.extend(sharing.iter().cloned());
-                hosted.extend(sharing.iter().cloned());
+                hosted
+                    .entry((*current).clone())
+                    .or_default()
+                    .extend(sharing.iter().cloned());
                 for (session, parent) in loaded {
                     if parent
                         .as_ref()
@@ -183,10 +187,56 @@ fn impact(
     })
 }
 
+pub(super) struct Reporter {
+    root: SessionSummary,
+    sender: mpsc::UnboundedSender<StopUpdate>,
+    current: Option<SessionSummary>,
+}
+
+impl Reporter {
+    pub(super) fn new(root: SessionSummary, sender: mpsc::UnboundedSender<StopUpdate>) -> Self {
+        Self {
+            root,
+            sender,
+            current: None,
+        }
+    }
+
+    fn step(&mut self, session: &SessionSummary, step: String) {
+        self.current = Some(session.clone());
+        let _ = self
+            .sender
+            .send((session.clone(), StopStatus::Progress(step)));
+        if session.key != self.root.key {
+            let summary = format!("Stopping {}…", safe_text(&session.title));
+            let _ = self
+                .sender
+                .send((self.root.clone(), StopStatus::Progress(summary)));
+        }
+    }
+
+    fn stopped(&mut self, session: &SessionSummary) {
+        self.current = None;
+        if session.key != self.root.key {
+            let _ = self.sender.send((session.clone(), StopStatus::Stopped));
+        }
+    }
+
+    pub(super) fn fail(&self, reason: &str) {
+        if let Some(member) = &self.current {
+            let _ = self
+                .sender
+                .send((member.clone(), StopStatus::Failed(safe_text(reason))));
+        }
+    }
+}
+
 async fn plan(
     target: &SessionTarget,
     terminals: &watch::Receiver<TerminalSnapshot>,
+    reporter: &mut Reporter,
 ) -> Result<StopPlan, String> {
+    reporter.current = None;
     let source = target.source.config();
     let binary = &target.source.binary;
     let inventory = codex_release::stop_inventory(binary, &source, &target.session).await?;
@@ -209,6 +259,7 @@ async fn plan(
             .iter()
             .find(|(s, _)| s.key == key)
             .and_then(|(_, p)| p.clone());
+        reporter.current = Some(session.clone());
         let name = safe_text(&session.title);
         let agent = agents.contains(&key);
         let work = codex_release::inspect_live_work(binary, &source, &session)
@@ -218,7 +269,7 @@ async fn plan(
             snapshot.iter().any(|(current, _, _)| {
                 current.source_id == key.source_id && current.native_id == parent
             })
-        }) && !hosted.contains(&key)
+        }) && !hosted.values().any(|sessions| sessions.contains(&key))
             && (matches!(&work, LiveWork::Active(_))
                 || matches!(&work, LiveWork::Idle(commands) if !commands.is_empty()))
         {
@@ -267,12 +318,14 @@ async fn plan(
             agent,
         });
     }
+    reporter.current = None;
     if *terminals.borrow() != snapshot {
         return Err("The managed terminals changed. Review the session again.".into());
     }
     Ok(StopPlan {
         members,
         terminals: closing,
+        terminal_sessions: hosted,
     })
 }
 
@@ -293,8 +346,9 @@ async fn verify_remaining(
     terminals: &watch::Receiver<TerminalSnapshot>,
     reviewed: &StopPlan,
     remaining: &BTreeMap<SessionKey, Vec<DiscardTerminal>>,
+    reporter: &mut Reporter,
 ) -> Result<(), String> {
-    let current = plan(target, terminals).await?;
+    let current = plan(target, terminals, reporter).await?;
     if &current.terminals != remaining
         || current.members.iter().any(|member| {
             member.turn.is_some()
@@ -315,6 +369,7 @@ async fn verify_remaining(
     .await?;
     for previous in &reviewed.members {
         let key = &previous.session.key;
+        reporter.current = Some(previous.session.clone());
         if let Some((now, parent)) = inventory.iter().find(|(session, _)| &session.key == key)
             && (now.created_at != previous.session.created_at
                 || now.cwd != previous.session.cwd
@@ -343,6 +398,7 @@ async fn verify_remaining(
             ));
         }
     }
+    reporter.current = None;
     Ok(())
 }
 
@@ -352,10 +408,10 @@ pub(super) async fn stop(
     approved: Option<StopPlan>,
     terminals: &watch::Receiver<TerminalSnapshot>,
     requests: &mpsc::UnboundedSender<CloseRequest>,
-    progress: &mpsc::UnboundedSender<String>,
+    reporter: &mut Reporter,
     completed: &mut Vec<String>,
 ) -> Result<SingleOutcome, String> {
-    let mut reviewed = plan(&target, terminals).await?;
+    let mut reviewed = plan(&target, terminals, reporter).await?;
     if approved
         .as_ref()
         .map_or(reviewed.needs_review(), |previous| previous != &reviewed)
@@ -369,7 +425,7 @@ pub(super) async fn stop(
             && (reviewed.members[index].turn.is_some()
                 || !reviewed.members[index].commands.is_empty())
         {
-            let current = plan(&target, terminals).await?;
+            let current = plan(&target, terminals, reporter).await?;
             if current != reviewed {
                 return Err(
                     "The affected chats or their work changed. Review the remaining work.".into(),
@@ -379,10 +435,10 @@ pub(super) async fn stop(
         let member = &mut reviewed.members[index];
         let name = safe_text(&member.session.title);
         if let Some(turn) = &member.turn {
-            let _ = progress.send(format!(
-                "Interrupting turn {} in {name}…",
-                safe_text(&turn.id)
-            ));
+            reporter.step(
+                &member.session,
+                format!("Interrupting turn {}…", safe_text(&turn.id)),
+            );
             if codex_release::interrupt_reviewed(binary, &source, &member.session, turn).await? {
                 completed.push(format!("Turn interrupted in {name}."));
                 codex_release::refresh_reviewed_session(binary, &source, &mut member.session)
@@ -401,7 +457,7 @@ pub(super) async fn stop(
                     if cleared {
                         completed.push(format!("Command cleared in {name}: {command}."));
                     } else {
-                        let _ = progress.send(format!("Stopping command {command} in {name}…"));
+                        reporter.step(&member.session, format!("Stopping command {command}…"));
                     }
                 },
             )
@@ -416,7 +472,7 @@ pub(super) async fn stop(
         .map(|m| m.session.key.clone())
         .collect();
     let mut terminal_snapshot = terminals.borrow().clone();
-    let latest = plan(&target, terminals).await?;
+    let latest = plan(&target, terminals, reporter).await?;
     if latest.members.len() != reviewed.members.len()
         || latest
             .members
@@ -425,6 +481,7 @@ pub(super) async fn stop(
             .any(|(now, previous)| {
                 !previous.same_identity(now) || now.turn.is_some() || !now.commands.is_empty()
             })
+        || latest.terminal_sessions != reviewed.terminal_sessions
         || latest.terminals != reviewed.terminals
     {
         if completed.is_empty() {
@@ -436,7 +493,17 @@ pub(super) async fn stop(
     for (key, handles) in &reviewed.terminals {
         if remaining.len() < reviewed.terminals.len() {
             terminal_snapshot = terminals.borrow().clone();
-            verify_remaining(&target, terminals, &reviewed, &remaining).await?;
+            verify_remaining(&target, terminals, &reviewed, &remaining, reporter).await?;
+        }
+        let sharing = &reviewed.terminal_sessions[key];
+        let members = || {
+            reviewed
+                .members
+                .iter()
+                .filter(|member| sharing.contains(&member.session.key))
+        };
+        for member in members() {
+            reporter.step(&member.session, "Closing managed terminal…".into());
         }
         request_close(
             CloseCandidate {
@@ -445,19 +512,28 @@ pub(super) async fn stop(
             },
             Some(terminal_snapshot.clone()),
             requests,
-            progress,
         )
-        .await?;
+        .await
+        .inspect_err(|reason| {
+            for member in members() {
+                let _ = reporter.sender.send((
+                    member.session.clone(),
+                    StopStatus::Failed(safe_text(reason)),
+                ));
+            }
+        })?;
         remaining.remove(key);
         completed.push("Managed terminal closed.".into());
     }
-    reviewed.members.sort_by_key(|member| !member.agent);
+    reviewed
+        .members
+        .sort_by_key(|member| (member.session.key == target.session.key, !member.agent));
     for member in &reviewed.members {
         if reviewed.members.len() > 1 {
-            verify_remaining(&target, terminals, &reviewed, &remaining).await?;
+            verify_remaining(&target, terminals, &reviewed, &remaining, reporter).await?;
         }
         let name = safe_text(&member.session.title);
-        let _ = progress.send(format!("Releasing {name}…"));
+        reporter.step(&member.session, "Releasing…".into());
         let session = SessionTarget {
             session: member.session.clone(),
             source: target.source.clone(),
@@ -470,11 +546,13 @@ pub(super) async fn stop(
             .map_err(|e| format!("{name}: {e}"))?,
             _ => return Err(format!("{name} changed before release.")),
         }
+        reporter.stopped(&member.session);
         completed.push(format!("Stopped {name}."));
     }
     if reviewed.members.len() > 1 {
-        let remaining = plan(&target, terminals).await?;
+        let remaining = plan(&target, terminals, reporter).await?;
         if let Some(member) = remaining.members.iter().find(|m| m.loaded) {
+            reporter.current = Some(member.session.clone());
             return Err(format!(
                 "{} is still open. Review the family again.",
                 safe_text(&member.session.title)
@@ -527,6 +605,46 @@ mod tests {
             }],
             vec![],
         )
+    }
+
+    #[test]
+    fn progress_names_the_child_and_preserves_individual_outcomes() {
+        let root = session("Parent", None);
+        let first = session("Build agent", Some("Parent"));
+        let second = session("Review agent", Some("Parent"));
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let mut reporter = Reporter::new(root.clone(), sender);
+
+        reporter.step(&first, "Releasing…".into());
+        reporter.stopped(&first);
+        reporter.step(&second, "Releasing…".into());
+        reporter.fail("Command still running");
+        let updates: Vec<_> = std::iter::from_fn(|| receiver.try_recv().ok())
+            .map(|(session, status)| (session.key, status))
+            .collect();
+        assert_eq!(
+            updates,
+            vec![
+                (first.key.clone(), StopStatus::Progress("Releasing…".into())),
+                (
+                    root.key.clone(),
+                    StopStatus::Progress("Stopping Build agent…".into())
+                ),
+                (first.key, StopStatus::Stopped),
+                (
+                    second.key.clone(),
+                    StopStatus::Progress("Releasing…".into())
+                ),
+                (
+                    root.key,
+                    StopStatus::Progress("Stopping Review agent…".into())
+                ),
+                (
+                    second.key,
+                    StopStatus::Failed("Command still running".into())
+                ),
+            ]
+        );
     }
 
     #[test]

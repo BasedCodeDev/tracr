@@ -726,56 +726,63 @@ impl TerminalCloser {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum StopStatus {
+    Progress(String),
+    Stopped,
+    Failed(String),
+}
+
+pub(crate) type StopUpdate = (SessionSummary, StopStatus);
+
 pub struct SingleStop {
-    pub(crate) key: SessionKey,
-    pub(crate) title: String,
-    pub(crate) status: String,
-    progress: mpsc::UnboundedReceiver<String>,
+    pub(crate) session: SessionSummary,
+    progress: mpsc::UnboundedReceiver<StopUpdate>,
+    pub(crate) released: Vec<SessionKey>,
     closer: TerminalCloser,
     terminals: tokio::sync::watch::Sender<family::TerminalSnapshot>,
     task: JoinHandle<Result<SingleOutcome, String>>,
 }
 
 impl SingleStop {
-    pub(crate) fn start(state: PathBuf, target: SessionTarget, manager: &Manager) -> Self {
-        Self::reviewed(state, target, manager, None)
-    }
-
     pub(crate) fn reviewed(
         state: PathBuf,
         target: SessionTarget,
         manager: &Manager,
         approved: Option<StopPlan>,
     ) -> Self {
-        let key = target.session.key.clone();
-        let title = safe_text(&target.session.title);
+        let session = target.session.clone();
         let (terminals, live) = tokio::sync::watch::channel(manager.stop_terminals());
         let (requests, close_requests) = mpsc::unbounded_channel();
         let (progress, receiver) = mpsc::unbounded_channel();
         let task = tokio::spawn(async move {
             let _lock = crate::folder_move::lock(&state)?;
             let mut completed = Vec::new();
+            let mut reporter = family::Reporter::new(target.session.clone(), progress);
             family::stop(
                 state,
                 target,
                 approved,
                 &live,
                 &requests,
-                &progress,
+                &mut reporter,
                 &mut completed,
             )
             .await
             .map_err(|reason| {
-                completed.push(reason);
-                completed.join(" ")
+                reporter.fail(&reason);
+                if completed.is_empty() {
+                    reason
+                } else {
+                    format!("{reason} {}", completed.join(" "))
+                }
             })
         });
         Self {
-            key,
+            session,
             terminals,
-            title,
-            status: "Checking session activity…".into(),
             progress: receiver,
+            released: Vec::new(),
             closer: TerminalCloser {
                 close_requests,
                 closing: None,
@@ -799,20 +806,27 @@ impl SingleStop {
             }
         });
         self.closer.poll_terminals(manager, exits);
-        let mut changed = false;
-        while let Ok(step) = self.progress.try_recv() {
-            self.status = step;
-            changed = true;
-        }
-        changed || self.task.is_finished()
+        !self.progress.is_empty() || self.task.is_finished()
+    }
+
+    pub(crate) fn updates(&mut self) -> impl Iterator<Item = StopUpdate> + '_ {
+        std::iter::from_fn(|| {
+            let (session, status) = self.progress.try_recv().ok()?;
+            match &status {
+                StopStatus::Stopped => self.released.push(session.key.clone()),
+                StopStatus::Failed(_) => self.released.retain(|key| key != &session.key),
+                _ => {}
+            }
+            Some((session, status))
+        })
     }
 
     pub(crate) fn finished(&self) -> bool {
         self.task.is_finished()
     }
 
-    pub(crate) async fn result(self) -> Result<SingleOutcome, String> {
-        self.task.await.map_err(|error| error.to_string())?
+    pub(crate) async fn result(&mut self) -> Result<SingleOutcome, String> {
+        (&mut self.task).await.map_err(|error| error.to_string())?
     }
 }
 
@@ -1162,17 +1176,16 @@ async fn close_parent(
     )
     .await
     .map_err(|error| format!("Session left open. {error}"))?;
-    request_close(candidate, None, requests, progress).await
+    let _ = progress.send("Closing managed terminal…".into());
+    request_close(candidate, None, requests).await
 }
 
 async fn request_close(
     candidate: CloseCandidate,
     snapshot: Option<family::TerminalSnapshot>,
     requests: &mpsc::UnboundedSender<CloseRequest>,
-    progress: &mpsc::UnboundedSender<String>,
 ) -> Result<(), String> {
     let (reply, result) = oneshot::channel();
-    let _ = progress.send("Closing managed terminal…".into());
     requests
         .send(CloseRequest {
             candidate,

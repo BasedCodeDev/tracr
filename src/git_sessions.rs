@@ -57,11 +57,12 @@ pub(crate) fn conversation_checkout<'a>(
     Some((repository, root))
 }
 
-pub(crate) fn worktree_conversations(
-    browser: &Browser,
-) -> impl Iterator<Item = WorktreeConversation> + '_ {
+fn worktree_conversations<'a>(
+    browser: &'a Browser,
+    retained: impl Iterator<Item = &'a SessionSummary>,
+) -> impl Iterator<Item = WorktreeConversation> + 'a {
     browser
-        .open_conversation_families()
+        .open_conversation_families(retained)
         .into_iter()
         .filter_map(|(session, status)| {
             let (repository, root) = conversation_checkout(browser, &session)?;
@@ -75,6 +76,14 @@ pub(crate) fn worktree_conversations(
 }
 
 pub fn annotations(browser: &Browser, history: &History) -> Vec<Annotation> {
+    annotations_with_retained(browser, history, std::iter::empty())
+}
+
+fn annotations_with_retained<'a>(
+    browser: &'a Browser,
+    history: &History,
+    retained: impl Iterator<Item = &'a SessionSummary>,
+) -> Vec<Annotation> {
     let Some(id) = history.repository() else {
         return vec![];
     };
@@ -87,7 +96,7 @@ pub fn annotations(browser: &Browser, history: &History) -> Vec<Annotation> {
         status,
         root,
         ..
-    } in worktree_conversations(browser).filter(|row| row.repository == id)
+    } in worktree_conversations(browser, retained).filter(|row| row.repository == id)
     {
         let Some(worktree) = repo.worktrees.iter().find(|w| w.path == root) else {
             continue;
@@ -506,6 +515,15 @@ impl Presentation {
     }
 
     pub fn sync(&mut self, browser: &Browser, history: &History) {
+        self.sync_with_retained(browser, history, std::iter::empty());
+    }
+
+    pub(crate) fn sync_with_retained<'a>(
+        &mut self,
+        browser: &'a Browser,
+        history: &History,
+        retained: impl Iterator<Item = &'a SessionSummary>,
+    ) {
         let repository = history.repository();
         let history_oid = history
             .rows
@@ -516,7 +534,7 @@ impl Presentation {
             history.rows.as_ptr() as usize,
             history.rows.len(),
         );
-        let annotations = annotations(browser, history);
+        let annotations = annotations_with_retained(browser, history, retained);
         let repo = repository
             .as_ref()
             .and_then(|id| browser.repositories.get(id));

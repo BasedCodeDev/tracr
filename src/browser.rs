@@ -788,8 +788,18 @@ impl Browser {
             .then(|| self.checkout_root(cwd).unwrap_or(cwd))
     }
 
-    pub(crate) fn open_conversation_families(&self) -> Vec<(SessionSummary, RuntimeStatus)> {
+    pub(crate) fn open_conversation_families<'a>(
+        &self,
+        retained: impl Iterator<Item = &'a SessionSummary>,
+    ) -> Vec<(SessionSummary, RuntimeStatus)> {
         let mut rows = self.open_sessions();
+        for session in retained {
+            if !rows.iter().any(|(row, _)| row.key == session.key)
+                && (self.include_archived || !session.archived)
+            {
+                rows.push((session.clone(), self.runtime_status(&session.key)));
+            }
+        }
         self.append_open_session_ancestors(&mut rows, |child, parent| {
             (self.include_archived || !parent.archived)
                 && self.conversation_root(child).is_some()

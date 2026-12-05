@@ -30,6 +30,8 @@ const TERMINAL_UPDATE_WARNING: &str =
     "Terminal updates degraded · Reopen Tracr to restore notifications";
 
 mod activity;
+mod stop_rows;
+use crate::session_release_ui::StopStatus;
 pub(crate) mod bindings;
 pub(crate) mod mouse;
 mod project_filter;
@@ -494,6 +496,7 @@ impl FolderChild {
 }
 
 struct SessionTerminalRow {
+    key: Option<crate::domain::SessionKey>,
     id: u64,
     title: String,
     location: SessionLocation,
@@ -581,6 +584,7 @@ fn session_terminal_rows(
         })
         .map(|terminal| SessionTerminalRow {
             id: terminal.id,
+            key: terminals.conversation_key(terminal).cloned(),
             title: terminals.display_title(terminal, browser),
             location: terminals.terminal_location(terminal.id),
             status: terminals.display_status(terminal, browser),
@@ -763,6 +767,7 @@ pub struct View {
     #[doc(hidden)]
     pub session_release: Option<crate::session_release_ui::Modal>,
     #[doc(hidden)]
+    pub stop_rows: stop_rows::StopRows,
     pub single_stop: Option<(bool, crate::session_release_ui::SingleStop)>,
     #[doc(hidden)]
     pub swapped_session_release: Option<crate::session_release_ui::Modal>,
@@ -874,6 +879,7 @@ impl Default for View {
             session_release: None,
             swapped_session_release: None,
             single_stop: None,
+            stop_rows: Default::default(),
             stop_notice: None,
             discard_recovery_root: None,
             recovery_index: Default::default(),
@@ -944,7 +950,8 @@ impl View {
             .map(|terminal| terminal.folder.clone())
             .collect();
         let scope = browser.folder_scope();
-        if let Some(cached) = &*self.browser_rows.folders.borrow()
+        if self.stop_rows.is_empty()
+            && let Some(cached) = &*self.browser_rows.folders.borrow()
             && cached.revision == browser.view_revision
             && cached.scope == scope
             && cached.groups == browser.subagent_groups
@@ -953,7 +960,7 @@ impl View {
             return cached.rows.clone();
         }
         let mut grouped = BTreeMap::<_, Vec<_>>::new();
-        for (session, status) in browser.open_conversation_families() {
+        for (session, status) in browser.open_conversation_families(self.stop_rows.sessions()) {
             let group = match Self::conversation_folder(browser, &session) {
                 Some(path)
                     if browser.folders.get(path)
@@ -1002,7 +1009,7 @@ impl View {
             }
         }
         let rows = std::rc::Rc::new(rows);
-        if browser.view_cache_enabled() {
+        if self.stop_rows.is_empty() && browser.view_cache_enabled() {
             *self.browser_rows.folders.borrow_mut() = Some(FolderPaneCache {
                 revision: browser.view_revision,
                 scope,
@@ -1110,20 +1117,90 @@ impl View {
         &mut self,
         state: PathBuf,
         target: crate::worktree_discard::SessionTarget,
+        plan: Option<crate::session_release_ui::StopPlan>,
     ) {
         self.stop_notice = None;
+        self.stop_rows.update((
+            target.session.clone(),
+            StopStatus::Progress("Checking session activity…".into()),
+        ));
         self.single_stop = Some((
             self.dialog_area,
-            crate::session_release_ui::SingleStop::start(state, target, self.terminals.get_mut()),
+            crate::session_release_ui::SingleStop::reviewed(
+                state,
+                target,
+                self.terminals.get_mut(),
+                plan,
+            ),
         ));
     }
 
-    fn stop_status(&self) -> Option<&str> {
-        if let Some((owner, stop)) = &self.single_stop
-            && *owner == self.dialog_area
-        {
-            return Some(&stop.status);
+    fn record_stop_updates(
+        &mut self,
+        browser: &Browser,
+        updates: Vec<crate::session_release_ui::StopUpdate>,
+    ) {
+        let mut stopped = Vec::new();
+        for (session, status) in updates {
+            if status == StopStatus::Stopped {
+                stopped.push(session.key.clone());
+            }
+            self.stop_rows.update((session, status));
         }
+        self.advance_after_stop(browser, &stopped);
+    }
+
+    fn advance_after_stop(&mut self, browser: &Browser, stopped: &[crate::domain::SessionKey]) {
+        if stopped.is_empty() {
+            return;
+        }
+        let rows = activity::rows(browser, &self.stop_rows);
+        for picker in [
+            &mut self.open_sessions,
+            &mut self.hidden_dialogs.open_sessions,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if picker
+                .selected
+                .as_ref()
+                .is_some_and(|key| stopped.contains(key))
+            {
+                picker.selected = picker.after_stop(&rows, stopped);
+            }
+        }
+    }
+
+    fn stop_error(&mut self, browser: &Browser, reason: String) {
+        let session = if let Some(picker) = &self.open_sessions {
+            let rows = activity::rows(browser, &self.stop_rows);
+            rows.get(picker.selection(&rows))
+                .map(|row| row.session.clone())
+        } else {
+            panel_session_key(browser, self)
+                .ok()
+                .flatten()
+                .and_then(|key| session_details(browser, &key))
+        };
+        if let Some(session) = session {
+            // Leave an existing progress or completion notice visible on repeated Delete.
+            if !self
+                .stop_rows
+                .get(&session.key)
+                .is_some_and(|r| r.in_progress() || r.stopped())
+            {
+                self.stop_rows.update((session, StopStatus::Failed(reason)));
+            }
+        } else {
+            self.stop_notice = Some((
+                reason,
+                Some(std::time::Instant::now() + Duration::from_secs(20)),
+            ));
+        }
+    }
+
+    fn stop_status(&self) -> Option<&str> {
         self.stop_notice
             .as_ref()
             .filter(|(_, deadline)| deadline.is_none_or(|until| until > std::time::Instant::now()))
@@ -2233,7 +2310,7 @@ fn selected_git_session(browser: &Browser, view: &View) -> Option<crate::git_ses
         return None;
     }
     let mut presentation = view.git_sessions.borrow_mut();
-    presentation.sync(browser, &view.history);
+    presentation.sync_with_retained(browser, &view.history, view.stop_rows.sessions());
     presentation.session().cloned()
 }
 
@@ -2306,6 +2383,7 @@ fn git_session_spans(
     annotation: &crate::git_sessions::Annotation,
     tree: &str,
     grouped: bool,
+    width: usize,
 ) -> Vec<Span<'static>> {
     let mut spans = view.history.session_spans(anchor, connector);
     let group = annotation.family.group;
@@ -2327,11 +2405,13 @@ fn git_session_spans(
             .borrow()
             .session_location(&annotation.session.key),
     ));
-    spans.extend(conversation_spans(
-        annotation.status,
-        &safe_text(&annotation.session.title),
-        group.count,
-    ));
+    let title = safe_text(&annotation.session.title);
+    if let Some(feedback) = view.stop_rows.get(&annotation.session.key) {
+        let prefix_width: usize = spans.iter().map(Span::width).sum();
+        spans.extend(feedback.spans(&title, width.saturating_sub(prefix_width)));
+    } else {
+        spans.extend(conversation_spans(annotation.status, &title, group.count));
+    }
     if let Some(label) = annotation.label.as_ref().filter(|_| !grouped) {
         spans.push(Span::styled(
             format!("  {}", safe_text(label)),
@@ -2812,13 +2892,13 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
             let mut presentation = view.git_sessions.borrow_mut();
             let mut width = usize::from(git_area.width.saturating_sub(4));
             presentation.width = Some(width);
-            presentation.sync(browser, &view.history);
+            presentation.sync_with_retained(browser, &view.history, view.stop_rows.sessions());
             let mut range = presentation.range(height);
             let scrolling = presentation.rows.len() > range.len();
             if scrolling && width > 0 {
                 width -= 1;
                 presentation.width = Some(width);
-                presentation.sync(browser, &view.history);
+                presentation.sync_with_retained(browser, &view.history, view.stop_rows.sessions());
                 range = presentation.range(height);
             }
             let manual = view.mouse_scroll.get(mouse::Surface::Git);
@@ -2888,6 +2968,7 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
                             &presentation.annotations[*annotation],
                             presentation.tree_prefix(*annotation),
                             heading.is_some(),
+                            width,
                         )
                         .iter()
                         .map(|s| unicode_width::UnicodeWidthStr::width(s.content.as_ref()))
@@ -2944,6 +3025,7 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
                             &presentation.annotations[*annotation],
                             presentation.tree_prefix(*annotation),
                             heading.is_some(),
+                            width,
                         ),
                     };
                     // References carry the activity style assigned by branch status.
@@ -3263,6 +3345,7 @@ const STOP_SESSION_SHORTCUT: &str = "Del / x / Shift+U";
 
 #[derive(Default)]
 pub struct OpenSessionPicker {
+    feedback_heights: std::cell::RefCell<BTreeMap<crate::domain::SessionKey, usize>>,
     age_deadline: std::cell::Cell<Option<std::time::Instant>>,
     offset: std::cell::Cell<usize>,
     selected: Option<crate::domain::SessionKey>,
@@ -3280,8 +3363,9 @@ struct OpenSessionRow {
 }
 
 impl OpenSessionPicker {
+    #[cfg(test)]
     fn rows(browser: &Browser) -> Vec<OpenSessionRow> {
-        activity::rows(browser)
+        activity::rows(browser, &Default::default())
     }
 
     fn selection(&self, rows: &[OpenSessionRow]) -> usize {
@@ -3337,11 +3421,14 @@ impl OpenSessionPicker {
         }
         // Page by visible lines, including the folder headings between sessions.
         let mut line = 0;
+        let heights = self.feedback_heights.borrow();
         let positions: Vec<_> = rows
             .iter()
             .map(|row| {
-                line += usize::from(row.first_in_project) + 1;
-                line - 1
+                line += usize::from(row.first_in_project);
+                let start = line;
+                line += heights.get(&row.session.key).copied().unwrap_or(1);
+                start
             })
             .collect();
         let target = list_index(code, positions[index], line, self.page.get());
@@ -3363,7 +3450,7 @@ impl OpenSessionPicker {
         view: &View,
         hits: &mut mouse::HitMap,
     ) {
-        let rows = Self::rows(browser);
+        let rows = activity::rows(browser, &view.stop_rows);
         let selected = self.selection(&rows);
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -3377,7 +3464,25 @@ impl OpenSessionPicker {
                 .map(|seconds| std::time::Instant::now() + Duration::from_secs(seconds)),
         );
         let open_count = rows.iter().filter(|row| row.is_open).count();
-        let line_count = rows.len() + rows.iter().filter(|row| row.first_in_project).count();
+        let depths: Vec<_> = rows.iter().map(|row| row.depth).collect();
+        let prefixes = crate::subagents::tree_prefixes(&depths);
+        let estimated_width = usize::from(frame.area().width.min(78).saturating_sub(8));
+        let line_count = rows
+            .iter()
+            .zip(&prefixes)
+            .map(|(row, prefix)| {
+                usize::from(row.first_in_project)
+                    + view.stop_rows.get(&row.session.key).map_or(1, |feedback| {
+                        feedback
+                            .lines(
+                                vec![Span::raw(format!("   {prefix}  "))],
+                                &safe_text(&row.session.title),
+                                estimated_width,
+                            )
+                            .len()
+                    })
+            })
+            .sum::<usize>();
         let status = view
             .stop_status()
             .map(|message| Paragraph::new(safe_text(message)).wrap(Wrap { trim: false }));
@@ -3421,15 +3526,12 @@ impl OpenSessionPicker {
                 heading.height,
             );
             frame.render_widget(open_session_heading("Project".into(), width), heading);
-            let depths: Vec<_> = rows.iter().map(|row| row.depth).collect();
             let mut items = Vec::with_capacity(line_count);
             let mut targets = Vec::with_capacity(line_count);
             let mut selected_line = 0;
-            for ((index, row), prefix) in rows
-                .iter()
-                .enumerate()
-                .zip(crate::subagents::tree_prefixes(&depths))
-            {
+            let mut feedback_heights = self.feedback_heights.borrow_mut();
+            feedback_heights.clear();
+            for ((index, row), prefix) in rows.iter().enumerate().zip(prefixes) {
                 if row.first_in_project {
                     let folder = open_session_labels(None, browser, row.session.cwd.as_deref()).1;
                     let folder = if folder.is_empty() {
@@ -3446,18 +3548,25 @@ impl OpenSessionPicker {
                 if index == selected {
                     selected_line = items.len();
                 }
-                items.push(ListItem::new(open_session_line(
+                let indicator = session_indicator(
                     view,
-                    browser,
-                    row,
-                    prefix,
-                    width,
-                    now,
-                    session_indicator(
-                        view,
-                        view.terminals.borrow().session_location(&row.session.key),
-                    ),
-                )));
+                    view.terminals.borrow().session_location(&row.session.key),
+                );
+                if let Some(feedback) = view.stop_rows.get(&row.session.key) {
+                    let [arrow, gap] = indicator;
+                    items.push(ListItem::new(feedback.lines(
+                        vec![Span::raw(format!("   {prefix}")), arrow, gap],
+                        &safe_text(&row.session.title),
+                        width,
+                    )));
+                } else {
+                    items.push(ListItem::new(open_session_line(
+                        view, browser, row, prefix, width, now, indicator,
+                    )));
+                }
+                if let Some(item) = items.last().filter(|item| item.height() > 1) {
+                    feedback_heights.insert(row.session.key.clone(), item.height());
+                }
                 targets.push(Some(&row.session.key));
             }
             let track = scrollbar::border_track(body, list_area);
@@ -3477,6 +3586,7 @@ impl OpenSessionPicker {
                 let mut state = ListState::default()
                     .with_offset(offset)
                     .with_selected(Some(selected_line));
+                let lines = scrollbar::ListLines::new(&items);
                 frame.render_stateful_widget(
                     List::new(items)
                         .highlight_symbol("> ")
@@ -3487,19 +3597,23 @@ impl OpenSessionPicker {
                 hits.bar(
                     frame,
                     mouse::ListViewport::new(list_area, track, mouse::Surface::OpenSessions),
-                    line_count,
+                    lines.total(),
                     list_area.height.into(),
-                    state.offset(),
+                    lines.top(state.offset()),
                 );
                 self.offset.set(state.offset());
-                for (y, key) in targets
-                    .iter()
-                    .skip(state.offset())
-                    .take(list_area.height.into())
-                    .enumerate()
-                {
+                for (i, key) in targets.iter().enumerate().skip(state.offset()) {
+                    let y = lines.top(i) - lines.top(state.offset());
+                    if y >= usize::from(list_area.height) {
+                        break;
+                    }
                     let Some(key) = key else { continue };
-                    hits.row(list_area, y, 1, mouse::Target::OpenSession((*key).clone()));
+                    hits.row(
+                        list_area,
+                        y,
+                        (lines.top(i + 1) - lines.top(i)).min(usize::from(list_area.height) - y),
+                        mouse::Target::OpenSession((*key).clone()),
+                    );
                 }
             }
         }
@@ -4572,7 +4686,7 @@ fn open_help(browser: &Browser, view: &mut View) {
     view.project_filter = Default::default();
     view.help = false;
     if let Some(picker) = &mut view.open_sessions {
-        let rows = OpenSessionPicker::rows(browser);
+        let rows = activity::rows(browser, &view.stop_rows);
         picker.selected = rows
             .get(picker.selection(&rows))
             .map(|row| row.session.key.clone());
@@ -5234,7 +5348,7 @@ pub(crate) fn selected_working_changes(
         return None;
     }
     let mut presentation = view.git_sessions.borrow_mut();
-    presentation.sync(browser, &view.history);
+    presentation.sync_with_retained(browser, &view.history, view.stop_rows.sessions());
     presentation
         .working_changes()
         .map(std::path::Path::to_path_buf)
@@ -5251,7 +5365,7 @@ fn selected_commit(browser: &Browser, view: &View) -> Option<(std::path::PathBuf
         return None;
     }
     let mut presentation = view.git_sessions.borrow_mut();
-    presentation.sync(browser, &view.history);
+    presentation.sync_with_retained(browser, &view.history, view.stop_rows.sessions());
     let anchor = presentation.anchor()?;
     Some((
         view.history.repository()?,
@@ -5326,7 +5440,7 @@ fn unavailable(command: Command, browser: &Browser, view: &View) -> Option<Strin
             .open_sessions
             .as_ref()
             .and_then(|picker| picker.selected.as_ref());
-        return match OpenSessionPicker::rows(browser)
+        return match activity::rows(browser, &view.stop_rows)
             .iter()
             .find(|row| Some(&row.session.key) == selected)
         {
@@ -5854,6 +5968,7 @@ fn workspace_terminals(
         })
         .map(|terminal| SessionTerminalRow {
             id: terminal.id,
+            key: manager.conversation_key(terminal).cloned(),
             title: manager.display_title(terminal, browser),
             location: manager.terminal_location(terminal.id),
             status: manager.display_status(terminal, browser),
@@ -6189,6 +6304,17 @@ fn draw_search_body(
     let mut items: Vec<_> = results
         .iter()
         .map(|s| {
+            if let Some(feedback) = view.stop_rows.get(&s.key) {
+                let indicator =
+                    session_indicator(view, view.terminals.borrow().session_location(&s.key));
+                let mut lines = feedback.lines(
+                    indicator.to_vec(),
+                    &safe_text(&s.title),
+                    usize::from(body.width.saturating_sub(2)),
+                );
+                lines.truncate(result_height.max(1));
+                return ListItem::new(lines);
+            }
             let mut title = session_title(
                 view,
                 s,
@@ -6220,6 +6346,13 @@ fn draw_search_body(
         .collect();
     items.extend(terminals.iter().map(|t| {
         let [marker, gap] = session_indicator(view, t.location);
+        if let Some(feedback) = t.key.as_ref().and_then(|key| view.stop_rows.get(key)) {
+            return ListItem::new(feedback.lines(
+                vec![marker, gap],
+                &t.title,
+                usize::from(body.width.saturating_sub(2)),
+            ));
+        }
         let available = usize::from(title_width).saturating_sub(2 + t.status.width());
         let title = Span::raw(ellipsize(t.title.clone(), available.saturating_sub(1)));
         let padding = Span::raw(" ".repeat(available.saturating_sub(title.width())));
@@ -6468,10 +6601,16 @@ fn folder_conversation_line(
     title: &str,
     count: usize,
     width: usize,
+    feedback: Option<&stop_rows::Feedback>,
 ) -> Line<'static> {
     let mut spans = vec![Span::raw(prefix)];
     spans.extend(indicator);
-    spans.extend(conversation_spans(status, title, count));
+    if let Some(feedback) = feedback {
+        let indent: usize = spans.iter().map(Span::width).sum();
+        spans.extend(feedback.spans(title, width.saturating_sub(indent)));
+    } else {
+        spans.extend(conversation_spans(status, title, count));
+    }
     clip_folder_line(Line::from(spans), width, Style::default())
 }
 
@@ -6629,6 +6768,7 @@ fn draw_pane_targets(
                     title,
                     family.count,
                     width,
+                    view.stop_rows.get(key),
                 ),
             };
             let items: Vec<_> = folders
@@ -6916,6 +7056,24 @@ fn draw_pane_targets(
                 .iter()
                 .zip(families)
                 .map(|(s, family)| {
+                    if let Some(feedback) = view.stop_rows.get(&s.key) {
+                        let mut prefix = " ".repeat(family.indent());
+                        if family.group.count > 0 {
+                            prefix.push_str(family.group.disclosure());
+                            prefix.push(' ');
+                        } else if family.in_family() {
+                            prefix.push_str("  ");
+                        }
+                        let mut lead = vec![Span::raw(prefix)];
+                        lead.extend(session_indicator(view, manager.session_location(&s.key)));
+                        let mut lines = feedback.lines(
+                            lead,
+                            &safe_text(&s.title),
+                            usize::from(inner.width.saturating_sub(2)),
+                        );
+                        lines.resize(3, Line::default());
+                        return ListItem::new(lines);
+                    }
                     ListItem::new(vec![
                         title_line(s, *family).0,
                         {
@@ -6939,6 +7097,19 @@ fn draw_pane_targets(
                 })
                 .chain(terminals.iter().map(|terminal| {
                     let [marker, gap] = session_indicator(view, terminal.location);
+                    if let Some(feedback) = terminal
+                        .key
+                        .as_ref()
+                        .and_then(|key| view.stop_rows.get(key))
+                    {
+                        let mut lines = feedback.lines(
+                            vec![marker, gap],
+                            &terminal.title,
+                            usize::from(inner.width.saturating_sub(2)),
+                        );
+                        lines.resize(3, Line::default());
+                        return ListItem::new(lines);
+                    }
                     ListItem::new(vec![
                         Line::from(vec![
                             marker,
@@ -7665,10 +7836,17 @@ fn release_targets(
         return Err("Persistent state is required to coordinate stopping sessions.".into());
     }
     if let Some(picker) = &view.open_sessions {
-        let rows = OpenSessionPicker::rows(browser);
+        let rows = activity::rows(browser, &view.stop_rows);
         let row = rows
             .get(picker.selection(&rows))
             .ok_or("Select an open session first.")?;
+        if view
+            .stop_rows
+            .get(&row.session.key)
+            .is_some_and(|feedback| feedback.stopped())
+        {
+            return Err("This session is already stopped.".into());
+        }
         return Ok(vec![stop_target(browser, row.session.clone())?.1]);
     }
     let key = panel_session_key(browser, view)?;
@@ -8873,7 +9051,7 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
     if !view.help
         && let Some(mut picker) = view.open_sessions.take()
     {
-        let rows = OpenSessionPicker::rows(browser);
+        let rows = activity::rows(browser, &view.stop_rows);
         let index = picker.selection(&rows);
         let selected = rows.get(index);
         match key.code {
@@ -9724,11 +9902,7 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
         Command::DeleteSession => {}
         Command::ReleaseSession | Command::ReleaseFolderSessions => {
             if let Some(reason) = unavailable(command, browser, view) {
-                view.stop_notice = Some((
-                    reason.clone(),
-                    Some(std::time::Instant::now() + Duration::from_secs(20)),
-                ));
-                view.message = Some(reason);
+                view.stop_error(browser, reason);
                 return Action::Continue;
             }
             return Action::OpenSessionRelease;
@@ -9787,7 +9961,7 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
         | Command::GitEnd => {
             use crate::git_history::Movement;
             let mut presentation = view.git_sessions.borrow_mut();
-            presentation.sync(browser, &view.history);
+            presentation.sync_with_retained(browser, &view.history, view.stop_rows.sessions());
             presentation.navigate(
                 match command {
                     Command::GitUp => Movement::Up,
@@ -9855,7 +10029,7 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
             }
         }
         Command::OpenSessions => {
-            let rows = OpenSessionPicker::rows(browser);
+            let rows = activity::rows(browser, &view.stop_rows);
             let current = match view.context() {
                 0 => view
                     .folder_child(browser)
@@ -10398,30 +10572,38 @@ pub async fn run_with_browser_settings(
                 browser.invalidate_git();
                 if !stopping_terminal { discovery.refresh(&mut browser); }
             }
+            if view.stop_rows.expire(std::time::Instant::now()) {
+                idle.wake();
+            }
             if let Some((_, stop)) = &mut view.single_stop
                 && stop.poll(view.terminals.get_mut(), &terminal_exits) {
+                let updates = stop.updates().collect();
+                view.record_stop_updates(&browser, updates);
                 idle.wake();
             }
             if view.single_stop.as_ref().is_some_and(|(_, stop)| stop.finished()) {
-                let (owner, stop) = view.single_stop.take().expect("finished stop");
-                let key = stop.key.clone();
-                let title = stop.title.clone();
-                view.select_dialog_area(owner);
-                view.stop_notice = Some(match stop.result().await {
+                let (owner, mut stop) = view.single_stop.take().expect("finished stop");
+                let outcome = stop.result().await;
+                view.record_stop_updates(&browser, stop.updates().collect());
+                match outcome {
                     Ok(crate::session_release_ui::SingleOutcome::Stopped(keys)) => {
-                        if let Some(picker) = &mut view.open_sessions && picker.selected.as_ref() == Some(&key) {
-                            let rows = OpenSessionPicker::rows(&browser);
-                            picker.selected = picker.after_stop(&rows, &keys);
-                        }
+                        view.stop_rows.clear_progress();
+                        view.stop_rows.update((stop.session, StopStatus::Stopped));
+                        view.advance_after_stop(&browser, &keys);
                         discovery.refresh_after_stop(&mut browser, &keys);
-                        (format!("Stopped {title}"), Some(std::time::Instant::now() + Duration::from_secs(4)))
                     }
                     Ok(crate::session_release_ui::SingleOutcome::Review(state, target, plan)) => {
+                        view.stop_rows.clear_progress();
+                        view.select_dialog_area(owner);
                         view.session_release = Some(crate::session_release_ui::Modal::group_review(state, *target, plan));
-                        ("Review the chats to stop.".into(), Some(std::time::Instant::now() + Duration::from_secs(4)))
                     }
-                    Err(reason) => (safe_text(&reason), Some(std::time::Instant::now() + Duration::from_secs(20))),
-                });
+                    Err(reason) => {
+                        let reason = safe_text(&reason);
+                        view.stop_rows.fail_pending(&reason);
+                        view.stop_rows.update((stop.session, StopStatus::Failed(reason)));
+                        if !stop.released.is_empty() { discovery.refresh_after_stop(&mut browser, &stop.released); }
+                    }
+                }
                 idle.wake();
             }
             view.select_dialog_area(view.drawer_open);
@@ -10689,7 +10871,7 @@ pub async fn run_with_browser_settings(
             view.normalize_focus();
             {
                 let mut presentation = view.git_sessions.borrow_mut();
-                presentation.sync(&browser, &view.history);
+                presentation.sync_with_retained(&browser, &view.history, view.stop_rows.sessions());
                 presentation.sync_history_anchor(&mut view.history);
                 if let Some(key) = &view.transferred_workspace.git_row
                     && presentation.select_key(key, &mut view.history) {
@@ -11099,6 +11281,7 @@ pub async fn run_with_browser_settings(
             }
             idle.deadline = next_age_update(&browser, &view, size.height)
                 .into_iter().chain(view.drawer_reminder.get().deadline).chain(animation_deadline)
+                .chain(view.stop_rows.deadline())
                 .chain(view.stop_notice.as_ref().and_then(|(_, deadline)| *deadline).filter(|until| *until > std::time::Instant::now()))
                 .chain(platform_discovery.retry_deadline().filter(|_| host.borrow().online())).min();
             }
@@ -11291,12 +11474,12 @@ pub async fn run_with_browser_settings(
                                     if mutation_running || pending.iter().any(Option::is_some) {
                                         return Err("Wait for the current operation to finish, then try again.".into());
                                     }
-                                    view.start_single_stop(state, target);
+                                    view.start_single_stop(state, target, None);
                                 }
                                 Ok(())
                             });
                             if let Err(reason) = result {
-                                view.stop_notice = Some((reason, Some(std::time::Instant::now() + Duration::from_secs(20))));
+                                view.stop_error(&browser, reason);
                             }
                         }
                         Action::ApplySessionRelease => {
@@ -11309,13 +11492,12 @@ pub async fn run_with_browser_settings(
                             {
                                 if let Some((state, target, plan)) = modal.group_choice() {
                                     view.session_release = None;
-                                    view.stop_notice = None;
-                                    view.single_stop = Some((view.dialog_area,crate::session_release_ui::SingleStop::reviewed(state,target,view.terminals.get_mut(),Some(plan))));
+                                    view.start_single_stop(state, target, Some(plan));
                                 } else if let Some(target) = modal.pending_target().cloned() {
                                     // A confirmation transferred from an older view carries its reviewed identity.
                                     let state = modal.state_dir().to_owned();
                                     view.session_release = None;
-                                    view.start_single_stop(state, target);
+                                    view.start_single_stop(state, target, None);
                                 } else {
                                     modal.start(&view.terminals.borrow());
                                 }
@@ -13378,7 +13560,10 @@ mod cleanup_tests {
             &mut view,
             KeyEvent::new(KeyCode::Char('~'), KeyModifiers::ALT),
         );
-        view.stop_notice = Some(("Stopping command cargo test…".into(), None));
+        view.stop_rows.update((
+            browser.saved_session(&other).unwrap(),
+            StopStatus::Progress("Stopping command cargo test…".into()),
+        ));
         let picker = view.open_sessions.as_ref().unwrap();
         assert_eq!(
             picker.after_stop(
@@ -13400,8 +13585,12 @@ mod cleanup_tests {
             .map(|cell| cell.symbol())
             .collect();
         assert_eq!(rendered.matches("Input · Shared title").count(), 1);
-        assert_eq!(rendered.matches("Idle · Shared title").count(), 1);
-        assert!(rendered.contains("Stopping command cargo test…"));
+        assert_eq!(
+            rendered
+                .matches("Shared title · Stopping command cargo test…")
+                .count(),
+            1
+        );
         assert_eq!(rendered.matches("repo").count(), 1);
         assert!(rendered.contains("? → Actions"));
         assert!(!rendered.contains("→ Stop"));
@@ -15411,7 +15600,7 @@ mod cleanup_tests {
             },
         ] {
             annotation.status = status;
-            let spans = git_session_spans(&view, 0, None, &annotation, "└─ ", false);
+            let spans = git_session_spans(&view, 0, None, &annotation, "└─ ", false, 80);
             assert_eq!(
                 spans
                     .iter()
@@ -15440,10 +15629,11 @@ mod cleanup_tests {
             let title_end = column + annotation.session.title.width();
             let clipped = graph_viewport(spans, 0, title_end + 2).to_string();
             assert!(clipped.trim_end().ends_with("Implement login 界"));
-            let continuing: String = git_session_spans(&view, 0, None, &annotation, "├─ ", false)
-                .iter()
-                .map(|span| span.content.as_ref())
-                .collect();
+            let continuing: String =
+                git_session_spans(&view, 0, None, &annotation, "├─ ", false, 80)
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect();
             assert_eq!(continuing, line.replace(" └─ ", " ├─ "));
             let prefix: String = view
                 .history
@@ -15818,6 +16008,7 @@ mod cleanup_tests {
                     annotation,
                     presentation.tree_prefix(index),
                     true,
+                    80,
                 ));
                 assert!(line.to_string().ends_with(expected), "{line}");
             }
