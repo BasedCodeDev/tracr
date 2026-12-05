@@ -163,8 +163,7 @@ pub struct Modal {
     scroll_limit: Cell<u16>,
     status: String,
     progress: mpsc::UnboundedReceiver<String>,
-    close_requests: mpsc::UnboundedReceiver<CloseRequest>,
-    closing: Option<Closing>,
+    closer: TerminalCloser,
     task: Option<JoinHandle<Result<Vec<Attempt>, String>>>,
 }
 
@@ -186,10 +185,13 @@ impl Modal {
             scroll_limit: Cell::new(0),
             status: String::new(),
             progress: mpsc::unbounded_channel().1,
-            close_requests: mpsc::unbounded_channel().1,
-            closing: None,
+            closer: TerminalCloser::new(),
             task: None,
         }
+    }
+
+    pub(crate) fn state_dir(&self) -> &std::path::Path {
+        &self.state
     }
 
     pub(crate) fn pending_target(&self) -> Option<&SessionTarget> {
@@ -460,7 +462,7 @@ impl Modal {
         let (progress, receiver) = mpsc::unbounded_channel();
         self.progress = receiver;
         let (requests, receiver) = mpsc::unbounded_channel();
-        self.close_requests = receiver;
+        self.closer.close_requests = receiver;
         self.status = "Checking the reviewed work…".into();
         self.task = Some(tokio::spawn(async move {
             let _lock = crate::folder_move::lock(&state)?;
@@ -550,6 +552,78 @@ impl Modal {
     }
 
     pub(crate) fn tracks_terminal(&self, id: u64) -> bool {
+        self.closer.tracks_terminal(id)
+    }
+
+    pub(crate) fn poll_terminals(&mut self, manager: &mut Manager, exits: &[ExitNotice]) {
+        self.closer.poll_terminals(manager, exits);
+    }
+
+    pub(crate) fn executing(&self) -> bool {
+        self.task.is_some()
+    }
+
+    pub(crate) fn ready(&self) -> bool {
+        !self.progress.is_empty()
+            || self.task.as_ref().is_some_and(JoinHandle::is_finished)
+            || matches!(&self.page, Page::Report(report) if report.dialog.copy_task.as_ref().is_some_and(JoinHandle::is_finished))
+    }
+
+    pub(crate) async fn tick(&mut self, manager: &RefCell<Manager>) -> bool {
+        if let Page::Report(report) = &mut self.page {
+            report.dialog.tick().await;
+        }
+        while let Ok(status) = self.progress.try_recv() {
+            self.status = status;
+        }
+        if !self.task.as_ref().is_some_and(JoinHandle::is_finished) {
+            return false;
+        }
+        let task = self.task.take().expect("finished release task");
+        let result = task.await;
+        let mut next = None;
+        let mut attempts = Vec::new();
+        let dialog = match result {
+            Ok(Ok(completed)) => {
+                attempts = completed;
+                next = next_action(&attempts, &manager.borrow());
+                results_dialog(&attempts, next.as_ref())
+            }
+            Ok(Err(error)) => ErrorDialog::new(
+                "Could not stop session",
+                "Could not start the stop operation.",
+                error,
+            ),
+            Err(error) => ErrorDialog::new(
+                "Could not stop session",
+                "The stop operation ended early.",
+                error.to_string(),
+            ),
+        };
+        self.close_review = None;
+        self.page = Page::Report(Box::new(Report {
+            dialog,
+            attempts,
+            next,
+        }));
+        true
+    }
+}
+
+struct TerminalCloser {
+    close_requests: mpsc::UnboundedReceiver<CloseRequest>,
+    closing: Option<Closing>,
+}
+
+impl TerminalCloser {
+    fn new() -> Self {
+        Self {
+            close_requests: mpsc::unbounded_channel().1,
+            closing: None,
+        }
+    }
+
+    pub(crate) fn tracks_terminal(&self, id: u64) -> bool {
         self.closing
             .as_ref()
             .is_some_and(|closing| closing.remaining.contains(&id))
@@ -616,55 +690,180 @@ impl Modal {
             }
         }
     }
+}
 
-    pub(crate) fn executing(&self) -> bool {
-        self.task.is_some()
+pub struct SingleStop {
+    pub(crate) key: SessionKey,
+    pub(crate) title: String,
+    pub(crate) status: String,
+    progress: mpsc::UnboundedReceiver<String>,
+    closer: TerminalCloser,
+    task: JoinHandle<Result<(), String>>,
+}
+
+impl SingleStop {
+    pub(crate) fn start(state: PathBuf, target: SessionTarget, manager: &Manager) -> Self {
+        let key = target.session.key.clone();
+        let title = safe_text(&target.session.title);
+        let managed = managed_sessions(manager);
+        let terminals = manager.session_terminals(&key);
+        let (requests, close_requests) = mpsc::unbounded_channel();
+        let (progress, receiver) = mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            let _lock = crate::folder_move::lock(&state)?;
+            let mut completed = Vec::new();
+            stop_selected(
+                target,
+                managed,
+                terminals,
+                requests,
+                &progress,
+                &mut completed,
+            )
+            .await
+            .map_err(|reason| {
+                completed.push(reason);
+                completed.join(" ")
+            })
+        });
+        Self {
+            key,
+            title,
+            status: "Checking session activity…".into(),
+            progress: receiver,
+            closer: TerminalCloser {
+                close_requests,
+                closing: None,
+            },
+            task,
+        }
     }
 
-    pub(crate) fn ready(&self) -> bool {
-        !self.progress.is_empty()
-            || self.task.as_ref().is_some_and(JoinHandle::is_finished)
-            || matches!(&self.page, Page::Report(report) if report.dialog.copy_task.as_ref().is_some_and(JoinHandle::is_finished))
+    pub(crate) fn tracks_terminal(&self, id: u64) -> bool {
+        self.closer.tracks_terminal(id)
     }
 
-    pub(crate) async fn tick(&mut self, manager: &RefCell<Manager>) -> bool {
-        if let Page::Report(report) = &mut self.page {
-            report.dialog.tick().await;
+    pub(crate) fn poll(&mut self, manager: &mut Manager, exits: &[ExitNotice]) -> bool {
+        self.closer.poll_terminals(manager, exits);
+        let mut changed = false;
+        while let Ok(step) = self.progress.try_recv() {
+            self.status = step;
+            changed = true;
         }
-        while let Ok(status) = self.progress.try_recv() {
-            self.status = status;
+        changed || self.task.is_finished()
+    }
+
+    pub(crate) fn finished(&self) -> bool {
+        self.task.is_finished()
+    }
+
+    pub(crate) async fn result(self) -> Result<(), String> {
+        self.task.await.map_err(|error| error.to_string())?
+    }
+}
+
+fn confined_scope(
+    target: &SessionSummary,
+    family: &[SessionSummary],
+    terminals: &[DiscardTerminal],
+) -> Result<(), String> {
+    if let Some(other) = family.iter().find(|chat| chat.key != target.key) {
+        return Err(format!(
+            "{} shares this terminal. Both chats remain open.",
+            safe_text(&other.title)
+        ));
+    }
+    if !terminals.is_empty()
+        && (family.is_empty() || terminals.iter().any(|terminal| !terminal.owned))
+    {
+        return Err("Tracr could not verify exclusive control of this session’s terminal.".into());
+    }
+    Ok(())
+}
+
+async fn stop_selected(
+    mut target: SessionTarget,
+    managed: HashSet<SessionKey>,
+    terminals: Vec<DiscardTerminal>,
+    requests: mpsc::UnboundedSender<CloseRequest>,
+    progress: &mpsc::UnboundedSender<String>,
+    completed: &mut Vec<String>,
+) -> Result<(), String> {
+    let source = target.source.config();
+    let binary = &target.source.binary;
+    let mut work = codex_release::inspect_live_work(binary, &source, &target.session).await?;
+    if matches!(work, LiveWork::Unloaded) {
+        if !terminals.is_empty() {
+            return Err("Codex could not verify the work in this open terminal.".into());
         }
-        if !self.task.as_ref().is_some_and(JoinHandle::is_finished) {
-            return false;
+        return checked_outcome(passive_release_result(&target).await);
+    }
+    let check_scope = async |session: &SessionSummary| {
+        let family = codex_release::terminal_close_scope(binary, &source, session, &managed)
+            .await
+            .map_err(|error| format!("Could not verify which chats would be affected. {error}"))?;
+        confined_scope(session, &family, &terminals)
+    };
+    check_scope(&target.session).await?;
+    if let LiveWork::Active(turn) = work {
+        let _ = progress.send(format!("Interrupting turn {}…", safe_text(&turn.id)));
+        if codex_release::interrupt_reviewed(binary, &source, &target.session, &turn).await? {
+            completed.push("Turn interrupted.".into());
+            codex_release::refresh_reviewed_session(binary, &source, &mut target.session).await?;
         }
-        let task = self.task.take().expect("finished release task");
-        let result = task.await;
-        let mut next = None;
-        let mut attempts = Vec::new();
-        let dialog = match result {
-            Ok(Ok(completed)) => {
-                attempts = completed;
-                next = next_action(&attempts, &manager.borrow());
-                results_dialog(&attempts, next.as_ref())
-            }
-            Ok(Err(error)) => ErrorDialog::new(
-                "Could not stop session",
-                "Could not start the stop operation.",
-                error,
-            ),
-            Err(error) => ErrorDialog::new(
-                "Could not stop session",
-                "The stop operation ended early.",
-                error.to_string(),
-            ),
+        work = codex_release::inspect_live_work(binary, &source, &target.session).await?;
+    }
+    match work {
+        LiveWork::Active(_) => return Err("Another turn started. The session remains open.".into()),
+        LiveWork::Idle(commands) if !commands.is_empty() => {
+            check_scope(&target.session).await?;
+            codex_release::stop_reviewed_commands_with_progress(
+                binary,
+                &source,
+                &target.session,
+                &commands,
+                |command, cleared| {
+                    let name = safe_text(&command.command);
+                    if cleared {
+                        completed.push(format!("Command cleared: {name}."));
+                    } else {
+                        let _ = progress.send(format!("Stopping command {name}…"));
+                    }
+                },
+            )
+            .await?;
+            codex_release::refresh_reviewed_session(binary, &source, &mut target.session).await?;
+        }
+        _ => {}
+    }
+    if !terminals.is_empty() {
+        check_scope(&target.session).await?;
+        let candidate = CloseCandidate {
+            key: target.session.key.clone(),
+            terminals,
         };
-        self.close_review = None;
-        self.page = Page::Report(Box::new(Report {
-            dialog,
-            attempts,
-            next,
-        }));
-        true
+        close_parent(
+            &target,
+            candidate,
+            std::slice::from_ref(&target.session),
+            &requests,
+            progress,
+        )
+        .await?;
+        completed.push("Managed terminal closed.".into());
+    }
+    let _ = progress.send("Releasing session…".into());
+    match codex_release::inspect_live_work(binary, &source, &target.session).await? {
+        LiveWork::Unloaded => checked_outcome(passive_release_result(&target).await),
+        LiveWork::Idle(commands) if commands.is_empty() => checked_outcome(release(&target).await),
+        _ => Err("Session activity changed before release. The session remains open.".into()),
+    }
+}
+
+fn checked_outcome(result: Result<ReleaseOutcome, String>) -> Result<(), String> {
+    match result {
+        Ok(ReleaseOutcome::AlreadyUnloaded | ReleaseOutcome::Released) => Ok(()),
+        other => Err(result_text(&other)),
     }
 }
 
@@ -1008,7 +1207,7 @@ async fn close_parent(
     .await
     .map_err(|error| format!("Session left open. {error}"))?;
     let (reply, result) = oneshot::channel();
-    let _ = progress.send("Waiting for the session to stop…".into());
+    let _ = progress.send("Closing managed terminal…".into());
     requests
         .send(CloseRequest { candidate, reply })
         .map_err(|_| "Tracr could not request a stop.".to_owned())?;
@@ -1120,6 +1319,33 @@ mod tests {
     }
 
     #[test]
+    fn selected_stop_names_another_chat_sharing_the_terminal() {
+        let selected = SessionSummary {
+            key: key("parent"),
+            title: "Parent".into(),
+            cwd: None,
+            created_at: 1,
+            updated_at: 2,
+            archived: false,
+            can_accept_direct_input: None,
+            source_kind: None,
+            subagent: None,
+            git: None,
+        };
+        let child = SessionSummary {
+            key: key("child"),
+            title: "Open child".into(),
+            ..selected.clone()
+        };
+        for (target, other) in [(&selected, &child), (&child, &selected)] {
+            let error =
+                confined_scope(target, &[selected.clone(), child.clone()], &[]).unwrap_err();
+            assert!(error.contains(&other.title));
+        }
+        confined_scope(&selected, std::slice::from_ref(&selected), &[]).unwrap();
+    }
+
+    #[test]
     fn terminal_close_rejects_replacements_and_targets_only_the_reviewed_session() {
         let mut manager = Manager::default();
         let folder = tempfile::tempdir().unwrap();
@@ -1140,7 +1366,7 @@ mod tests {
         }
         let mut reviewed = manager.session_terminals(&selected);
         reviewed[0].id += 1000;
-        let mut modal = Modal::new(folder.path().into(), vec![], true);
+        let mut modal = TerminalCloser::new();
         let (reply, mut result) = oneshot::channel();
         modal.close(
             CloseRequest {
@@ -1183,7 +1409,7 @@ mod tests {
 
     #[test]
     fn unverified_terminal_exit_blocks_release_retry() {
-        let mut modal = Modal::new(PathBuf::new(), vec![], true);
+        let mut modal = TerminalCloser::new();
         let (reply, mut result) = oneshot::channel();
         modal.closing = Some(Closing {
             key: key("selected"),

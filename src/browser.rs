@@ -938,6 +938,10 @@ impl Browser {
     }
 
     pub fn begin_refresh(&mut self) {
+        self.begin_refresh_after(None);
+    }
+
+    fn begin_refresh_after(&mut self, stopped: Option<&SessionKey>) {
         self.invalidate_catalog();
         self.search_cache.clear();
         self.generation += 1;
@@ -946,14 +950,24 @@ impl Browser {
         for source in &mut self.sources {
             // Preserve partial first-load observations through a cancelled refresh.
             source.committed.append(&mut source.staging);
-            source.live.clear();
-            source.live_folders.clear();
-            source.live_sessions.clear();
-            source.unsaved_live_sessions.clear();
-            source.standalone.clear();
-            source.standalone_waiting.clear();
-            source.live_checked = false;
-            source.live_error = None;
+            if let Some(key) = stopped {
+                // Keep other Activity rows usable while the new generation is loading.
+                source.live.remove(key);
+                source.live_folders.remove(key);
+                source.live_sessions.remove(key);
+                source.unsaved_live_sessions.remove(key);
+                source.standalone.remove(key);
+                source.standalone_waiting.remove(key);
+            } else {
+                source.live.clear();
+                source.live_folders.clear();
+                source.live_sessions.clear();
+                source.unsaved_live_sessions.clear();
+                source.standalone.clear();
+                source.standalone_waiting.clear();
+                source.live_checked = false;
+                source.live_error = None;
+            }
             source.loading = true;
             source.error = None;
             source.warnings.clear();
@@ -2051,12 +2065,20 @@ impl Discovery {
         self.startup_trace = trace;
     }
     pub fn refresh(&mut self, browser: &mut Browser) {
+        self.restart_discovery(browser, None);
+    }
+
+    pub(crate) fn refresh_after_stop(&mut self, browser: &mut Browser, stopped: &SessionKey) {
+        self.restart_discovery(browser, Some(stopped));
+    }
+
+    fn restart_discovery(&mut self, browser: &mut Browser, stopped: Option<&SessionKey>) {
         for task in self.tasks.drain(..) {
             task.abort();
         }
         self.checked.clear();
         self.requested.clear();
-        browser.begin_refresh();
+        browser.begin_refresh_after(stopped);
         let startup_trace = std::mem::take(&mut self.startup_trace);
         startup_trace.mark("discovery_started", Some(browser.specs.len()));
         let limit = Arc::new(Semaphore::new(4));

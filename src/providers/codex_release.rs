@@ -575,7 +575,10 @@ pub(crate) async fn verify_terminal_close(
             let reviewed = approved
                 .iter()
                 .find(|session| session.key == key)
-                .ok_or("A related conversation appeared. Review the affected sessions again.")?;
+                .ok_or_else(|| {
+                    let title = super::codex::context_title(&family.threads[*child]).unwrap_or(child);
+                    format!("A related conversation appeared: {title}. Review the affected sessions again.")
+                })?;
             verify_identity(&family.threads[*child], reviewed)?;
             verify_idle_without_commands(&mut client, child, &family.threads[*child], *child == id)
                 .await?;
@@ -856,6 +859,16 @@ pub(crate) async fn stop_reviewed_commands(
     session: &SessionSummary,
     reviewed: &[Terminal],
 ) -> Result<(), String> {
+    stop_reviewed_commands_with_progress(binary, source, session, reviewed, |_, _| {}).await
+}
+
+pub(crate) async fn stop_reviewed_commands_with_progress(
+    binary: &Path,
+    source: &SourceConfig,
+    session: &SessionSummary,
+    reviewed: &[Terminal],
+    mut progress: impl FnMut(&Terminal, bool),
+) -> Result<(), String> {
     timeout(Duration::from_secs(30), async {
         let mut client = checked_client(binary, source, session).await?;
         let id = &session.key.native_id;
@@ -868,6 +881,7 @@ pub(crate) async fn stop_reviewed_commands(
             if RuntimeStatus::from_codex(thread.get("status")) != RuntimeStatus::Idle {
                 return Err("The session is no longer verified idle.".into());
             }
+            progress(command, false);
             codex_terminals::stop_one_reviewed(&mut client, id, command, reviewed)
                 .await
                 .map_err(|blocker| match blocker {
@@ -881,6 +895,7 @@ pub(crate) async fn stop_reviewed_commands(
                     }
                     codex_terminals::Blocker::Unavailable(error) => error,
                 })?;
+            progress(command, true);
         }
         if loaded(&mut client, id).await?
             && !codex_terminals::list(&mut client, id).await?.is_empty()
