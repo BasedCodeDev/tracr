@@ -643,7 +643,7 @@ Codex. **Alt+backtick** toggles the Workspace menu, and keyboard input follows f
 Press **Alt+Shift+backtick** in the terminal or Workspace to open the **Activity panel**.
 Projects are ordered by their most recent sent user message. Subagents appear below their
 parent, even across projects, and their input counts toward the parent’s project.
-The fixed heading shows the project of the top visible session as you scroll. Linked
+The Project and Worktree labels stay fixed while project names and their sessions scroll below. Linked
 worktrees share the main checkout’s folder name. Each session shows its branch when
 applicable and the age of its own last input at the far right. An em dash means the age is unknown.
 Use the arrow keys or **j/k** to select a running session and **Enter** to open it.
