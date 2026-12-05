@@ -63,7 +63,11 @@ impl CachedContent {
 
 // Live titles and activity metadata can change between polls without changing history.
 fn same_history(a: &SessionSummary, b: &SessionSummary) -> bool {
-    a.key == b.key && a.created_at == b.created_at && a.updated_at == b.updated_at
+    a.key == b.key
+        && ((a.created_at == b.created_at && a.updated_at == b.updated_at)
+        // Codex can stamp both times with the poll time for a live thread
+        // without saved turns. Neither timestamp then identifies a new turn.
+        || (a.key.provider.0 == "codex" && a.created_at == a.updated_at && b.created_at == b.updated_at))
 }
 
 impl CachedContent {
@@ -357,7 +361,7 @@ pub(crate) fn progress_in(browser: &Browser, scope: Scope<'_>) -> String {
         if let Some(cached) = browser
             .search_cache
             .get(&session.key)
-            .filter(|c| c.session.created_at == session.created_at)
+            .filter(|c| c.session.created_at == session.created_at || c.current_for(session))
         {
             done += 1;
             if cached.content.is_err() {
@@ -545,6 +549,40 @@ mod tests {
         assert!(!snippet.contains('\u{1b}'));
         assert!(snippet.contains("AltTab"));
     }
+    #[tokio::test]
+    async fn polling_an_unavailable_thread_with_advancing_timestamps_keeps_progress_stable() {
+        let mut browser = browser(vec![]);
+        let mut search = Search::default();
+        let mut row = session("live", "/project");
+        for timestamp in [101, 103, 105] {
+            row.created_at = timestamp;
+            row.updated_at = timestamp;
+            browser.apply(Update::StandaloneLive {
+                generation: 0,
+                source: 0,
+                poll_started: std::time::Instant::now(),
+                threads: [(
+                    row.key.clone(),
+                    (crate::domain::RuntimeStatus::Running, Some(row.clone())),
+                )]
+                .into(),
+                waiting: Default::default(),
+            });
+            if timestamp == 101 {
+                browser.search_cache.insert(
+                    row.key.clone(),
+                    CachedContent::new(row.clone(), Err("thread not loaded".into())),
+                );
+            }
+            assert_eq!(search.tick(&mut browser, true), timestamp == 101);
+            assert!(!pending(&browser));
+            assert_eq!(progress(&browser), "Content: 1/1 checked · 1 unavailable");
+        }
+        let mut saved = row.clone();
+        saved.updated_at += 1;
+        assert!(!same_history(&row, &saved));
+    }
+
     #[tokio::test]
     async fn scoped_deep_search_schedules_only_sessions_in_its_active_scope() {
         let exact = session("exact", "/project");
