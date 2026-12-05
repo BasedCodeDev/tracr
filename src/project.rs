@@ -224,6 +224,17 @@ pub(crate) mod tests {
             &[
                 "remote",
                 "add",
+                "upstream",
+                "https://example.test/team/other.git",
+            ],
+        );
+        let repo = git::inventory(&main.common_dir).await.unwrap();
+        assert_eq!(name(&repo), "other");
+        git_fixture(
+            &primary,
+            &[
+                "remote",
+                "add",
                 "origin",
                 "git@example.test:team/Project.git",
             ],

@@ -471,7 +471,7 @@ supported.
 
 
 Live activity appears beside session titles. **Running** is green and
-**Approval** or **Input** is orange. Folders, Git, and the **Open sessions** picker
+**Approval** or **Input** is orange. Folders, Git, and the **Activity panel**
 show the same status for each open session.
 
 Tracr checks each configured Codex home for live activity every two seconds.
@@ -485,8 +485,7 @@ tracr tries to release detached idle sessions while the folder-move dialog is
 open and after you confirm an individual relink. Sessions still attached to another client remain protected;
 close that client and retry. Running or waiting sessions cannot be moved. Session details explain availability.
 
-With an open session selected in Folders, Git, Search, or the **Open sessions**
-picker, press **Del** to review stopping it. In Git, Search and the picker,
+With an open session selected in Folders, Git, Search, or the **Activity panel**, press **Del** to review stopping it. In Git, Search and the picker,
 **x** and **Shift+U** also open this review. The panel action menus offer
 **Stop session…**.
 Choose **Stop sessions…** from Actions on a folder header to review stopping the open sessions in
@@ -513,7 +512,7 @@ Each Workspace tab has its own actions. The focused panel’s border shows **? A
 (or **?** when narrow), opening its actions and shortcuts. Current-tab actions come
 first, including item navigation, with available actions above dimmed unavailable
 ones. A divider separates these from **Global** actions such as switching panels,
-Open sessions, Search, refresh, and quit. Type to filter by action name,
+Activity panel, Search, refresh, and quit. Type to filter by action name,
 section, or shortcut. All typed terms must match. Backspace edits the query and
 Ctrl+U clears it. Use arrows, Page Up/Down, or Home/End to select an action.
 Enter runs an available action. Escape clears the filter when it contains text
@@ -543,7 +542,7 @@ Normal browsing reserves no shortcut footer rows. Feedback, diagnostics, and
 focused-folder status use one row when needed. Press **Ctrl+B** to open Search.
 
 In Folders, select a session and choose **Session information** from Actions.
-In Git, Search, or the **Open sessions** picker, press **i** to view its information.
+In Git, Search, or the **Activity panel**, press **i** to view its information.
 Use arrows, PageUp/PageDown, or Home/End to scroll, **c** to copy, and **i**, Enter,
 or Escape to close. Closing information returns to the selected session.
 
@@ -576,7 +575,7 @@ If the destination changed since it was displayed, review it and press Enter aga
 Escape cancels preparation. Archived sessions and fixtures remain browse-only.
 
 Codex receives the selected source's `CODEX_HOME` and an explicit working directory.
-Enter opens the selected session from the list or the **Open sessions** picker.
+Enter opens the selected session from the list or the **Activity panel**.
 **Ctrl+B** opens the Search tab. The background terminal keeps its dimensions and scroll position while browsing.
 
 **Alt+F**, **Tab / Shift+Tab**, **Alt+arrow keys**, and **Alt+Enter** reach Codex
@@ -636,8 +635,12 @@ Parent folders and worktrees have independent views. **Ctrl+B** returns to
 the folder’s history and keeps the session open. **Ctrl+C** still interrupts
 Codex. **Alt+backtick** toggles the Workspace menu, and keyboard input follows focus.
 
-Press **Alt+Shift+backtick** in the terminal or Workspace to open the **Open sessions**
-picker. Use the arrow keys or **j/k** to select a running session and **Enter** to open it.
+Press **Alt+Shift+backtick** in the terminal or Workspace to open the **Activity panel**.
+Projects are ordered by their most recent sent user message. Subagents appear below their
+parent, even across projects, and their input counts toward the parent’s project. Each group starts with its local folder name. Linked worktrees share the main checkout’s
+folder heading. Each session shows its branch when applicable and the age of its own last
+input at the far right. An em dash means the age is unknown.
+Use the arrow keys or **j/k** to select a running session and **Enter** to open it.
 Press **Alt+Shift+backtick** again, **Esc**, or a plain **backtick** to return to the
 terminal or Workspace tab where you started.
 
@@ -654,7 +657,7 @@ a new conversation with the original history. In Git Worktrees, detached
 checkouts have their own headings and paths. Select a detached session and
 press **m** to move its conversation to a branch checkout in the same repository.
 
-Choosing a session in the **Open sessions** picker focuses the Tracr view that
+Choosing a session in the **Activity panel** focuses the Tracr view that
 controls it. Choosing that session from a Workspace tab also carries the menu
 to the destination after focus succeeds. It opens above any existing menu or confirmation, with the
 same tab, selected row, folder, query, and search options. Dismissing it
@@ -667,7 +670,7 @@ choose how to proceed.
 
 - **Move to** focuses the existing view.
 - **Swap Here** exchanges the sessions in the two views, including input
-  control. A session behind Workspace, the picker, or its Actions menu counts. From an empty
+  control. A session behind Workspace, the Activity panel, or its Actions menu counts. From an empty
   view, the other view returns to its session list. The views stay in place
   and the sessions keep their scrollback and pending agent approvals. A pending **Stop session**
   confirmation also moves with its session. The session keeps running until

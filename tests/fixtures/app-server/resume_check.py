@@ -113,7 +113,7 @@ for action in ('normal', 'nonzero', 'ctrl-c', 'sigterm', 'kill-timeout', 'reload
                 reopened = Terminal(command)
                 try:
                     reopened.send(b'\x1b~')
-                    reopened.expect('Open sessions (')
+                    reopened.expect('Activity panel (')
                     reopened.expect('Task')
                     reopened.send(b'\r')
                     reopened.expect('FAKE CODING SESSION')
@@ -123,7 +123,7 @@ for action in ('normal', 'nonzero', 'ctrl-c', 'sigterm', 'kill-timeout', 'reload
                     reopened.send(b'\x1b~')
                     reopened.expect('No open sessions')
                     reopened.send(b'\x1b~')
-                    reopened.wait(lambda: 'Open sessions (' not in reopened.text())
+                    reopened.wait(lambda: 'Activity panel (' not in reopened.text())
                     reopened.finish()
                 finally:
                     reopened.close()

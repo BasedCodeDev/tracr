@@ -37,6 +37,26 @@ pub(crate) struct WorktreeConversation {
     repository: PathBuf,
 }
 
+pub(crate) fn conversation_checkout<'a>(
+    browser: &'a Browser,
+    session: &SessionSummary,
+) -> Option<(&'a crate::git::Directory, &'a PathBuf)> {
+    let owner = browser.ownership.get(session.cwd.as_ref()?)?;
+    if owner.generation != browser.git_generation {
+        return None;
+    }
+    let Outcome::Repository {
+        repository,
+        root: Some(root),
+    } = owner.effective()?
+    else {
+        return None;
+    };
+    let repo = browser.repositories.get(&repository.common_dir)?;
+    repo.worktrees.iter().find(|w| !w.bare && &w.path == root)?;
+    Some((repository, root))
+}
+
 pub(crate) fn worktree_conversations(
     browser: &Browser,
 ) -> impl Iterator<Item = WorktreeConversation> + '_ {
@@ -44,24 +64,12 @@ pub(crate) fn worktree_conversations(
         .open_conversation_families()
         .into_iter()
         .filter_map(|(session, status)| {
-            let owner = browser.ownership.get(session.cwd.as_ref()?)?;
-            if owner.generation != browser.git_generation {
-                return None;
-            }
-            let Outcome::Repository {
-                repository,
-                root: Some(root),
-            } = owner.effective()?
-            else {
-                return None;
-            };
-            let repo = browser.repositories.get(&repository.common_dir)?;
-            repo.worktrees.iter().find(|w| !w.bare && &w.path == root)?;
+            let (repository, root) = conversation_checkout(browser, &session)?;
             Some(WorktreeConversation {
                 session,
                 status,
                 root: root.clone(),
-                repository: repo.common_dir.clone(),
+                repository: repository.common_dir.clone(),
             })
         })
 }
@@ -944,7 +952,7 @@ pub(crate) mod tests {
     pub async fn fixture() -> (Browser, History) {
         let mut browser = Browser::new(vec![SourceSpec::Fixture("/fixture".into())]);
         browser.install_repository(Repository {
-            remote_name: None,
+            remote_name: Some("project".into()),
             common_dir: "/repo/.git".into(),
             git_dir: "/repo/.git".into(),
             worktrees: [("/repo", "main"), ("/worktree", "feature")]

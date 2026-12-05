@@ -133,7 +133,7 @@ fn catalog() -> Vec<Binding> {
         "Global",
         BROWSE | CODING | OPEN,
         SESSIONS_TOGGLE,
-        "Toggle Open sessions picker",
+        "Toggle Activity panel",
         PICKER_KEY,
     );
     add(
@@ -158,7 +158,13 @@ fn catalog() -> Vec<Binding> {
         "Copy selected terminal text",
         "Alt+c|Ctrl+Shift+c",
     );
-    add("Browsing", BROWSE, "actions.open", "Help / actions", "?");
+    add(
+        "Browsing",
+        BROWSE | OPEN,
+        "actions.open",
+        "Help / actions",
+        "?",
+    );
     add("Browsing", BROWSE, "app.quit", "Quit tracr", "q|Ctrl+c");
     add(
         "Browsing",
@@ -445,14 +451,42 @@ fn catalog() -> Vec<Binding> {
         );
     }
     add(
-        "Open sessions",
+        "Folders",
+        FOLDERS,
+        "folders.previous-session-folder",
+        "Previous folder with open sessions",
+        "Ctrl+Up",
+    );
+    add(
+        "Folders",
+        FOLDERS,
+        "folders.next-session-folder",
+        "Next folder with open sessions",
+        "Ctrl+Down",
+    );
+    add(
+        "Activity panel",
+        OPEN,
+        "open.previous-folder",
+        "Previous folder",
+        "Ctrl+Up",
+    );
+    add(
+        "Activity panel",
+        OPEN,
+        "open.next-folder",
+        "Next folder",
+        "Ctrl+Down",
+    );
+    add(
+        "Activity panel",
         OPEN,
         "open.close",
-        "Close open sessions",
+        "Close Activity panel",
         "Esc",
     );
     add(
-        "Open sessions",
+        "Activity panel",
         OPEN,
         "open.select",
         "Open selected session",
@@ -642,7 +676,7 @@ fn catalog() -> Vec<Binding> {
     rows.push(Binding {
         id: "sessions.open",
         group: "Browsing",
-        label: "Open sessions",
+        label: "Activity panel",
         scope: BROWSE,
         defaults: vec![],
         target: parse(PICKER_KEY).unwrap(),

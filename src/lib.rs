@@ -1,5 +1,6 @@
 #[doc(hidden)]
 pub mod activity_animation;
+mod activity_input;
 pub mod app;
 pub mod config;
 pub mod domain;

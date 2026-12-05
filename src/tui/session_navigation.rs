@@ -144,7 +144,7 @@ pub(super) fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
         return Vec::new();
     }
     let section = match view.context() {
-        _ if view.open_sessions.is_some() => "Open sessions",
+        _ if view.open_sessions.is_some() => "Activity panel",
         0 => "Folders",
         1 => "Search",
         _ => "Git",

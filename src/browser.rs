@@ -402,6 +402,7 @@ impl FolderParents {
 }
 
 pub struct Browser {
+    pub(crate) input_times: BTreeMap<SessionKey, i64>,
     cache: Option<RefCell<BrowserCache>>,
     pub(crate) view_revision: u64,
     pub deep_search: bool,
@@ -449,6 +450,7 @@ impl Browser {
     pub fn new(specs: Vec<SourceSpec>) -> Self {
         Self {
             cache: None,
+            input_times: BTreeMap::new(),
             view_revision: 0,
             deep_search: false,
             search_cache: BTreeMap::new(),
@@ -485,6 +487,10 @@ impl Browser {
             details: BTreeMap::new(),
         }
     }
+    pub fn last_user_input(&self, key: &SessionKey) -> Option<i64> {
+        self.input_times.get(key).copied()
+    }
+
     pub(crate) fn enable_view_cache(&mut self) {
         self.cache = Some(RefCell::new(BrowserCache::default()));
     }
@@ -759,14 +765,31 @@ impl Browser {
 
     pub(crate) fn open_conversation_families(&self) -> Vec<(SessionSummary, RuntimeStatus)> {
         let mut rows = self.open_sessions();
-        self.append_open_session_ancestors(&mut rows, self.focus_root.as_deref());
+        self.append_open_session_ancestors(&mut rows, |child, parent| {
+            (self.include_archived || !parent.archived)
+                && self.conversation_root(child).is_some()
+                && self.conversation_root(child) == self.conversation_root(parent)
+                && self.focus_root.as_deref().is_none_or(|scope| {
+                    parent
+                        .cwd
+                        .as_ref()
+                        .is_some_and(|cwd| self.path_in_subtree(cwd, scope))
+                })
+        });
         rows
     }
 
-    pub(crate) fn append_open_session_ancestors(
+    pub(crate) fn activity_sessions(&self) -> (Vec<(SessionSummary, RuntimeStatus)>, usize) {
+        let mut sessions = self.open_sessions();
+        let open_count = sessions.len();
+        self.append_open_session_ancestors(&mut sessions, |_, _| true);
+        (sessions, open_count)
+    }
+
+    fn append_open_session_ancestors(
         &self,
         rows: &mut Vec<(SessionSummary, RuntimeStatus)>,
-        scope: Option<&std::path::Path>,
+        include: impl Fn(&SessionSummary, &SessionSummary) -> bool,
     ) {
         let mut seen: BTreeSet<_> = rows
             .iter()
@@ -782,16 +805,7 @@ impl Browser {
             else {
                 continue;
             };
-            if (!self.include_archived && parent.archived)
-                || self.conversation_root(child).is_none()
-                || self.conversation_root(child) != self.conversation_root(&parent)
-                || scope.is_some_and(|scope| {
-                    parent
-                        .cwd
-                        .as_ref()
-                        .is_none_or(|cwd| !self.path_in_subtree(cwd, scope))
-                })
-            {
+            if !include(child, &parent) {
                 continue;
             }
             seen.insert(parent.key.clone());

@@ -20,7 +20,7 @@ class AcceptanceTests(unittest.TestCase):
                 if data == b'\r' and self.state == '› /exit':
                     self.state = 'Folders'
                 else:
-                    self.state = {b'\x02': 'Open here', b'\x1b~': 'Open sessions (1)',
+                    self.state = {b'\x02': 'Open here', b'\x1b~': 'Activity panel (1)',
                                   b'\r': 'Coding session', b'/exit': '› /exit'}[data]
             def expect(self, text): assert text in self.state
             def text(self): return self.state
@@ -205,7 +205,7 @@ class SimulatedFlowTests(unittest.TestCase):
                         directory = '/wrong' if scenario == 'wrong-directory' else cwd
                         self.output.extend(f' Session: {identity} Directory: {directory}'.encode())
                     elif data == b'\x02': self.state = browser + ' Open here'
-                    elif data == b'\x1b~': self.state = 'Open sessions (1)'
+                    elif data == b'\x1b~': self.state = 'Activity panel (1)'
                     elif data == b'/exit': self.state = '› /exit'
                     elif data == b'r':
                         self.output.extend(b'refreshing')
