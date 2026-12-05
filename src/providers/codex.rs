@@ -643,7 +643,13 @@ impl CodexProvider {
                 )
                 .await;
             let response = match response {
-                Err(error) if cursor.is_none() && error.to_string().contains("-32601") => {
+                Err(ProviderError::CodexRpc { packet, .. })
+                    if cursor.is_none()
+                        && (packet["code"] == -32601
+                            || (packet["code"] == -32600
+                                && packet["message"]
+                                    == format!("thread not loaded: {}", key.native_id))) =>
+                {
                     // RPC errors retire the connection. Compatibility reads use a fresh one.
                     *rpc = Rpc::start(&self.binary, &self.source.home).await?;
                     let value = rpc

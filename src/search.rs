@@ -333,7 +333,6 @@ pub(crate) fn progress_in(browser: &Browser, scope: Scope<'_>) -> String {
     let sessions = browser.search_results_in("", scope);
     let mut done = 0;
     let mut errors = 0;
-    let mut first_error = None;
     for session in &sessions {
         if let Some(cached) = browser
             .search_cache
@@ -341,23 +340,16 @@ pub(crate) fn progress_in(browser: &Browser, scope: Scope<'_>) -> String {
             .filter(|c| c.session == *session)
         {
             done += 1;
-            if let Err(error) = &cached.content {
+            if cached.content.is_err() {
                 errors += 1;
-                first_error.get_or_insert(error);
             }
         }
     }
-    let suffix = first_error
-        .map(|e| {
-            format!(
-                " · {errors} unavailable: {}",
-                crate::browser::safe_text(e)
-                    .chars()
-                    .take(100)
-                    .collect::<String>()
-            )
-        })
-        .unwrap_or_default();
+    let suffix = if errors > 0 {
+        format!(" · {errors} unavailable")
+    } else {
+        String::new()
+    };
     format!("Content: {done}/{} checked{suffix}", sessions.len())
 }
 
