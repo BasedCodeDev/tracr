@@ -101,6 +101,75 @@ pub(crate) async fn read(root: &Path) -> Result<Vec<File>, String> {
         .await)
 }
 
+/// List one level of the ignored tree. Git reports matching directories as a
+/// unit, but reports matching descendants separately in mixed directories.
+pub(crate) async fn ignored_children(
+    root: &Path,
+    directory: &Path,
+) -> Result<Vec<(PathBuf, bool)>, String> {
+    let mut absolute = root.to_owned();
+    for component in directory.components() {
+        let std::path::Component::Normal(name) = component else {
+            return Err("Invalid ignored directory".into());
+        };
+        if name == ".git" {
+            return Err("Invalid ignored directory".into());
+        }
+        absolute.push(name);
+        let metadata = absolute.symlink_metadata().map_err(|e| e.to_string())?;
+        if !metadata.is_dir() {
+            return Err("Ignored path is no longer a directory".into());
+        }
+    }
+
+    // --no-renames guarantees one NUL-delimited record per path, including
+    // tracked changes. Only !! records belong in this inventory.
+    let mut args = [
+        "--literal-pathspecs",
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--no-renames",
+        "--ignored=matching",
+        "--untracked-files=normal",
+        "--ignore-submodules=all",
+        "--",
+    ]
+    .map(OsStr::new)
+    .to_vec();
+    if !directory.as_os_str().is_empty() {
+        args.push(directory.as_os_str());
+    }
+    let status = crate::git::read_diff(root, &args, false).await?;
+    let mut children = BTreeMap::new();
+    for record in status.split(|&byte| byte == 0) {
+        let Some(bytes) = record.strip_prefix(b"!! ") else {
+            continue;
+        };
+        let path = status_path(bytes)?;
+        if bytes.ends_with(b"/") && directory.starts_with(&path) {
+            // Git confirmed the entire subtree is ignored, with no indexed
+            // exceptions. Open only the requested level, treating links as leaves.
+            for entry in absolute.read_dir().map_err(|e| e.to_string())? {
+                let entry = entry.map_err(|e| e.to_string())?;
+                if entry.file_name() != ".git" {
+                    let kind = entry.file_type().map_err(|e| e.to_string())?;
+                    children.insert(directory.join(entry.file_name()), kind.is_dir());
+                }
+            }
+            break;
+        }
+        if let Ok(relative) = path.strip_prefix(directory) {
+            let mut parts = relative.iter();
+            if let Some(name) = parts.next() {
+                let is_dir = parts.next().is_some() || bytes.ends_with(b"/");
+                children.insert(directory.join(name), is_dir);
+            }
+        }
+    }
+    Ok(children.into_iter().collect())
+}
+
 async fn tracked_stats(root: &Path, head: &str) -> Result<BTreeMap<PathBuf, Extent>, String> {
     let mut stats = BTreeMap::new();
     let output = crate::git::read(
@@ -460,6 +529,91 @@ mod tests {
         assert_eq!(revised[1].extent, Extent::Lines(1, 1));
         assert_eq!(revised[2].extent, Extent::Lines(2, 1));
         assert_eq!(revised[5].extent, Extent::Lines(20, 1));
+    }
+
+    #[tokio::test]
+    async fn ignored_inventory_expands_whole_and_mixed_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        git(root, &["init", "-qb", "main"]);
+        for dir in [
+            "build/deep/.git",
+            "mixed/deep",
+            "except/tracked",
+            "except/ignored",
+        ] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(
+            root.join(".gitignore"),
+            "build/\n*.log\n!keep.log\nexcept/\n",
+        )
+        .unwrap();
+        std::fs::write(root.join(".git/info/exclude"), "/local\n").unwrap();
+        for file in [
+            "build/deep/.git/private",
+            "build/deep/item",
+            "mixed/deep/private.log",
+            "mixed/deep/keep.log",
+            "mixed/visible",
+            "except/tracked/keep",
+            "except/tracked/junk",
+            "except/ignored/item",
+            "local",
+        ] {
+            std::fs::write(root.join(file), "").unwrap();
+        }
+        git(root, &["add", "-f", "except/tracked/keep"]);
+        let cases: &[(&str, &[(&str, bool)])] = &[
+            (
+                "",
+                &[
+                    ("build", true),
+                    ("except", true),
+                    ("local", false),
+                    ("mixed", true),
+                ],
+            ),
+            ("build", &[("build/deep", true)]),
+            ("build/deep", &[("build/deep/item", false)]),
+            (
+                "except",
+                &[("except/ignored", true), ("except/tracked", true)],
+            ),
+            ("except/tracked", &[("except/tracked/junk", false)]),
+            ("mixed", &[("mixed/deep", true)]),
+            ("mixed/deep", &[("mixed/deep/private.log", false)]),
+        ];
+        for (dir, expected) in cases {
+            let children = ignored_children(root, Path::new(dir)).await.unwrap();
+            assert_eq!(
+                children,
+                expected
+                    .iter()
+                    .map(|(path, dir)| (PathBuf::from(path), *dir))
+                    .collect::<Vec<_>>(),
+                "directory {dir:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ignored_inventory_keeps_symlinks_as_leaves() {
+        use std::os::unix::ffi::OsStrExt;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        git(root, &["init", "-qb", "main"]);
+        std::fs::write(root.join(".gitignore"), "build/\n").unwrap();
+        std::fs::create_dir(root.join("build")).unwrap();
+        let link = Path::new("build").join(OsStr::from_bytes(b":(glob)\xff"));
+        std::os::unix::fs::symlink(root, root.join(&link)).unwrap();
+        assert_eq!(
+            ignored_children(root, Path::new("build")).await.unwrap(),
+            [(link.clone(), false)]
+        );
+        assert!(ignored_children(root, &link).await.is_err());
+        assert!(ignored_children(root, &link.join("build")).await.is_err());
     }
 
     #[cfg(unix)]
