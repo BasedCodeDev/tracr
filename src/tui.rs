@@ -2665,12 +2665,18 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
         } else {
             Padding::horizontal(1)
         };
-        let title = if view.working_changes.is_some() {
-            "Working changes"
+        let block = if let Some(pane) = &view.working_changes {
+            let path = pane.header_path(area.width);
+            let right_width =
+                usize::from(area.width).saturating_sub(Line::from(path.as_str()).width() + 7);
+            let title = ellipsize(working_changes::TITLE.to_owned(), right_width);
+            workspace_block(view.git_details_focused)
+                .title(format!(" {path} "))
+                .title_top(Line::from(format!(" {title} ")).right_aligned())
         } else {
-            "Commit information"
-        };
-        let block = pane_block(title, view.git_details_focused).padding(padding);
+            pane_block("Commit information", view.git_details_focused)
+        }
+        .padding(padding);
         let inner = block.inner(area);
         frame.render_widget(block, area);
         if let Some(pane) = &view.working_changes {

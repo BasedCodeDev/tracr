@@ -14,10 +14,10 @@ binary = str(Path(sys.argv[1]).resolve())
 git_binary = shutil.which('git')
 with tempfile.TemporaryDirectory(prefix='tracr-changes-') as tmp:
     root = Path(tmp)
-    main = root / 'project'
+    main = root / 'directory-with-a-long-name-for-checking-checkout-headers' / 'project'
     linked = root / 'linked'
     peer = root / 'peer'
-    main.mkdir()
+    main.mkdir(parents=True)
     env = {**os.environ, 'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_CONFIG_NOSYSTEM': '1'}
 
     def git(checkout, *args):
@@ -84,7 +84,7 @@ os.execv(git, [git, *args])
     def label(checkout):
         return f'Working changes · {checkout.name}'
 
-    client_env = {**env, 'PATH': f'{wrapper.parent}{os.pathsep}{env["PATH"]}',
+    client_env = {**env, 'HOME': str(root), 'PATH': f'{wrapper.parent}{os.pathsep}{env["PATH"]}',
                   'TRACR_CHANGES_FIXTURE': str(root), 'TRACR_CHANGES_REAL_GIT': git_binary}
     terminal = Terminal([binary, 'browse', '--fixture', str(fixture), str(main)], client_env)
 
@@ -124,12 +124,42 @@ os.execv(git, [git, *args])
                 if time.monotonic() >= deadline:
                     raise
 
+    def header(*, dialog=False, focused=False):
+        corners = [('╭', '╮')] if dialog else [('┏', '┓')]
+        if not dialog and not focused:
+            corners.append(('┌', '┐'))
+        screen = terminal.text()
+        for left, right in corners:
+            suffix = ' Working changes ' + right
+            if suffix not in screen:
+                continue
+            row, end = locate(suffix)
+            line = terminal.line(row)
+            start = line.rfind(left, 0, end)
+            if start >= 0:
+                return row, start, line[start:end + len(suffix)]
+        return None
+
+    def expect_header(checkout, *, dialog, elided=False):
+        def matches():
+            position = header(dialog=dialog)
+            if not position:
+                return False
+            title = position[2][1:].split(' Working changes ')[0].rstrip('─━').strip()
+            path = '~/' + checkout.relative_to(root).as_posix()
+            if elided:
+                prefix, separator, suffix = title.partition('…')
+                return (separator and prefix.startswith('~') and path.startswith(prefix)
+                        and suffix.endswith('/' + checkout.name) and path.endswith(suffix))
+            return title == path
+        terminal.wait(matches)
+
     def details_text():
         rows, cols = terminal.dimensions
-        position = locate('┏Working changes') or locate('┌Working changes')
+        position = header()
         if position is None:
             return ''
-        top, start = position
+        top, start, _ = position
         lines = (terminal.line(row, start, cols).strip('│┃ ') for row in range(top + 1, rows - 1))
         return ' '.join(' '.join(lines).split())
 
@@ -138,13 +168,13 @@ os.execv(git, [git, *args])
 
     def open_dialog(key=b'i'):
         terminal.send(key)
-        terminal.expect('╭ Working changes ')
+        terminal.wait(lambda: header(dialog=True))
 
     def dialog_text():
-        position = locate('╭ Working changes ')
+        position = header(dialog=True)
         if position is None:
             return ''
-        top, left = position
+        top, left, _ = position
         right = terminal.line(top).index('╮', left)
         lines = []
         for row in range(top + 1, terminal.dimensions[0]):
@@ -169,6 +199,7 @@ os.execv(git, [git, *args])
             terminal.send(b'\x1b[F')
             for width in (original, narrow_width):
                 terminal.resize(40, width)
+                expect_header(main, dialog=dialog, elided=not dialog or width == narrow_width)
                 terminal.wait(lambda: 'old.txt →' in content() and 'tail.txt' in content().replace(' ', ''))
                 text = content()
                 assert '…' in text and 'one/' in text and 'two/' in text, text
@@ -186,7 +217,7 @@ os.execv(git, [git, *args])
 
     def close_dialog():
         terminal.send(b'\x1b')
-        terminal.wait(lambda: '╭ Working changes ' not in terminal.text())
+        terminal.wait(lambda: not header(dialog=True))
 
     try:
         terminal.resize(40, 119)
@@ -219,6 +250,7 @@ os.execv(git, [git, *args])
         terminal.send(b'\x1b[F')
         expect_selected_node(peer)
         open_dialog(b'\r')
+        expect_header(peer, dialog=True)
         expect_dialog('peer-only.txt Untracked +1 −0')
         assert 'linked-only.txt' not in dialog_text()
         close_dialog()
@@ -226,7 +258,7 @@ os.execv(git, [git, *args])
 
         select_node(linked)
         terminal.action('Working changes information')
-        terminal.expect('╭ Working changes ')
+        terminal.wait(lambda: header(dialog=True))
         expect_dialog('mixed.txt Staged, Unstaged +1 −1')
         assert 'peer-only.txt' not in dialog_text()
         assert 'project-only.txt' not in dialog_text()
@@ -260,10 +292,11 @@ os.execv(git, [git, *args])
         terminal.wait(lambda: (root / 'status-delayed').exists())
         terminal.expect('Loading working changes')
         select_node(peer)
+        expect_header(peer, dialog=False)
         expect_details('> peer-only.txt Untracked +1 −0')
         (root / 'delay-status').unlink()
         terminal.send(b'\r')
-        terminal.wait(lambda: '┏Working changes' in terminal.text())
+        terminal.wait(lambda: header(focused=True))
         expect_details('> peer-only.txt Untracked +1 −0')
         assert 'mixed.txt' not in details_text()
         # A held Return reports a repeat before the next deliberate press.
@@ -272,7 +305,7 @@ os.execv(git, [git, *args])
         terminal.expect_focus('Git Worktrees')
         expect_selected_node(peer)
         terminal.send(b'\r')
-        terminal.wait(lambda: '┏Working changes' in terminal.text())
+        terminal.wait(lambda: header(focused=True))
         terminal.send(b'\r')
         expect_details('+peer-only-content')
         terminal.send(b'\x1b')

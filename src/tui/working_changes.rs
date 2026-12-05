@@ -16,6 +16,8 @@ use std::{
 use tokio::task::JoinHandle;
 use unicode_width::UnicodeWidthStr;
 
+pub(super) const TITLE: &str = "Working changes";
+
 pub(super) type FileKey = PathBuf;
 
 struct Diff {
@@ -136,7 +138,7 @@ pub struct Dialog {
 impl Dialog {
     pub(super) fn new(root: PathBuf, browser: &Browser) -> Self {
         let pane = Pane::new(root, browser);
-        let dialog = ErrorDialog::information("Working changes", Self::body(&pane.files));
+        let dialog = ErrorDialog::information(TITLE, Self::body(&pane.files));
         Self { pane, dialog }
     }
 
@@ -161,17 +163,14 @@ impl Dialog {
     }
 
     pub(super) fn draw(&self, frame: &mut Frame<'_>, hint: &dyn Fn(&str) -> String) {
+        let width = frame.area().width.min(112);
+        let path = self.pane.header_path(width);
         self.dialog.draw_with_body(
             frame,
             &|s| hint(&s.replace("↑/↓ scroll", "↑/↓ select file")),
-            112,
-            |frame, area| {
-                frame.render_widget(
-                    Line::raw(compact(&clean(self.pane.root()), usize::from(area.width))),
-                    area,
-                );
-                self.pane.draw_tree(frame, below(area), true, None);
-            },
+            width,
+            Some(&path),
+            |frame, area| self.pane.draw_tree(frame, area, true, None),
         );
     }
 
@@ -220,6 +219,25 @@ impl Pane {
 
     pub(super) fn root(&self) -> &Path {
         &self.files.root
+    }
+
+    pub(super) fn header_path(&self, width: u16) -> String {
+        let root = self.root();
+        let path = dirs::home_dir()
+            .and_then(|home| root.strip_prefix(home).ok())
+            .map_or_else(
+                || clean(root),
+                |relative| {
+                    if relative.as_os_str().is_empty() {
+                        "~".to_owned()
+                    } else {
+                        clean(&Path::new("~").join(relative))
+                    }
+                },
+            );
+        // Reserve both corners, a space on either side of each title, and one border cell.
+        let available = usize::from(width).saturating_sub(7);
+        compact_middle(&path, available.saturating_sub(TITLE.width()).max(1), 0)
     }
 
     pub(super) fn ready(&self, browser: &Browser) -> bool {
@@ -684,6 +702,14 @@ fn state_label(file: &File) -> String {
         .join(", ")
 }
 fn compact(text: &str, width: usize) -> String {
+    let suffix = Path::new(text)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map_or(0, |e| e.width() + 1);
+    compact_middle(text, width, suffix)
+}
+
+fn compact_middle(text: &str, width: usize, suffix: usize) -> String {
     use unicode_segmentation::UnicodeSegmentation;
     if text.width() <= width {
         return text.to_owned();
@@ -692,10 +718,6 @@ fn compact(text: &str, width: usize) -> String {
         return String::new();
     }
     let budget = width - 1;
-    let suffix = Path::new(text)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map_or(0, |e| e.width() + 1);
     let left_budget = (budget / 2).min(budget.saturating_sub(suffix.min(budget)));
     let mut left = String::new();
     for g in text.graphemes(true) {

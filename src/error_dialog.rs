@@ -208,6 +208,7 @@ impl ErrorDialog {
             frame,
             hint,
             if self.information { 80 } else { 76 },
+            None,
             |frame, body| {
                 if let Some(content) = &self.content {
                     self.scroll_limit.set(content.draw_with_animation(
@@ -234,6 +235,7 @@ impl ErrorDialog {
         frame: &mut Frame<'_>,
         hint: &dyn Fn(&str) -> String,
         width: u16,
+        left_title: Option<&str>,
         draw_body: impl FnOnce(&mut Frame<'_>, ratatui::layout::Rect),
     ) {
         let area = frame.area();
@@ -242,11 +244,12 @@ impl ErrorDialog {
             frame.render_widget(Paragraph::new("tracr: enlarge terminal"), area);
             return;
         }
-        let inner = crate::modal::shell(
+        let inner = crate::modal::shell_with_right_title(
             frame,
-            &self.title,
+            left_title.unwrap_or(&self.title),
             width,
             if self.information { 28 } else { 24 },
+            left_title.map(|_| (self.title.as_str(), ratatui::style::Style::default())),
         );
         let regions = crate::modal::regions(inner);
         draw_body(frame, regions.body);
