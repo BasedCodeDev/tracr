@@ -5418,11 +5418,25 @@ fn draw_help(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mut m
             })),
         search_area,
     );
+    let mut header_height = 1;
+    if view.context() == 2 {
+        use crate::git::BranchStatus;
+        let key = Line::from(vec![
+            branch_glyph(Some(view), &BranchStatus::Open),
+            Span::raw(" Open  "),
+            branch_glyph(Some(view), &BranchStatus::Merged),
+            Span::raw(" Merged  "),
+            branch_glyph(Some(view), &BranchStatus::Default),
+            Span::raw(" Default branch"),
+        ]);
+        frame.render_widget(key, Rect::new(inner.x, inner.y + 1, inner.width, 1));
+        header_height += 1;
+    }
     let regions = crate::modal::regions(Rect::new(
         inner.x,
-        inner.y + 1,
+        inner.y + header_height,
         inner.width,
-        inner.height - 1,
+        inner.height - header_height,
     ));
     let sections = [regions.body, regions.status, regions.hints];
     let entries = filtered_menu_entries(browser, view);
@@ -18116,6 +18130,87 @@ mod action_discovery_tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn git_help_shows_a_one_line_branch_key_in_the_shared_pulse_phase() {
+        let browser = Browser::new(vec![]);
+        let start = std::time::Instant::now();
+        for context in 0..3 {
+            let mut view = View {
+                git_focus: context == 2,
+                focus: usize::from(context == 1),
+                ..View::default()
+            };
+            open_help(&browser, &mut view);
+            view.activity_animation
+                .set_palette(Some(crate::activity_animation::Palette { green: None }));
+            let mut terminal = Terminal::new(TestBackend::new(100, 35)).unwrap();
+            for ms in [0, 520] {
+                terminal
+                    .draw(|frame| {
+                        draw_help(frame, &browser, &view, &mut mouse::HitMap::default());
+                        let deadline = view
+                            .activity_animation
+                            .finish(frame, start + std::time::Duration::from_millis(ms));
+                        assert_eq!(deadline.is_some(), context == 2);
+                    })
+                    .unwrap();
+                let rows = lines(&terminal);
+                let key = rows
+                    .iter()
+                    .position(|row| row.contains("⑂ Open  ⑃ Merged  ⑃ Default branch"));
+                assert_eq!(key.is_some(), context == 2);
+                if let Some(y) = key {
+                    let glyphs: Vec<_> = terminal
+                        .backend()
+                        .buffer()
+                        .content
+                        .chunks_exact(100)
+                        .nth(y)
+                        .unwrap()
+                        .iter()
+                        .filter(|cell| matches!(cell.symbol(), "⑂" | "⑃"))
+                        .collect();
+                    assert_eq!(
+                        glyphs[0].fg,
+                        if ms == 0 {
+                            crate::activity_animation::LAVENDER
+                        } else {
+                            Color::Rgb(211, 190, 255)
+                        }
+                    );
+                    assert_eq!(glyphs[1].fg, Color::Reset);
+                    assert_eq!(glyphs[2].fg, Color::Red);
+                    assert!(glyphs[2].modifier.contains(Modifier::DIM));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_git_help_clips_the_key_and_keeps_the_filtered_action_selected() {
+        let browser = Browser::new(vec![]);
+        let mut view = View {
+            git_focus: true,
+            ..View::default()
+        };
+        open_help(&browser, &mut view);
+        view.help_query = "quit".into();
+        let mut terminal = Terminal::new(TestBackend::new(32, 20)).unwrap();
+        terminal
+            .draw(|frame| draw_help(frame, &browser, &view, &mut mouse::HitMap::default()))
+            .unwrap();
+        let rows = lines(&terminal);
+        assert!(rows.iter().any(|row| row.contains("⑂ Open  ⑃ Merged  ⑃")));
+        assert!(!rows.iter().any(|row| row.contains("Default branch")));
+        let selected = filtered_menu_entries(&browser, &view);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].command, Command::Quit);
+        assert!(
+            rows.iter()
+                .any(|row| row.contains(&format!("> {}", selected[0].shortcut)))
+        );
     }
 
     #[test]
