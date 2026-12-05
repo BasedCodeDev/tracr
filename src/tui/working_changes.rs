@@ -1,6 +1,6 @@
 use super::{Browser, KeyCode, KeyEvent, KeyEventKind, mouse};
 use crate::error_dialog::ErrorDialog;
-use crate::working_changes::{self, Entry, Group};
+use crate::working_changes::{self, Entry, Extent, File, Group};
 use ratatui::{
     Frame,
     layout::Rect,
@@ -14,22 +14,10 @@ use std::{
 };
 use tokio::task::JoinHandle;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct FileKey {
-    group: Group,
-    path: PathBuf,
-}
-
-impl From<&Entry> for FileKey {
-    fn from(entry: &Entry) -> Self {
-        Self {
-            group: entry.group,
-            path: entry.path.clone(),
-        }
-    }
-}
+pub(super) type FileKey = PathBuf;
 
 struct Diff {
+    group: Group,
     task: Option<JoinHandle<Result<String, String>>>,
     result: Option<Result<String, String>>,
     scroll: u16,
@@ -40,6 +28,7 @@ impl Diff {
     fn request(root: &Path, entry: Entry, scroll: u16) -> Self {
         let root = root.to_owned();
         Self {
+            group: entry.group,
             task: Some(tokio::spawn(async move {
                 working_changes::diff(&root, &entry).await
             })),
@@ -61,8 +50,8 @@ impl Drop for Diff {
 struct Files {
     root: PathBuf,
     revision: u64,
-    task: Option<JoinHandle<Result<Vec<Entry>, String>>>,
-    result: Option<Result<Vec<Entry>, String>>,
+    task: Option<JoinHandle<Result<Vec<File>, String>>>,
+    result: Option<Result<Vec<File>, String>>,
 }
 
 impl Files {
@@ -113,7 +102,7 @@ impl Files {
         true
     }
 
-    fn entries(&self) -> Result<&[Entry], &str> {
+    fn entries(&self) -> Result<&[File], &str> {
         match self.result.as_ref() {
             None => Err("Loading working changes…"),
             Some(Ok(entries)) if entries.is_empty() => Err("Clean — no uncommitted changes"),
@@ -147,13 +136,10 @@ impl Dialog {
         let mut body = crate::browser::safe_text(&files.root.to_string_lossy());
         match files.entries() {
             Ok(entries) => {
-                for (entry, heading) in grouped(entries) {
-                    if let Some(heading) = heading {
-                        body.push_str("\n\n");
-                        body.push_str(heading);
-                    }
-                    body.push_str("\n  ");
-                    body.push_str(&crate::browser::safe_text(&entry.path.to_string_lossy()));
+                body.push('\n');
+                for file in entries {
+                    body.push('\n');
+                    body.push_str(&overview_label(file));
                 }
             }
             Err(status) => {
@@ -227,13 +213,19 @@ impl Pane {
             task.abort();
         }
         if self.files.tick(browser).await {
-            let selected = self.selected_entry().cloned();
-            if selected.is_none() {
-                self.selected = self.entries().first().map(FileKey::from);
+            if self.selected_file().is_none() {
+                self.diff = None;
+                self.selected = self.entries().first().map(|file| file.path.clone());
                 self.follow_selection.set(true);
             }
             if let Some(diff) = self.diff.take() {
-                self.diff = selected.map(|entry| Diff::request(self.root(), entry, diff.scroll));
+                self.diff = self.selected_file().and_then(|file| {
+                    let entry = file
+                        .patches
+                        .iter()
+                        .find(|entry| entry.group == diff.group)?;
+                    Some(Diff::request(self.root(), entry.clone(), diff.scroll))
+                });
             }
         }
         if let Some(diff) = &mut self.diff
@@ -249,7 +241,7 @@ impl Pane {
         }
     }
 
-    fn entries(&self) -> &[Entry] {
+    fn entries(&self) -> &[File] {
         self.files.entries().unwrap_or_default()
     }
 
@@ -257,10 +249,10 @@ impl Pane {
         let selected = self.selected.as_ref()?;
         self.entries()
             .iter()
-            .position(|entry| selected.group == entry.group && selected.path == entry.path)
+            .position(|entry| *selected == entry.path)
     }
 
-    fn selected_entry(&self) -> Option<&Entry> {
+    fn selected_file(&self) -> Option<&File> {
         self.entries().get(self.selected_index()?)
     }
 
@@ -271,7 +263,8 @@ impl Pane {
         let Some(entry) = self
             .entries()
             .iter()
-            .find(|entry| file.group == entry.group && file.path == entry.path)
+            .find(|entry| file == entry.path)
+            .and_then(|file| file.patches.first())
             .cloned()
         else {
             return false;
@@ -307,6 +300,24 @@ impl Pane {
             }
             return true;
         }
+        if matches!(code, KeyCode::Left | KeyCode::Right)
+            && let Some(diff) = &self.diff
+            && let Some(file) = self.selected_file()
+            && file.patches.len() > 1
+        {
+            if key.kind == KeyEventKind::Press {
+                let current = file
+                    .patches
+                    .iter()
+                    .position(|p| p.group == diff.group)
+                    .unwrap_or(0);
+                let count = file.patches.len();
+                let step = if code == KeyCode::Right { 1 } else { count - 1 };
+                let entry = file.patches[(current + step) % count].clone();
+                self.diff = Some(Diff::request(self.root(), entry, 0));
+            }
+            return true;
+        }
         if code == KeyCode::Enter {
             if key.kind == KeyEventKind::Press
                 && let Some(file) = self.selected.clone()
@@ -332,7 +343,7 @@ impl Pane {
         ) else {
             return false;
         };
-        self.selected = self.entries().get(next).map(FileKey::from);
+        self.selected = self.entries().get(next).map(|file| file.path.clone());
         self.follow_selection.set(true);
         true
     }
@@ -356,11 +367,14 @@ impl Pane {
                 Some(Ok(patch)) => patch,
                 Some(Err(error)) => error,
             };
-            let label = self
-                .selected
-                .as_ref()
-                .map(|key| file_label(key.group, &key.path))
-                .unwrap_or_default();
+            let mut label = group_name(diff.group).to_owned();
+            if let Some(file) = self.selected_file() {
+                if file.patches.len() > 1 {
+                    label.push_str(" (←/→ switch patch)");
+                }
+                label.push_str(" · ");
+                label.push_str(&crate::browser::safe_text(&file.path.to_string_lossy()));
+            }
             frame.render_widget(
                 Line::styled(label, Style::default().add_modifier(Modifier::BOLD)),
                 area,
@@ -388,51 +402,54 @@ impl Pane {
             Err(status) => return crate::commit_info::draw_placeholder(frame, area, status),
         };
         let selected = self.selected_index();
-        let mut rows = Vec::new();
-        let mut selected_row = None;
-        for (index, (entry, heading)) in grouped(entries).enumerate() {
-            if let Some(heading) = heading {
-                rows.push((None, heading.into()));
-            }
-            if selected == Some(index) {
-                selected_row = Some(rows.len());
-            }
-            let label = crate::browser::safe_text(&entry.path.to_string_lossy());
-            rows.push((Some(entry), label));
+        let labels: Vec<_> = entries.iter().map(overview_label).collect();
+        let wrap_rows = |width: u16| {
+            labels
+                .iter()
+                .enumerate()
+                .flat_map(|(index, label)| {
+                    crate::info_content::wrap(label, usize::from(width.saturating_sub(2).max(1)))
+                        .into_iter()
+                        .enumerate()
+                        .map(move |(line, text)| (index, line, text))
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut rows = wrap_rows(area.width);
+        let body = crate::scrollbar::content_area(area, rows.len());
+        if body.width != area.width {
+            rows = wrap_rows(body.width);
         }
-        let max = rows.len().saturating_sub(page);
-        let mut top = self.top.get().min(max);
+        let mut top = self.top.get().min(rows.len().saturating_sub(page));
         if self.follow_selection.get()
-            && let Some(i) = selected_row
+            && let Some(index) = selected
         {
-            top = top.min(i).max((i + 1).saturating_sub(page));
+            let start = rows.partition_point(|(file, _, _)| *file < index);
+            let end = rows.partition_point(|(file, _, _)| *file <= index);
+            top = top.max(end.saturating_sub(page)).min(start);
         }
         self.top.set(top);
-        let body = crate::scrollbar::content_area(area, rows.len());
-        for (i, (entry, label)) in rows.iter().enumerate().skip(top).take(page) {
+        for (i, (index, line, text)) in rows.iter().enumerate().skip(top).take(page) {
             let rect = Rect::new(body.x, body.y + (i - top) as u16, body.width, 1);
-            let (prefix, style) = if entry.is_none() {
-                ("", Style::default().add_modifier(Modifier::BOLD))
-            } else if selected_row == Some(i) {
-                let style = if focused {
+            let style = if selected == Some(*index) {
+                if focused {
                     Style::default().fg(Color::Black).bg(Color::Cyan)
                 } else {
                     Style::default().add_modifier(Modifier::BOLD)
-                };
-                ("> ", style)
+                }
             } else {
-                ("  ", Style::default())
+                Style::default()
             };
-            frame.render_widget(
-                Paragraph::new(format!("{prefix}{label}")).style(style),
+            let prefix = if *line == 0 && selected == Some(*index) {
+                "> "
+            } else {
+                "  "
+            };
+            frame.render_widget(Paragraph::new(format!("{prefix}{text}")).style(style), rect);
+            hits.add(
                 rect,
+                mouse::Target::WorkingChange(self.root().to_owned(), entries[*index].path.clone()),
             );
-            if let Some(entry) = entry {
-                hits.add(
-                    rect,
-                    mouse::Target::WorkingChange(self.root().to_owned(), FileKey::from(*entry)),
-                );
-            }
         }
         let track = crate::scrollbar::border_track(area, body);
         hits.bar(
@@ -457,14 +474,6 @@ fn movement(code: KeyCode, current: usize, page: usize, max: usize) -> Option<us
     })
 }
 
-fn grouped(entries: &[Entry]) -> impl Iterator<Item = (&Entry, Option<&'static str>)> {
-    entries.iter().scan(None, |group, entry| {
-        let heading =
-            (group.replace(entry.group) != Some(entry.group)).then(|| group_name(entry.group));
-        Some((entry, heading))
-    })
-}
-
 fn group_name(group: Group) -> &'static str {
     match group {
         Group::Staged => "Staged",
@@ -473,10 +482,31 @@ fn group_name(group: Group) -> &'static str {
     }
 }
 
-fn file_label(group: Group, path: &Path) -> String {
-    format!(
-        "{} · {}",
-        group_name(group),
-        crate::browser::safe_text(&path.to_string_lossy())
-    )
+fn overview_label(file: &File) -> String {
+    let safe_path = |path: &Path| crate::browser::safe_text(&path.to_string_lossy());
+    let mut label = String::new();
+    if let Some(source) = file
+        .patches
+        .iter()
+        .find_map(|entry| entry.source.as_deref())
+    {
+        label.push_str(&safe_path(source));
+        label.push_str(" → ");
+    }
+    label.push_str(&safe_path(&file.path));
+    label.push_str(" · ");
+    let groups: Vec<_> = file
+        .patches
+        .iter()
+        .map(|entry| group_name(entry.group))
+        .collect();
+    label.push_str(&groups.join(", "));
+    label.push_str(" · ");
+    match file.extent {
+        Extent::Lines(added, deleted) => label.push_str(&format!("+{added} −{deleted}")),
+        Extent::Binary => label.push_str("Binary"),
+        Extent::Repository => label.push_str("Git repository"),
+        Extent::Unavailable => label.push_str("Extent unavailable"),
+    }
+    label
 }
