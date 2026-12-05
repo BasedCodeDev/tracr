@@ -8506,6 +8506,9 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
         return Action::Continue;
     }
     if let Some(changes) = view.working_changes_dialog.as_mut() {
+        if key.code != KeyCode::Enter && changes.pane.key(key) {
+            return Action::Continue;
+        }
         if key.code == KeyCode::Char('r')
             && key.kind == KeyEventKind::Press
             && key.modifiers == KeyModifiers::NONE

@@ -18,8 +18,9 @@ disappears after a commit or discard, selection follows that checkout's
 current HEAD.
 
 Both views read the selected checkout asynchronously and list its changed files
-in project-relative path order. Each row shows all applicable staging labels
-and the net extent against HEAD. A recognized rename shows both paths. The normal-view dialog shows the file list.
+in an expanded directory tree. Folder rows show recursive file counts and change totals.
+File rows show staging labels and net changes against HEAD. Selecting a file reveals its
+full project-relative path, including both paths of a recognized rename.
 The zoomed pane also supports opening file diffs. Status revisions refresh
 the views even when counts stay the same. Replaced requests are canceled
 so results stay tied to the selected checkout and file.

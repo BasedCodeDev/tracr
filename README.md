@@ -364,8 +364,9 @@ An open dialog handles its own keyboard input.
 - A hollow **Working changes** node appears directly below each dirty checkout’s
   heading in the commit’s section.
   Select a node and press `Enter` or `i` to open the **Path**, **State**, and **Changes** table.
-  Paths are relative to the selected checkout and sorted by path. Each row shows
-  its staging labels and lines added and removed against HEAD, or a binary label. Renames show both paths. In zoomed Git, select the
+  Changed files appear in an expanded directory tree, with file counts and recursive totals on directory rows.
+  Green additions and red removals compare each file to HEAD. Staging labels are color-coded.
+  Use Up and Down to select a file and see its full checkout-relative path below the tree. Renames show both paths there. In zoomed Git, select the
   node to show the same overview on the right.
   Press `Enter`, `i`, or `Tab` to focus that pane, then press `Enter` on a file or click it
   to see its diff. Use `←` or `→` to switch between a file’s patches. `Esc` returns from the diff to the file list. When a selected

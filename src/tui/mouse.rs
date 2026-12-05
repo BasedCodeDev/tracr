@@ -690,7 +690,7 @@ fn scroll(surface: Surface, top: usize, max: usize, view: &mut View) -> Option<A
             Relink => view.relink_scroll = value,
             SessionInfo => view.info.as_mut()?.dialog.scroll = value,
             CommitInfo => view.commit_info.as_mut()?.dialog.scroll = value,
-            WorkingChanges => view.working_changes_dialog.as_mut()?.dialog.scroll = value,
+            WorkingChanges => view.working_changes_dialog.as_mut()?.pane.scroll_to(top),
             _ => return None,
         },
         Surface::Dialog(_) => return None,
@@ -716,6 +716,13 @@ fn dialog_control(target: &Target, browser: &mut Browser, view: &mut View) -> Op
         return None;
     }
     let i = match control {
+        ChangedFile(path) => {
+            view.working_changes_dialog
+                .as_mut()?
+                .pane
+                .select(path.clone());
+            return Some(Action::Continue);
+        }
         Button(i, _) | Field(i, _) => *i,
         DeepSearch | PathView(_) => 0,
         Scroll(_) | Bounds => return None,
