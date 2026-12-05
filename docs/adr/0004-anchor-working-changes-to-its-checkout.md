@@ -17,8 +17,12 @@ distinct labels. Follow HEAD selects the commit. When a selected node
 disappears after a commit or discard, selection follows that checkout's
 current HEAD.
 
-Both views read the selected checkout asynchronously and group its staged,
-unstaged, and untracked files. The normal-view dialog shows the file list.
+Both views read the selected checkout asynchronously and list its changed files
+in independently foldable Tracked and Untracked trees. Changed folder rows show recursive file counts and change totals.
+A third section exposes ignored paths one directory at a time. Its inventory is read only while expanded and never contributes to graph counts.
+Same-checkout refreshes retain section and directory fold state.
+File rows show staging labels and net changes against HEAD. Selecting a file reveals its
+full project-relative path, including both paths of a recognized rename.
 The zoomed pane also supports opening file diffs. Status revisions refresh
 the views even when counts stay the same. Replaced requests are canceled
 so results stay tied to the selected checkout and file.

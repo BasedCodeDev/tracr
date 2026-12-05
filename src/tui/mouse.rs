@@ -34,7 +34,7 @@ pub(super) enum Target {
     Source(usize),
     Tab(usize),
     CommitHash(String),
-    WorkingChange(PathBuf, super::working_changes::FileKey),
+    WorkingChange(PathBuf, super::working_changes::RowKey),
     Path(PathBuf, bool),
     PreviewCommand(bool),
     GitCommand(Command),
@@ -572,7 +572,7 @@ impl Router {
                     && super::selected_working_changes(browser, view).as_ref() == Some(&root)
                     && let Some(pane) = view.working_changes.as_mut()
                     && pane.root() == root
-                    && pane.open(file)
+                    && pane.click(file, true)
                 {
                     view.git_details_focused = true;
                 }
@@ -690,7 +690,7 @@ fn scroll(surface: Surface, top: usize, max: usize, view: &mut View) -> Option<A
             Relink => view.relink_scroll = value,
             SessionInfo => view.info.as_mut()?.dialog.scroll = value,
             CommitInfo => view.commit_info.as_mut()?.dialog.scroll = value,
-            WorkingChanges => view.working_changes_dialog.as_mut()?.dialog.scroll = value,
+            WorkingChanges => view.working_changes_dialog.as_mut()?.pane.scroll_to(top),
             _ => return None,
         },
         Surface::Dialog(_) => return None,
@@ -716,6 +716,10 @@ fn dialog_control(target: &Target, browser: &mut Browser, view: &mut View) -> Op
         return None;
     }
     let i = match control {
+        WorkingChange(path) => {
+            view.working_changes_dialog.as_mut()?.click(path.clone());
+            return Some(Action::Continue);
+        }
         Button(i, _) | Field(i, _) => *i,
         DeepSearch | PathView(_) => 0,
         Scroll(_) | Bounds => return None,
@@ -767,7 +771,11 @@ fn dialog_control(target: &Target, browser: &mut Browser, view: &mut View) -> Op
         Error => view.error_dialog.as_mut()?.button_focus = i,
         SessionInfo => view.info.as_mut()?.dialog.button_focus = i,
         CommitInfo => view.commit_info.as_mut()?.dialog.button_focus = i,
-        WorkingChanges => view.working_changes_dialog.as_mut()?.dialog.button_focus = i,
+        WorkingChanges => {
+            let changes = view.working_changes_dialog.as_mut()?;
+            changes.tree_focused = false;
+            changes.dialog.button_focus = i;
+        }
         SessionRelease => view.session_release.as_mut()?.focus_button(i),
         Discard => {
             let m = view.discard.as_mut()?;

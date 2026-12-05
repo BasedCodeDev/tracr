@@ -363,10 +363,15 @@ An open dialog handles its own keyboard input.
   Home / End select the first / last item.
 - A hollow **Working changes** node appears directly below each dirty checkout’s
   heading in the commit’s section.
-  Select a node and press `i` to see that checkout’s staged, unstaged, and
-  untracked files. In zoomed Git, select the node to show the list on the right.
-  Press `i` or `Tab` to focus that pane, then press `Enter` on a file or click it
-  to see its diff. `Esc` returns from the diff to the file list. When a selected
+  Select a node and press `Enter` or `i` to open the **Path**, **State**, and **Changes** table.
+  **Tracked** and **Untracked** start expanded, with file counts and recursive change totals on directory rows.
+  **Ignored** starts collapsed. Open its directories to browse current ignored files by name and path. Ignored files show a dash for changes and do not contribute to the graph count.
+  Click a section or directory, or select it and press Return to toggle it. Right expands it and Left collapses it. Each heading keeps its fold state during refresh.
+  Green additions and red removals compare each file to HEAD. Staging labels are color-coded.
+  Use Up and Down to select a file and see its full checkout-relative path below the tree. Renames show both paths there. In zoomed Git, select the
+  node to show the same overview on the right.
+  Press `Enter`, `i`, or `Tab` to focus that pane, then press `Enter` on a changed file or click it
+  to see its diff. Use `←` or `→` to switch between a file’s patches. `Esc` returns from the diff to the file list. When a selected
   checkout becomes clean, the node disappears and selection moves to its HEAD.
 - Git Worktrees anchors the default branch's first-parent history in the leftmost
   graph lane and colors that lane and its branch label cyan. Other graph lanes use

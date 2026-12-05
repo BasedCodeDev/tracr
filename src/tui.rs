@@ -34,7 +34,7 @@ pub(crate) mod mouse;
 mod project_filter;
 mod project_transcripts;
 mod session_navigation;
-mod working_changes;
+pub(crate) mod working_changes;
 mod workspace_keyboard;
 mod workspace_transfer;
 
@@ -2665,12 +2665,18 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
         } else {
             Padding::horizontal(1)
         };
-        let title = if view.working_changes.is_some() {
-            "Working changes"
+        let block = if let Some(pane) = &view.working_changes {
+            let path = pane.header_path(area.width);
+            let right_width =
+                usize::from(area.width).saturating_sub(Line::from(path.as_str()).width() + 7);
+            let title = ellipsize(working_changes::TITLE.to_owned(), right_width);
+            workspace_block(view.git_details_focused)
+                .title(format!(" {path} "))
+                .title_top(Line::from(format!(" {title} ")).right_aligned())
         } else {
-            "Commit information"
-        };
-        let block = pane_block(title, view.git_details_focused).padding(padding);
+            pane_block("Commit information", view.git_details_focused)
+        }
+        .padding(padding);
         let inner = block.inner(area);
         frame.render_widget(block, area);
         if let Some(pane) = &view.working_changes {
@@ -2758,12 +2764,29 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
             // Commit subjects, session annotations, and labels in very narrow panes can pan.
             let requested = view.history.horizontal.get();
             view.history.clamp_horizontal(width);
+            let working_changes_spans = |anchor, label: &str, checkout: &Path| {
+                let mut spans = view.history.working_changes_spans(anchor, label);
+                if let Some(Ok(counts)) = browser.worktree_status.get(checkout) {
+                    let files = counts.files;
+                    let unit = if files == 1 { "file" } else { "files" };
+                    spans.push(Span::styled(
+                        format!(" · {files} {unit}"),
+                        Style::default().fg(crate::git_render::WORKING_CHANGES_COLOR),
+                    ));
+                }
+                spans
+            };
             let annotation_max = presentation
                 .rows
                 .iter()
                 .filter_map(|row| match row {
-                    Row::WorkingChanges { anchor, label, .. } => Some(
-                        Line::from(view.history.working_changes_spans(*anchor, label))
+                    Row::WorkingChanges {
+                        anchor,
+                        label,
+                        checkout,
+                        ..
+                    } => Some(
+                        Line::from(working_changes_spans(*anchor, label, checkout))
                             .width()
                             .saturating_sub(width),
                     ),
@@ -2810,9 +2833,12 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
                 .map(|(index, row)| {
                     let spans = match row {
                         Row::Graph(i) => view.history.row_spans(&view.history.rows[*i]),
-                        Row::WorkingChanges { anchor, label, .. } => {
-                            view.history.working_changes_spans(*anchor, label)
-                        }
+                        Row::WorkingChanges {
+                            anchor,
+                            label,
+                            checkout,
+                            ..
+                        } => working_changes_spans(*anchor, label, checkout),
                         Row::References { anchor, line } => {
                             let mut spans = view.history.continuation_spans(*anchor);
                             spans.extend(line.spans.iter().cloned());
@@ -3114,7 +3140,7 @@ fn draw_modal(
         Modal::CommitInfo(info) => {
             info.draw_with_hints(frame, &|s| view.bindings.footer(browser, view, s), hits)
         }
-        Modal::WorkingChanges(changes) => changes.dialog.draw_with_animation(frame, None, &hint),
+        Modal::WorkingChanges(changes) => changes.draw(frame, &hint),
         Modal::SessionInfo(info) => {
             info.dialog
                 .draw_with_animation(frame, Some(&view.activity_animation), &|s| {
@@ -4641,23 +4667,29 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
                     "Commit information"
                 },
             ));
-            entries.push((
-                GitSelectWorktree,
-                "Git",
-                "Enter",
-                if git_conversation.is_some() {
-                    "Open session"
-                } else if view
-                    .history
-                    .rows
-                    .get(view.history.selected)
-                    .is_some_and(|row| row.stash.is_some())
-                {
-                    "Describe saved stash"
-                } else {
-                    "Select worktree folder"
-                },
-            ));
+            if changes_selected {
+                if !view.git_details_focused {
+                    entries.push((CommitInfo, "Git", "Enter", "Open working changes"));
+                }
+            } else {
+                entries.push((
+                    GitSelectWorktree,
+                    "Git",
+                    "Enter",
+                    if git_conversation.is_some() {
+                        "Open session"
+                    } else if view
+                        .history
+                        .rows
+                        .get(view.history.selected)
+                        .is_some_and(|row| row.stash.is_some())
+                    {
+                        "Describe saved stash"
+                    } else {
+                        "Select worktree folder"
+                    },
+                ));
+            }
             entries.push((
                 CreateWorktree,
                 "Git",
@@ -4725,9 +4757,15 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
                 ]
             } else {
                 &[
-                    (KeyCode::Enter, "Enter", "Open file diff"),
-                    (KeyCode::Up, "↑ / k", "Previous file"),
-                    (KeyCode::Down, "↓ / j", "Next file"),
+                    (
+                        KeyCode::Enter,
+                        "Enter",
+                        "Toggle heading or open changed file",
+                    ),
+                    (KeyCode::Left, "←", "Collapse heading"),
+                    (KeyCode::Right, "→", "Expand heading"),
+                    (KeyCode::Up, "↑ / k", "Previous row"),
+                    (KeyCode::Down, "↓ / j", "Next row"),
                 ]
             }
         } else {
@@ -8480,6 +8518,9 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
         return Action::Continue;
     }
     if let Some(changes) = view.working_changes_dialog.as_mut() {
+        if changes.tree_key(key) {
+            return Action::Continue;
+        }
         if key.code == KeyCode::Char('r')
             && key.kind == KeyEventKind::Press
             && key.modifiers == KeyModifiers::NONE
@@ -9119,6 +9160,12 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
             KeyCode::Char('?') => Command::Help,
             _ if view.git_hidden || view.git_size_limited || view.folder_navigation.pending() => {
                 return Action::Continue;
+            }
+            KeyCode::Enter
+                if key.kind == KeyEventKind::Press
+                    && selected_working_changes(browser, view).is_some() =>
+            {
+                Command::CommitInfo
             }
             KeyCode::Enter if key.kind != KeyEventKind::Repeat => Command::GitSelectWorktree,
             KeyCode::Char('w') => Command::CreateWorktree,
@@ -11902,11 +11949,12 @@ mod cleanup_tests {
             ..repo.worktrees[1].clone()
         };
         repo.worktrees.push(detached);
-        for path in ["/repo", "/worktree", "/detached"] {
+        for (path, files) in [("/repo", 1), ("/worktree", 2), ("/detached", 1)] {
             browser.worktree_status.insert(
                 path.into(),
                 Ok(Counts {
-                    modified: 1,
+                    files,
+                    modified: files,
                     ..Counts::default()
                 }),
             );
@@ -11950,6 +11998,8 @@ mod cleanup_tests {
         assert!(worktree_unavailable(&browser, &view).is_some());
         press(&mut browser, &mut view, KeyCode::Enter);
         assert!(view.worktree_picker.is_none());
+        assert!(view.working_changes_dialog.is_some());
+        press(&mut browser, &mut view, KeyCode::Esc);
         press(&mut browser, &mut view, KeyCode::Char('f'));
         assert_eq!(selected_commit(&browser, &view).unwrap().1, "head");
         press(&mut browser, &mut view, KeyCode::End);
@@ -11978,14 +12028,14 @@ mod cleanup_tests {
                 .collect();
             let row = rendered
                 .iter()
-                .position(|line| line.contains("Working changes · worktree"))
+                .position(|line| line.contains("Working changes · worktree · 2 files"))
                 .unwrap();
             assert!(rendered[row - 2].contains("older"));
             assert!(rendered[row - 1].contains("[feature]"));
             assert!(rendered[row + 1].contains("Waiting session"));
             let detached_row = rendered
                 .iter()
-                .position(|line| line.contains("Working changes · detached"))
+                .position(|line| line.contains("Working changes · detached · 1 file"))
                 .unwrap();
             assert!(rendered[detached_row - 1].contains("[Detached HEAD] /detached"));
             let label_col = unicode_width::UnicodeWidthStr::width(

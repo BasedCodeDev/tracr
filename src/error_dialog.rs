@@ -204,35 +204,55 @@ impl ErrorDialog {
         animation: Option<&crate::activity_animation::ActivityAnimation>,
         hint: &dyn Fn(&str) -> String,
     ) {
+        self.draw_with_body(
+            frame,
+            hint,
+            if self.information { 80 } else { 76 },
+            None,
+            |frame, body| {
+                if let Some(content) = &self.content {
+                    self.scroll_limit.set(content.draw_with_animation(
+                        frame,
+                        body,
+                        self.scroll,
+                        animation,
+                    ));
+                } else {
+                    let text = if self.summary.is_empty() {
+                        self.body.clone()
+                    } else {
+                        format!("{}\n\n{}", self.summary, self.body)
+                    };
+                    self.scroll_limit
+                        .set(crate::modal::body(frame, body, text, self.scroll));
+                }
+            },
+        );
+    }
+
+    pub(crate) fn draw_with_body(
+        &self,
+        frame: &mut Frame<'_>,
+        hint: &dyn Fn(&str) -> String,
+        width: u16,
+        left_title: Option<&str>,
+        draw_body: impl FnOnce(&mut Frame<'_>, ratatui::layout::Rect),
+    ) {
         let area = frame.area();
         if area.width < 12 || area.height < 4 {
             frame.render_widget(Clear, area);
             frame.render_widget(Paragraph::new("tracr: enlarge terminal"), area);
             return;
         }
-        let inner = crate::modal::shell(
+        let inner = crate::modal::shell_with_right_title(
             frame,
-            &self.title,
-            if self.information { 80 } else { 76 },
+            left_title.unwrap_or(&self.title),
+            width,
             if self.information { 28 } else { 24 },
+            left_title.map(|_| (self.title.as_str(), ratatui::style::Style::default())),
         );
         let regions = crate::modal::regions(inner);
-        if let Some(content) = &self.content {
-            self.scroll_limit.set(content.draw_with_animation(
-                frame,
-                regions.body,
-                self.scroll,
-                animation,
-            ));
-        } else {
-            let text = if self.summary.is_empty() {
-                self.body.clone()
-            } else {
-                format!("{}\n\n{}", self.summary, self.body)
-            };
-            self.scroll_limit
-                .set(crate::modal::body(frame, regions.body, text, self.scroll));
-        }
+        draw_body(frame, regions.body);
         frame.render_widget(
             Paragraph::new(self.copy_status.as_deref().unwrap_or("")).wrap(Wrap { trim: false }),
             regions.status,
