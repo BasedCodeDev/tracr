@@ -376,7 +376,7 @@ mod tests {
     use super::*;
     #[tokio::test]
     async fn activity_inventory_tracks_branch_identity_and_merged_side_history() {
-        use git::BranchStatus::{MergedOrDefault, Open};
+        use git::BranchStatus::{Default, Merged, Open};
         use std::path::Path;
 
         fn git(path: &Path, args: &[&str]) {
@@ -425,29 +425,28 @@ mod tests {
             &primary,
             &["worktree", "add", "-qb", "main", linked.to_str().unwrap()],
         );
-        assert_eq!(states(&id).await, [Some(Open), Some(MergedOrDefault)]);
+        assert_eq!(states(&id).await, [Some(Open), Some(Default)]);
         git(&linked, &["commit", "--allow-empty", "-qm", "advance main"]);
-        assert_eq!(states(&id).await, [Some(Open), Some(MergedOrDefault)]);
+        assert_eq!(states(&id).await, [Some(Open), Some(Default)]);
         git(&primary, &["commit", "--allow-empty", "-qm", "side commit"]);
         git(&linked, &["merge", "--no-ff", "-qm", "integrate", "topic"]);
         std::fs::write(primary.join("untracked"), "dirty").unwrap();
-        assert_eq!(
-            states(&id).await,
-            [Some(MergedOrDefault), Some(MergedOrDefault)]
-        );
+        assert_eq!(states(&id).await, [Some(Merged), Some(Default)]);
         git(&primary, &["commit", "--allow-empty", "-qm", "reopen"]);
-        assert_eq!(states(&id).await, [Some(Open), Some(MergedOrDefault)]);
+        assert_eq!(states(&id).await, [Some(Open), Some(Default)]);
         git(&primary, &["merge", "--no-edit", "main"]);
         git(&linked, &["merge", "--ff-only", "topic"]);
-        assert_eq!(states(&id).await, [Some(Open), Some(MergedOrDefault)]);
+        assert_eq!(states(&id).await, [Some(Open), Some(Default)]);
         std::fs::write(primary.join("tracked"), "change").unwrap();
         git(&primary, &["add", "tracked"]);
         git(&primary, &["commit", "-qm", "to squash"]);
         git(&linked, &["merge", "--squash", "topic"]);
         git(&linked, &["commit", "-qm", "squash"]);
-        assert_eq!(states(&id).await, [Some(Open), Some(MergedOrDefault)]);
+        assert_eq!(states(&id).await, [Some(Open), Some(Default)]);
         git(&primary, &["checkout", "-q", "--detach"]);
-        assert_eq!(states(&id).await, [None, Some(MergedOrDefault)]);
+        assert_eq!(states(&id).await, [None, Some(Default)]);
+        git(&linked, &["branch", "-m", "master"]);
+        assert_eq!(states(&id).await, [None, Some(Default)]);
     }
 
     #[tokio::test]

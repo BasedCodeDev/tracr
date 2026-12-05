@@ -11,7 +11,8 @@ pub const WORKTREE_MARKER: &str = "◇ ";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BranchStatus {
     Open,
-    MergedOrDefault,
+    Default,
+    Merged,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -433,7 +434,7 @@ pub(crate) async fn classify_branches(repo: &mut Repository) {
             continue; // Unborn branch reported by worktree list.
         }
         worktree.branch_status = if branch == &main.reference {
-            (head == &main.tip).then_some(BranchStatus::MergedOrDefault)
+            (head == &main.tip).then_some(BranchStatus::Default)
         } else if main.ancestry.contains(head) {
             Some(BranchStatus::Open)
         } else {
@@ -443,7 +444,7 @@ pub(crate) async fn classify_branches(repo: &mut Repository) {
                 .ok()
                 .and_then(|out| out.status.code())
             {
-                Some(0) => Some(BranchStatus::MergedOrDefault),
+                Some(0) => Some(BranchStatus::Merged),
                 Some(1) => Some(BranchStatus::Open),
                 _ => None,
             }
