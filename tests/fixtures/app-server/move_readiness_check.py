@@ -24,7 +24,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-readiness-') as tmp:
     try:
         t.expect('Idle')
         assert resumes() == 0
-        t.workspace_tab('Folders');t.send(b'm');t.expect('Destination folder')
+        t.workspace_tab('Folders');t.action('Move folder');t.expect('Destination folder')
         t.wait(lambda:resumes()>0)
         t.expect('Close sessions still open in Codex.')
         data=json.loads(state.read_text());data['attached']=False;state.write_text(json.dumps(data))

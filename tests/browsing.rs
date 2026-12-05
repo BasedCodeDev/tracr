@@ -2226,8 +2226,14 @@ async fn focused_folder_ui_shows_scope_and_blocks_navigation_above_root() {
         KeyEvent::new(KeyCode::Char('f'), KeyModifiers::ALT),
     );
     assert!(browser.focus_root.is_none()); // Alt+F is no longer folder zoom.
-    let zoom = KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE);
-    handle_key(&mut browser, &mut view, zoom);
+    let choose_zoom = |browser: &mut Browser, view: &mut View, label: &str| {
+        handle_key(browser, view, KeyCode::Char('?').into());
+        for c in label.chars() {
+            handle_key(browser, view, KeyCode::Char(c).into());
+        }
+        handle_key(browser, view, KeyCode::Enter.into());
+    };
+    choose_zoom(&mut browser, &mut view, "Zoom into selected folder");
     assert!(browser.focus_root.is_some());
     for _ in 0..3 {
         handle_key(
@@ -2265,7 +2271,7 @@ async fn focused_folder_ui_shows_scope_and_blocks_navigation_above_root() {
     terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
     assert!(view.workspace_sessions);
     assert!(text(&terminal).contains("Folder search · New session in /focused/project"));
-    handle_key(&mut browser, &mut view, zoom);
+    handle_key(&mut browser, &mut view, KeyCode::Char('z').into());
     assert_eq!(view.search_query, "z");
     assert!(browser.focus_root.is_some()); // Dialog input must not toggle focus.
     view.terminals.get_mut().active = Some(7);
@@ -2286,10 +2292,10 @@ async fn focused_folder_ui_shows_scope_and_blocks_navigation_above_root() {
         KeyEvent::new(KeyCode::Left, KeyModifiers::ALT),
     );
     assert_eq!(view.focus, 0);
-    handle_key(&mut browser, &mut view, zoom);
+    choose_zoom(&mut browser, &mut view, "Zoom out of folder");
     assert!(browser.focus_root.is_none());
     terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
-    assert!(!text(&terminal).contains("Folders ·"));
+    assert!(text(&terminal).contains("Folders · Type to filter"));
 }
 
 #[tokio::test]

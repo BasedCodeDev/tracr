@@ -1,5 +1,6 @@
 """Exercise live folder-scoped queries, root search and result actions in Workspace."""
 import json
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -10,7 +11,7 @@ from pty_support import Terminal
 binary = str(Path(sys.argv[1]).resolve())
 with tempfile.TemporaryDirectory(prefix="tracr-workspace-search-") as directory:
     root = Path(directory)
-    first, other = root / "one", root / "two"
+    first, other = root / "one", root / "qJn"
     first.mkdir()
     other.mkdir()
     def session(i, folder, title):
@@ -19,7 +20,8 @@ with tempfile.TemporaryDirectory(prefix="tracr-workspace-search-") as directory:
     catalog = root / "catalog.json"
     catalog.write_text(json.dumps({"sessions": [
         session(1, first, "Alpha local"), session(2, first, "Second local"), session(3, other, "Alpha elsewhere")]}))
-    t = Terminal([binary, "browse", "--fixture", str(catalog), str(first)], start_tab='Folders')
+    t = Terminal([binary, "browse", "--fixture", str(catalog), str(first)],
+                 env={**os.environ, 'GIT_CEILING_DIRECTORIES': str(root)}, start_tab='Folders')
     try:
         t.expect_focus("Folders")
         def alt_hints():
@@ -51,6 +53,35 @@ with tempfile.TemporaryDirectory(prefix="tracr-workspace-search-") as directory:
                         and all(title in screen for title in present)
                         and all(title not in screen for title in absent))
             t.wait(matches)
+
+        # A session in a sibling workspace remains discoverable even when the tree
+        # is zoomed. The letter shortcuts all belong to the query in Folders.
+        t.action("Zoom into selected folder")
+        t.expect_focus("Folders · " + str(first))
+        t.send(b"Qjn")
+        t.expect("Folders · Filter: Qjn")
+        t.expect("> " + other.name)
+        t.expect("/" + other.name)
+        t.send(b"x")
+        t.expect("No matching projects")
+        t.send(b"\r")
+        t.expect("No matching projects")
+        t.send(b"\x7f")
+        t.wait(lambda: other.name in t.text() and "No matching projects" not in t.text())
+        t.send(b"\x1b")
+        t.wait(lambda: "Folders · Filter:" not in t.text())
+        t.expect_focus("Folders · " + str(first))
+        results(first, ["Alpha local", "Second local"], ["Alpha elsewhere"])
+
+        t.send(b"q")
+        t.expect("Folders · Filter: q")
+        t.send(b"jn")
+        t.expect("Folders · Filter: qjn")
+        t.expect("> " + other.name)
+        t.send(b"\r")
+        t.expect_focus("Folders · Type to filter")
+        results(other, ["Alpha elsewhere"], ["Alpha local", "Second local"])
+        t.send(b"\x1b[A")
 
         # Search is already visible beneath the focused tree on a fresh launch.
         results(first, ["Alpha local", "Second local"], ["Alpha elsewhere"])

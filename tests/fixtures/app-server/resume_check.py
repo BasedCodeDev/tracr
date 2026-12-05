@@ -102,7 +102,7 @@ for action in ('normal', 'nonzero', 'ctrl-c', 'sigterm', 'kill-timeout', 'reload
                     # listing is empty in this intentionally stale-inventory fixture.
                     os.write(master, b'\x02')
                     wait(lambda: 'Folder search' in screen.text())
-                os.write(master, b'q')
+                os.write(master, b'q' if action == 'normal' else b'\x03')
             wait(lambda: child.poll() is not None)
             assert child.returncode == (75 if action == 'reload' else 0), bytes(output)
             if action == 'reload':

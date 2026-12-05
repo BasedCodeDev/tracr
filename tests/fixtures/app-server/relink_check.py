@@ -72,7 +72,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-relink-ui-') as tmp:
     t=Terminal(command,env,start_tab='Folders')
     try:
         t.expect('unfinished relocation')
-        t.send(b'u');t.expect('Inspect/recover relocation')
+        t.action('Inspect/recover relocation');t.expect('Inspect/recover relocation')
         t.send(b'\r');t.expect('Session relinked and verified.')
         t.send(b'\x02');t.expect('Folder search')
         t.inspect('ID: session');t.expect_action('Inspect/recover relocation', False);t.finish()

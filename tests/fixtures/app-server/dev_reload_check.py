@@ -35,7 +35,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-reload-move-') as directory:
     try:
         terminal.inspect('ID: session')
         terminal.workspace_tab('Folders')
-        terminal.send(b'm')
+        terminal.action('Move folder')
         terminal.expect('Destination folder')
         terminal.send(b'\x1b[Z\x15' + str(destination).encode() + b'\r')
         terminal.wait(lambda: 'Enter confirms' in terminal.text() or '>[ Use this folder ]' in terminal.text())

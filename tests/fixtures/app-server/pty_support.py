@@ -292,7 +292,7 @@ class Terminal:
         self.send(b'i')
         self.wait(lambda: 'Session information' not in self.text())
     def finish(self):
-        self.send(b'q')
+        self.send(b'\x03')
         self.wait(lambda: self.child.poll() is not None)
         assert self.child.returncode == 0, self.text()[-2000:]
         assert termios.tcgetattr(self.slave) == self.original

@@ -91,7 +91,9 @@ os.execv(os.environ['GIT_TEST_REAL'], [os.environ['GIT_TEST_REAL'], *args])
                    GIT_TEST_GATE_EXPANSION='1' if action == 'progressive' else '0',
                    GIT_TEST_BLOCK=operation or '')
         size = (48, 119) if action in ('presentation', 'follow', 'progressive', 'expansion-quit') else (80, 240)
-        terminal = Terminal([binary, '--codex-home', str(home), '--codex-bin', str(executable), str(linked)],
+        config = home / 'config.toml'
+        config.write_text('[keybindings]\n"folder.expand" = ["F10"]\n"sessions.refresh" = ["r", "F11"]\n')
+        terminal = Terminal([binary, '--config', str(config), '--codex-home', str(home), '--codex-bin', str(executable), str(linked)],
                             env, start_tab=None, keep_project_prompt=True, size=size)
         try:
             terminal.expect('╭ Workspace')
@@ -101,8 +103,8 @@ os.execv(os.environ['GIT_TEST_REAL'], [os.environ['GIT_TEST_REAL'], *args])
                 terminal.expect('Create agent project?')
                 terminal.send(b'\x1b')
                 terminal.wait(lambda: 'Create agent project?' not in terminal.text())
-            # Starting without a session leaves Workspace over an empty terminal.
-            terminal.send(b'\x1b')
+            # Select Folders explicitly whether the setup prompt left the tree open or collapsed.
+            terminal.send(b'\x1b1')
             terminal.expect_focus('Folders')
             if operation != 'directory':
                 terminal.workspace_tab('Git')
@@ -140,7 +142,7 @@ os.execv(os.environ['GIT_TEST_REAL'], [os.environ['GIT_TEST_REAL'], *args])
                 terminal.expect('[HEAD] History 299')
                 terminal.expect(f'[{main_branch}]')
                 terminal.workspace_tab('Folders')
-                terminal.send(b'l\x1b[B')  # Expand the project and select its linked worktree.
+                terminal.send(b'\x1b[21~\x1b[B')  # Expand the project and select its linked worktree.
                 terminal.workspace_tab('Git')
                 terminal.expect('[HEAD] History 099')
                 terminal.expect('[◇ feature]')
@@ -236,12 +238,15 @@ os.execv(os.environ['GIT_TEST_REAL'], [os.environ['GIT_TEST_REAL'], *args])
                         terminal.workspace_tab('Git')
                     else:
                         terminal.workspace_tab('Folders')
-                        terminal.send(b'r')
+                        terminal.send(b'\x1b[23~')
                     terminal.wait(lambda: len(list(home.glob('pending-*'))) > len(pids))
-                terminal.send(b'q')
+                terminal.send(b'\x03')
             elif action == 'sigterm':
                 terminal.child.send_signal(signal.SIGTERM)
             else:
+                if action == 'q' and operation == 'directory':
+                    terminal.send(b'\x1b2')
+                    terminal.expect_focus('Search')
                 terminal.send(b'q' if action == 'q' else b'\x03')
             terminal.wait(lambda: terminal.child.poll() is not None)
             assert terminal.child.returncode == 0

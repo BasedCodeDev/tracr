@@ -17,7 +17,7 @@ def git(repo, *args):
 def open_form(terminal, text):
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
-        terminal.send(b"w")
+        terminal.send(b"\x1b[21~")
         try:
             terminal.wait(lambda: text in terminal.text(), timeout=.4)
             return
@@ -39,7 +39,9 @@ with tempfile.TemporaryDirectory(prefix="tracr-workspace-create-") as directory:
     shutil.copyfile(Path(__file__).with_name("fake.py"), fake)
     fake.chmod(0o755)
     homes = [root / "one", root / "two"]
-    args = [binary, "--codex-bin", str(fake)]
+    config = root / "config.toml"
+    config.write_text('[keybindings]\n"worktree.create" = ["F10"]\n')
+    args = [binary, "--config", str(config), "--codex-bin", str(fake)]
     for home in homes:
         home.mkdir()
         fixture_daemon(home)
