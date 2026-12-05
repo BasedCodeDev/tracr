@@ -2066,7 +2066,10 @@ pub(crate) mod tests {
             manager.wake_display_poll();
             assert!(manager.poll().0);
             let id = manager.open_terminals().next().unwrap().id;
-            assert_eq!(manager.terminal_focuses_elsewhere(id), expected);
+            assert_eq!(
+                manager.terminal_location(id) == crate::inline_terminal::SessionLocation::Elsewhere,
+                expected
+            );
         }
         server.join().unwrap();
     }
@@ -2118,12 +2121,18 @@ pub(crate) mod tests {
             assert_eq!(first.take_workspace_handoff(), None);
             second.wake_display_poll();
             second.poll();
-            assert!(second.terminal_focuses_elsewhere(terminal));
+            assert_eq!(
+                second.terminal_location(terminal),
+                crate::inline_terminal::SessionLocation::Elsewhere
+            );
             drop(first);
             first_worker.join().unwrap();
             second.wake_display_poll();
             assert!(second.poll().0);
-            assert!(!second.terminal_focuses_elsewhere(terminal));
+            assert_eq!(
+                second.terminal_location(terminal),
+                crate::inline_terminal::SessionLocation::Unmarked
+            );
             assert_eq!(
                 second.destination(terminal).unwrap(),
                 DestinationLookup::Absent

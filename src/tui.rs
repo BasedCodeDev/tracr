@@ -1,5 +1,6 @@
 use crate::activity_animation::{ActivityAnimation, IDLE_COLOR, WAITING_COLOR};
 use crate::browser::{Browser, Discovery, FolderFilter, FolderRow, safe_text};
+use crate::inline_terminal::SessionLocation;
 use crate::scrollbar;
 use crate::terminal_host::DisplayNotice;
 use crossterm::{
@@ -494,7 +495,7 @@ impl FolderChild {
 struct SessionTerminalRow {
     id: u64,
     title: String,
-    focuses_elsewhere: bool,
+    location: SessionLocation,
     status: Span<'static>,
 }
 
@@ -580,7 +581,7 @@ fn session_terminal_rows(
         .map(|terminal| SessionTerminalRow {
             id: terminal.id,
             title: terminals.display_title(terminal, browser),
-            focuses_elsewhere: terminals.terminal_focuses_elsewhere(terminal.id),
+            location: terminals.terminal_location(terminal.id),
             status: terminals.display_status(terminal, browser),
         })
         .collect()
@@ -2222,8 +2223,7 @@ fn git_session_status_span(status: crate::domain::RuntimeStatus) -> Span<'static
     )
 }
 
-fn pulsing_indicator(view: &View, symbol: &'static str) -> Span<'static> {
-    view.activity_animation.note_indicator();
+fn indicator_span(view: &View, symbol: &'static str) -> Span<'static> {
     let color = if view.terminal_background.is_some_and(light_background) {
         crate::activity_animation::VIOLET
     } else {
@@ -2232,13 +2232,18 @@ fn pulsing_indicator(view: &View, symbol: &'static str) -> Span<'static> {
     Span::styled(symbol, Style::default().fg(color))
 }
 
-fn session_indicator(view: &View, focuses_elsewhere: bool) -> [Span<'static>; 2] {
-    let arrow = if focuses_elsewhere {
-        pulsing_indicator(view, "↪")
-    } else {
-        Span::raw(" ")
+fn pulsing_indicator(view: &View, symbol: &'static str) -> Span<'static> {
+    view.activity_animation.note_indicator();
+    indicator_span(view, symbol)
+}
+
+fn session_indicator(view: &View, location: SessionLocation) -> [Span<'static>; 2] {
+    let marker = match location {
+        SessionLocation::Here => indicator_span(view, "▣"),
+        SessionLocation::Elsewhere => pulsing_indicator(view, "↪"),
+        SessionLocation::Unmarked => Span::raw(" "),
     };
-    [arrow, Span::raw(" ")]
+    [marker, Span::raw(" ")]
 }
 
 fn conversation_spans(
@@ -2279,7 +2284,7 @@ fn git_session_spans(
         view,
         view.terminals
             .borrow()
-            .session_focuses_elsewhere(&annotation.session.key),
+            .session_location(&annotation.session.key),
     ));
     spans.extend(conversation_spans(
         annotation.status,
@@ -3385,9 +3390,7 @@ impl OpenSessionPicker {
                     now,
                     session_indicator(
                         view,
-                        view.terminals
-                            .borrow()
-                            .session_focuses_elsewhere(&row.session.key),
+                        view.terminals.borrow().session_location(&row.session.key),
                     ),
                 )));
                 targets.push(Some(&row.session.key));
@@ -3589,11 +3592,11 @@ fn open_session_line(
     if !row.is_open && row.status == crate::domain::RuntimeStatus::Unknown {
         status.content = row.status.compact_label().into();
     }
-    let [arrow, gap] = indicator;
+    let [marker, gap] = indicator;
     let line = Line::from(vec![
         Span::raw("   "),
         Span::raw(prefix),
-        arrow,
+        marker,
         gap,
         status,
         title,
@@ -5634,12 +5637,7 @@ fn session_title(
     compact_status: bool,
 ) -> Line<'static> {
     session_label(
-        session_indicator(
-            view,
-            view.terminals
-                .borrow()
-                .session_focuses_elsewhere(&session.key),
-        ),
+        session_indicator(view, view.terminals.borrow().session_location(&session.key)),
         &safe_text(&session.title),
         session.archived,
         status,
@@ -5649,7 +5647,7 @@ fn session_title(
 }
 
 fn session_label(
-    [arrow, gap]: [Span<'static>; 2],
+    [marker, gap]: [Span<'static>; 2],
     title: &str,
     archived: bool,
     status: crate::domain::RuntimeStatus,
@@ -5661,7 +5659,7 @@ fn session_label(
     let width = width.saturating_sub(2);
     let Some(label) = status.label() else {
         return Line::from(vec![
-            arrow,
+            marker,
             gap,
             Span::styled(title, Style::default().add_modifier(Modifier::BOLD)),
         ]);
@@ -5696,7 +5694,7 @@ fn session_label(
     }
     let padding = usize::from(width).saturating_sub(clipped.width() + label.width());
     Line::from(vec![
-        arrow,
+        marker,
         gap,
         Span::styled(clipped, Style::default().add_modifier(Modifier::BOLD)),
         Span::raw(" ".repeat(padding)),
@@ -5789,7 +5787,7 @@ fn workspace_terminals(
         .map(|terminal| SessionTerminalRow {
             id: terminal.id,
             title: manager.display_title(terminal, browser),
-            focuses_elsewhere: manager.terminal_focuses_elsewhere(terminal.id),
+            location: manager.terminal_location(terminal.id),
             status: manager.display_status(terminal, browser),
         })
         .collect()
@@ -6153,12 +6151,12 @@ fn draw_search_body(
         })
         .collect();
     items.extend(terminals.iter().map(|t| {
-        let [arrow, gap] = session_indicator(view, t.focuses_elsewhere);
+        let [marker, gap] = session_indicator(view, t.location);
         let available = usize::from(title_width).saturating_sub(2 + t.status.width());
         let title = Span::raw(ellipsize(t.title.clone(), available.saturating_sub(1)));
         let padding = Span::raw(" ".repeat(available.saturating_sub(title.width())));
         ListItem::new(Line::from(vec![
-            arrow,
+            marker,
             gap,
             title,
             padding,
@@ -6558,7 +6556,7 @@ fn draw_pane_targets(
                     ..
                 } => folder_conversation_line(
                     prefix.to_owned(),
-                    session_indicator(view, view.terminals.borrow().session_focuses_elsewhere(key)),
+                    session_indicator(view, view.terminals.borrow().session_location(key)),
                     *status,
                     title,
                     family.count,
@@ -6802,8 +6800,7 @@ fn draw_pane_targets(
                         browser.runtime_status(&session.key),
                     )
                 };
-                let indicator =
-                    session_indicator(view, manager.session_focuses_elsewhere(&session.key));
+                let indicator = session_indicator(view, manager.session_location(&session.key));
                 let mut line = if family.in_family() {
                     let count = if family.group.count > 0 {
                         format!(" [{}]", family.group.count)
@@ -6811,10 +6808,10 @@ fn draw_pane_targets(
                         String::new()
                     };
                     let archived = if session.archived { "[archived] " } else { "" };
-                    let [arrow, gap] = indicator;
+                    let [marker, gap] = indicator;
                     graph_viewport(
                         vec![
-                            arrow,
+                            marker,
                             gap,
                             git_session_status_span(status),
                             Span::raw(format!(" · {archived}")),
@@ -6854,13 +6851,14 @@ fn draw_pane_targets(
                     ListItem::new(vec![
                         title_line(s, *family).0,
                         {
-                            let mut metadata = if manager.session_focuses_elsewhere(&s.key) {
-                                Line::from("Open elsewhere · Enter → Open · Del → Stop")
-                            } else if manager.owns(&s.key) {
-                                Line::from("Open here · Enter → Open · Del → Stop")
-                            } else {
-                                session_metadata(browser, s, now)
-                            };
+                            let mut metadata =
+                                if manager.session_location(&s.key) == SessionLocation::Elsewhere {
+                                    Line::from("Open elsewhere · Enter → Open · Del → Stop")
+                                } else if manager.owns(&s.key) {
+                                    Line::from("Open here · Enter → Open · Del → Stop")
+                                } else {
+                                    session_metadata(browser, s, now)
+                                };
                             if family.in_family() {
                                 metadata
                                     .spans
@@ -6872,10 +6870,10 @@ fn draw_pane_targets(
                     ])
                 })
                 .chain(terminals.iter().map(|terminal| {
-                    let [arrow, gap] = session_indicator(view, terminal.focuses_elsewhere);
+                    let [marker, gap] = session_indicator(view, terminal.location);
                     ListItem::new(vec![
                         Line::from(vec![
-                            arrow,
+                            marker,
                             gap,
                             Span::styled(
                                 terminal.title.clone(),
