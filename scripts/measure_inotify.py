@@ -184,6 +184,8 @@ def run(binary, root, count, seconds):
         first.expect('other initial')
         settle()
         snapshot('switched_first')
+        second.finish()
+        snapshot('closed_second')
         mark = calls.stat().st_size
         (linked / 'src/tracked').write_text('edited while viewing other project\n')
         settle()
@@ -191,8 +193,6 @@ def run(binary, root, count, seconds):
             stream.seek(mark)
             report['inactive_linked_status_probes'] = sum(
                 os.fsencode(linked) + b' status ' in line for line in stream)
-        second.finish()
-        snapshot('closed_second')
         # Remove the disposable checkout with its deliberate edit and build artifacts.
         git(repo, 'worktree', 'remove', '--force', linked)
         settle()
