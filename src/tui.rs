@@ -10579,6 +10579,16 @@ pub async fn run_with_browser_settings(
                         view.stop_rows.update((stop.session, StopStatus::Stopped));
                         discovery.refresh_after_stop(&mut browser, &keys);
                     }
+                    Ok(crate::session_release_ui::SingleOutcome::Partial { released, still_loaded }) => {
+                        view.stop_rows.clear_progress();
+                        let summary = if released.is_empty() && still_loaded == 1 {
+                            "Still loaded".to_owned()
+                        } else {
+                            format!("{} stopped, {still_loaded} still loaded", released.len())
+                        };
+                        view.stop_rows.update((stop.session, StopStatus::Failed(summary)));
+                        if !released.is_empty() { discovery.refresh_after_stop(&mut browser, &released); }
+                    }
                     Ok(crate::session_release_ui::SingleOutcome::Review(state, target, plan)) => {
                         view.stop_rows.clear_progress();
                         view.select_dialog_area(owner);

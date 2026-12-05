@@ -510,7 +510,9 @@ Activity covers the session’s terminal.
 
 Stopping a parent includes its idle child agents, even when the parent is already
 unloaded. The parent row names the child being stopped, and each child shows its own
-progress and outcome. If a child is running, waiting for input, or has background
+progress and outcome. If an idle child stays loaded, Stop continues with the other
+verified idle children and reports how many stopped. Each release is attempted once.
+If a child is running, waiting for input, or has background
 commands, Tracr names the child and leaves the family open. Select that child directly
 to authorize stopping its work. Saved conversations remain available after Stop.
 

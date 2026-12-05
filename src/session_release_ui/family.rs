@@ -59,6 +59,10 @@ impl StopPlan {
 
 pub(crate) enum SingleOutcome {
     Stopped(Vec<SessionKey>),
+    Partial {
+        released: Vec<SessionKey>,
+        still_loaded: usize,
+    },
     Review(PathBuf, Box<SessionTarget>, StopPlan),
 }
 
@@ -528,6 +532,8 @@ pub(super) async fn stop(
     reviewed
         .members
         .sort_by_key(|member| (member.session.key == target.session.key, !member.agent));
+    let mut retained = BTreeSet::new();
+    let mut released = Vec::new();
     for member in &reviewed.members {
         if reviewed.members.len() > 1 {
             verify_remaining(&target, terminals, &reviewed, &remaining, reporter).await?;
@@ -538,26 +544,73 @@ pub(super) async fn stop(
             session: member.session.clone(),
             source: target.source.clone(),
         };
-        match codex_release::inspect_live_work(binary, &source, &session.session).await? {
-            LiveWork::Unloaded => checked_outcome(passive_release_result(&session).await)?,
-            LiveWork::Idle(commands) if commands.is_empty() => checked_outcome(
-                codex_release::release_session_idle(binary, &source, &session.session, true).await,
-            )
-            .map_err(|e| format!("{name}: {e}"))?,
+        let outcome = match codex_release::inspect_live_work(binary, &source, &session.session)
+            .await?
+        {
+            LiveWork::Unloaded => passive_release_result(&session).await,
+            LiveWork::Idle(commands) if commands.is_empty() => {
+                codex_release::release_session_idle(binary, &source, &session.session, true).await
+            }
             _ => return Err(format!("{name} changed before release.")),
+        };
+        if matches!(outcome, Ok(ReleaseOutcome::StillLoaded)) {
+            reporter.fail("Still loaded");
+            retained.insert(member.session.key.clone());
+            continue;
+        }
+        checked_outcome(outcome).map_err(|error| format!("{name}: {error}"))?;
+        if member.loaded {
+            released.push(member.session.key.clone());
         }
         reporter.stopped(&member.session);
         completed.push(format!("Stopped {name}."));
     }
     if reviewed.members.len() > 1 {
         let remaining = plan(&target, terminals, reporter).await?;
-        if let Some(member) = remaining.members.iter().find(|m| m.loaded) {
+        if let Some(member) = remaining
+            .members
+            .iter()
+            .find(|m| m.loaded && !retained.contains(&m.session.key))
+        {
             reporter.current = Some(member.session.clone());
             return Err(format!(
                 "{} is still open. Review the family again.",
                 safe_text(&member.session.title)
             ));
         }
+        // A client can disconnect while its siblings are stopping. Verify that
+        // outcome without issuing a second release request.
+        for member in &reviewed.members {
+            let key = &member.session.key;
+            if !retained.contains(key)
+                || remaining
+                    .members
+                    .iter()
+                    .any(|m| m.loaded && &m.session.key == key)
+            {
+                continue;
+            }
+            let session = SessionTarget {
+                session: member.session.clone(),
+                source: target.source.clone(),
+            };
+            if matches!(
+                passive_release_result(&session).await?,
+                ReleaseOutcome::AlreadyUnloaded
+            ) {
+                retained.remove(key);
+                if member.loaded {
+                    released.push(key.clone());
+                }
+                reporter.stopped(&member.session);
+            }
+        }
+    }
+    if !retained.is_empty() {
+        return Ok(SingleOutcome::Partial {
+            released,
+            still_loaded: retained.len(),
+        });
     }
     Ok(SingleOutcome::Stopped(keys))
 }
