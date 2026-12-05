@@ -68,7 +68,7 @@ for action in ('normal', 'nonzero', 'ctrl-c', 'sigterm', 'kill-timeout', 'reload
                 os.write(master,b'\x1b[F')
                 wait(lambda: 'Session ID second' in screen.text())
                 os.write(master,b'i')
-                wait(lambda: 'Session information' not in screen.text())
+                wait(lambda: 'Session folder changed' not in screen.text())
                 session_id = 'second'
             os.write(master, b'\r')
             wait(lambda: (home / 'launch.json').exists())

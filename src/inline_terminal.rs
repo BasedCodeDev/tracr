@@ -409,6 +409,13 @@ impl Drop for Session {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SessionLocation {
+    Here,
+    Elsewhere,
+    Unmarked,
+}
+
 #[derive(Default)]
 pub struct Manager {
     sessions: Vec<Session>,
@@ -529,15 +536,31 @@ impl Manager {
             .collect()
     }
 
-    pub(crate) fn terminal_focuses_elsewhere(&self, id: u64) -> bool {
-        self.focus_elsewhere.contains(&id)
+    pub(crate) fn displayed_terminal(&self) -> Option<u64> {
+        self.active.filter(|_| self.visible)
     }
 
-    pub(crate) fn session_focuses_elsewhere(&self, key: &SessionKey) -> bool {
-        !self.focus_elsewhere.is_empty()
+    pub(crate) fn terminal_location(&self, id: u64) -> SessionLocation {
+        if self.displayed_terminal() == Some(id)
             && self
-                .hosted_session_id(key)
-                .is_some_and(|id| self.terminal_focuses_elsewhere(id))
+                .sessions
+                .iter()
+                .any(|s| s.id == id && s.writable() && !s.is_closing())
+        {
+            SessionLocation::Here
+        } else if self.focus_elsewhere.contains(&id) {
+            SessionLocation::Elsewhere
+        } else {
+            SessionLocation::Unmarked
+        }
+    }
+
+    pub(crate) fn session_location(&self, key: &SessionKey) -> SessionLocation {
+        if self.displayed_terminal().is_none() && self.focus_elsewhere.is_empty() {
+            return SessionLocation::Unmarked;
+        }
+        self.hosted_session_id(key)
+            .map_or(SessionLocation::Unmarked, |id| self.terminal_location(id))
     }
 
     pub(crate) fn hosted_session_id(&self, key: &SessionKey) -> Option<u64> {

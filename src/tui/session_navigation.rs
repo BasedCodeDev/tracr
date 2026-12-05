@@ -149,7 +149,7 @@ pub(super) fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
         1 => "Search",
         _ => "Git",
     };
-    let source = terminals.swap_source(manager_display_with(&terminals));
+    let source = terminals.swap_source(terminals.displayed_terminal());
     [
         Some((Command::MoveToSession(id), "Move to")),
         source.map(|source| (Command::SwapSession(id, source), "Swap Here")),
@@ -326,11 +326,7 @@ pub(super) fn launch(
 }
 
 pub(super) fn manager_display(view: &View) -> Option<u64> {
-    manager_display_with(&view.terminals.borrow())
-}
-
-fn manager_display_with(terminals: &Manager) -> Option<u64> {
-    terminals.active.filter(|_| terminals.visible)
+    view.terminals.borrow().displayed_terminal()
 }
 
 pub(super) fn swap(view: &mut View, source: SwapSource, destination: Destination) {
@@ -537,6 +533,7 @@ pub(super) fn handle_jump_failure(browser: &mut Browser, view: &mut View, key: K
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use crate::inline_terminal::SessionLocation::{Elsewhere, Here, Unmarked};
     use crate::{domain::LaunchCommand, terminal_host::tests::with_test_views};
     use crossterm::event::Event;
 
@@ -585,14 +582,15 @@ pub(super) mod tests {
         let (_, history) = crate::git_sessions::tests::fixture().await;
         paired_session(|browser, view, owner, _, id, key| {
             view.history = history;
+            view.drawer_open = true;
             let mut columns = std::collections::BTreeMap::new();
-            let mut assert_row = |view: &View, marked: bool| {
+            let mut assert_row = |view: &View, slot: &str| {
                 use ratatui::style::Color;
                 let color = match view.terminal_background {
                     Some([255, 255, 255]) => Color::Rgb(112, 70, 173),
                     _ => Color::Rgb(190, 160, 255),
                 };
-                let slot = if marked { "↪ " } else { "  " };
+                let marked = slot != "  ";
                 let mut display =
                     ratatui::Terminal::new(ratatui::backend::TestBackend::new(88, 24)).unwrap();
                 let session = browser.saved_session(&key).unwrap();
@@ -682,14 +680,15 @@ pub(super) mod tests {
                 assert_eq!(
                     line.spans
                         .iter()
-                        .any(|span| span.content == "↪" && span.style.fg == Some(color)),
+                        .any(|span| span.content == slot.trim_end() && span.style.fg == Some(color)),
                     marked
                 );
             };
-            assert!(!owner.session_focuses_elsewhere(&key));
+            owner.visible = true;
+            assert_eq!(owner.session_location(&key), Here);
             for background in [None, Some([24; 3]), Some([255; 3])] {
                 view.terminal_background = background;
-                assert_row(view, true);
+                assert_row(view, "↪ ");
             }
             for (displayed, registered, expected) in [
                 (None, true, false),
@@ -703,12 +702,22 @@ pub(super) mod tests {
                 let manager = view.terminals.get_mut();
                 manager.wake_display_poll();
                 let (changed, _) = manager.poll();
-                assert_eq!(manager.session_focuses_elsewhere(&key), expected);
+                assert_eq!(
+                    manager.session_location(&key),
+                    if expected { Elsewhere } else { Unmarked }
+                );
                 if displayed.is_none() || expected {
                     assert!(changed);
                 }
-                assert_row(view, expected);
+                assert_row(view, if expected { "↪ " } else { "  " });
             }
+
+            let spectator = view.terminals.get_mut();
+            spectator
+                .spectate(NavigationTarget::new(id, Some(&key)))
+                .unwrap();
+            spectator.visible = true;
+            assert_row(view, "↪ ");
 
             // Without a platform registration, ordinary activation takes control here.
             owner.register_view(None).unwrap();
@@ -727,12 +736,22 @@ pub(super) mod tests {
             other.poll();
             owner.wake_display_poll();
             owner.poll();
-            assert!(owner.session_focuses_elsewhere(&key));
-            assert!(!other.session_focuses_elsewhere(&key));
-            assert!(!owner.session_focuses_elsewhere(&SessionKey {
-                native_id: "saved-only".into(),
-                ..key
-            }));
+            assert_eq!(owner.session_location(&key), Elsewhere);
+            other.visible = true;
+            assert_eq!(other.session_location(&key), Here);
+            assert_eq!(
+                owner.session_location(&SessionKey {
+                    native_id: "saved-only".into(),
+                    ..key.clone()
+                }),
+                Unmarked
+            );
+            for background in [Some([24; 3]), Some([255; 3])] {
+                view.terminal_background = background;
+                assert_row(view, "▣ ");
+            }
+            view.terminals.get_mut().visible = false;
+            assert_row(view, "  ");
         });
     }
 
@@ -745,8 +764,28 @@ pub(super) mod tests {
             view.selected_session_terminal = Some(raw_id);
             view.terminal_background = Some([255; 3]);
             let mut columns = std::collections::BTreeMap::new();
-            for displayed in [raw_id, session_id] {
-                owner.publish_display(Some(displayed)).unwrap();
+            for (displayed, local, selected, glyph) in [
+                (raw_id, false, true, "↪"),
+                (session_id, false, true, " "),
+                (raw_id, true, true, "▣"),
+                (raw_id, true, false, "▣"),
+                (session_id, true, true, " "),
+            ] {
+                if local {
+                    owner.publish_display(None).unwrap();
+                    let manager = view.terminals.get_mut();
+                    assert!(
+                        manager
+                            .open_existing(NavigationTarget::new(displayed, None), false)
+                            .unwrap()
+                            .is_none()
+                    );
+                    manager.visible = true;
+                    manager.publish_display(Some(displayed)).unwrap();
+                } else {
+                    owner.publish_display(Some(displayed)).unwrap();
+                }
+                view.selected_session_terminal = selected.then_some(raw_id);
                 view.terminals.get_mut().wake_display_poll();
                 view.terminals.get_mut().poll();
                 for surface in ["Sessions", "Search"] {
@@ -782,9 +821,10 @@ pub(super) mod tests {
                         .unwrap_or_else(|| panic!("missing raw terminal in {surface}"));
                     let line: String = cells.iter().map(|c| c.symbol()).collect();
                     let prefix = line.split_once(title).unwrap().0;
-                    let marked = displayed == raw_id;
+                    let marked = glyph != " ";
+                    let selection = if selected { "> " } else { "  " };
                     assert!(
-                        prefix.ends_with(if marked { "> ↪ " } else { ">   " }),
+                        prefix.ends_with(&format!("{selection}{glyph} ")),
                         "{surface}: {line}"
                     );
                     let x = unicode_width::UnicodeWidthStr::width(prefix);

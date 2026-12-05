@@ -313,6 +313,7 @@ mod tests {
                 (0, "↪", base, true),
                 (520, "⑂", peak, true),
                 (1040, "↪", base, true),
+                (1560, "▣", base, false),
                 (2500, "x", base, false),
             ] {
                 terminal
