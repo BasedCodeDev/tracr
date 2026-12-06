@@ -496,16 +496,35 @@ tracr tries to release detached idle sessions while the folder-move dialog is
 open and after you confirm an individual relink. Sessions still attached to another client remain protected;
 close that client and retry. Running or waiting sessions cannot be moved. Session details explain availability.
 
-With an open session selected in Folders, Git, Search, or the **Activity panel**, press **Del** to review stopping it. In Git, Search and the picker,
-**x** and **Shift+U** also open this review. The panel action menus offer
-**Stop session…**.
-Choose **Stop sessions…** from Actions on a folder header to review stopping the open sessions in
-that folder and its displayed descendants. Saved conversations stay in folder
-history and return to the open lists when reopened.
+With an open session selected in Folders, Git, Search, or the **Activity panel**, press
+**Del**, **x**, or **Shift+U**, or choose **Stop session** from Actions. This action
+authorizes Tracr to interrupt its active turn, stop its background commands, and close its
+Tracr-managed terminal as needed.
 
-Tracr checks for ongoing work and asks before interrupting active turns,
-stopping background commands, or stopping related chats. If another Codex
-client still has the session open, it stays in the list.
+In Activity and Workspace, the current Stop step replaces the status to the left of
+the session title. You can move to another session while the stop runs. Activity
+briefly shows **Stopped** on that row after a successful stop. When the row disappears,
+Activity keeps your selection or, if you were on that row, selects the session immediately
+above it. Removing the first row selects the session below it. This also works when
+Activity covers the session’s terminal.
+
+Stopping a parent includes its idle child agents, even when the parent is already
+unloaded. The parent row names the child being stopped, and each child shows its own
+progress and outcome. If an idle child stays loaded, Stop continues with the other
+verified idle children and reports how many stopped. Each release is attempted once.
+If a child is running, waiting for input, or has background
+commands, Tracr names the child and leaves the family open. Select that child directly
+to authorize stopping its work. Saved conversations remain available after Stop.
+
+If closing a terminal also requires closing other chats, Tracr lists those chats and
+the work that would be interrupted. Choose **Stop both chats** or **Stop all N chats**
+to approve the listed group, or cancel to keep them running. If the group or its work
+changes, review the updated list before confirming. A chat in its own terminal can
+be stopped independently. If Tracr cannot complete a stop, the affected row shows the reason.
+
+Choose **Stop sessions…** from Actions on a folder header to review stopping the open
+sessions in that folder and its displayed descendants. Saved conversations stay in folder
+history and return to the open lists when reopened.
 
 The footer reports when the shared daemon is unavailable and retries every five
 seconds. Sessions with no verifiable runtime state may show **Status unknown**.
@@ -684,9 +703,7 @@ choose how to proceed.
 - **Swap Here** exchanges the sessions in the two views, including input
   control. A session behind Workspace, the Activity panel, or its Actions menu counts. From an empty
   view, the other view returns to its session list. The views stay in place
-  and the sessions keep their scrollback and pending agent approvals. A pending **Stop session**
-  confirmation also moves with its session. The session keeps running until
-  you confirm **Stop** in the receiving view.
+  and the sessions keep their scrollback and pending agent approvals.
 - **Spectate here** opens a read-only view for watching, scrolling, and
   copying. Enter leaves input with the controlling view. **Swap Here** can
   take control from an empty view or exchange another controlled session.
@@ -706,8 +723,8 @@ scratchpads, named Herdr servers, multiple attached Herdr clients, and remote
 Herdr clients are outside this scope.
 
 Quitting Tracr keeps its sessions open in a per-user background process.
-Use Folders, Git, or **O** in a new Tracr window to return to them. Selecting
-**Stop session** ends the running session after review. Exiting Codex also
+Use Folders, Git, or **O** in a new Tracr window to return to them. Choosing
+**Stop session** ends the selected session. Exiting Codex also
 returns its folder to the session list. Open sessions last as long as their
 background process runs.
 

@@ -140,6 +140,7 @@ struct Pty {
 }
 
 struct Remote {
+    group_pid: Option<u32>,
     client: host::Shared,
     control: Option<u64>,
     cursor: Option<host::ViewCursor>,
@@ -161,6 +162,7 @@ pub(crate) struct Session {
     waiting_sequence: u64,
     pub(crate) title: String,
     title_thread: Option<titles::Thread>,
+    observed_threads: Vec<titles::Thread>,
     conversation_revision: u64,
     tracks_title: bool,
     switched_conversation: bool,
@@ -443,6 +445,8 @@ pub struct Manager {
 }
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub(crate) struct DiscardTerminal {
+    #[serde(default)]
+    pub(crate) group_pid: Option<u32>,
     pub(crate) id: u64,
     pub(crate) title: String,
     #[serde(with = "host::path_codec")]
@@ -698,6 +702,18 @@ impl Manager {
         })
     }
 
+    pub(crate) fn stop_terminals(
+        &self,
+    ) -> Vec<(SessionKey, Vec<DiscardTerminal>, Vec<titles::Thread>)> {
+        self.open_terminals()
+            .filter_map(|terminal| {
+                let key = self.conversation_key(terminal)?.clone();
+                let terminals = self.discard_terminals(|other| other.id == terminal.id);
+                Some((key, terminals, terminal.observed_threads.clone()))
+            })
+            .collect()
+    }
+
     pub(crate) fn session_terminals(&self, key: &SessionKey) -> Vec<DiscardTerminal> {
         self.discard_terminals(|session| self.conversation_key(session) == Some(key))
     }
@@ -707,6 +723,7 @@ impl Manager {
             .iter()
             .filter(|session| matches(session))
             .map(|session| DiscardTerminal {
+                group_pid: session.pid.or_else(|| session.remote.as_ref()?.group_pid),
                 id: session.id,
                 title: session.title.clone(),
                 folder: session.folder.clone(),
@@ -1038,6 +1055,7 @@ impl Manager {
             waiting_sequence: 0,
             title,
             title_thread: None,
+            observed_threads: Vec::new(),
             conversation_revision: 0,
             tracks_title: title_source.is_some(),
             switched_conversation: false,
@@ -1149,6 +1167,11 @@ impl Manager {
                             }
                             // After an in-terminal switch, attach through the terminal ID.
                             s.switched_conversation |= leaves_launch;
+                            if let Some(thread) = &observed
+                                && !s.observed_threads.contains(thread)
+                            {
+                                s.observed_threads.push(thread.clone());
+                            }
                             s.title_thread = observed;
                         }
                     }

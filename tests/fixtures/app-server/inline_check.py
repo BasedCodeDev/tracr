@@ -5,11 +5,12 @@ from pathlib import Path
 import shutil
 import sys
 import tempfile
-from pty_support import Terminal
+from pty_support import Terminal, fixture_daemon
 
 binary = str(Path(sys.argv[1]).resolve())
 with tempfile.TemporaryDirectory(prefix='tracr-inline-') as directory:
     home = Path(directory)
+    fixture_daemon(home)
     executable = home / 'fake'
     shutil.copyfile(Path(__file__).with_name('fake.py'), executable)
     executable.chmod(0o755)
@@ -115,11 +116,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-inline-') as directory:
         terminal.expect_focus('Search')
         terminal.send(b'\x1b~')
         terminal.expect('Activity panel (2)')
-        terminal.send(b'\x1b[3~')
-        terminal.expect('Stop the selected Codex sessions?')
-        terminal.send(b'\x1b')
-        terminal.wait(lambda: 'Stop the selected Codex sessions?' not in terminal.text())
-        terminal.expect('Activity panel (2)')
+        terminal.expect_action('Stop session')
         for launch in (first, second): os.kill(launch['pid'], 0)
         terminal.select_open_session('Task second')
         terminal.send(b'\r')

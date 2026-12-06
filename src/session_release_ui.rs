@@ -27,6 +27,9 @@ use tokio::{
     task::JoinHandle,
 };
 
+mod family;
+pub(crate) use family::{SingleOutcome, StopPlan};
+
 const REVIEW_BUTTONS: [Button<Action>; 2] = [
     Button {
         action: Action::CloseSessionRelease,
@@ -141,7 +144,16 @@ struct CloseCandidate {
     terminals: Vec<DiscardTerminal>,
 }
 
+struct CloseSnapshot {
+    home: PathBuf,
+    scoped: family::TerminalSnapshot,
+    keys: Vec<SessionKey>,
+    single_chat: bool,
+    groups: Vec<crate::terminal_host::ReviewedProcess>,
+}
+
 struct CloseRequest {
+    snapshot: Option<CloseSnapshot>,
     candidate: CloseCandidate,
     reply: oneshot::Sender<Result<(), String>>,
 }
@@ -156,6 +168,7 @@ pub struct Modal {
     state: PathBuf,
     targets: Vec<SessionTarget>,
     folder: bool,
+    group: Option<StopPlan>,
     page: Page,
     close_review: Option<(CachedBody, &'static str)>,
     focus: usize,
@@ -163,8 +176,7 @@ pub struct Modal {
     scroll_limit: Cell<u16>,
     status: String,
     progress: mpsc::UnboundedReceiver<String>,
-    close_requests: mpsc::UnboundedReceiver<CloseRequest>,
-    closing: Option<Closing>,
+    closer: TerminalCloser,
     task: Option<JoinHandle<Result<Vec<Attempt>, String>>>,
 }
 
@@ -179,6 +191,7 @@ impl Modal {
             state,
             targets,
             folder,
+            group: None,
             page: Page::Review(CachedBody::new(body)),
             close_review: None,
             focus: 0,
@@ -186,14 +199,33 @@ impl Modal {
             scroll_limit: Cell::new(0),
             status: String::new(),
             progress: mpsc::unbounded_channel().1,
-            close_requests: mpsc::unbounded_channel().1,
-            closing: None,
+            closer: TerminalCloser::new(),
             task: None,
         }
     }
 
+    pub(crate) fn group_review(state: PathBuf, target: SessionTarget, plan: StopPlan) -> Self {
+        let mut modal = Self::new(state, vec![target], false);
+        modal.page = Page::Review(CachedBody::new(plan.description()));
+        modal.group = Some(plan);
+        modal
+    }
+
+    pub(crate) fn group_choice(&self) -> Option<(PathBuf, SessionTarget, StopPlan)> {
+        Some((
+            self.state.clone(),
+            self.targets.first()?.clone(),
+            self.group.clone()?,
+        ))
+    }
+
+    pub(crate) fn state_dir(&self) -> &std::path::Path {
+        &self.state
+    }
+
     pub(crate) fn pending_target(&self) -> Option<&SessionTarget> {
         (!self.folder
+            && self.group.is_none()
             && self.targets.len() == 1
             && matches!(self.page, Page::Review(_))
             && self.task.is_none())
@@ -318,7 +350,17 @@ impl Modal {
             .set(body.draw(frame, regions.body, self.scroll));
         modal::static_body(frame, regions.status, &self.status);
         if !self.executing() {
-            modal::buttons(frame, regions.actions, &buttons, Some(self.focus));
+            if let Some(group) = &self.group {
+                modal::buttons_with_labels(
+                    frame,
+                    regions.actions,
+                    &buttons,
+                    Some(self.focus),
+                    &["Cancel", &group.label()],
+                );
+            } else {
+                modal::buttons(frame, regions.actions, &buttons, Some(self.focus));
+            }
             frame.render_widget(
                 Paragraph::new(hint("Tab selects · Enter activates · Esc cancels")),
                 regions.hints,
@@ -460,7 +502,7 @@ impl Modal {
         let (progress, receiver) = mpsc::unbounded_channel();
         self.progress = receiver;
         let (requests, receiver) = mpsc::unbounded_channel();
-        self.close_requests = receiver;
+        self.closer.close_requests = receiver;
         self.status = "Checking the reviewed work…".into();
         self.task = Some(tokio::spawn(async move {
             let _lock = crate::folder_move::lock(&state)?;
@@ -550,71 +592,11 @@ impl Modal {
     }
 
     pub(crate) fn tracks_terminal(&self, id: u64) -> bool {
-        self.closing
-            .as_ref()
-            .is_some_and(|closing| closing.remaining.contains(&id))
+        self.closer.tracks_terminal(id)
     }
 
     pub(crate) fn poll_terminals(&mut self, manager: &mut Manager, exits: &[ExitNotice]) {
-        if let Some(closing) = self.closing.as_mut() {
-            let unverified = exits
-                .iter()
-                .any(|exit| closing.remaining.contains(&exit.id) && !exit.exit_verified);
-            closing.remaining.retain(|id| {
-                !exits
-                    .iter()
-                    .any(|exit| exit.id == *id && exit.exit_verified)
-            });
-            if closing.reply.is_closed() || unverified || closing.remaining.is_empty() {
-                let closing = self.closing.take().expect("closing terminals");
-                let result = if unverified {
-                    Err("Tracr could not verify that the session stopped.".into())
-                } else if !manager.session_terminals(&closing.key).is_empty() {
-                    Err("Another client opened during the stop operation. Review the session again.".into())
-                } else {
-                    Ok(())
-                };
-                let _ = closing.reply.send(result);
-            }
-        }
-        if self.closing.is_none()
-            && let Ok(request) = self.close_requests.try_recv()
-            && !request.reply.is_closed()
-        {
-            self.close(request, manager);
-        }
-    }
-
-    fn close(&mut self, request: CloseRequest, manager: &mut Manager) {
-        let CloseRequest {
-            candidate: CloseCandidate { key, terminals },
-            reply,
-        } = request;
-        let current = manager.session_terminals(&key);
-        if current.len() != terminals.len()
-            || !current.iter().all(|terminal| terminals.contains(terminal))
-        {
-            let _ = reply.send(Err("The open session changed. Review it again.".into()));
-            return;
-        }
-        match manager.close_session_terminals(&key, &terminals) {
-            Ok(closing)
-                if closing.len() == terminals.len()
-                    && closing.iter().all(|terminal| terminals.contains(terminal)) =>
-            {
-                self.closing = Some(Closing {
-                    key,
-                    remaining: closing.into_iter().map(|terminal| terminal.id).collect(),
-                    reply,
-                });
-            }
-            _ => {
-                let _ = reply.send(Err(
-                    "The open session changed or Tracr could not request a stop. Review it again."
-                        .into(),
-                ));
-            }
-        }
+        self.closer.poll_terminals(manager, exits);
     }
 
     pub(crate) fn executing(&self) -> bool {
@@ -665,6 +647,250 @@ impl Modal {
             next,
         }));
         true
+    }
+}
+
+struct TerminalCloser {
+    close_requests: mpsc::UnboundedReceiver<CloseRequest>,
+    closing: Option<Closing>,
+}
+
+impl TerminalCloser {
+    fn new() -> Self {
+        Self {
+            close_requests: mpsc::unbounded_channel().1,
+            closing: None,
+        }
+    }
+
+    pub(crate) fn tracks_terminal(&self, id: u64) -> bool {
+        self.closing
+            .as_ref()
+            .is_some_and(|closing| closing.remaining.contains(&id))
+    }
+
+    pub(crate) fn poll_terminals(&mut self, manager: &mut Manager, exits: &[ExitNotice]) {
+        if let Some(closing) = self.closing.as_mut() {
+            let unverified = exits
+                .iter()
+                .any(|exit| closing.remaining.contains(&exit.id) && !exit.exit_verified);
+            closing.remaining.retain(|id| {
+                !exits
+                    .iter()
+                    .any(|exit| exit.id == *id && exit.exit_verified)
+            });
+            if closing.reply.is_closed() || unverified || closing.remaining.is_empty() {
+                let closing = self.closing.take().expect("closing terminals");
+                let result = if unverified {
+                    Err("Tracr could not verify that the session stopped.".into())
+                } else if !manager.session_terminals(&closing.key).is_empty() {
+                    Err("Another client opened during the stop operation. Review the session again.".into())
+                } else {
+                    Ok(())
+                };
+                let _ = closing.reply.send(result);
+            }
+        }
+        if self.closing.is_none()
+            && let Ok(request) = self.close_requests.try_recv()
+            && !request.reply.is_closed()
+        {
+            self.close(request, manager);
+        }
+    }
+
+    fn close(&mut self, request: CloseRequest, manager: &mut Manager) {
+        let CloseRequest {
+            candidate: CloseCandidate { key, terminals },
+            snapshot,
+            reply,
+        } = request;
+        let current = manager.session_terminals(&key);
+        if current.len() != terminals.len()
+            || !current.iter().all(|terminal| terminals.contains(terminal))
+        {
+            let _ = reply.send(Err("The open session changed. Review it again.".into()));
+            return;
+        }
+        let result = if let Some(snapshot) = snapshot {
+            let now: family::TerminalSnapshot = manager
+                .stop_terminals()
+                .into_iter()
+                .filter(|(key, _, _)| snapshot.keys.contains(key))
+                .collect();
+            if now != snapshot.scoped {
+                Err("The affected managed terminals changed.".into())
+            } else if snapshot.single_chat
+                && let [terminal] = terminals.as_slice()
+                && terminal.group_pid.is_none()
+                && let [proof] = snapshot.groups.as_slice()
+                && &proof.terminal == terminal
+            {
+                manager.close_legacy_writer(&key, &snapshot.home, proof)
+            } else if snapshot.groups.len() == terminals.len()
+                && terminals
+                    .iter()
+                    .all(|terminal| terminal.group_pid.is_some())
+            {
+                manager.close_verified(&key, &snapshot.home, &snapshot.groups)
+            } else if snapshot.groups.is_empty()
+                && snapshot.keys.iter().all(|key| {
+                    matches!(
+                        crate::providers::codex_standalone::exact_writer(
+                            &snapshot.home,
+                            &key.native_id
+                        ),
+                        Ok(None)
+                    )
+                })
+            {
+                manager
+                    .close_session_terminals(&key, &terminals)
+                    .map_err(|_| "The open session changed.".to_owned())
+            } else {
+                Err("Terminal host update required to verify this writer.".into())
+            }
+        } else {
+            manager
+                .close_session_terminals(&key, &terminals)
+                .map_err(|_| "The open session changed.".to_owned())
+        };
+        match result {
+            Ok(closing)
+                if closing.len() == terminals.len()
+                    && closing.iter().all(|terminal| terminals.contains(terminal)) =>
+            {
+                self.closing = Some(Closing {
+                    key,
+                    remaining: closing.into_iter().map(|terminal| terminal.id).collect(),
+                    reply,
+                });
+            }
+            Err(reason) => {
+                let _ = reply.send(Err(reason));
+            }
+            _ => {
+                let _ = reply.send(Err(
+                    "The open session changed or Tracr could not request a stop. Review it again."
+                        .into(),
+                ));
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum StopStatus {
+    Progress(String),
+    Stopped,
+    Failed(String),
+}
+
+pub(crate) type StopUpdate = (SessionSummary, StopStatus);
+
+pub struct SingleStop {
+    pub(crate) session: SessionSummary,
+    progress: mpsc::UnboundedReceiver<StopUpdate>,
+    pub(crate) released: Vec<SessionKey>,
+    closer: TerminalCloser,
+    terminals: tokio::sync::watch::Sender<family::TerminalSnapshot>,
+    task: JoinHandle<Result<SingleOutcome, String>>,
+}
+
+impl SingleStop {
+    pub(crate) fn reviewed(
+        state: PathBuf,
+        target: SessionTarget,
+        manager: &Manager,
+        approved: Option<StopPlan>,
+    ) -> Self {
+        let session = target.session.clone();
+        let (terminals, live) = tokio::sync::watch::channel(manager.stop_terminals());
+        let live = family::StopTerminals {
+            snapshot: live,
+            host_pid: manager.stop_host_pid(),
+        };
+        let (requests, close_requests) = mpsc::unbounded_channel();
+        let (progress, receiver) = mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            let _lock = crate::folder_move::lock(&state)?;
+            let mut completed = Vec::new();
+            let mut reporter = family::Reporter::new(target.session.clone(), progress);
+            family::stop(
+                state,
+                target,
+                approved,
+                &live,
+                &requests,
+                &mut reporter,
+                &mut completed,
+            )
+            .await
+            .map_err(|reason| {
+                reporter.fail(&reason);
+                if completed.is_empty() {
+                    reason
+                } else {
+                    format!("{reason} {}", completed.join(" "))
+                }
+            })
+        });
+        Self {
+            session,
+            terminals,
+            progress: receiver,
+            released: Vec::new(),
+            closer: TerminalCloser {
+                close_requests,
+                closing: None,
+            },
+            task,
+        }
+    }
+
+    pub(crate) fn tracks_terminal(&self, id: u64) -> bool {
+        self.closer.tracks_terminal(id)
+    }
+
+    pub(crate) fn poll(&mut self, manager: &mut Manager, exits: &[ExitNotice]) -> bool {
+        self.terminals.send_if_modified(|old| {
+            let next = manager.stop_terminals();
+            if *old == next {
+                false
+            } else {
+                *old = next;
+                true
+            }
+        });
+        self.closer.poll_terminals(manager, exits);
+        !self.progress.is_empty() || self.task.is_finished()
+    }
+
+    pub(crate) fn updates(&mut self) -> impl Iterator<Item = StopUpdate> + '_ {
+        std::iter::from_fn(|| {
+            let (session, status) = self.progress.try_recv().ok()?;
+            match &status {
+                StopStatus::Stopped => self.released.push(session.key.clone()),
+                StopStatus::Failed(_) => self.released.retain(|key| key != &session.key),
+                _ => {}
+            }
+            Some((session, status))
+        })
+    }
+
+    pub(crate) fn finished(&self) -> bool {
+        self.task.is_finished()
+    }
+
+    pub(crate) async fn result(&mut self) -> Result<SingleOutcome, String> {
+        (&mut self.task).await.map_err(|error| error.to_string())?
+    }
+}
+
+fn checked_outcome(result: Result<ReleaseOutcome, String>) -> Result<(), String> {
+    match result {
+        Ok(ReleaseOutcome::AlreadyUnloaded | ReleaseOutcome::Released) => Ok(()),
+        other => Err(result_text(&other)),
     }
 }
 
@@ -1007,10 +1233,22 @@ async fn close_parent(
     )
     .await
     .map_err(|error| format!("Session left open. {error}"))?;
+    let _ = progress.send("Closing managed terminal…".into());
+    request_close(candidate, None, requests).await
+}
+
+async fn request_close(
+    candidate: CloseCandidate,
+    snapshot: Option<CloseSnapshot>,
+    requests: &mpsc::UnboundedSender<CloseRequest>,
+) -> Result<(), String> {
     let (reply, result) = oneshot::channel();
-    let _ = progress.send("Waiting for the session to stop…".into());
     requests
-        .send(CloseRequest { candidate, reply })
+        .send(CloseRequest {
+            candidate,
+            snapshot,
+            reply,
+        })
         .map_err(|_| "Tracr could not request a stop.".to_owned())?;
     tokio::time::timeout(Duration::from_secs(8), result)
         .await
@@ -1036,12 +1274,7 @@ async fn check_side_chat(target: &SessionTarget, parent: &str) -> String {
 async fn passive_release_result(target: &SessionTarget) -> Result<ReleaseOutcome, String> {
     let source = target.source.config();
     let key = target.session.key.clone();
-    let writer = tokio::task::spawn_blocking(move || {
-        crate::providers::codex_standalone::snapshot(&source).contains_key(&key)
-    })
-    .await
-    .map_err(|error| error.to_string())?;
-    if writer {
+    if crate::providers::codex_standalone::exact_writer(&source.home, &key.native_id)?.is_some() {
         return Ok(ReleaseOutcome::StillLoaded);
     }
     match codex_release::inspect_live_work(
@@ -1140,10 +1373,11 @@ mod tests {
         }
         let mut reviewed = manager.session_terminals(&selected);
         reviewed[0].id += 1000;
-        let mut modal = Modal::new(folder.path().into(), vec![], true);
+        let mut modal = TerminalCloser::new();
         let (reply, mut result) = oneshot::channel();
         modal.close(
             CloseRequest {
+                snapshot: None,
                 candidate: CloseCandidate {
                     key: selected.clone(),
                     terminals: reviewed,
@@ -1171,7 +1405,14 @@ mod tests {
             key: selected.clone(),
         };
         let (reply, _result) = oneshot::channel();
-        modal.close(CloseRequest { candidate, reply }, &mut manager);
+        modal.close(
+            CloseRequest {
+                candidate,
+                snapshot: None,
+                reply,
+            },
+            &mut manager,
+        );
         assert!(modal.closing.is_some());
         for terminal in manager.open_terminals() {
             assert_eq!(
@@ -1182,8 +1423,46 @@ mod tests {
     }
 
     #[test]
+    fn host_leaves_the_reviewed_group_open_when_a_new_writer_joins() {
+        use crate::providers::codex_standalone::{exact_writer, group_writers};
+        let mut manager = Manager::default();
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir(home.path().join("thread-writer-locks")).unwrap();
+        let selected = key("selected");
+        // Both flocks and the PTY belong to one process group. The second lock
+        // appears after review, without a change of terminal ID or title.
+        manager.launch(&LaunchCommand {
+            executable: "/usr/bin/python3".into(),
+            args: vec!["-c".into(), "import fcntl, pathlib, time\na=open('thread-writer-locks/selected.lock','w'); fcntl.flock(a,fcntl.LOCK_EX); pathlib.Path('ready').touch()\nwhile not pathlib.Path('advance').exists(): time.sleep(.01)\nb=open('thread-writer-locks/side.lock','w'); fcntl.flock(b,fcntl.LOCK_EX); pathlib.Path('changed').touch(); time.sleep(30)".into()],
+            cwd: home.path().into(), env: vec![]
+        }, Some(selected.clone()), "selected".into()).unwrap();
+        let wait = |marker: &str| {
+            let started = std::time::Instant::now();
+            while !home.path().join(marker).exists() {
+                assert!(started.elapsed() < Duration::from_secs(3));
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        wait("ready");
+        let handle = manager.session_terminals(&selected).remove(0);
+        let pid = handle.group_pid.unwrap();
+        let group = group_writers(home.path(), pid).unwrap();
+        let proof = crate::terminal_host::ReviewedProcess {
+            terminal: handle,
+            observed_threads: Vec::new(),
+            writers: group,
+        };
+        std::fs::write(home.path().join("advance"), "").unwrap();
+        wait("changed");
+        let (changed, _) = manager.host_close_verified(&selected, home.path(), &[proof]);
+        assert!(changed);
+        assert!(!manager.open_terminals().next().unwrap().is_closing());
+        assert_eq!(exact_writer(home.path(), "side").unwrap().unwrap().pid, pid);
+    }
+
+    #[test]
     fn unverified_terminal_exit_blocks_release_retry() {
-        let mut modal = Modal::new(PathBuf::new(), vec![], true);
+        let mut modal = TerminalCloser::new();
         let (reply, mut result) = oneshot::channel();
         modal.closing = Some(Closing {
             key: key("selected"),

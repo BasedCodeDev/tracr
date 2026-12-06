@@ -1005,12 +1005,12 @@ fn select_target(target: &Target, browser: &mut Browser, view: &mut View) -> boo
                 && !super::git_preview_blocked(browser, view) =>
         {
             let presentation = view.git_sessions.get_mut();
-            presentation.sync(browser, &view.history);
+            presentation.sync_with_retained(browser, &view.history, view.stop_rows.sessions());
             return presentation.select_key(key, &mut view.history);
         }
         Target::GitPane | Target::FolderPane => {}
         Target::OpenSession(key)
-            if super::OpenSessionPicker::rows(browser)
+            if super::activity::rows(browser, &view.stop_rows)
                 .iter()
                 .any(|row| row.session.key == *key) =>
         {

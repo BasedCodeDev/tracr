@@ -282,9 +282,7 @@ def main():
 
         release.set()
         expect_row(terminal, f'{name}', 'Idle')
-        terminal.send(b'\x1b[3~')
         stop_selected_session(terminal)
-        terminal.expect('No open sessions')
         terminal.send(b'\x1b~')
         terminal.workspace_tab('Search')
         terminal.inspect(f"ID: {launched['id']}")

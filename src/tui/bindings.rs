@@ -226,7 +226,7 @@ fn catalog() -> Vec<Binding> {
         "Browsing",
         CHILD | SESS | GIT_HISTORY | OPEN,
         "session.stop",
-        "Stop session…",
+        "Stop session",
         "Delete|x|Shift+u",
     );
     add(

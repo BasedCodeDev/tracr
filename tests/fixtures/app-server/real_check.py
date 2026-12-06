@@ -115,20 +115,9 @@ def exit_session(terminal):
 
 
 def stop_selected_session(terminal):
-    terminal.expect('Stop session')
-    terminal.send(b'\t')
-    terminal.send(b'\r')
-    terminal.wait(lambda: 'Stop results' in terminal.text(), timeout=40)
-    if 'Stop listed sessions' in terminal.text():
-        terminal.send(b'\t')
-        terminal.send(b'\r')
-        terminal.expect('Stop sessions and recheck')
-        terminal.send(b'\t')
-        terminal.send(b'\r')
-        terminal.wait(lambda: 'Stop results' in terminal.text(), timeout=40)
-    assert 'Stopped.' in terminal.text() or 'Already stopped.' in terminal.text(), terminal.text()
-    terminal.send(b'\x1b')
-    terminal.wait(lambda: 'Stop results' not in terminal.text())
+    terminal.send(b'\x1b[3~')
+    terminal.wait(lambda: any('Stopped · ' in row for row in terminal.activity_items()), timeout=40)
+    terminal.expect('No open sessions')
 
 
 def stop_owned_updater(home):

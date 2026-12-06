@@ -37,6 +37,24 @@ pub(super) fn input(browser: &mut Browser, view: &mut View, event: &Event) -> bo
         return false;
     }
     let active = view.project_filter.active();
+    if !active
+        && let Event::Key(key) = event
+        && view
+            .bindings
+            .translate(browser, view, *key)
+            .is_some_and(|mapped| {
+                super::stop_session_key(KeyEvent {
+                    kind: KeyEventKind::Press,
+                    ..mapped
+                })
+            })
+        && matches!(
+            view.folder_child(browser),
+            Some(super::FolderChild::Conversation(_))
+        )
+    {
+        return false;
+    }
     match event {
         Event::Paste(text) => {
             view.project_filter

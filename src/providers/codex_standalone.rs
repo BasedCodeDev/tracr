@@ -9,7 +9,11 @@ use std::{
     ffi::CString,
     fs::{self, OpenOptions},
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    os::{
+        fd::AsRawFd,
+        fd::{FromRawFd, OwnedFd},
+        unix::fs::{MetadataExt, OpenOptionsExt},
+    },
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -32,9 +36,11 @@ impl Observation {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct Writer {
-    pid: u32,
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+pub(crate) struct Writer {
+    pub(crate) pid: u32,
     major: u32,
     minor: u32,
     inode: u64,
@@ -63,6 +69,248 @@ fn writers() -> std::io::Result<HashSet<Writer>> {
         .lines()
         .filter_map(Writer::parse)
         .collect())
+}
+
+/// Kernel identity of a live process. The start tick distinguishes PID reuse.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Process {
+    pub pid: u32,
+    pub parent: u32,
+    pub group: u32,
+    started: u64,
+}
+
+fn process(pid: u32) -> std::io::Result<Process> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    let fields: Vec<_> = stat
+        .rsplit_once(") ")
+        .map(|(_, fields)| fields.split_whitespace().collect())
+        .unwrap_or_default();
+    let invalid = || std::io::Error::other("Could not verify terminal process identity.");
+    Ok(Process {
+        pid,
+        parent: fields
+            .get(1)
+            .and_then(|v| v.parse().ok())
+            .ok_or_else(invalid)?,
+        group: fields
+            .get(2)
+            .and_then(|v| v.parse().ok())
+            .ok_or_else(invalid)?,
+        started: fields
+            .get(19)
+            .and_then(|v| v.parse().ok())
+            .ok_or_else(invalid)?,
+    })
+}
+
+fn has_lock(fd: &fs::DirEntry, lock: Writer) -> std::io::Result<bool> {
+    let info = fs::read_to_string(
+        PathBuf::from(format!("/proc/{}/fdinfo", lock.pid)).join(fd.file_name()),
+    )?;
+    Ok(info
+        .lines()
+        .filter_map(|line| Writer::parse(line.strip_prefix("lock:")?))
+        .any(|held| held == lock))
+}
+
+/// Resolve the exact lock inode, even when the writer has no rollout open.
+pub(crate) fn exact_writer(home: &Path, id: &str) -> Result<Option<Process>, String> {
+    if !matches!(
+        Path::new(id).components().collect::<Vec<_>>().as_slice(),
+        [std::path::Component::Normal(_)]
+    ) {
+        return Err("Invalid conversation writer identity.".into());
+    }
+    let path = home.join("thread-writer-locks").join(format!("{id}.lock"));
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    let metadata = file.metadata().map_err(|e| e.to_string())?;
+    if !metadata.is_file() {
+        return Err("Unexpected conversation writer lock file.".into());
+    }
+    // The shared probe is nonblocking and never creates or truncates the native lock.
+    // SAFETY: the file descriptor remains open until this function returns.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
+        return Ok(None);
+    }
+    let error = std::io::Error::last_os_error();
+    if error.kind() != std::io::ErrorKind::WouldBlock {
+        return Err(error.to_string());
+    }
+    // Btrfs reports a subvolume device in stat and a superblock device in
+    // /proc/locks. Match the kernel record to fdinfo and stat the two files.
+    for lock in writers().map_err(|e| e.to_string())? {
+        if lock.inode != metadata.ino() {
+            continue;
+        }
+        let fds = fs::read_dir(format!("/proc/{}/fd", lock.pid)).map_err(|e| e.to_string())?;
+        for fd in fds {
+            let fd = fd.map_err(|e| e.to_string())?;
+            if fs::metadata(fd.path())
+                .is_ok_and(|m| (m.dev(), m.ino()) == (metadata.dev(), metadata.ino()))
+                && has_lock(&fd, lock).map_err(|e| e.to_string())?
+            {
+                return process(lock.pid).map(Some).map_err(|e| e.to_string());
+            }
+        }
+    }
+    Err("Could not identify the process holding the conversation writer.".into())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct GroupWriters {
+    pub leader: Process,
+    pub conversations: BTreeMap<String, (Writer, Process, bool)>,
+}
+
+fn guardian_rollout(paths: &[PathBuf], id: &str) -> bool {
+    paths.iter().any(|p| {
+        let Some(mut reader) = fs::File::open(p)
+            .ok()
+            .map(|f| BufReader::new(f.take(READ_LIMIT)))
+        else {
+            return false;
+        };
+        let mut header = Vec::new();
+        reader.read_until(b'\n', &mut header).is_ok()
+            && serde_json::from_slice::<Value>(&header).is_ok_and(|meta| {
+                meta["type"] == "session_meta"
+                    && meta["payload"]["id"].as_str() == Some(id)
+                    && super::codex::is_guardian(&meta["payload"])
+            })
+    })
+}
+
+pub(crate) fn group_writers(home: &Path, pid: u32) -> Result<GroupWriters, String> {
+    let home = home.canonicalize().map_err(|e| e.to_string())?;
+    let leader = process(pid).map_err(|e| e.to_string())?;
+    if leader.group != pid {
+        return Err("Terminal process group changed.".into());
+    }
+    let mut conversations = BTreeMap::new();
+    for lock in writers().map_err(|e| e.to_string())? {
+        let owner = match process(lock.pid) {
+            Ok(owner) if owner.group == pid => owner,
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.to_string()),
+        };
+        let fds = fs::read_dir(format!("/proc/{}/fd", lock.pid)).map_err(|e| e.to_string())?;
+        let mut paths = Vec::new();
+        let mut held = None;
+        for fd in fds {
+            let fd = fd.map_err(|e| e.to_string())?;
+            let Ok(path) = fs::read_link(fd.path()) else {
+                continue;
+            };
+            let Ok(meta) = fs::metadata(fd.path()) else {
+                continue;
+            };
+            if meta.ino() == lock.inode && has_lock(&fd, lock).map_err(|e| e.to_string())? {
+                held = Some(path.clone());
+            }
+            if meta.is_file()
+                && path.starts_with(home.join("sessions"))
+                && path.extension().is_some_and(|ext| ext == "jsonl")
+            {
+                paths.push(fd.path());
+            }
+        }
+        let path = held.ok_or("Terminal writer changed during verification.")?;
+        if path
+            .parent()
+            .and_then(Path::file_name)
+            .is_none_or(|name| name != "thread-writer-locks")
+        {
+            continue;
+        }
+        if path.parent() != Some(home.join("thread-writer-locks").as_path())
+            || path.extension().is_none_or(|ext| ext != "lock")
+        {
+            return Err("Terminal holds an unverified conversation writer.".into());
+        }
+        let id = path
+            .file_stem()
+            .and_then(|v| v.to_str())
+            .ok_or("Invalid conversation writer.")?;
+        let guardian = guardian_rollout(&paths, id);
+        conversations.insert(id.to_owned(), (lock, owner, guardian));
+    }
+    Ok(GroupWriters {
+        leader,
+        conversations,
+    })
+}
+
+/// Check the direct child of the connected legacy terminal host. Its exact
+/// writer lock binds the process to the selected conversation.
+pub(crate) fn legacy_group(
+    home: &Path,
+    id: &str,
+    host: u32,
+) -> Result<Option<GroupWriters>, String> {
+    let Some(writer) = exact_writer(home, id)? else {
+        return Ok(None);
+    };
+    if writer.parent != host || writer.group != writer.pid {
+        return Ok(None);
+    }
+    let group = group_writers(home, writer.pid)?;
+    if group.leader != writer
+        || group
+            .conversations
+            .get(id)
+            .is_none_or(|(_, owner, _)| owner != &writer)
+        || group
+            .conversations
+            .iter()
+            .any(|(key, (_, _, guardian))| key != id && !guardian)
+    {
+        return Ok(None);
+    }
+    Ok(Some(group))
+}
+
+pub(crate) fn stop_legacy_writer(
+    home: &Path,
+    id: &str,
+    host: u32,
+    expected: &GroupWriters,
+) -> Result<(), String> {
+    // Pin the process before rechecking its identity and writers. A reused PID
+    // can neither pass the recheck nor receive a signal through an old pidfd.
+    // SAFETY: pidfd_open takes a process ID and flags and returns an owned fd.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, expected.leader.pid, 0u32) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    // SAFETY: pidfd_open returned a fresh descriptor on success.
+    let process = unsafe { OwnedFd::from_raw_fd(fd as _) };
+    if legacy_group(home, id, host)?.as_ref() != Some(expected) {
+        return Err("The managed terminal process or its conversation writers changed.".into());
+    }
+    // SAFETY: the owned pidfd targets the rechecked process with no signal payload.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            process.as_raw_fd(),
+            libc::SIGTERM,
+            std::ptr::null::<libc::siginfo_t>(),
+            0u32,
+        )
+    };
+    if result < 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    Ok(())
 }
 
 pub(crate) fn snapshot(source: &SourceConfig) -> BTreeMap<SessionKey, Observation> {
@@ -379,7 +627,6 @@ fn rollout_status(tail: &[u8]) -> Option<Observation> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::fd::AsRawFd;
 
     const STARTED: &str = r#"{"type":"event_msg","payload":{"type":"task_started"}}"#;
     const QUESTION: &str = r#"{"type":"response_item","payload":{"type":"function_call","name":"request_user_input","call_id":"ask"}}"#;
@@ -427,6 +674,30 @@ mod tests {
             observe(&[STARTED, QUESTION, ANSWER, SECOND_QUESTION, SECOND_QUESTION]),
             Some(second)
         );
+    }
+
+    #[test]
+    fn direct_writer_identifies_native_lock_without_rollout_and_checks_release() {
+        let home = tempfile::tempdir().unwrap();
+        let locks = home.path().join("thread-writer-locks");
+        fs::create_dir(&locks).unwrap();
+        let lock = fs::File::create(locks.join("selected.lock")).unwrap();
+        let other = fs::File::create(locks.join("other.lock")).unwrap();
+        // SAFETY: both native lock FDs are live and owned by this test.
+        for file in [&lock, &other] {
+            assert_eq!(
+                unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+                0
+            );
+        }
+        assert_eq!(
+            exact_writer(home.path(), "selected").unwrap().unwrap().pid,
+            std::process::id()
+        );
+        drop(lock);
+        assert_eq!(exact_writer(home.path(), "selected").unwrap(), None);
+        assert!(exact_writer(home.path(), "other").unwrap().is_some());
+        assert!(exact_writer(home.path(), "../other").is_err());
     }
 
     #[test]

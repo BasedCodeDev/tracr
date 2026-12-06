@@ -186,15 +186,15 @@ pub(crate) async fn listed(rpc: &mut Rpc, id: &str) -> Result<(Value, bool), Str
 pub(crate) async fn listed_with_parent(
     rpc: &mut Rpc,
     id: &str,
-    attached_to: Option<&str>,
+    parent: Option<(&str, &str)>,
 ) -> Result<(Value, bool), String> {
     for archived in [false, true] {
         let mut cursor = Value::Null;
         let mut seen = std::collections::BTreeSet::new();
         loop {
             let mut params = json!({"useStateDbOnly":true,"limit":100,"archived":archived,"cursor":cursor,"modelProviders":[]});
-            if let Some(parent) = attached_to {
-                params["attachedToThreadId"] = json!(parent);
+            if let Some((field, id)) = parent {
+                params[field] = json!(id);
             } else {
                 params["sourceKinds"] = json!([]);
             }

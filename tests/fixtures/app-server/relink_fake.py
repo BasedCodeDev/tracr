@@ -33,17 +33,39 @@ for line in sys.stdin:
     side = metadata.with_name('side-fixture.jsonl')
     if state.get('managed'):
         write_metadata(side, json.dumps({'type':'session_meta','payload':{'id':'side-fixture'}})+'\n')
+    members = {}
+    for tid, member in state.get('members', {}).items():
+        path = metadata.with_name(tid + '.jsonl')
+        write_metadata(path, json.dumps({'type':'session_meta','payload':{'id':tid}})+'\n'
+                       + json.dumps({'type':'turn_context','payload':{'active_permission_profile':recorded}})+'\n')
+        record = dict(thread, id=tid, path=str(path), name=member['title'],
+                      createdAt=member['created_at'], updatedAt=member.get('saved_updated_at', member['created_at']))
+        record.update({k: member[k] for k in ('parentThreadId', 'attachedToThreadId') if k in member})
+        members[tid] = record
     method=request['method'];params=request.get('params',{})
     try:
         if method=='initialize':result={}
         elif method=='thread/list':
             included = params.get('archived', False) == state.get('archived', False)
             if 'attached_to' in state: included &= params.get('attachedToThreadId') == state['attached_to']
-            result={'data':[thread] if included else [],'nextCursor':None}
+            rows = [thread] if included else []
+            if not params.get('archived'):
+                rows += [row for row in members.values() if 'parentThreadId' not in row
+                         or 'parentThreadId' in params or any(
+                             kind.startswith('subAgent') for kind in params.get('sourceKinds', [])
+                         )]
+            for field in ('attachedToThreadId', 'parentThreadId'):
+                if field in params:
+                    rows = [row for row in rows if row.get(field) == params[field]]
+            result={'data':rows,'nextCursor':None}
         elif method=='thread/read':
             if params.get('threadId') == 'side-fixture':
                 thread = dict(id='side-fixture', name='Managed side chat', createdAt=101, updatedAt=201,
                               cwd=state['cwd'], path=str(side), attachedToThreadId=session_id)
+            elif params.get('threadId') in members:
+                tid = params['threadId']
+                thread = members[tid].copy()
+                thread['updatedAt'] = state['members'][tid].get('live_updated_at', thread['updatedAt'])
             elif 'read_cwd' in state:
                 thread['cwd'] = state['read_cwd']
             result={'thread':thread}

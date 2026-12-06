@@ -184,6 +184,10 @@ impl<A> Button<A> {
     }
 
     pub(crate) fn span(&self, selected: bool) -> Span<'static> {
+        self.labeled_span(selected, self.label)
+    }
+
+    fn labeled_span(&self, selected: bool, label: &str) -> Span<'static> {
         let focused = selected && self.enabled;
         let style = if !self.enabled {
             Style::default().fg(Color::DarkGray)
@@ -200,7 +204,7 @@ impl<A> Button<A> {
             Style::default()
         };
         Span::styled(
-            format!("{}[ {} ]", if focused { ">" } else { "" }, self.label),
+            format!("{}[ {} ]", if focused { ">" } else { "" }, label),
             style,
         )
     }
@@ -212,12 +216,23 @@ pub fn buttons<A: Copy>(
     buttons: &[Button<A>],
     selected: Option<usize>,
 ) {
+    buttons_with_labels(frame, area, buttons, selected, &[]);
+}
+
+pub(crate) fn buttons_with_labels<A: Copy>(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    buttons: &[Button<A>],
+    selected: Option<usize>,
+    labels: &[&str],
+) {
+    let label = |i: usize| labels.get(i).copied().unwrap_or(buttons[i].label);
     let mut spans = vec![];
     for (i, b) in buttons.iter().enumerate() {
         if i > 0 {
             spans.push(Span::raw("  "));
         }
-        spans.push(b.span(selected == Some(i)));
+        spans.push(b.labeled_span(selected == Some(i), label(i)));
     }
     let line = Line::from(spans);
     if line.width() > usize::from(area.width) {
@@ -225,7 +240,8 @@ pub fn buttons<A: Copy>(
     } else {
         let mut x = area.right() - line.width() as u16;
         for (i, b) in buttons.iter().enumerate() {
-            let width = b.width(selected == Some(i)) as u16;
+            let width =
+                (label(i).width() + 4 + usize::from(selected == Some(i) && b.enabled)) as u16;
             if b.enabled {
                 control(
                     Rect::new(x, area.y, width, area.height.min(1)),

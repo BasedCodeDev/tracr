@@ -6,7 +6,9 @@ use std::{
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 use ratatui::{Frame, layout::Rect, widgets::Paragraph};
 
-use super::{Action, Browser, Command, MenuEntry, OpenSessionPicker, View};
+#[cfg(test)]
+use super::OpenSessionPicker;
+use super::{Action, Browser, Command, MenuEntry, View};
 use crate::{
     domain::SessionKey,
     inline_terminal::Manager,
@@ -105,7 +107,7 @@ pub(super) fn focus_session_destination(
 pub(super) fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
     let terminals = view.terminals.borrow();
     let id = if let Some(picker) = &view.open_sessions {
-        let rows = OpenSessionPicker::rows(browser);
+        let rows = super::activity::rows(browser, &view.stop_rows);
         rows.get(picker.selection(&rows))
             .and_then(|row| terminals.hosted_session_id(&row.session.key))
     } else {
@@ -672,6 +674,7 @@ pub(super) mod tests {
                     &annotation,
                     "└─ ",
                     false,
+                    80,
                 ));
                 assert!(
                     line.to_string()

@@ -128,11 +128,15 @@ impl From<Launch> for LaunchCommand {
 
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) struct Terminal {
+    #[serde(default)]
+    pub group_pid: Option<u32>,
     pub id: u64,
     pub key: Option<SessionKey>,
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title_thread: Option<crate::inline_terminal::titles::Thread>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub observed_threads: Vec<crate::inline_terminal::titles::Thread>,
     #[serde(default)]
     pub tracks_title: bool,
     #[serde(default)]
@@ -319,6 +323,13 @@ pub(crate) struct SwappedView {
     pub stop: Option<StopConfirmation>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) struct ReviewedProcess {
+    pub terminal: crate::inline_terminal::DiscardTerminal,
+    pub observed_threads: Vec<crate::inline_terminal::titles::Thread>,
+    pub writers: crate::providers::codex_standalone::GroupWriters,
+}
+
 #[derive(Deserialize, Serialize)]
 pub(crate) enum Request {
     Hello(u16),
@@ -371,6 +382,7 @@ pub(crate) enum Request {
     PasteDraft(u64, u64, String),
     Resize(u64, u64, (u16, u16)),
     Focus(u64, u64, bool),
+    CloseVerified(SessionKey, OsPath, Vec<ReviewedProcess>),
     CloseReviewed(Target, Vec<u64>),
     Reserve(Target),
     Release,
@@ -560,6 +572,10 @@ impl Client {
         self.stream.is_some()
     }
 
+    pub(crate) fn peer_pid(&self) -> Option<u32> {
+        verify_peer(self.stream.as_ref()?).ok()
+    }
+
     pub(crate) fn notification_fd(&self) -> Option<RawFd> {
         self.notifications.as_ref().map(AsRawFd::as_raw_fd)
     }
@@ -747,7 +763,7 @@ impl Runtime {
     }
 }
 
-fn verify_peer(stream: &UnixStream) -> io::Result<()> {
+fn verify_peer(stream: &UnixStream) -> io::Result<u32> {
     let mut credential = std::mem::MaybeUninit::<libc::ucred>::uninit();
     let mut size = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
     // SAFETY: the kernel writes at most size bytes into the credential buffer.
@@ -764,15 +780,17 @@ fn verify_peer(stream: &UnixStream) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: a successful SO_PEERCRED returns a fully initialized ucred.
-    if size as usize != std::mem::size_of::<libc::ucred>()
-        || unsafe { credential.assume_init() }.uid != uid()
-    {
+    if size as usize != std::mem::size_of::<libc::ucred>() {
+        return Err(io::Error::other("Invalid terminal host peer credentials"));
+    }
+    let credential = unsafe { credential.assume_init() };
+    if credential.uid != uid() || credential.pid <= 0 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "Terminal host peer UID mismatch",
         ));
     }
-    Ok(())
+    Ok(credential.pid as u32)
 }
 
 fn spawn() -> io::Result<()> {
@@ -1595,6 +1613,10 @@ impl Host {
             Request::Focus(id, control, focus) => {
                 manager.host_focus(client, id, control, focus)?;
                 Ok(Reply::Ok)
+            }
+            Request::CloseVerified(key, home, groups) => {
+                let (changed, terminals) = manager.host_close_verified(&key, &home.path(), &groups);
+                Ok(Reply::Reviewed { changed, terminals })
             }
             Request::CloseReviewed(target, ids) => {
                 let (changed, terminals) = manager.host_close_reviewed(&target, &ids);
