@@ -30,16 +30,19 @@ fn title(browser: &Browser, view: &View) -> String {
             super::FolderFilter::Path(path) => Some(path.as_path()),
             _ => browser.launch_folder.as_deref(),
         });
-    let branch = folder
-        .and_then(|folder| {
-            browser
-                .repositories
-                .values()
-                .flat_map(|r| &r.worktrees)
-                .filter(|w| folder.starts_with(&w.path))
-                .max_by_key(|w| w.path.components().count())
-        })
-        .and_then(|w| w.branch.as_deref())
+    let matched = folder.and_then(|folder| {
+        browser
+            .repositories
+            .values()
+            .flat_map(|r| r.worktrees.iter().map(move |w| (r, w)))
+            .filter(|(_, w)| folder.starts_with(&w.path))
+            .max_by_key(|(_, w)| w.path.components().count())
+    });
+    let project = matched
+        .map(|(r, _)| clean(&crate::project::name(r)))
+        .filter(|s| !s.is_empty());
+    let branch = matched
+        .and_then(|(_, w)| w.branch.as_deref())
         .map(|b| b.strip_prefix("refs/heads/").unwrap_or(b))
         .map(clean)
         .filter(|s| !s.is_empty());
@@ -51,16 +54,21 @@ fn title(browser: &Browser, view: &View) -> String {
         .map(|s| clean(&s.to_string_lossy()))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "Tracr".into());
-    compose(branch, session, fallback)
+    compose(project, branch, session, fallback)
 }
 
-fn compose(branch: Option<String>, session: Option<String>, fallback: String) -> String {
-    match (branch, session) {
-        (Some(branch), Some(session)) => format!("{branch} · {session}"),
-        (Some(branch), None) => branch,
-        (None, Some(session)) => format!("{fallback} · {session}"),
-        (None, None) => fallback,
-    }
+fn compose(
+    project: Option<String>,
+    branch: Option<String>,
+    session: Option<String>,
+    fallback: String,
+) -> String {
+    let context = project.unwrap_or(fallback);
+    [Some(context), branch, session]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 #[cfg(target_os = "linux")]
@@ -264,17 +272,18 @@ mod tests {
     fn title_places_branch_before_session_and_handles_missing_context() {
         assert_eq!(
             compose(
+                Some("project".into()),
                 Some("topic".into()),
                 Some("Conversation".into()),
                 "project".into()
             ),
-            "topic · Conversation"
+            "project · topic · Conversation"
         );
         assert_eq!(
-            compose(None, Some("Conversation".into()), "project".into()),
+            compose(None, None, Some("Conversation".into()), "project".into()),
             "project · Conversation"
         );
-        assert_eq!(compose(None, None, "Tracr".into()), "Tracr");
+        assert_eq!(compose(None, None, None, "Tracr".into()), "Tracr");
         assert_eq!(clean("a\x1b]2;bad\x07"), "a]2;bad");
     }
 }
