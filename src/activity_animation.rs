@@ -34,7 +34,7 @@ const SWEEP: Duration = Duration::from_secs(1);
 const PERIOD: Duration = Duration::from_millis(1100);
 const PULSE_PERIOD: Duration = Duration::from_millis(600);
 const PULSE_ROW_DELAY: Duration = Duration::from_millis(35);
-const WAITING_PULSE_PERIOD: Duration = Duration::from_millis(400);
+const ATTENTION_PULSE_PERIOD: Duration = Duration::from_millis(400);
 const FRAME: Duration = Duration::from_millis(32);
 
 #[derive(Default)]
@@ -43,6 +43,9 @@ pub struct ActivityAnimation {
     shimmer_started: Cell<Option<Instant>>,
     pulse_started: Cell<Option<Instant>>,
     waiting_started: Cell<Option<Instant>>,
+    finished_started: Cell<Option<Instant>>,
+    finished_frame_color: Cell<Option<Color>>,
+    finished_drawn: Cell<bool>,
     indicator_drawn: Cell<bool>,
     indicator_started: Cell<Option<Instant>>,
     glyphs: RefCell<Vec<Glyph>>,
@@ -133,6 +136,32 @@ impl ActivityAnimation {
             .retain(|glyph| !area.contains(glyph.position));
     }
 
+    pub(crate) fn begin_frame(&self, now: Instant, base: Color) {
+        let elapsed = self
+            .finished_started
+            .get()
+            .map_or(Duration::ZERO, |start| now.saturating_duration_since(start));
+        let color = if self.enabled() {
+            indicator_tint(base, attention_intensity(elapsed))
+        } else {
+            base
+        };
+        self.finished_frame_color.set(Some(color));
+        self.finished_drawn.set(false);
+    }
+
+    pub(crate) fn finished_color(&self) -> Color {
+        self.finished_drawn.set(true);
+        self.finished_frame_color.get().unwrap_or(LAVENDER)
+    }
+
+    fn finished_deadline(&self, now: Instant) -> Option<Instant> {
+        let drawn = self.finished_drawn.replace(false) && self.enabled();
+        self.finished_started
+            .set(drawn.then(|| self.finished_started.get().unwrap_or(now)));
+        drawn.then_some(now + FRAME)
+    }
+
     pub(crate) fn note_indicator(&self) {
         self.indicator_drawn.set(true);
     }
@@ -148,12 +177,7 @@ impl ActivityAnimation {
             // keep the redraw timer awake. Only change the indicator foreground.
             for cell in &mut frame.buffer_mut().content {
                 if matches!(cell.symbol(), "↪" | "⑂") && matches!(cell.fg, LAVENDER | VIOLET) {
-                    let Color::Rgb(r, g, b) = cell.fg else {
-                        unreachable!()
-                    };
-                    let target = if cell.fg == LAVENDER { 255 } else { 0 };
-                    let tint = |v| interpolate_channel(v, target, 0.32 * intensity);
-                    cell.fg = Color::Rgb(tint(r), tint(g), tint(b));
+                    cell.fg = indicator_tint(cell.fg, intensity);
                     visible = true;
                 }
             }
@@ -163,14 +187,18 @@ impl ActivityAnimation {
     }
 
     pub(crate) fn finish(&self, frame: &mut Frame<'_>, now: Instant) -> Option<Instant> {
-        let indicator_deadline = self.pulse_indicators(frame, now);
+        let label_or_indicator_deadline = self
+            .pulse_indicators(frame, now)
+            .into_iter()
+            .chain(self.finished_deadline(now))
+            .min();
         let mut glyphs = self.glyphs.borrow_mut();
         let Some(palette) = self.palette.get().filter(|_| !glyphs.is_empty()) else {
             glyphs.clear();
             self.shimmer_started.set(None);
             self.pulse_started.set(None);
             self.waiting_started.set(None);
-            return indicator_deadline;
+            return label_or_indicator_deadline;
         };
 
         let shimmer_start = self.shimmer_started.get().unwrap_or(now);
@@ -228,15 +256,27 @@ impl ActivityAnimation {
             .then(|| now + shimmer_wait(shimmer_elapsed, shimmer_phase))
             .into_iter()
             .chain((has_pulse || has_waiting_pulse).then_some(now + FRAME))
-            .chain(indicator_deadline)
+            .chain(label_or_indicator_deadline)
             .min()
     }
 }
 
+fn indicator_tint(base: Color, intensity: f64) -> Color {
+    let Color::Rgb(r, g, b) = base else {
+        return base;
+    };
+    let target = if base == LAVENDER { 255 } else { 0 };
+    let tint = |channel| interpolate_channel(channel, target, 0.32 * intensity);
+    Color::Rgb(tint(r), tint(g), tint(b))
+}
+
+fn attention_intensity(elapsed: Duration) -> f64 {
+    let phase = elapsed.as_secs_f64() % ATTENTION_PULSE_PERIOD.as_secs_f64();
+    (1.0 - (std::f64::consts::TAU * phase / ATTENTION_PULSE_PERIOD.as_secs_f64()).cos()) / 2.0
+}
+
 fn waiting_pulse_color(elapsed: Duration) -> Color {
-    let phase = elapsed.as_secs_f64() % WAITING_PULSE_PERIOD.as_secs_f64();
-    let intensity =
-        (1.0 - (std::f64::consts::TAU * phase / WAITING_PULSE_PERIOD.as_secs_f64()).cos()) / 2.0;
+    let intensity = attention_intensity(elapsed);
     let [r, g, b] = WAITING_ORANGE;
     Color::Rgb(
         r,

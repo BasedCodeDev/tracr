@@ -606,30 +606,93 @@ pub(super) mod tests {
                 selected: Some(key.clone()),
                 ..Default::default()
             };
-            for surface in ["Folders", "Sessions", "Activity"] {
-                display
-                    .draw(|frame| match surface {
-                        "Activity" => picker.draw(frame, browser, view, &mut HitMap::default()),
-                        _ => draw_pane(
-                            frame,
-                            frame.area(),
-                            usize::from(surface == "Sessions"),
-                            browser,
-                            view,
-                        ),
-                    })
-                    .unwrap();
-                assert!(
-                    display
-                        .backend()
-                        .buffer()
-                        .content
-                        .iter()
-                        .map(|c| c.symbol())
-                        .collect::<String>()
-                        .contains("Finished"),
-                    "{surface}"
-                );
+            use crate::activity_animation::{LAVENDER, Palette, VIOLET};
+            use ratatui::style::Color;
+            use std::time::{Duration, Instant};
+            for (background, base, halfway, peak) in [
+                (
+                    None,
+                    LAVENDER,
+                    Color::Rgb(200, 175, 255),
+                    Color::Rgb(211, 190, 255),
+                ),
+                (
+                    Some([240; 3]),
+                    VIOLET,
+                    Color::Rgb(94, 59, 145),
+                    Color::Rgb(76, 48, 118),
+                ),
+            ] {
+                view.terminal_background = background;
+                for surface in ["Folders", "Sessions", "Activity", "Information"] {
+                    let start = Instant::now();
+                    let mut adjacent = None;
+                    // Open the panel after the run ended, then keep it open for multiple cycles.
+                    for (ms, enabled, expected) in [
+                        (0, false, base),
+                        (10, true, base),
+                        (110, true, halfway),
+                        (210, true, peak),
+                        (410, true, base),
+                        (1010, true, peak),
+                    ] {
+                        let now = start + Duration::from_millis(ms);
+                        view.activity_animation
+                            .set_palette(enabled.then_some(Palette { green: None }));
+                        display
+                            .draw(|frame| {
+                                view.activity_animation
+                                    .begin_frame(now, super::super::indicator_color(view));
+                                match surface {
+                                    "Activity" => {
+                                        picker.draw(frame, browser, view, &mut HitMap::default())
+                                    }
+                                    "Information" => {
+                                        let session = browser.session_record(&key).unwrap();
+                                        super::super::session_information(browser, session)
+                                            .draw_with_animation(
+                                                frame,
+                                                frame.area(),
+                                                0,
+                                                Some(&view.activity_animation),
+                                            );
+                                    }
+                                    _ => draw_pane(
+                                        frame,
+                                        frame.area(),
+                                        usize::from(surface == "Sessions"),
+                                        browser,
+                                        view,
+                                    ),
+                                }
+                                assert_eq!(
+                                    view.activity_animation.finish(frame, now).is_some(),
+                                    enabled
+                                );
+                            })
+                            .unwrap();
+                        let cells = &display.backend().buffer().content;
+                        let index = cells
+                            .windows(8)
+                            .position(|row| {
+                                row.iter()
+                                    .map(|c| c.symbol())
+                                    .eq(["F", "i", "n", "i", "s", "h", "e", "d"])
+                            })
+                            .unwrap_or_else(|| panic!("missing Finished on {surface}"));
+                        let neighbors = [cells[index - 1].clone(), cells[index + 8].clone()];
+                        assert_eq!(
+                            adjacent.get_or_insert_with(|| neighbors.clone()),
+                            &neighbors
+                        );
+                        assert!(
+                            cells[index..index + 8]
+                                .iter()
+                                .all(|cell| cell.fg == expected),
+                            "{surface} at {ms}"
+                        );
+                    }
+                }
             }
             // The controlling view may still render its terminal behind the panel.
             std::mem::swap(view.terminals.get_mut(), owner);

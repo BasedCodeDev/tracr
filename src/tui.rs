@@ -587,7 +587,7 @@ fn session_terminal_rows(
             key: terminals.conversation_key(terminal).cloned(),
             title: terminals.display_title(terminal, browser),
             location: terminals.terminal_location(terminal.id),
-            status: terminals.display_status(terminal, browser),
+            status: terminals.display_status(terminal, browser, &view.activity_animation),
         })
         .collect()
 }
@@ -2356,24 +2356,35 @@ fn open_session_label(status: crate::domain::RuntimeStatus) -> &'static str {
     }
 }
 
-fn git_session_status_span(status: crate::domain::DisplayStatus) -> Span<'static> {
+fn git_session_status_span(view: &View, status: crate::domain::DisplayStatus) -> Span<'static> {
     Span::styled(
         if status.finished {
             "Finished"
         } else {
             open_session_label(status.runtime)
         },
-        Style::default().fg(session_status_color(status.runtime)),
+        Style::default().fg(display_status_color(view, status)),
     )
 }
 
-fn indicator_span(view: &View, symbol: &'static str) -> Span<'static> {
-    let color = if view.terminal_background.is_some_and(light_background) {
+fn display_status_color(view: &View, status: crate::domain::DisplayStatus) -> Color {
+    if status.finished {
+        view.activity_animation.finished_color()
+    } else {
+        session_status_color(status.runtime)
+    }
+}
+
+fn indicator_color(view: &View) -> Color {
+    if view.terminal_background.is_some_and(light_background) {
         crate::activity_animation::VIOLET
     } else {
         crate::activity_animation::LAVENDER
-    };
-    Span::styled(symbol, Style::default().fg(color))
+    }
+}
+
+fn indicator_span(view: &View, symbol: &'static str) -> Span<'static> {
+    Span::styled(symbol, Style::default().fg(indicator_color(view)))
 }
 
 fn pulsing_indicator(view: &View, symbol: &'static str) -> Span<'static> {
@@ -2390,16 +2401,12 @@ fn session_indicator(view: &View, location: SessionLocation) -> [Span<'static>; 
     [marker, Span::raw(" ")]
 }
 
-fn conversation_spans(
-    status: crate::domain::DisplayStatus,
-    title: &str,
-    count: usize,
-) -> [Span<'static>; 2] {
+fn conversation_spans(status: Span<'static>, title: &str, count: usize) -> [Span<'static>; 2] {
     let mut label = format!(" · {title}");
     if count > 0 {
         label.push_str(&format!(" [{count}]"));
     }
-    [git_session_status_span(status), Span::raw(label)]
+    [status, Span::raw(label)]
 }
 
 fn git_session_spans(
@@ -2437,7 +2444,10 @@ fn git_session_spans(
         spans.extend(feedback.spans(&title, width.saturating_sub(prefix_width)));
     } else {
         spans.extend(conversation_spans(
-            browser.display_status(&annotation.session.key, annotation.status),
+            git_session_status_span(
+                view,
+                browser.display_status(&annotation.session.key, annotation.status),
+            ),
             &title,
             group.count,
         ));
@@ -2531,6 +2541,8 @@ pub fn draw(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
 }
 
 fn draw_frame(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mut mouse::HitMap) {
+    view.activity_animation
+        .begin_frame(std::time::Instant::now(), indicator_color(view));
     hits.offsets = view.mouse_scroll.clone();
     view.actions_hit.set(Rect::default());
     let mut reminder = view.drawer_reminder.get();
@@ -3791,7 +3803,7 @@ fn open_session_line(
     indicator: [Span<'static>; 2],
 ) -> Line<'static> {
     let [mut status, title] = conversation_spans(
-        browser.display_status(&row.session.key, row.status),
+        git_session_status_span(view, browser.display_status(&row.session.key, row.status)),
         &safe_text(&row.session.title),
         0,
     );
@@ -5840,6 +5852,7 @@ fn session_title(
     compact_status: bool,
 ) -> Line<'static> {
     session_label(
+        view,
         session_indicator(view, view.terminals.borrow().session_location(&session.key)),
         &safe_text(&session.title),
         session.archived,
@@ -5850,6 +5863,7 @@ fn session_title(
 }
 
 fn session_label(
+    view: &View,
     [marker, gap]: [Span<'static>; 2],
     title: &str,
     archived: bool,
@@ -5904,7 +5918,7 @@ fn session_label(
         Span::styled(
             label,
             Style::default()
-                .fg(session_status_color(status.runtime))
+                .fg(display_status_color(view, status))
                 .add_modifier(Modifier::BOLD),
         ),
     ])
@@ -5992,7 +6006,7 @@ fn workspace_terminals(
             key: manager.conversation_key(terminal).cloned(),
             title: manager.display_title(terminal, browser),
             location: manager.terminal_location(terminal.id),
-            status: manager.display_status(terminal, browser),
+            status: manager.display_status(terminal, browser, &view.activity_animation),
         })
         .collect()
 }
@@ -6624,7 +6638,7 @@ fn clip_folder_line(mut line: Line<'static>, width: usize, ellipsis_style: Style
 fn folder_conversation_line(
     prefix: String,
     indicator: [Span<'static>; 2],
-    status: crate::domain::DisplayStatus,
+    status: Span<'static>,
     title: &str,
     count: usize,
     width: usize,
@@ -6791,7 +6805,7 @@ fn draw_pane_targets(
                 } => folder_conversation_line(
                     prefix.to_owned(),
                     session_indicator(view, view.terminals.borrow().session_location(key)),
-                    browser.display_status(key, *status),
+                    git_session_status_span(view, browser.display_status(key, *status)),
                     title,
                     family.count,
                     width,
@@ -7049,7 +7063,7 @@ fn draw_pane_targets(
                         vec![
                             marker,
                             gap,
-                            git_session_status_span(status),
+                            git_session_status_span(view, status),
                             Span::raw(format!(" · {archived}")),
                             Span::styled(title, Style::default().add_modifier(Modifier::BOLD)),
                             Span::raw(count),
@@ -7058,7 +7072,15 @@ fn draw_pane_targets(
                         usize::from(width),
                     )
                 } else {
-                    session_label(indicator, &title, session.archived, status, width, false)
+                    session_label(
+                        view,
+                        indicator,
+                        &title,
+                        session.archived,
+                        status,
+                        width,
+                        false,
+                    )
                 };
                 if !prefix.is_empty() {
                     line.spans
@@ -16052,6 +16074,7 @@ mod cleanup_tests {
                 })
                 .collect::<Vec<_>>()
         };
+        browser.unseen_completions.insert(child.clone());
         let expanded = graph(&browser, &view);
         assert!(expanded.iter().any(|(key, depth, group, status)| {
             key == &parent
@@ -16085,7 +16108,7 @@ mod cleanup_tests {
             presentation.sync(&browser, &view.history);
             for (key, expected) in [
                 (&parent, "▾└─   Unloaded · Parent conversation [1]"),
-                (&child, "▾   └─   Idle · Square spec [1]"),
+                (&child, "▾   └─   Finished · Square spec [1]"),
                 (&grandchild, "       └─   Idle · Nested"),
             ] {
                 let (index, annotation) = presentation
@@ -16104,6 +16127,14 @@ mod cleanup_tests {
                     80,
                 ));
                 assert!(line.to_string().ends_with(expected), "{line}");
+                if key == &child {
+                    let finished = line
+                        .spans
+                        .iter()
+                        .find(|span| span.content == "Finished")
+                        .unwrap();
+                    assert_eq!(finished.style.fg, Some(crate::activity_animation::LAVENDER));
+                }
             }
         }
         browser.subagent_groups.insert(parent.clone(), false);
@@ -16185,7 +16216,7 @@ mod cleanup_tests {
             .position(|line| line.contains("Unloaded · Parent conversation"))
             .unwrap();
         assert!(rendered[parent_y + 1].contains("├─   Idle · Other checkout"));
-        assert!(rendered[parent_y + 2].contains("└─   Idle · Square spec"));
+        assert!(rendered[parent_y + 2].contains("└─   Finished · Square spec"));
         assert!(rendered[parent_y + 3].contains("   └─   Idle · Nested"));
 
         let mut pointer = mouse::Router::default();
