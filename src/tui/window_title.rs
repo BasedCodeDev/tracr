@@ -48,8 +48,8 @@ fn title(browser: &Browser, view: &View) -> String {
         .filter(|s| !s.is_empty());
     let branch = branch.map(|branch| {
         let glyph = match matched.and_then(|(_, w)| w.branch_status.as_ref()) {
-            Some(crate::git::BranchStatus::Open) => "⑂",
-            Some(crate::git::BranchStatus::Merged | crate::git::BranchStatus::Default) => "⑃",
+            Some(crate::git::BranchStatus::Open) => "⑂ ",
+            Some(crate::git::BranchStatus::Merged | crate::git::BranchStatus::Default) => "⑃ ",
             None => "",
         };
         format!("[{glyph}{branch}]")
@@ -281,11 +281,11 @@ mod tests {
         assert_eq!(
             compose(
                 Some("project".into()),
-                Some("[⑂topic]".into()),
+                Some("[⑂ topic]".into()),
                 Some("Conversation".into()),
                 "project".into()
             ),
-            "[⑂topic] · project · Conversation"
+            "[⑂ topic] · project · Conversation"
         );
         assert_eq!(
             compose(None, None, Some("Conversation".into()), "project".into()),
