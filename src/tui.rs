@@ -7549,6 +7549,7 @@ pub struct InfoModal {
     pub session: crate::domain::SessionSummary,
     pub dialog: crate::error_dialog::ErrorDialog,
     warning: Option<String>,
+    stop_notes: Vec<String>,
 }
 impl InfoModal {
     pub fn new(browser: &Browser, session: crate::domain::SessionSummary) -> Self {
@@ -7558,7 +7559,43 @@ impl InfoModal {
             session,
             dialog,
             warning: None,
+            stop_notes: Vec::new(),
         }
+    }
+    fn for_view(browser: &Browser, view: &View, session: crate::domain::SessionSummary) -> Self {
+        let mut info = Self::new(browser, session);
+        let key = &info.session.key;
+        let handles = view.terminals.borrow().session_terminals(key);
+        if handles.iter().any(|handle| handle.owned)
+            && browser.specs.iter().any(|spec| {
+                let crate::browser::SourceSpec::Codex { source, .. } = spec else {
+                    return false;
+                };
+                source.id == key.source_id
+                    && crate::providers::codex_standalone::exact_writer(
+                        &source.home,
+                        &key.native_id,
+                    )
+                    .is_ok_and(|writer| {
+                        writer.is_none_or(|writer| {
+                            handles
+                                .iter()
+                                .any(|h| h.owned && h.group_pid == Some(writer.group))
+                        })
+                    })
+            })
+        {
+            info.stop_notes.push("Managed terminal attached".into());
+        }
+        if let Some(reason) = view
+            .stop_rows
+            .get(key)
+            .and_then(|feedback| feedback.failure())
+        {
+            info.stop_notes.push(reason.to_owned());
+        }
+        info.refresh(browser);
+        info
     }
     pub fn refresh(&mut self, browser: &Browser) {
         let current = session_details(browser, &self.session.key);
@@ -7573,6 +7610,7 @@ impl InfoModal {
                 "Session no longer available in the current inventory.".into(),
             );
         }
+        body.notices.extend(self.stop_notes.iter().cloned());
         if let Some(warning) = &self.warning {
             body.notices.insert(0, warning.clone());
         }
@@ -9066,7 +9104,7 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
             KeyCode::Char('i') if key.kind == KeyEventKind::Press && key.modifiers.is_empty() => {
                 if let Some(row) = selected {
                     picker.selected = Some(row.session.key.clone());
-                    view.info = Some(InfoModal::new(browser, row.session.clone()));
+                    view.info = Some(InfoModal::for_view(browser, view, row.session.clone()));
                 }
             }
             _ => {
@@ -10002,7 +10040,7 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
             }
         }
         Command::Info => match selected_session_details(browser, view) {
-            Ok(session) => view.info = Some(InfoModal::new(browser, session)),
+            Ok(session) => view.info = Some(InfoModal::for_view(browser, view, session)),
             Err(reason) => view.message = Some(reason),
         },
         Command::WorktreeInfo => {
@@ -10579,12 +10617,12 @@ pub async fn run_with_browser_settings(
                         view.stop_rows.update((stop.session, StopStatus::Stopped));
                         discovery.refresh_after_stop(&mut browser, &keys);
                     }
-                    Ok(crate::session_release_ui::SingleOutcome::Partial { released, still_loaded }) => {
+                    Ok(crate::session_release_ui::SingleOutcome::Partial { released, still_loaded, detail }) => {
                         view.stop_rows.clear_progress();
                         let summary = if released.is_empty() && still_loaded == 1 {
-                            "Still loaded".to_owned()
+                            detail.clone()
                         } else {
-                            format!("{} stopped, {still_loaded} still loaded", released.len())
+                            format!("{} stopped, {still_loaded} still loaded. {detail}", released.len())
                         };
                         view.stop_rows.update((stop.session, StopStatus::Failed(summary)));
                         if !released.is_empty() { discovery.refresh_after_stop(&mut browser, &released); }

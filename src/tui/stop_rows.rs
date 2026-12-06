@@ -69,6 +69,13 @@ impl StopRows {
 }
 
 impl Feedback {
+    pub(super) fn failure(&self) -> Option<&str> {
+        if let StopStatus::Failed(reason) = &self.status {
+            Some(reason)
+        } else {
+            None
+        }
+    }
     pub(super) fn in_progress(&self) -> bool {
         self.expires.is_none()
     }
@@ -80,9 +87,29 @@ impl Feedback {
         let (label, color) = match &self.status {
             StopStatus::Progress(step) => (step.as_str(), Color::Cyan),
             StopStatus::Stopped => ("Stopped", IDLE_COLOR),
-            StopStatus::Failed(reason) => (reason.as_str(), WAITING_COLOR),
+            StopStatus::Failed(reason) => (Self::failure_label(reason), WAITING_COLOR),
         };
         (label, Style::default().fg(color))
+    }
+
+    fn failure_label(reason: &str) -> &str {
+        for label in [
+            "Terminal closed · session unverified",
+            "Terminal closed · External holder",
+            "External holder",
+            "Terminal host update required",
+            "Managed holder changed",
+        ] {
+            if reason.starts_with(label) {
+                return label;
+            }
+        }
+        if let Some((summary, _)) = reason.split_once(". ")
+            && (summary.starts_with("Terminal closed ·") || summary.ends_with(" still loaded"))
+        {
+            return summary;
+        }
+        reason
     }
 
     fn title_and_status_width(title: &str, width: usize) -> (Span<'static>, usize) {
@@ -138,6 +165,26 @@ mod tests {
         domain::RuntimeStatus,
         git_sessions::tests::{add_session, fixture},
     };
+
+    #[test]
+    fn recovery_rows_show_a_short_outcome_while_info_keeps_the_diagnostic() {
+        for (detail, label) in [
+            (
+                "External holder (PID 17) still holds Build.",
+                "External holder",
+            ),
+            (
+                "Terminal closed · session unverified. Codex timed out.",
+                "Terminal closed · session unverified",
+            ),
+            (
+                "2 stopped, 1 still loaded. Build: External holder (PID 17).",
+                "2 stopped, 1 still loaded",
+            ),
+        ] {
+            assert_eq!(Feedback::failure_label(detail), label);
+        }
+    }
 
     #[tokio::test]
     async fn verified_row_keeps_its_identity_through_refresh_and_expires_independently() {

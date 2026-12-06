@@ -128,6 +128,8 @@ impl From<Launch> for LaunchCommand {
 
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) struct Terminal {
+    #[serde(default)]
+    pub group_pid: Option<u32>,
     pub id: u64,
     pub key: Option<SessionKey>,
     pub title: String,
@@ -321,6 +323,13 @@ pub(crate) struct SwappedView {
     pub stop: Option<StopConfirmation>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) struct ReviewedProcess {
+    pub terminal: crate::inline_terminal::DiscardTerminal,
+    pub observed_threads: Vec<crate::inline_terminal::titles::Thread>,
+    pub writers: crate::providers::codex_standalone::GroupWriters,
+}
+
 #[derive(Deserialize, Serialize)]
 pub(crate) enum Request {
     Hello(u16),
@@ -373,6 +382,7 @@ pub(crate) enum Request {
     PasteDraft(u64, u64, String),
     Resize(u64, u64, (u16, u16)),
     Focus(u64, u64, bool),
+    CloseVerified(SessionKey, OsPath, Vec<ReviewedProcess>),
     CloseReviewed(Target, Vec<u64>),
     Reserve(Target),
     Release,
@@ -1597,6 +1607,10 @@ impl Host {
             Request::Focus(id, control, focus) => {
                 manager.host_focus(client, id, control, focus)?;
                 Ok(Reply::Ok)
+            }
+            Request::CloseVerified(key, home, groups) => {
+                let (changed, terminals) = manager.host_close_verified(&key, &home.path(), &groups);
+                Ok(Reply::Reviewed { changed, terminals })
             }
             Request::CloseReviewed(target, ids) => {
                 let (changed, terminals) = manager.host_close_reviewed(&target, &ids);

@@ -1,5 +1,6 @@
 use super::*;
 use crate::inline_terminal::titles::Thread;
+use crate::providers::codex_standalone::{self, GroupWriters};
 use std::collections::{BTreeMap, BTreeSet};
 use tokio::sync::watch;
 
@@ -12,6 +13,7 @@ struct Member {
     turn: Option<ActiveTurn>,
     commands: Vec<Terminal>,
     loaded: bool,
+    writer: Option<codex_standalone::Process>,
     agent: bool,
 }
 
@@ -19,6 +21,8 @@ struct Member {
 pub(crate) struct StopPlan {
     members: Vec<Member>,
     terminals: BTreeMap<SessionKey, Vec<DiscardTerminal>>,
+    groups: BTreeMap<u64, GroupWriters>,
+    snapshot: TerminalSnapshot,
     terminal_sessions: BTreeMap<SessionKey, BTreeSet<SessionKey>>,
 }
 
@@ -62,6 +66,7 @@ pub(crate) enum SingleOutcome {
     Partial {
         released: Vec<SessionKey>,
         still_loaded: usize,
+        detail: String,
     },
     Review(PathBuf, Box<SessionTarget>, StopPlan),
 }
@@ -76,10 +81,11 @@ struct Impact {
     closing: BTreeMap<SessionKey, Vec<DiscardTerminal>>,
 }
 
-fn impact(
+fn impact_with_writers(
     selected: &SessionSummary,
     loaded: &Inventory,
     terminals: &TerminalSnapshot,
+    direct: &BTreeMap<u64, BTreeSet<SessionKey>>,
 ) -> Result<Impact, String> {
     // A PTY can display several attached chats. Resolve abbreviated titles only when unique
     // among loaded conversations from that source. A separately hosted chat keeps its client.
@@ -123,6 +129,9 @@ fn impact(
             };
             // Only include historical identities connected by live attachment edges.
             let mut sharing = BTreeSet::from([(*current).clone()]);
+            for sessions in handles.iter().filter_map(|h| direct.get(&h.id)) {
+                sharing.extend(sessions.iter().cloned());
+            }
             loop {
                 let size = sharing.len();
                 for (session, parent) in loaded {
@@ -191,6 +200,15 @@ fn impact(
     })
 }
 
+#[cfg(test)]
+fn impact(
+    selected: &SessionSummary,
+    loaded: &Inventory,
+    terminals: &TerminalSnapshot,
+) -> Result<Impact, String> {
+    impact_with_writers(selected, loaded, terminals, &BTreeMap::new())
+}
+
 pub(super) struct Reporter {
     root: SessionSummary,
     sender: mpsc::UnboundedSender<StopUpdate>,
@@ -243,14 +261,91 @@ async fn plan(
     reporter.current = None;
     let source = target.source.config();
     let binary = &target.source.binary;
-    let inventory = codex_release::stop_inventory(binary, &source, &target.session).await?;
+    let mut inventory = codex_release::stop_inventory(binary, &source, &target.session).await?;
     let snapshot = terminals.borrow().clone();
+    let mut related = BTreeSet::from([target.session.key.clone()]);
+    let mut groups = BTreeMap::new();
+    let mut direct = BTreeMap::new();
+    let impact = loop {
+        let count = related.len();
+        for (session, _) in &inventory {
+            if session
+                .parent_key()
+                .is_some_and(|parent| related.contains(&parent))
+            {
+                related.insert(session.key.clone());
+            }
+        }
+        if related.len() != count {
+            continue;
+        }
+        let mut writer_groups = BTreeSet::new();
+        for key in &related {
+            if let Some(writer) = codex_standalone::exact_writer(&source.home, &key.native_id)? {
+                writer_groups.insert(writer.group);
+            }
+        }
+        for (current, handles, _) in &snapshot {
+            if current.source_id != source.id {
+                continue;
+            }
+            for handle in handles {
+                if groups.contains_key(&handle.id)
+                    || (!related.contains(current)
+                        && !handle
+                            .group_pid
+                            .is_some_and(|pid| writer_groups.contains(&pid)))
+                {
+                    continue;
+                }
+                let Some(pid) = handle.group_pid else {
+                    continue;
+                };
+                let evidence = codex_standalone::group_writers(&source.home, pid)?;
+                let mut sharing = BTreeSet::new();
+                for (id, (_, _, guardian)) in &evidence.conversations {
+                    if *guardian {
+                        continue;
+                    }
+                    let key = SessionKey {
+                        native_id: id.clone(),
+                        ..current.clone()
+                    };
+                    if !inventory.iter().any(|(s, _)| s.key == key) && key != target.session.key {
+                        let Some(session) =
+                            codex_release::writer_session(binary, &source, id).await?
+                        else {
+                            continue;
+                        };
+                        inventory.push(session);
+                    }
+                    sharing.insert(key);
+                }
+                if !sharing.is_empty() {
+                    if !sharing.contains(current) {
+                        return Err(
+                            "The managed terminal no longer holds its displayed conversation."
+                                .into(),
+                        );
+                    }
+                    direct.insert(handle.id, sharing);
+                }
+                groups.insert(handle.id, evidence);
+            }
+        }
+        let impact = impact_with_writers(&target.session, &inventory, &snapshot, &direct)?;
+        related.extend(impact.affected.iter().cloned());
+        if related.len() == count {
+            break impact;
+        }
+    };
     let Impact {
         affected: keys,
         agents,
         closing,
         hosted,
-    } = impact(&target.session, &inventory, &snapshot)?;
+    } = impact;
+    groups.retain(|id, _| closing.values().flatten().any(|handle| handle.id == *id));
     let mut members = Vec::new();
     for key in keys {
         let session = inventory
@@ -281,18 +376,32 @@ async fn plan(
                 "Could not verify which terminal owns {name}. Chats remain open."
             ));
         }
+        let writer = codex_standalone::exact_writer(&source.home, &key.native_id)?;
+        let legacy = closing
+            .get(&key)
+            .is_some_and(|handles| handles.iter().any(|h| h.group_pid.is_none()));
+        if legacy && (writer.is_some() || matches!(work, LiveWork::Unloaded)) {
+            return Err("Terminal host update required. Close the hosted sessions and Tracr windows, then reopen Tracr to start the updated host.".into());
+        }
         let (loaded, turn, mut commands) = match work {
             LiveWork::Unloaded => {
-                if closing.contains_key(&key) {
+                if closing.contains_key(&key) && writer.is_none() {
                     return Err(format!(
                         "Codex could not verify work in the open terminal for {name}."
                     ));
                 }
-                let child = SessionTarget {
-                    source: target.source.clone(),
-                    session: session.clone(),
-                };
-                checked_outcome(passive_release_result(&child).await)?;
+                if agent && let Some(writer) = &writer {
+                    let observed = codex_standalone::snapshot(&source);
+                    if !observed
+                        .get(&key)
+                        .is_some_and(|o| o.status == crate::domain::RuntimeStatus::Idle)
+                    {
+                        return Err(format!(
+                            "{name} needs attention. Could not verify an idle child at PID {}.",
+                            writer.pid
+                        ));
+                    }
+                }
                 (false, None, Vec::new())
             }
             LiveWork::Active(turn) if !agent => (
@@ -315,6 +424,7 @@ async fn plan(
         commands.sort_by(|left, right| left.process_id.cmp(&right.process_id));
         members.push(Member {
             attached_to,
+            writer,
             session,
             turn,
             commands,
@@ -323,13 +433,19 @@ async fn plan(
         });
     }
     reporter.current = None;
-    if *terminals.borrow() != snapshot {
+    let current = impact_with_writers(&target.session, &inventory, &terminals.borrow(), &direct)?;
+    if current.hosted != hosted || current.closing != closing {
         return Err("The managed terminals changed. Review the session again.".into());
     }
     Ok(StopPlan {
         members,
         terminals: closing,
         terminal_sessions: hosted,
+        snapshot: snapshot
+            .into_iter()
+            .filter(|(key, _, _)| related.contains(key))
+            .collect(),
+        groups,
     })
 }
 
@@ -353,7 +469,11 @@ async fn verify_remaining(
     reporter: &mut Reporter,
 ) -> Result<(), String> {
     let current = plan(target, terminals, reporter).await?;
-    if &current.terminals != remaining
+    if current
+        .groups
+        .iter()
+        .any(|(id, group)| reviewed.groups.get(id) != Some(group))
+        || &current.terminals != remaining
         || current.members.iter().any(|member| {
             member.turn.is_some()
                 || !member.commands.is_empty()
@@ -404,6 +524,63 @@ async fn verify_remaining(
     }
     reporter.current = None;
     Ok(())
+}
+
+async fn reconcile_member(
+    target: &SessionTarget,
+    attempted: bool,
+    terminals: &watch::Receiver<TerminalSnapshot>,
+) -> Result<Option<String>, String> {
+    let session = &target.session;
+    let source = target.source.config();
+    let binary = &target.source.binary;
+    let key = &session.key;
+    if !attempted {
+        match codex_release::inspect_live_work(binary, &source, session).await? {
+            LiveWork::Unloaded => {}
+            LiveWork::Idle(commands) if commands.is_empty() => {
+                let outcome =
+                    codex_release::release_session_idle(binary, &source, session, true).await?;
+                if !matches!(outcome, ReleaseOutcome::StillLoaded) {
+                    checked_outcome(Ok(outcome))?;
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "{} changed before release.",
+                    safe_text(&session.title)
+                ));
+            }
+        }
+    }
+    let runtime = codex_release::inspect_live_work(binary, &source, session).await?;
+    let writer = codex_standalone::exact_writer(&source.home, &key.native_id)?;
+    let live = terminals.borrow();
+    let managed = live.iter().any(|(current, _, _)| current == key);
+    if let Some(writer) = writer {
+        if live
+            .iter()
+            .flat_map(|(_, handles, _)| handles)
+            .any(|h| h.group_pid == Some(writer.group))
+        {
+            Ok(Some(format!(
+                "Managed holder changed (PID {}).",
+                writer.pid
+            )))
+        } else {
+            Ok(Some(format!(
+                "External holder (PID {}) still holds {}. Provider release checked.",
+                writer.pid,
+                safe_text(&session.title)
+            )))
+        }
+    } else if managed {
+        Ok(Some("Managed terminal still attached.".into()))
+    } else if matches!(runtime, LiveWork::Unloaded) {
+        Ok(None)
+    } else {
+        Ok(Some("Still loaded".into()))
+    }
 }
 
 pub(super) async fn stop(
@@ -475,7 +652,6 @@ pub(super) async fn stop(
         .iter()
         .map(|m| m.session.key.clone())
         .collect();
-    let mut terminal_snapshot = terminals.borrow().clone();
     let latest = plan(&target, terminals, reporter).await?;
     if latest.members.len() != reviewed.members.len()
         || latest
@@ -483,9 +659,14 @@ pub(super) async fn stop(
             .iter()
             .zip(&reviewed.members)
             .any(|(now, previous)| {
-                !previous.same_identity(now) || now.turn.is_some() || !now.commands.is_empty()
+                !previous.same_identity(now)
+                    || now.writer != previous.writer
+                    || now.turn.is_some()
+                    || !now.commands.is_empty()
             })
         || latest.terminal_sessions != reviewed.terminal_sessions
+        || latest.snapshot != reviewed.snapshot
+        || latest.groups != reviewed.groups
         || latest.terminals != reviewed.terminals
     {
         if completed.is_empty() {
@@ -494,12 +675,51 @@ pub(super) async fn stop(
         return Err("The affected chats or their work changed. Review the remaining work.".into());
     }
     let mut remaining = reviewed.terminals.clone();
+    let mut attempted = BTreeSet::new();
+    let mut blocked = BTreeMap::new();
+    let mut closed_members = BTreeSet::new();
+    // Release an attached provider client once, then reconcile the exact writer.
+    // A permissions or identity error here must leave the terminal running.
+    for member in &reviewed.members {
+        if member.writer.is_none() {
+            continue;
+        }
+        reporter.step(&member.session, "Releasing…".into());
+        let result =
+            codex_release::release_session_idle(binary, &source, &member.session, true).await;
+        if !matches!(
+            result,
+            Ok(ReleaseOutcome::Released
+                | ReleaseOutcome::AlreadyUnloaded
+                | ReleaseOutcome::StillLoaded
+                | ReleaseOutcome::SideChat(_))
+        ) {
+            blocked.insert(member.session.key.clone(), result_text(&result));
+        }
+        attempted.insert(member.session.key.clone());
+    }
+
     for (key, handles) in &reviewed.terminals {
-        if remaining.len() < reviewed.terminals.len() {
-            terminal_snapshot = terminals.borrow().clone();
+        if !attempted.is_empty() || remaining.len() < reviewed.terminals.len() {
             verify_remaining(&target, terminals, &reviewed, &remaining, reporter).await?;
         }
         let sharing = &reviewed.terminal_sessions[key];
+        if let Some(reason) = sharing.iter().find_map(|key| blocked.get(key).cloned()) {
+            for key in sharing {
+                blocked.entry(key.clone()).or_insert_with(|| reason.clone());
+            }
+            continue;
+        }
+
+        if let Some(member) = reviewed.members.iter().find(|m| &m.session.key == key)
+            && member
+                .writer
+                .as_ref()
+                .is_some_and(|writer| handles.iter().all(|h| h.group_pid != Some(writer.group)))
+        {
+            continue;
+        }
+
         let members = || {
             reviewed
                 .members
@@ -509,23 +729,47 @@ pub(super) async fn stop(
         for member in members() {
             reporter.step(&member.session, "Closing managed terminal…".into());
         }
-        request_close(
+        let result = request_close(
             CloseCandidate {
                 key: key.clone(),
                 terminals: handles.clone(),
             },
-            Some(terminal_snapshot.clone()),
+            Some(CloseSnapshot {
+                home: source.home.clone(),
+                scoped: reviewed
+                    .snapshot
+                    .iter()
+                    .filter(|(key, _, _)| remaining.contains_key(key))
+                    .cloned()
+                    .collect(),
+                keys: keys.clone(),
+                groups: reviewed
+                    .snapshot
+                    .iter()
+                    .flat_map(|(_, scoped, history)| {
+                        scoped.iter().filter_map(|h| {
+                            if !handles.contains(h) {
+                                return None;
+                            }
+                            Some(crate::terminal_host::ReviewedProcess {
+                                terminal: h.clone(),
+                                observed_threads: history.clone(),
+                                writers: reviewed.groups.get(&h.id)?.clone(),
+                            })
+                        })
+                    })
+                    .collect(),
+            }),
             requests,
         )
-        .await
-        .inspect_err(|reason| {
-            for member in members() {
-                let _ = reporter.sender.send((
-                    member.session.clone(),
-                    StopStatus::Failed(safe_text(reason)),
-                ));
+        .await;
+        if let Err(reason) = result {
+            for key in sharing {
+                blocked.insert(key.clone(), reason.clone());
             }
-        })?;
+            continue;
+        }
+        closed_members.extend(sharing.iter().cloned());
         remaining.remove(key);
         completed.push("Managed terminal closed.".into());
     }
@@ -534,9 +778,32 @@ pub(super) async fn stop(
         .sort_by_key(|member| (member.session.key == target.session.key, !member.agent));
     let mut retained = BTreeSet::new();
     let mut released = Vec::new();
+    let mut reasons = BTreeMap::new();
     for member in &reviewed.members {
-        if reviewed.members.len() > 1 {
-            verify_remaining(&target, terminals, &reviewed, &remaining, reporter).await?;
+        if reviewed.members.len() > 1
+            && let Err(error) =
+                verify_remaining(&target, terminals, &reviewed, &remaining, reporter).await
+        {
+            let Some(failed) = reporter
+                .current
+                .as_ref()
+                .filter(|s| closed_members.contains(&s.key))
+            else {
+                return Err(error);
+            };
+            // A closed terminal can leave its provider unreadable. Release an
+            // independent idle sibling through its own identity-checked request.
+            blocked.insert(
+                failed.key.clone(),
+                format!("Terminal closed · session unverified. {error}"),
+            );
+            if failed.key != member.session.key
+                && (!member.agent || remaining.contains_key(&member.session.key))
+            {
+                blocked
+                    .entry(member.session.key.clone())
+                    .or_insert_with(|| format!("Could not verify the remaining family. {error}"));
+            }
         }
         let name = safe_text(&member.session.title);
         reporter.step(&member.session, "Releasing…".into());
@@ -544,33 +811,65 @@ pub(super) async fn stop(
             session: member.session.clone(),
             source: target.source.clone(),
         };
-        let outcome = match codex_release::inspect_live_work(binary, &source, &session.session)
-            .await?
-        {
-            LiveWork::Unloaded => passive_release_result(&session).await,
-            LiveWork::Idle(commands) if commands.is_empty() => {
-                codex_release::release_session_idle(binary, &source, &session.session, true).await
+        let reason = if let Some(reason) = blocked.get(&member.session.key) {
+            Some(reason.clone())
+        } else {
+            match reconcile_member(&session, attempted.contains(&member.session.key), terminals)
+                .await
+            {
+                Ok(Some(reason)) if closed_members.contains(&member.session.key) => {
+                    Some(format!("Terminal closed · {reason}"))
+                }
+                Ok(reason) => reason,
+                Err(error) if closed_members.contains(&member.session.key) => {
+                    Some(format!("Terminal closed · session unverified. {error}"))
+                }
+                Err(error) => Some(error),
             }
-            _ => return Err(format!("{name} changed before release.")),
         };
-        if matches!(outcome, Ok(ReleaseOutcome::StillLoaded)) {
-            reporter.fail("Still loaded");
+        if let Some(mut reason) = reason {
+            for step in completed
+                .iter()
+                .filter(|step| !step.starts_with("Stopped "))
+            {
+                let _ = write!(reason, " {step}");
+            }
+            reporter.fail(&reason);
+            reasons.insert(
+                member.session.key.clone(),
+                if reviewed.members.len() == 1 {
+                    reason.clone()
+                } else {
+                    format!("{name}: {reason}")
+                },
+            );
             retained.insert(member.session.key.clone());
             continue;
         }
-        checked_outcome(outcome).map_err(|error| format!("{name}: {error}"))?;
-        if member.loaded {
+        if member.loaded || member.writer.is_some() {
             released.push(member.session.key.clone());
         }
         reporter.stopped(&member.session);
         completed.push(format!("Stopped {name}."));
     }
     if reviewed.members.len() > 1 {
-        let remaining = plan(&target, terminals, reporter).await?;
+        let remaining = match plan(&target, terminals, reporter).await {
+            Ok(remaining) => Some(remaining),
+            Err(_)
+                if reporter
+                    .current
+                    .as_ref()
+                    .is_some_and(|s| retained.contains(&s.key)) =>
+            {
+                None
+            }
+            Err(error) => return Err(error),
+        };
         if let Some(member) = remaining
-            .members
-            .iter()
-            .find(|m| m.loaded && !retained.contains(&m.session.key))
+            .as_ref()
+            .into_iter()
+            .flat_map(|plan| &plan.members)
+            .find(|m| (m.loaded || m.writer.is_some()) && !retained.contains(&m.session.key))
         {
             reporter.current = Some(member.session.clone());
             return Err(format!(
@@ -583,10 +882,16 @@ pub(super) async fn stop(
         for member in &reviewed.members {
             let key = &member.session.key;
             if !retained.contains(key)
-                || remaining
-                    .members
+                || blocked.contains_key(key)
+                || terminals
+                    .borrow()
                     .iter()
-                    .any(|m| m.loaded && &m.session.key == key)
+                    .any(|(current, _, _)| current == key)
+                || remaining.as_ref().is_none_or(|plan| {
+                    plan.members
+                        .iter()
+                        .any(|m| m.loaded && &m.session.key == key)
+                })
             {
                 continue;
             }
@@ -599,6 +904,7 @@ pub(super) async fn stop(
                 ReleaseOutcome::AlreadyUnloaded
             ) {
                 retained.remove(key);
+                reasons.remove(key);
                 if member.loaded {
                     released.push(key.clone());
                 }
@@ -610,6 +916,7 @@ pub(super) async fn stop(
         return Ok(SingleOutcome::Partial {
             released,
             still_loaded: retained.len(),
+            detail: reasons.into_values().collect::<Vec<_>>().join(" "),
         });
     }
     Ok(SingleOutcome::Stopped(keys))
@@ -650,6 +957,7 @@ mod tests {
         (
             current.key.clone(),
             vec![DiscardTerminal {
+                group_pid: None,
                 id,
                 title: current.title.clone(),
                 folder: "/project".into(),
@@ -720,6 +1028,30 @@ mod tests {
         assert!(terminals.is_empty());
         let Impact { agents, .. } = impact(&child, &inventory, &vec![]).unwrap();
         assert!(!agents.contains(&child.key));
+    }
+
+    #[test]
+    fn direct_writers_and_live_attachments_are_reviewed_together() {
+        let root = session("root", None);
+        let attached = session("attached", None);
+        let writer = session("writer", None);
+        let loaded = vec![
+            (root.clone(), None),
+            (attached.clone(), Some("root".into())),
+            (writer.clone(), None),
+        ];
+        let terminals = vec![terminal(1, &attached, &root)];
+        let direct = BTreeMap::from([(
+            1,
+            BTreeSet::from([attached.key.clone(), writer.key.clone()]),
+        )]);
+        let affected = impact_with_writers(&writer, &loaded, &terminals, &direct)
+            .unwrap()
+            .affected;
+        assert_eq!(
+            affected,
+            BTreeSet::from([root.key, attached.key, writer.key])
+        );
     }
 
     #[test]

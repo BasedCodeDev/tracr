@@ -144,8 +144,15 @@ struct CloseCandidate {
     terminals: Vec<DiscardTerminal>,
 }
 
+struct CloseSnapshot {
+    home: PathBuf,
+    scoped: family::TerminalSnapshot,
+    keys: Vec<SessionKey>,
+    groups: Vec<crate::terminal_host::ReviewedProcess>,
+}
+
 struct CloseRequest {
-    snapshot: Option<family::TerminalSnapshot>,
+    snapshot: Option<CloseSnapshot>,
     candidate: CloseCandidate,
     reply: oneshot::Sender<Result<(), String>>,
 }
@@ -698,14 +705,45 @@ impl TerminalCloser {
             reply,
         } = request;
         let current = manager.session_terminals(&key);
-        if snapshot.is_some_and(|snapshot| manager.stop_terminals() != snapshot)
-            || current.len() != terminals.len()
+        if current.len() != terminals.len()
             || !current.iter().all(|terminal| terminals.contains(terminal))
         {
             let _ = reply.send(Err("The open session changed. Review it again.".into()));
             return;
         }
-        match manager.close_session_terminals(&key, &terminals) {
+        let result = if let Some(snapshot) = snapshot {
+            let now: family::TerminalSnapshot = manager
+                .stop_terminals()
+                .into_iter()
+                .filter(|(key, _, _)| snapshot.keys.contains(key))
+                .collect();
+            if now != snapshot.scoped {
+                Err("The affected managed terminals changed.".into())
+            } else if snapshot.groups.len() == terminals.len() {
+                manager.close_verified(&key, &snapshot.home, &snapshot.groups)
+            } else if snapshot.groups.is_empty()
+                && snapshot.keys.iter().all(|key| {
+                    matches!(
+                        crate::providers::codex_standalone::exact_writer(
+                            &snapshot.home,
+                            &key.native_id
+                        ),
+                        Ok(None)
+                    )
+                })
+            {
+                manager
+                    .close_session_terminals(&key, &terminals)
+                    .map_err(|_| "The open session changed.".to_owned())
+            } else {
+                Err("Terminal host update required to verify this writer.".into())
+            }
+        } else {
+            manager
+                .close_session_terminals(&key, &terminals)
+                .map_err(|_| "The open session changed.".to_owned())
+        };
+        match result {
             Ok(closing)
                 if closing.len() == terminals.len()
                     && closing.iter().all(|terminal| terminals.contains(terminal)) =>
@@ -715,6 +753,9 @@ impl TerminalCloser {
                     remaining: closing.into_iter().map(|terminal| terminal.id).collect(),
                     reply,
                 });
+            }
+            Err(reason) => {
+                let _ = reply.send(Err(reason));
             }
             _ => {
                 let _ = reply.send(Err(
@@ -1182,7 +1223,7 @@ async fn close_parent(
 
 async fn request_close(
     candidate: CloseCandidate,
-    snapshot: Option<family::TerminalSnapshot>,
+    snapshot: Option<CloseSnapshot>,
     requests: &mpsc::UnboundedSender<CloseRequest>,
 ) -> Result<(), String> {
     let (reply, result) = oneshot::channel();
@@ -1217,12 +1258,7 @@ async fn check_side_chat(target: &SessionTarget, parent: &str) -> String {
 async fn passive_release_result(target: &SessionTarget) -> Result<ReleaseOutcome, String> {
     let source = target.source.config();
     let key = target.session.key.clone();
-    let writer = tokio::task::spawn_blocking(move || {
-        crate::providers::codex_standalone::snapshot(&source).contains_key(&key)
-    })
-    .await
-    .map_err(|error| error.to_string())?;
-    if writer {
+    if crate::providers::codex_standalone::exact_writer(&source.home, &key.native_id)?.is_some() {
         return Ok(ReleaseOutcome::StillLoaded);
     }
     match codex_release::inspect_live_work(
@@ -1368,6 +1404,44 @@ mod tests {
                 terminal.key.as_ref() == Some(&selected)
             );
         }
+    }
+
+    #[test]
+    fn host_leaves_the_reviewed_group_open_when_a_new_writer_joins() {
+        use crate::providers::codex_standalone::{exact_writer, group_writers};
+        let mut manager = Manager::default();
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir(home.path().join("thread-writer-locks")).unwrap();
+        let selected = key("selected");
+        // Both flocks and the PTY belong to one process group. The second lock
+        // appears after review, without a change of terminal ID or title.
+        manager.launch(&LaunchCommand {
+            executable: "/usr/bin/python3".into(),
+            args: vec!["-c".into(), "import fcntl, pathlib, time\na=open('thread-writer-locks/selected.lock','w'); fcntl.flock(a,fcntl.LOCK_EX); pathlib.Path('ready').touch()\nwhile not pathlib.Path('advance').exists(): time.sleep(.01)\nb=open('thread-writer-locks/side.lock','w'); fcntl.flock(b,fcntl.LOCK_EX); pathlib.Path('changed').touch(); time.sleep(30)".into()],
+            cwd: home.path().into(), env: vec![]
+        }, Some(selected.clone()), "selected".into()).unwrap();
+        let wait = |marker: &str| {
+            let started = std::time::Instant::now();
+            while !home.path().join(marker).exists() {
+                assert!(started.elapsed() < Duration::from_secs(3));
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        wait("ready");
+        let handle = manager.session_terminals(&selected).remove(0);
+        let pid = handle.group_pid.unwrap();
+        let group = group_writers(home.path(), pid).unwrap();
+        let proof = crate::terminal_host::ReviewedProcess {
+            terminal: handle,
+            observed_threads: Vec::new(),
+            writers: group,
+        };
+        std::fs::write(home.path().join("advance"), "").unwrap();
+        wait("changed");
+        let (changed, _) = manager.host_close_verified(&selected, home.path(), &[proof]);
+        assert!(changed);
+        assert!(!manager.open_terminals().next().unwrap().is_closing());
+        assert_eq!(exact_writer(home.path(), "side").unwrap().unwrap().pid, pid);
     }
 
     #[test]

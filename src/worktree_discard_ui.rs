@@ -1490,6 +1490,7 @@ mod tests {
     #[test]
     fn delayed_or_unverified_terminal_exit_keeps_discard_blocked() {
         let terminal = DiscardTerminal {
+            group_pid: None,
             id: 1,
             title: "Terminal".into(),
             folder: "/feature".into(),

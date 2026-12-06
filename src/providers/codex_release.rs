@@ -626,6 +626,37 @@ pub(crate) async fn stop_inventory(
     .map_err(|_| "Timed out verifying loaded conversations.".to_owned())?
 }
 
+/// Resolve a writer lock whose conversation is absent from the daemon inventory.
+pub(crate) async fn writer_session(
+    binary: &Path,
+    source: &SourceConfig,
+    id: &str,
+) -> Result<Option<(SessionSummary, Option<String>)>, String> {
+    timeout(Duration::from_secs(15), async {
+        let mut rpc = Rpc::start(binary, &source.home)
+            .await
+            .map_err(|e| e.to_string())?;
+        let thread = r::read(&mut rpc, id).await?;
+        rpc.close().await;
+        if thread["id"].as_str() != Some(id) {
+            return Err("Conversation writer identity changed.".into());
+        }
+        if super::codex::is_guardian(&thread) {
+            return Ok(None);
+        }
+        let parent = parent_id(&thread, "attachedToThreadId")?.map(str::to_owned);
+        let archived = thread["path"]
+            .as_str()
+            .is_some_and(|p| Path::new(p).starts_with(source.home.join("archived_sessions")));
+        Ok(Some((
+            CodexProvider::summary(source, thread, archived).map_err(|e| e.to_string())?,
+            parent,
+        )))
+    })
+    .await
+    .map_err(|_| "Timed out verifying conversation writer.".to_owned())?
+}
+
 pub(crate) async fn stop_commands_inventory(
     binary: &Path,
     source: &SourceConfig,

@@ -140,6 +140,7 @@ struct Pty {
 }
 
 struct Remote {
+    group_pid: Option<u32>,
     client: host::Shared,
     control: Option<u64>,
     cursor: Option<host::ViewCursor>,
@@ -444,6 +445,8 @@ pub struct Manager {
 }
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub(crate) struct DiscardTerminal {
+    #[serde(default)]
+    pub(crate) group_pid: Option<u32>,
     pub(crate) id: u64,
     pub(crate) title: String,
     #[serde(with = "host::path_codec")]
@@ -720,6 +723,7 @@ impl Manager {
             .iter()
             .filter(|session| matches(session))
             .map(|session| DiscardTerminal {
+                group_pid: session.pid.or_else(|| session.remote.as_ref()?.group_pid),
                 id: session.id,
                 title: session.title.clone(),
                 folder: session.folder.clone(),

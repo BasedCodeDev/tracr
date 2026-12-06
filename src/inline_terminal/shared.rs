@@ -31,6 +31,7 @@ impl Session {
             },
             pty: None,
             remote: Some(Remote {
+                group_pid: terminal.group_pid,
                 client,
                 control: terminal.control,
                 cursor: None,
@@ -60,6 +61,7 @@ impl Session {
 
     fn catalog_entry(&self, client: u64) -> host::Terminal {
         host::Terminal {
+            group_pid: self.pid,
             id: self.id,
             key: self.key.clone(),
             title: self.title.clone(),
@@ -97,6 +99,7 @@ impl Session {
             || self.title_thread != terminal.title_thread
             || self.tracks_title != terminal.tracks_title
             || self.switched_conversation != terminal.switched_conversation;
+        remote.group_pid = terminal.group_pid;
         self.observed_threads = terminal.observed_threads;
         self.title_thread = terminal.title_thread;
         self.tracks_title = terminal.tracks_title;
@@ -1036,6 +1039,81 @@ impl Manager {
             }
         }
         found
+    }
+
+    pub(crate) fn close_verified(
+        &mut self,
+        key: &SessionKey,
+        home: &std::path::Path,
+        groups: &[host::ReviewedProcess],
+    ) -> std::result::Result<Vec<DiscardTerminal>, String> {
+        let (changed, terminals) = if let Some(client) = &self.remote {
+            self.last_poll = None;
+            match client.borrow_mut().call(Request::CloseVerified(
+                key.clone(),
+                home.into(),
+                groups.to_vec(),
+            )) {
+                Ok(Reply::Reviewed { changed, terminals }) => (changed, terminals),
+                _ => return Err("The host could not verify this managed terminal.".into()),
+            }
+        } else {
+            self.host_close_verified(key, home, groups)
+        };
+        if changed {
+            Err("The managed terminal process or its conversation writers changed.".into())
+        } else {
+            Ok(terminals)
+        }
+    }
+
+    pub(crate) fn host_close_verified(
+        &mut self,
+        key: &SessionKey,
+        home: &std::path::Path,
+        groups: &[host::ReviewedProcess],
+    ) -> (bool, Vec<DiscardTerminal>) {
+        let target = host::Target::Session(key.clone());
+        let current = self.host_matching(&target);
+        let writer = match crate::providers::codex_standalone::exact_writer(home, &key.native_id) {
+            Ok(writer) => writer,
+            Err(_) => return (true, current),
+        };
+        if writer.is_some_and(|writer| {
+            !groups.iter().any(|proof| {
+                proof
+                    .writers
+                    .conversations
+                    .get(&key.native_id)
+                    .is_some_and(|(_, owner, _)| owner == &writer)
+            })
+        }) || current.len() != groups.len()
+            || current.iter().any(|handle| {
+                let Some(proof) = groups.iter().find(|proof| &proof.terminal == handle) else {
+                    return true;
+                };
+                self.sessions
+                    .iter()
+                    .find(|s| s.id == handle.id)
+                    .is_none_or(|s| s.observed_threads != proof.observed_threads || s.is_closing())
+                    || handle.group_pid != Some(proof.writers.leader.pid)
+                    || crate::providers::codex_standalone::group_writers(
+                        home,
+                        proof.writers.leader.pid,
+                    )
+                    .as_ref()
+                        != Ok(&proof.writers)
+            })
+        {
+            return (true, current);
+        }
+        self.host_close_reviewed(
+            &target,
+            &groups
+                .iter()
+                .map(|proof| proof.terminal.id)
+                .collect::<Vec<_>>(),
+        )
     }
 
     pub(crate) fn host_close_reviewed(
