@@ -618,7 +618,16 @@ impl Manager {
         session: &Session,
         browser: &crate::browser::Browser,
     ) -> Span<'static> {
-        session.status_span(self.conversation_status(session, browser))
+        let runtime = self.conversation_status(session, browser);
+        let mut span = session.status_span(runtime);
+        if !session.is_closing()
+            && self
+                .context_key(session, browser)
+                .is_some_and(|key| browser.display_status(key, runtime).finished)
+        {
+            span.content = "Finished".into();
+        }
+        span
     }
 
     pub(crate) fn conversation_status(

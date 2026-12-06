@@ -19,3 +19,7 @@ The Activity panel is the Tracr panel for finding and switching among open sessi
 ## Controlling view
 
 The Tracr view that holds input control for a session and displays it, including when its Workspace or Activity panel covers the terminal. Activating that session from another view attempts to focus its controlling view.
+
+## Finished
+
+The attention status of a session whose observed run ended while its terminal was hidden or unfocused. Viewing the terminal acknowledges completion across Tracr windows. The underlying session is idle.

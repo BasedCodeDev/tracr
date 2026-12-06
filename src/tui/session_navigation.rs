@@ -579,6 +579,86 @@ pub(super) mod tests {
         });
     }
 
+    #[test]
+    fn finished_session_requires_its_visible_focused_terminal() {
+        use super::super::{draw_pane, mouse::HitMap};
+        use crate::{completion::Completions, domain::RuntimeStatus};
+
+        paired_session(|browser, view, owner, _, _, key| {
+            let mut turns = Completions::open(None).unwrap();
+            browser.sources[0]
+                .live
+                .insert(key.clone(), RuntimeStatus::Running);
+            turns.observe(browser.observed_statuses(), None).unwrap();
+            browser.sources[0]
+                .live
+                .insert(key.clone(), RuntimeStatus::Idle);
+            turns.observe(browser.observed_statuses(), None).unwrap();
+            turns
+                .refresh(&mut browser.unseen_completions, None)
+                .unwrap();
+            assert_eq!(browser.runtime_status(&key), RuntimeStatus::Idle);
+
+            view.drawer_open = true;
+            let mut display =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 28)).unwrap();
+            let picker = OpenSessionPicker {
+                selected: Some(key.clone()),
+                ..Default::default()
+            };
+            for surface in ["Folders", "Sessions", "Activity"] {
+                display
+                    .draw(|frame| match surface {
+                        "Activity" => picker.draw(frame, browser, view, &mut HitMap::default()),
+                        _ => draw_pane(
+                            frame,
+                            frame.area(),
+                            usize::from(surface == "Sessions"),
+                            browser,
+                            view,
+                        ),
+                    })
+                    .unwrap();
+                assert!(
+                    display
+                        .backend()
+                        .buffer()
+                        .content
+                        .iter()
+                        .map(|c| c.symbol())
+                        .collect::<String>()
+                        .contains("Finished"),
+                    "{surface}"
+                );
+            }
+            // The controlling view may still render its terminal behind the panel.
+            std::mem::swap(view.terminals.get_mut(), owner);
+            view.terminals.get_mut().visible = true;
+            view.focus = 1;
+            assert!(view.visible_conversation(browser, true).is_none());
+            view.drawer_open = false;
+            view.open_sessions = Some(picker);
+            assert!(view.visible_conversation(browser, true).is_none());
+            view.open_sessions = None;
+            assert!(view.visible_conversation(browser, false).is_none());
+            view.terminals.get_mut().visible = false;
+            assert!(view.visible_conversation(browser, true).is_none());
+            view.terminals.get_mut().visible = true;
+            let visible = view.visible_conversation(browser, true);
+            std::mem::swap(view.terminals.get_mut(), owner);
+            assert_eq!(visible.as_ref(), Some(&key));
+            turns
+                .refresh(&mut browser.unseen_completions, visible.as_ref())
+                .unwrap();
+            assert_eq!(
+                browser
+                    .display_status(&key, browser.runtime_status(&key))
+                    .label(),
+                Some("Idle")
+            );
+        });
+    }
+
     #[tokio::test]
     async fn session_row_indicator_follows_the_open_destination_on_refresh() {
         let (_, history) = crate::git_sessions::tests::fixture().await;
@@ -668,9 +748,9 @@ pub(super) mod tests {
                     },
                 };
                 let line = ratatui::text::Line::from(super::super::git_session_spans(
+                    browser,
                     view,
-                    0,
-                    None,
+                    (0, None),
                     &annotation,
                     "└─ ",
                     false,

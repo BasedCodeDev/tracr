@@ -2,6 +2,7 @@
 pub mod activity_animation;
 mod activity_input;
 pub mod app;
+mod completion;
 pub mod config;
 pub mod domain;
 pub mod providers;
