@@ -1041,6 +1041,26 @@ impl Manager {
         found
     }
 
+    pub(crate) fn stop_host_pid(&self) -> Option<u32> {
+        self.remote.as_ref()?.borrow().peer_pid()
+    }
+
+    pub(crate) fn close_legacy_writer(
+        &self,
+        key: &SessionKey,
+        home: &std::path::Path,
+        proof: &host::ReviewedProcess,
+    ) -> std::result::Result<Vec<DiscardTerminal>, String> {
+        let host = self.stop_host_pid().ok_or("Terminal host disconnected.")?;
+        crate::providers::codex_standalone::stop_legacy_writer(
+            home,
+            &key.native_id,
+            host,
+            &proof.writers,
+        )?;
+        Ok(vec![proof.terminal.clone()])
+    }
+
     pub(crate) fn close_verified(
         &mut self,
         key: &SessionKey,

@@ -11,6 +11,7 @@ use std::{
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
     os::{
         fd::AsRawFd,
+        fd::{FromRawFd, OwnedFd},
         unix::fs::{MetadataExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
@@ -74,6 +75,7 @@ fn writers() -> std::io::Result<HashSet<Writer>> {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Process {
     pub pid: u32,
+    pub parent: u32,
     pub group: u32,
     started: u64,
 }
@@ -87,6 +89,10 @@ fn process(pid: u32) -> std::io::Result<Process> {
     let invalid = || std::io::Error::other("Could not verify terminal process identity.");
     Ok(Process {
         pid,
+        parent: fields
+            .get(1)
+            .and_then(|v| v.parse().ok())
+            .ok_or_else(invalid)?,
         group: fields
             .get(2)
             .and_then(|v| v.parse().ok())
@@ -242,6 +248,69 @@ pub(crate) fn group_writers(home: &Path, pid: u32) -> Result<GroupWriters, Strin
         leader,
         conversations,
     })
+}
+
+/// Check the direct child of the connected legacy terminal host. Its exact
+/// writer lock binds the process to the selected conversation.
+pub(crate) fn legacy_group(
+    home: &Path,
+    id: &str,
+    host: u32,
+) -> Result<Option<GroupWriters>, String> {
+    let Some(writer) = exact_writer(home, id)? else {
+        return Ok(None);
+    };
+    if writer.parent != host || writer.group != writer.pid {
+        return Ok(None);
+    }
+    let group = group_writers(home, writer.pid)?;
+    if group.leader != writer
+        || group
+            .conversations
+            .get(id)
+            .is_none_or(|(_, owner, _)| owner != &writer)
+        || group
+            .conversations
+            .iter()
+            .any(|(key, (_, _, guardian))| key != id && !guardian)
+    {
+        return Ok(None);
+    }
+    Ok(Some(group))
+}
+
+pub(crate) fn stop_legacy_writer(
+    home: &Path,
+    id: &str,
+    host: u32,
+    expected: &GroupWriters,
+) -> Result<(), String> {
+    // Pin the process before rechecking its identity and writers. A reused PID
+    // can neither pass the recheck nor receive a signal through an old pidfd.
+    // SAFETY: pidfd_open takes a process ID and flags and returns an owned fd.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, expected.leader.pid, 0u32) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    // SAFETY: pidfd_open returned a fresh descriptor on success.
+    let process = unsafe { OwnedFd::from_raw_fd(fd as _) };
+    if legacy_group(home, id, host)?.as_ref() != Some(expected) {
+        return Err("The managed terminal process or its conversation writers changed.".into());
+    }
+    // SAFETY: the owned pidfd targets the rechecked process with no signal payload.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            process.as_raw_fd(),
+            libc::SIGTERM,
+            std::ptr::null::<libc::siginfo_t>(),
+            0u32,
+        )
+    };
+    if result < 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    Ok(())
 }
 
 pub(crate) fn snapshot(source: &SourceConfig) -> BTreeMap<SessionKey, Observation> {

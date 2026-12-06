@@ -148,6 +148,7 @@ struct CloseSnapshot {
     home: PathBuf,
     scoped: family::TerminalSnapshot,
     keys: Vec<SessionKey>,
+    single_chat: bool,
     groups: Vec<crate::terminal_host::ReviewedProcess>,
 }
 
@@ -719,7 +720,18 @@ impl TerminalCloser {
                 .collect();
             if now != snapshot.scoped {
                 Err("The affected managed terminals changed.".into())
-            } else if snapshot.groups.len() == terminals.len() {
+            } else if snapshot.single_chat
+                && let [terminal] = terminals.as_slice()
+                && terminal.group_pid.is_none()
+                && let [proof] = snapshot.groups.as_slice()
+                && &proof.terminal == terminal
+            {
+                manager.close_legacy_writer(&key, &snapshot.home, proof)
+            } else if snapshot.groups.len() == terminals.len()
+                && terminals
+                    .iter()
+                    .all(|terminal| terminal.group_pid.is_some())
+            {
                 manager.close_verified(&key, &snapshot.home, &snapshot.groups)
             } else if snapshot.groups.is_empty()
                 && snapshot.keys.iter().all(|key| {
@@ -794,6 +806,10 @@ impl SingleStop {
     ) -> Self {
         let session = target.session.clone();
         let (terminals, live) = tokio::sync::watch::channel(manager.stop_terminals());
+        let live = family::StopTerminals {
+            snapshot: live,
+            host_pid: manager.stop_host_pid(),
+        };
         let (requests, close_requests) = mpsc::unbounded_channel();
         let (progress, receiver) = mpsc::unbounded_channel();
         let task = tokio::spawn(async move {

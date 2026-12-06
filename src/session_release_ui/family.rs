@@ -6,6 +6,17 @@ use tokio::sync::watch;
 
 pub(super) type TerminalSnapshot = Vec<(SessionKey, Vec<DiscardTerminal>, Vec<Thread>)>;
 
+pub(super) struct StopTerminals {
+    pub snapshot: watch::Receiver<TerminalSnapshot>,
+    pub host_pid: Option<u32>,
+}
+
+impl StopTerminals {
+    fn borrow(&self) -> watch::Ref<'_, TerminalSnapshot> {
+        self.snapshot.borrow()
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct Member {
     session: SessionSummary,
@@ -255,7 +266,7 @@ impl Reporter {
 
 async fn plan(
     target: &SessionTarget,
-    terminals: &watch::Receiver<TerminalSnapshot>,
+    terminals: &StopTerminals,
     reporter: &mut Reporter,
 ) -> Result<StopPlan, String> {
     reporter.current = None;
@@ -298,10 +309,26 @@ async fn plan(
                 {
                     continue;
                 }
-                let Some(pid) = handle.group_pid else {
-                    continue;
+                let evidence = match (handle.group_pid, terminals.host_pid) {
+                    (Some(pid), _) => codex_standalone::group_writers(&source.home, pid)?,
+                    (None, Some(host))
+                        if related.contains(current)
+                            && snapshot
+                                .iter()
+                                .filter(|(key, _, _)| key == current)
+                                .map(|(_, handles, _)| handles.len())
+                                .sum::<usize>()
+                                == 1 =>
+                    {
+                        let Some(evidence) =
+                            codex_standalone::legacy_group(&source.home, &current.native_id, host)?
+                        else {
+                            continue;
+                        };
+                        evidence
+                    }
+                    _ => continue,
                 };
-                let evidence = codex_standalone::group_writers(&source.home, pid)?;
                 let mut sharing = BTreeSet::new();
                 for (id, (_, _, guardian)) in &evidence.conversations {
                     if *guardian {
@@ -377,11 +404,13 @@ async fn plan(
             ));
         }
         let writer = codex_standalone::exact_writer(&source.home, &key.native_id)?;
-        let legacy = closing
-            .get(&key)
-            .is_some_and(|handles| handles.iter().any(|h| h.group_pid.is_none()));
-        if legacy && (writer.is_some() || matches!(work, LiveWork::Unloaded)) {
-            return Err("Terminal host update required. Close the hosted sessions and Tracr windows, then reopen Tracr to start the updated host.".into());
+        let unverified_legacy = closing.get(&key).is_some_and(|handles| {
+            handles
+                .iter()
+                .any(|h| h.group_pid.is_none() && !groups.contains_key(&h.id))
+        });
+        if unverified_legacy && (writer.is_some() || matches!(work, LiveWork::Unloaded)) {
+            return Err("Terminal host update required to verify the remaining terminal.".into());
         }
         let (loaded, turn, mut commands) = match work {
             LiveWork::Unloaded => {
@@ -463,7 +492,7 @@ impl Member {
 // Recheck each surviving identity and its independent client before the next mutation.
 async fn verify_remaining(
     target: &SessionTarget,
-    terminals: &watch::Receiver<TerminalSnapshot>,
+    terminals: &StopTerminals,
     reviewed: &StopPlan,
     remaining: &BTreeMap<SessionKey, Vec<DiscardTerminal>>,
     reporter: &mut Reporter,
@@ -529,7 +558,7 @@ async fn verify_remaining(
 async fn reconcile_member(
     target: &SessionTarget,
     attempted: bool,
-    terminals: &watch::Receiver<TerminalSnapshot>,
+    terminals: &StopTerminals,
 ) -> Result<Option<String>, String> {
     let session = &target.session;
     let source = target.source.config();
@@ -587,7 +616,7 @@ pub(super) async fn stop(
     state: PathBuf,
     target: SessionTarget,
     approved: Option<StopPlan>,
-    terminals: &watch::Receiver<TerminalSnapshot>,
+    terminals: &StopTerminals,
     requests: &mpsc::UnboundedSender<CloseRequest>,
     reporter: &mut Reporter,
     completed: &mut Vec<String>,
@@ -712,10 +741,14 @@ pub(super) async fn stop(
         }
 
         if let Some(member) = reviewed.members.iter().find(|m| &m.session.key == key)
-            && member
-                .writer
-                .as_ref()
-                .is_some_and(|writer| handles.iter().all(|h| h.group_pid != Some(writer.group)))
+            && member.writer.as_ref().is_some_and(|writer| {
+                handles.iter().all(|h| {
+                    reviewed
+                        .groups
+                        .get(&h.id)
+                        .is_none_or(|group| group.leader.pid != writer.group)
+                })
+            })
         {
             continue;
         }
@@ -743,6 +776,7 @@ pub(super) async fn stop(
                     .cloned()
                     .collect(),
                 keys: keys.clone(),
+                single_chat: sharing.len() == 1,
                 groups: reviewed
                     .snapshot
                     .iter()

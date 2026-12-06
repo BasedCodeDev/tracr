@@ -572,6 +572,10 @@ impl Client {
         self.stream.is_some()
     }
 
+    pub(crate) fn peer_pid(&self) -> Option<u32> {
+        verify_peer(self.stream.as_ref()?).ok()
+    }
+
     pub(crate) fn notification_fd(&self) -> Option<RawFd> {
         self.notifications.as_ref().map(AsRawFd::as_raw_fd)
     }
@@ -759,7 +763,7 @@ impl Runtime {
     }
 }
 
-fn verify_peer(stream: &UnixStream) -> io::Result<()> {
+fn verify_peer(stream: &UnixStream) -> io::Result<u32> {
     let mut credential = std::mem::MaybeUninit::<libc::ucred>::uninit();
     let mut size = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
     // SAFETY: the kernel writes at most size bytes into the credential buffer.
@@ -776,15 +780,17 @@ fn verify_peer(stream: &UnixStream) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: a successful SO_PEERCRED returns a fully initialized ucred.
-    if size as usize != std::mem::size_of::<libc::ucred>()
-        || unsafe { credential.assume_init() }.uid != uid()
-    {
+    if size as usize != std::mem::size_of::<libc::ucred>() {
+        return Err(io::Error::other("Invalid terminal host peer credentials"));
+    }
+    let credential = unsafe { credential.assume_init() };
+    if credential.uid != uid() || credential.pid <= 0 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "Terminal host peer UID mismatch",
         ));
     }
-    Ok(())
+    Ok(credential.pid as u32)
 }
 
 fn spawn() -> io::Result<()> {
