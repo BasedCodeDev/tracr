@@ -1,5 +1,9 @@
 # TERMBASE
 
+## Agentic development environment (ADE)
+
+The environment Tracr is being developed to provide for working with AI agents on development tasks. Use ADE rather than IDE when describing this environment.
+
 ## Project in the Folders filter
 
 A local Git repository known to Tracr counts as one project, including its linked worktrees. It qualifies regardless of whether it has sessions or a GitHub remote.
