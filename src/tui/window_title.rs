@@ -46,6 +46,14 @@ fn title(browser: &Browser, view: &View) -> String {
         .map(|b| b.strip_prefix("refs/heads/").unwrap_or(b))
         .map(clean)
         .filter(|s| !s.is_empty());
+    let branch = branch.map(|branch| {
+        let glyph = match matched.and_then(|(_, w)| w.branch_status.as_ref()) {
+            Some(crate::git::BranchStatus::Open) => "⑂ ",
+            Some(crate::git::BranchStatus::Merged | crate::git::BranchStatus::Default) => "⑃ ",
+            None => "",
+        };
+        format!("[{glyph}{branch}]")
+    });
     let session = active
         .map(|s| clean(&terminals.display_title(s, browser)))
         .filter(|s| !s.is_empty());
@@ -64,15 +72,11 @@ fn compose(
     fallback: String,
 ) -> String {
     let context = project.unwrap_or(fallback);
-    [
-        Some(context),
-        branch.map(|branch| format!("[{branch}]")),
-        session,
-    ]
-    .into_iter()
-    .flatten()
-    .collect::<Vec<_>>()
-    .join(" · ")
+    [branch, Some(context), session]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 #[cfg(target_os = "linux")]
@@ -277,11 +281,11 @@ mod tests {
         assert_eq!(
             compose(
                 Some("project".into()),
-                Some("topic".into()),
+                Some("[⑂ topic]".into()),
                 Some("Conversation".into()),
                 "project".into()
             ),
-            "project · [topic] · Conversation"
+            "[⑂ topic] · project · Conversation"
         );
         assert_eq!(
             compose(None, None, Some("Conversation".into()), "project".into()),
