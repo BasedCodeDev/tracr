@@ -40,7 +40,7 @@ impl Pending {
 }
 
 // Worktree metadata is in common/worktrees/<id>, not in its source directory.
-fn path_change(common: &Path, path: &Path) -> Option<Change> {
+pub(crate) fn path_change(common: &Path, path: &Path) -> Option<Change> {
     let relative = path.strip_prefix(common).ok()?;
     let parts: Vec<_> = relative.iter().collect();
     if parts.iter().any(|p| p.to_string_lossy().ends_with(".lock")) {
@@ -95,7 +95,7 @@ fn classify(common: &Path, event: &Event) -> Option<Change> {
         .max()
 }
 
-fn subscriptions(common: &Path) -> std::io::Result<BTreeMap<PathBuf, RecursiveMode>> {
+pub(crate) fn subscriptions(common: &Path) -> std::io::Result<BTreeMap<PathBuf, RecursiveMode>> {
     let mut paths = BTreeMap::new();
     // Parent detects replacement/removal of the common directory; callback filters siblings.
     if let Some(parent) = common.parent() {

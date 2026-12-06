@@ -97,9 +97,6 @@ impl Files {
         if let Some(task) = self.task.take() {
             task.abort();
         }
-        for (_, task) in std::mem::take(&mut self.inventory_tasks) {
-            task.abort();
-        }
         let root = self.root.clone();
         self.task = Some(tokio::spawn(
             async move { working_changes::read(&root).await },
@@ -125,7 +122,7 @@ impl Files {
                     .await
                     .unwrap_or_else(|e| Err(e.to_string())),
             );
-            self.rebuild(true);
+            self.rebuild(false);
         }
         let ready: Vec<_> = self
             .inventory_tasks
@@ -298,7 +295,7 @@ impl Dialog {
     }
 
     pub(super) fn refresh(&mut self, browser: &Browser) {
-        self.pane.files.reload(browser);
+        self.pane.refresh(browser);
     }
 }
 
@@ -321,6 +318,11 @@ impl Pane {
             page: Cell::new(1),
             follow_selection: Cell::new(true),
         }
+    }
+
+    pub(super) fn refresh(&mut self, browser: &Browser) {
+        self.files.reload(browser);
+        self.files.rebuild(true);
     }
 
     pub(super) fn root(&self) -> &Path {

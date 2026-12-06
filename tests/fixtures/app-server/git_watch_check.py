@@ -76,7 +76,10 @@ os.execv(os.environ['WATCH_GIT'], [os.environ['WATCH_GIT'], *sys.argv[1:]])
         mark = len(read_calls()); before = len(t.output)
         (project/'ordinary.txt').write_text('Source change is not metadata\n')
         t.expect('[⑃ main *]'); settle()
-        before = len(t.output)
+        # Status may consult Git's ignore rules for the ordinary edit. It must
+        # not load history, and the subsequent idle interval must stay quiet.
+        assert all(' check-ignore ' in line for line in read_calls()[mark:]), read_calls()[mark:]
+        mark = len(read_calls()); before = len(t.output)
         git('status', '--porcelain'); git('log', '-1')
         git('-C', str(other), 'branch', 'inactive-change'); settle(2)
         assert len(read_calls()) == mark, read_calls()[mark:]

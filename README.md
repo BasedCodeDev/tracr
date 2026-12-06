@@ -371,7 +371,7 @@ An open dialog handles its own keyboard input.
   heading in the commit’s section.
   Select a node and press `Enter` or `i` to open the **Path**, **State**, and **Changes** table.
   **Tracked** and **Untracked** start expanded, with file counts and recursive change totals on directory rows.
-  **Ignored** starts collapsed. Open its directories to browse current ignored files by name and path. Ignored files show a dash for changes and do not contribute to the graph count.
+  **Ignored** starts collapsed. Open a directory to list its ignored files by name and path. Reopen it or press Refresh (`r`) to update its listing. Refresh also detects edits to tracked files inside ignored directories. Ignored files show a dash for changes and do not contribute to the graph count.
   Click a section or directory, or select it and press Return to toggle it. Right expands it and Left collapses it. Each heading keeps its fold state during refresh.
   Green additions and red removals compare each file to HEAD. Staging labels are color-coded.
   Use Up and Down to select a file and see its full checkout-relative path below the tree. Renames show both paths there. In zoomed Git, select the

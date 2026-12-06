@@ -9843,6 +9843,9 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
             view.search_selected = None;
         }
         Command::Refresh => {
+            if let Some(pane) = &mut view.working_changes {
+                pane.refresh(browser);
+            }
             if let Some(info) = &view.git_details {
                 view.git_details_tab = info.selected_tab();
             }
