@@ -183,6 +183,21 @@ per-source diagnostics in `sources`. Text output escapes terminal controls.
 On a later-page error the command retains accumulated results and exits with 1.
 Invalid arguments exit with 2; configuration/provider errors exit with 1.
 
+## Look up a session's window
+
+`tracr session-window SESSION_ID` queries the existing terminal host without
+starting a TUI or changing focus. It prints one JSON object and exits zero on
+success. `status` is `ok` and `window` contains `instance`, `stable_id`,
+`address`, `pid`, and optional `pane` (`pane_id` and `terminal_id`). Check the
+identity again immediately before using it; the session may move or close after
+the lookup. Nonzero results have `status` set to `missing`, `ambiguous`,
+`unsupported`, `stale`, or `platform` and no window. Session IDs must identify
+one current hosted conversation across configured sources.
+
+The current Linux adapter cannot establish the required native association,
+so new views currently report `unsupported`. Legacy title-derived registrations
+are deliberately excluded from this lookup.
+
 ## Agent activity from the command line
 
 Run `tracr worktrees [PATH]` to get a one-shot JSON snapshot of a repository's

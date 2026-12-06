@@ -34,6 +34,8 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Resolve a session's verified controlling window (JSON output).
+    SessionWindow { session_id: String },
     /// Print the folder displayed in a Hyprland window.
     ViewFolder {
         #[arg(long)]
@@ -118,6 +120,11 @@ struct Output {
 }
 
 async fn run(cli: Cli, launched: std::time::Instant) -> Result<u8, Box<dyn std::error::Error>> {
+    if let Some(Command::SessionWindow { session_id }) = &cli.command {
+        let report = tracr::terminal_host::session_window(session_id);
+        println!("{}", serde_json::to_string(&report)?);
+        return Ok(if report.success() { 0 } else { 1 });
+    }
     if let Some(Command::ViewFolder { window }) = &cli.command {
         use std::io::Write;
         let Some(folder) = tracr::terminal_host::view_folder(window) else {
