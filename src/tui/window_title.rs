@@ -64,11 +64,15 @@ fn compose(
     fallback: String,
 ) -> String {
     let context = project.unwrap_or(fallback);
-    [Some(context), branch, session]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join(" · ")
+    [
+        Some(context),
+        branch.map(|branch| format!("[{branch}]")),
+        session,
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" · ")
 }
 
 #[cfg(target_os = "linux")]
@@ -277,7 +281,7 @@ mod tests {
                 Some("Conversation".into()),
                 "project".into()
             ),
-            "project · topic · Conversation"
+            "project · [topic] · Conversation"
         );
         assert_eq!(
             compose(None, None, Some("Conversation".into()), "project".into()),
