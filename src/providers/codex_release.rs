@@ -47,7 +47,7 @@ pub(crate) async fn release_idle(
     source: &SourceConfig,
     session: &crate::domain::SessionSummary,
 ) -> Result<ReleaseOutcome, String> {
-    release_idle_checked(binary, source, session, None).await
+    release_idle_checked(binary, source, session, ReleaseReview::Unreviewed).await
 }
 
 pub(crate) async fn release_reviewed_idle(
@@ -55,7 +55,7 @@ pub(crate) async fn release_reviewed_idle(
     source: &SourceConfig,
     session: &crate::domain::SessionSummary,
 ) -> Result<ReleaseOutcome, String> {
-    release_idle_checked(binary, source, session, Some(ReviewedFrom::Listing)).await
+    release_idle_checked(binary, source, session, ReleaseReview::Listing).await
 }
 
 pub(crate) async fn release_standalone_idle(
@@ -76,11 +76,11 @@ pub(crate) async fn release_session_idle(
         return Err("Codex must unload archived sessions when their client closes. Close the session in Codex.".into());
     }
     let origin = if include_agents {
-        ReviewedFrom::ThreadRead
+        ReleaseReview::SessionStop
     } else {
-        ReviewedFrom::Listing
+        ReleaseReview::Listing
     };
-    let result = release_idle_checked(binary, source, session, Some(origin)).await?;
+    let result = release_idle_checked(binary, source, session, origin).await?;
     let (field, parent) = match result {
         ReleaseOutcome::SideChat(parent) => ("attachedToThreadId", parent),
         ReleaseOutcome::Spawned if include_agents => (
@@ -130,8 +130,8 @@ pub(crate) async fn release_session_idle(
             fingerprint: r::fingerprint(&thread),
             profile,
         };
-        match release_inner(binary, source, &context, true).await? {
-            ReleaseOutcome::StillLoaded if field == "attachedToThreadId" => {
+        match release_inner(binary, source, &context, origin).await? {
+            ReleaseOutcome::StillLoaded if !include_agents && field == "attachedToThreadId" => {
                 Ok(ReleaseOutcome::SideChat(parent))
             }
             outcome => Ok(outcome),
@@ -162,17 +162,18 @@ pub(crate) async fn refresh_reviewed_session(
     .map_err(|_| "Timed out refreshing the interrupted session.".to_owned())?
 }
 
-#[derive(Clone, Copy)]
-enum ReviewedFrom {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReleaseReview {
+    Unreviewed,
     Listing,
-    ThreadRead,
+    SessionStop,
 }
 
 async fn release_idle_checked(
     binary: &Path,
     source: &SourceConfig,
     session: &crate::domain::SessionSummary,
-    origin: Option<ReviewedFrom>,
+    origin: ReleaseReview,
 ) -> Result<ReleaseOutcome, String> {
     timeout(Duration::from_secs(30), async {
         let mut rpc = Rpc::start(binary, &source.home)
@@ -180,7 +181,7 @@ async fn release_idle_checked(
             .map_err(|e| e.to_string())?;
         let old = session.cwd.clone().ok_or("Missing session directory")?;
         let detail = r::read(&mut rpc, &session.key.native_id).await?;
-        if origin.is_some() {
+        if origin != ReleaseReview::Unreviewed {
             if detail["id"].as_str() != Some(&session.key.native_id)
                 || detail["cwd"].as_str() != old.to_str()
                 || detail["createdAt"].as_i64() != Some(session.created_at)
@@ -195,12 +196,12 @@ async fn release_idle_checked(
         // Codex's indexed listing can have a later update timestamp than thread/read.
         // Compare timestamps within the representation used to build this review.
         let reviewed_timestamp = match origin {
-            Some(ReviewedFrom::ThreadRead) => &detail["updatedAt"],
+            ReleaseReview::SessionStop => &detail["updatedAt"],
             _ => &thread["updatedAt"],
         };
         if thread["cwd"].as_str() != old.to_str()
             || thread["createdAt"].as_i64() != Some(session.created_at)
-            || (origin.is_some()
+            || (origin != ReleaseReview::Unreviewed
                 && (archived || reviewed_timestamp.as_i64() != Some(session.updated_at)))
         {
             return Err("Session changed before release".into());
@@ -216,7 +217,7 @@ async fn release_idle_checked(
             profile: r::recorded_profile(source, &detail).await?,
         };
         rpc.close().await;
-        release_inner(binary, source, &context, origin.is_some()).await
+        release_inner(binary, source, &context, origin).await
     })
     .await
     .map_err(|_| "Idle release check timed out".to_owned())?
@@ -297,7 +298,7 @@ pub async fn release(
                 fingerprint: preview.fingerprint.clone(),
                 profile: preview.profile,
             },
-            false,
+            ReleaseReview::Unreviewed,
         ),
     )
     .await
@@ -348,7 +349,7 @@ async fn release_inner(
     binary: &Path,
     source: &SourceConfig,
     p: &ReleaseContext,
-    verify_home: bool,
+    review: ReleaseReview,
 ) -> Result<ReleaseOutcome, String> {
     if p.key.source_id != source.id || p.key.provider.0 != "codex" {
         return Err("Release source does not match the session".into());
@@ -357,6 +358,7 @@ async fn release_inner(
         Ok(client) => client,
         Err(_) => return Ok(ReleaseOutcome::Unavailable),
     };
+    let verify_home = review != ReleaseReview::Unreviewed;
     if verify_home {
         client.validate_server_home(&source.home)?;
     }
@@ -439,15 +441,18 @@ async fn release_inner(
         )
         .await?;
     // Unsubscribe even if validation fails; dropping the connection also handles cancellation.
-    let validation = if !p.matches(&resumed["thread"]) || resumed["cwd"].as_str() != Some(cwd) {
-        Err("Session changed during release".to_owned())
-    } else {
-        r::simple_permissions(&resumed, Path::new(cwd), p.profile).map_err(|e| e.to_string())
-    };
+    let identity_matches = p.matches(&resumed["thread"]) && resumed["cwd"].as_str() == Some(cwd);
     client
         .call("thread/unsubscribe", json!({"threadId":id}))
         .await?;
-    validation?;
+    if !identity_matches {
+        return Err("Session changed during release".into());
+    }
+    // A transient resume can report different effective permissions. Session Stop
+    // rechecks runtime membership and the saved profile to determine the outcome.
+    if review != ReleaseReview::SessionStop {
+        r::simple_permissions(&resumed, Path::new(cwd), p.profile).map_err(|e| e.to_string())?;
+    }
     let unloaded = timeout(Duration::from_secs(2), async {
         loop {
             if !loaded(&mut client, id).await? {
@@ -457,25 +462,41 @@ async fn release_inner(
         }
     })
     .await;
-    match unloaded {
-        Ok(result) => result?,
+    let outcome = match unloaded {
+        Ok(result) => {
+            result?;
+            ReleaseOutcome::Released
+        }
+        Err(_) if review == ReleaseReview::SessionStop => ReleaseOutcome::StillLoaded,
         Err(_) => return Ok(ReleaseOutcome::StillLoaded),
-    }
+    };
     let (after, after_archived) =
         r::listed_with_parent(&mut metadata, id, p.parent_filter()).await?;
     let detail = r::read(&mut metadata, id).await?;
+    if review == ReleaseReview::SessionStop
+        && (!p.matches(&detail)
+            || detail["cwd"] != thread["cwd"]
+            || detail["path"] != thread["path"]
+            || ["parentThreadId", "attachedToThreadId"]
+                .iter()
+                .any(|field| detail[field] != thread[field] || after[field] != before[field]))
+    {
+        return Err("Saved conversation identity or location changed during release.".into());
+    }
     if after_archived != archived
         || r::fingerprint(&before) != r::fingerprint(&after)
         || after["cwd"] != before["cwd"]
         || p.parent_filter().is_some_and(|(field, _)| {
             after[field] != before[field] || detail[field] != before[field]
         })
-        || r::recorded_profile(source, &detail).await? != p.profile
     {
         return Err("Session metadata changed during release; refresh and review again.".into());
     }
+    if r::recorded_profile(source, &detail).await? != p.profile {
+        return Err("Saved permission profile changed during release.".into());
+    }
     metadata.close().await;
-    Ok(ReleaseOutcome::Released)
+    Ok(outcome)
 }
 
 struct LiveFamily {

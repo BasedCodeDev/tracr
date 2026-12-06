@@ -161,7 +161,9 @@ if sys.argv[1:]==['app-server','proxy']:
             elif method == 'thread/unsubscribe':
                 if not target.get('attached'):
                     target['loaded']=False
-                    save_settings(settings)
+                if 'profile_after_unsubscribe' in settings:
+                    settings['recorded_profile'] = settings.pop('profile_after_unsubscribe')
+                save_settings(settings)
                 result = {}
             else: raise AssertionError(method)
             response = json.dumps({'id':request['id'], 'result':result}).encode()

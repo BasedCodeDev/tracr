@@ -237,13 +237,45 @@ def terminal_family(case):
             stop_terminal_host()
 
 
+def profile_release(case):
+    with tempfile.TemporaryDirectory(prefix='tracr-profile-release-') as tmp:
+        root = Path(tmp)
+        project = repo(root)
+        # The proxy resume reports a legacy profile, unlike this saved rollout.
+        changed = case == 'profile-changed'
+        retained = case == 'profile-retained'
+        home = fixture(root, project, 'Profile check', session_id=parent, attached=retained,
+                       recorded_profile=':workspace',
+                       **({'profile_after_unsubscribe': ':read-only'} if changed else {}))
+        t = terminal(root, project, [home])
+        try:
+            t.expect('Profile check')
+            before = chats(home)
+            assert b':workspace' in before['fixture.jsonl']
+            t.send(b'x')
+            outcome = ('Saved permission profile changed' if changed else
+                       'Still loaded' if retained else 'Stopped')
+            expect_stop_row(t, home.name, outcome)
+            assert mutations(home) == [('thread/resume', parent), ('thread/unsubscribe', parent)]
+            assert state(home)['loaded'] == retained
+            if changed:
+                assert b':read-only' in chats(home)['fixture.jsonl']
+            else:
+                assert chats(home) == before
+        finally:
+            t.close()
+
+
+profile_cases = ('profile-preserved', 'profile-changed', 'profile-retained')
 agent_cases = ('idle', 'running', 'waiting', 'command', 'partial', 'disconnected', 'became-busy', 'identity-changed', 'workspace-menu', 'workspace-shortcut')
 terminal_cases = ('overlay', 'separate', 'two', 'three', 'work', 'membership', 'joining')
-for scenario in sys.argv[2:] or (*agent_cases, *terminal_cases):
+for scenario in sys.argv[2:] or (*agent_cases, *terminal_cases, *profile_cases):
     if scenario in agent_cases:
         agent_family(scenario)
     elif scenario in terminal_cases:
         terminal_family(scenario)
+    elif scenario in profile_cases:
+        profile_release(scenario)
     else:
         raise ValueError(f'Unknown family scenario: {scenario}')
     print(f'Family Stop passed ({scenario}).', flush=True)
