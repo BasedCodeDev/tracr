@@ -617,8 +617,19 @@ impl Manager {
         &self,
         session: &Session,
         browser: &crate::browser::Browser,
+        animation: &crate::activity_animation::ActivityAnimation,
     ) -> Span<'static> {
-        session.status_span(self.conversation_status(session, browser))
+        let runtime = self.conversation_status(session, browser);
+        let mut span = session.status_span(runtime);
+        if !session.is_closing()
+            && self
+                .context_key(session, browser)
+                .is_some_and(|key| browser.display_status(key, runtime).finished)
+        {
+            span.content = "Finished".into();
+            span.style.fg = Some(animation.finished_color());
+        }
+        span
     }
 
     pub(crate) fn conversation_status(
@@ -2170,10 +2181,20 @@ os.read(0, 1)
         let assert_row = |manager: &Manager, browser: &Browser, title: &str, status: &str| {
             let session = &manager.sessions[0];
             assert_eq!(manager.display_title(session, browser), title);
-            assert_eq!(manager.display_status(session, browser).content, status);
+            assert_eq!(
+                manager
+                    .display_status(session, browser, &Default::default())
+                    .content,
+                status
+            );
             let other = &manager.sessions[1];
             assert_eq!(manager.display_title(other, browser), untitled);
-            assert_eq!(manager.display_status(other, browser).content, "open");
+            assert_eq!(
+                manager
+                    .display_status(other, browser, &Default::default())
+                    .content,
+                "open"
+            );
         };
         wait(&mut manager, |manager| {
             manager.sessions[0].title_thread.is_some()

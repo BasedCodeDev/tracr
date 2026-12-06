@@ -410,6 +410,7 @@ impl FolderParents {
 }
 
 pub struct Browser {
+    pub(crate) unseen_completions: BTreeSet<SessionKey>,
     pub(crate) input_times: BTreeMap<SessionKey, i64>,
     cache: Option<RefCell<BrowserCache>>,
     pub(crate) view_revision: u64,
@@ -458,6 +459,7 @@ impl Browser {
     pub fn new(specs: Vec<SourceSpec>) -> Self {
         Self {
             cache: None,
+            unseen_completions: BTreeSet::new(),
             input_times: BTreeMap::new(),
             view_revision: 0,
             deep_search: false,
@@ -1067,6 +1069,29 @@ impl Browser {
             })
             .collect()
     }
+    pub(crate) fn observed_statuses(&self) -> BTreeMap<SessionKey, RuntimeStatus> {
+        self.hosted_sessions
+            .keys()
+            .chain(
+                self.sources
+                    .iter()
+                    .flat_map(|source| source.live.keys().chain(source.standalone.keys())),
+            )
+            .map(|key| (key.clone(), self.runtime_status(key)))
+            .collect()
+    }
+
+    pub(crate) fn display_status(
+        &self,
+        key: &SessionKey,
+        runtime: RuntimeStatus,
+    ) -> crate::domain::DisplayStatus {
+        crate::domain::DisplayStatus {
+            runtime,
+            finished: runtime == RuntimeStatus::Idle && self.unseen_completions.contains(key),
+        }
+    }
+
     pub fn runtime_status(&self, key: &SessionKey) -> RuntimeStatus {
         if let Some(status) = self.sources.iter().find_map(|source| source.live.get(key)) {
             return *status;

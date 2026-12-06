@@ -55,7 +55,12 @@ impl Information {
         }
         lines.join("\n")
     }
-    fn lines(&self, width: usize, stacked: bool) -> (Vec<Line<'static>>, Vec<usize>) {
+    fn lines(
+        &self,
+        width: usize,
+        stacked: bool,
+        animation: Option<&crate::activity_animation::ActivityAnimation>,
+    ) -> (Vec<Line<'static>>, Vec<usize>) {
         let mut lines = Vec::new();
         let mut animated = Vec::new();
         let muted = Style::default().add_modifier(Modifier::DIM);
@@ -71,9 +76,15 @@ impl Information {
                 Style::default().add_modifier(Modifier::BOLD),
             ));
             for row in &section.rows {
-                let style = row
-                    .color
-                    .map_or(Style::default(), |color| Style::default().fg(color));
+                let color = if row.animated_activity && row.value == "Finished" {
+                    Some(
+                        animation
+                            .map_or(crate::activity_animation::LAVENDER, |a| a.finished_color()),
+                    )
+                } else {
+                    row.color
+                };
+                let style = color.map_or(Style::default(), |color| Style::default().fg(color));
                 if stacked {
                     for line in wrap(row.label, width) {
                         lines.push(Line::styled(line, muted));
@@ -142,7 +153,7 @@ impl Information {
             .split(inner);
         frame.render_widget(title, parts[0]);
         let build_lines = |width: usize| {
-            let (mut lines, mut animated) = self.lines(width, inner.width + 2 < 50);
+            let (mut lines, mut animated) = self.lines(width, inner.width + 2 < 50, animation);
             // Extremely long titles remain available in full in the scrolling content.
             if wrap(&self.title, width).len() > 3 {
                 let mut full = wrap(&self.title, width)
@@ -305,7 +316,7 @@ mod tests {
     fn table_and_stacked_layouts_preserve_values_and_report_has_no_decoration() {
         let info = example();
         for (width, stacked) in [(78, false), (48, true), (22, true)] {
-            let (lines, _) = info.lines(width, stacked);
+            let (lines, _) = info.lines(width, stacked, None);
             assert!(lines.iter().all(|line| line.width() <= width));
             let rendered = lines
                 .iter()

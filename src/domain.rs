@@ -192,6 +192,22 @@ pub enum RuntimeStatus {
     },
     Error,
 }
+#[derive(Clone, Copy)]
+pub(crate) struct DisplayStatus {
+    pub runtime: RuntimeStatus,
+    pub finished: bool,
+}
+
+impl DisplayStatus {
+    pub fn label(self) -> Option<&'static str> {
+        if self.finished {
+            Some("Finished")
+        } else {
+            self.runtime.label()
+        }
+    }
+}
+
 impl RuntimeStatus {
     pub(crate) fn open_priority(self) -> u8 {
         match self {
