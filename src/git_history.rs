@@ -485,7 +485,10 @@ impl History {
                         .add_modifier(Modifier::BOLD),
                 ));
             }
-            spans.push(Span::raw(row.subject.clone()));
+            spans.push(Span::styled(
+                row.subject.clone(),
+                Style::default().fg(Color::Rgb(192, 192, 192)),
+            ));
         }
         spans
     }
