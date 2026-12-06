@@ -35,8 +35,19 @@ if sys.argv[1:2] == ['resume']:
         (home / ('terminal-closed' + suffix)).touch()
         raise SystemExit
 
+    if settings.get('writer_rollouts'):
+        import fcntl
+        locks = home / 'thread-writer-locks'
+        locks.mkdir(exist_ok=True)
+        open_files = []
+        for writer_id, path in settings['writer_rollouts'].items():
+            writer = (locks / (writer_id + '.lock')).open('a')
+            fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            open_files.extend((writer, Path(path).open('r')))
+        (home / 'writer.pid').write_text(str(os.getpid()))
+
     signal.signal(signal.SIGTERM, detach)
-    (home / ('terminal-started' + suffix)).touch()
+    (home / ('terminal-started' + suffix)).write_text(str(os.getpid()))
     print('DISPOSABLE IDLE CODEX TERMINAL', flush=True)
     switches = settings.get('terminal_switches')
     if switches:
@@ -90,7 +101,12 @@ if sys.argv[1:]==['app-server','proxy']:
             target = settings if member is None else member
             if method.startswith(('thread/', 'turn/')) and 'threadId' in params:
                 assert tid in {settings.get('session_id', 'session'), 'side-fixture', *settings.get('members', {})}, params
-            if method == 'initialize': result = {'codexHome': settings.get('server_home', str(home))}
+            if method == 'initialize':
+                if (params['clientInfo']['name'] == 'tracr_release'
+                        and settings.pop('unload_before_stop', False)):
+                    settings['loaded'] = False
+                    save_settings(settings)
+                result = {'codexHome': settings.get('server_home', str(home))}
             elif method == 'thread/loaded/list':
                 ids = [settings.get('session_id', 'session')] if settings.get('loaded') else []
                 if settings.get('side_loaded'):
