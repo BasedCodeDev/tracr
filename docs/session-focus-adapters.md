@@ -35,3 +35,7 @@ test adapter exercises cross-window switching without a compositor.
 For a native implementation, also exercise the real platform with two
 live Tracr views, stale and unreachable destinations, and input ownership
 after a successful switch or read-only fallback.
+
+The Linux adapter currently reports discovery unavailable: a matching terminal
+title cannot prove which compositor window owns the calling terminal. Existing
+registered destinations remain version-compatible and are revalidated on use.

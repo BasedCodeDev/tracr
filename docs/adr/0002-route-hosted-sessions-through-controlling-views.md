@@ -1,5 +1,7 @@
 # Route hosted sessions through their controlling views
 
+> Update: title-marker window discovery has been removed. The current Linux adapter reports discovery unavailable until an exact native terminal-to-window association is available; existing ownership safeguards and fallback behavior remain in force.
+
 ## Context
 
 Tracr's shared terminal host preserves running sessions across windows. A

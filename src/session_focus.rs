@@ -121,14 +121,13 @@ pub(crate) mod test_adapter;
 #[cfg(target_os = "linux")]
 mod linux {
     use std::env;
-    use std::fs::{self, OpenOptions};
-    use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
-    use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+    use std::fs;
+    use std::io::{self, BufRead, BufReader, Read, Write};
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
     use std::os::unix::net::UnixStream;
     use std::path::Path;
-    use std::process::{self, Command};
-    use std::thread;
-    use std::time::{Duration, Instant};
+    use std::process::Command;
+    use std::time::Duration;
 
     use serde::{Deserialize, Serialize, de::DeserializeOwned};
     use serde_json::{Value, json};
@@ -140,7 +139,6 @@ mod linux {
 
     const IPC_TIMEOUT: Duration = Duration::from_millis(500);
     const MAX_REPLY_BYTES: u64 = 4 * 1024 * 1024;
-    const TITLE_REPLY_TIMEOUT: Duration = Duration::from_millis(300);
 
     #[derive(Debug, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
@@ -186,7 +184,6 @@ mod linux {
     struct WindowInfo {
         #[serde(rename = "stableId")]
         stable_id: Option<String>,
-        title: String,
         mapped: bool,
         hidden: bool,
         workspace: Workspace,
@@ -306,25 +303,12 @@ mod linux {
 
         fn client_window(
             &self,
-            socket: &str,
-            client: Client,
-            instance: String,
+            _socket: &str,
+            _client: Client,
+            _instance: String,
         ) -> Result<Window, FocusError> {
-            // Herdr consumes OSC title updates sent to its nested pane tty.
-            // Probe the current attachment's outer terminal instead.
-            if client.pid == process::id() {
-                return Err(FocusError::Unsupported);
-            }
-            let path = format!("/proc/{}/fd/1", client.pid);
-            let mut terminal = OpenOptions::new()
-                .write(true)
-                .custom_flags(libc::O_NOCTTY)
-                .open(path)
-                .map_err(platform)?;
-            if !terminal.is_terminal() || self.client(socket)? != client {
-                return Err(FocusError::Stale);
-            }
-            discover_window(self, instance, &mut terminal)
+            // A newly attached terminal needs an independently verified window identity.
+            Err(FocusError::Unsupported)
         }
     }
 
@@ -431,82 +415,6 @@ mod linux {
         Ok(target)
     }
 
-    fn window_by_title(
-        platform: &impl Platform,
-        title: &str,
-    ) -> Result<Option<WindowInfo>, FocusError> {
-        unique(
-            windows(platform)?
-                .into_iter()
-                .filter(|window| window.title == title),
-        )
-    }
-
-    fn discover_window(
-        platform: &impl Platform,
-        instance: String,
-        terminal: &mut impl Write,
-    ) -> Result<Window, FocusError> {
-        let mut nonce = [0u8; 16];
-        fs::File::open("/dev/urandom")
-            .and_then(|mut rng| rng.read_exact(&mut nonce))
-            .map_err(self::platform)?;
-        let mut title = String::from("tracr-focus-");
-        for byte in nonce {
-            use std::fmt::Write as _;
-            write!(title, "{byte:02x}").expect("writing a String succeeds");
-        }
-
-        discover_window_with_title(platform, instance, terminal, &title)
-    }
-
-    fn discover_window_with_title(
-        platform: &impl Platform,
-        instance: String,
-        terminal: &mut impl Write,
-        title: &str,
-    ) -> Result<Window, FocusError> {
-        // Push and pop the outer terminal's title around an exact OSC marker.
-        // No input query and no assumption about the active compositor window.
-        let result = (|| {
-            write!(terminal, "\x1b[22;2t\x1b]2;{title}\x1b\\").map_err(self::platform)?;
-            terminal.flush().map_err(self::platform)?;
-            let deadline = Instant::now() + TITLE_REPLY_TIMEOUT;
-            loop {
-                let retry_reason = match window_by_title(platform, title) {
-                    Ok(Some(window)) if window.on_special_workspace() => {
-                        return Err(FocusError::Unsupported);
-                    }
-                    Ok(Some(window)) if window.eligible() => {
-                        let stable_id = window
-                            .stable_id
-                            .filter(|id| valid_id(id))
-                            .ok_or(FocusError::Unsupported)?;
-                        return Ok(Window {
-                            instance,
-                            stable_id,
-                        });
-                    }
-                    // A mapped window can still be hidden during initialization.
-                    // Keep the exact marker active until the window is eligible.
-                    Ok(_) => FocusError::Stale,
-                    Err(FocusError::Platform) => FocusError::Platform,
-                    Err(error) => return Err(error),
-                };
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Err(retry_reason);
-                }
-                thread::sleep(remaining.min(Duration::from_millis(15)));
-            }
-        })();
-        terminal
-            .write_all(b"\x1b[23;2t")
-            .and_then(|_| terminal.flush())
-            .map_err(self::platform)?;
-        result
-    }
-
     fn pane_info(
         platform: &impl Platform,
         socket: &str,
@@ -517,50 +425,7 @@ mod linux {
         parse(result["pane"].take())
     }
 
-    fn discover_current() -> Result<String, FocusError> {
-        let tty = io::stdout();
-        if !tty.is_terminal() || environment("TMUX").is_some() || environment("STY").is_some() {
-            return Err(FocusError::Unsupported);
-        }
-
-        let instance = environment("HYPRLAND_INSTANCE_SIGNATURE");
-        let (pane, window) = if environment("HERDR_ENV").as_deref() == Some("1") {
-            if environment("HERDR_SESSION").is_some() {
-                return Err(FocusError::Unsupported);
-            }
-            let socket = environment("HERDR_SOCKET_PATH")
-                .filter(|path| valid_socket(path))
-                .ok_or(FocusError::Unsupported)?;
-            let id = environment("HERDR_PANE_ID").ok_or(FocusError::Unsupported)?;
-            let server = Local.socket(&socket)?;
-            let client = Local.client(&socket)?;
-            let info = pane_info(&Local, &socket, "pane.get", &id)?;
-            let window = instance
-                .map(|instance| Local.client_window(&socket, client, instance))
-                .transpose()?;
-            let pane = Pane {
-                socket,
-                server,
-                client,
-                pane_id: info.pane_id,
-                terminal_id: info.terminal_id,
-            };
-            verify_herdr_client(&Local, &pane)?;
-            (Some(pane), window)
-        } else {
-            let instance = instance.ok_or(FocusError::Unsupported)?;
-            (
-                None,
-                Some(discover_window(&Local, instance, &mut tty.lock())?),
-            )
-        };
-        encode(Destination {
-            version: REGISTRATION_VERSION,
-            window,
-            pane,
-        })
-    }
-
+    #[cfg(test)]
     fn encode(destination: Destination) -> Result<String, FocusError> {
         let encoded = serde_json::to_string(&destination).map_err(platform)?;
         if encoded.len() > MAX_DESTINATION_BYTES {
@@ -729,7 +594,8 @@ mod linux {
         }
 
         fn discover(&self) -> Result<String, FocusError> {
-            discover_current()
+            // A title match does not prove which terminal owns the surface.
+            Err(FocusError::Unsupported)
         }
 
         #[cfg(test)]
@@ -862,63 +728,8 @@ mod linux {
         }
 
         #[test]
-        fn discovery_requires_exact_unique_marker_and_restores_title() {
-            const RESPONSE: &str = r#"[{"stableId":"18000001","title":"marker-extra","pid":12,"mapped":true,"hidden":false,"workspace":{"name":"2"}},{"stableId":"180000ab","title":"marker","pid":12,"mapped":true,"hidden":false,"workspace":{"name":"8"}}]"#;
-            const UNMAPPED: &str = r#"[{"stableId":"180000ab","title":"marker","mapped":false,"hidden":true,"workspace":{"name":""}}]"#;
-            const HIDDEN: &str = r#"[{"stableId":"180000ab","title":"marker","mapped":true,"hidden":true,"workspace":{"name":"8"}}]"#;
-            let platform = Fixture::default();
-            platform.commands.borrow_mut().extend([
-                (vec!["-j", "clients"], "[]"),
-                (vec!["-j", "clients"], "incomplete IPC response"),
-                (vec!["-j", "clients"], UNMAPPED),
-                (vec!["-j", "clients"], HIDDEN),
-                (vec!["-j", "clients"], RESPONSE),
-            ]);
-            let mut tty = Vec::new();
-            let destination =
-                discover_window_with_title(&platform, "hypr-instance".into(), &mut tty, "marker")
-                    .unwrap();
-            assert_eq!(destination.stable_id, "180000ab");
-            assert_eq!(tty, b"\x1b[22;2t\x1b]2;marker\x1b\\\x1b[23;2t");
-            platform.assert_finished();
-
-            platform
-                .commands
-                .borrow_mut()
-                .push_back((vec!["-j", "clients"], CLIENTS));
-            let mut tty = Vec::new();
-            let result =
-                discover_window_with_title(&platform, "hypr-instance".into(), &mut tty, "terminal");
-            assert_eq!(result.unwrap_err(), FocusError::Ambiguous);
-            assert!(tty.ends_with(b"\x1b[23;2t"));
-            platform.assert_finished();
-        }
-
-        #[test]
-        fn discovery_never_uses_a_special_workspace_or_missing_stable_id() {
-            let platform = Fixture::default();
-            for response in [
-                r#"[{"stableId":"180000ab","title":"marker","mapped":true,"hidden":true,"workspace":{"name":"special:scratch"}}]"#,
-                r#"[{"title":"marker","mapped":true,"hidden":false,"workspace":{"name":"8"}}]"#,
-            ] {
-                platform
-                    .commands
-                    .borrow_mut()
-                    .push_back((vec!["-j", "clients"], response));
-                let mut tty = Vec::new();
-                assert_eq!(
-                    discover_window_with_title(
-                        &platform,
-                        "hypr-instance".into(),
-                        &mut tty,
-                        "marker"
-                    )
-                    .unwrap_err(),
-                    FocusError::Unsupported
-                );
-                assert!(tty.ends_with(b"\x1b[23;2t"));
-                platform.assert_finished();
-            }
+        fn discovery_does_not_infer_window_from_title() {
+            assert_eq!(Adapter.discover(), Err(FocusError::Unsupported));
         }
 
         #[test]
