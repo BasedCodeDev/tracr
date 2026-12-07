@@ -50,8 +50,7 @@ for action in ('normal', 'nonzero', 'ctrl-c', 'sigterm', 'kill-timeout', 'reload
                     output.extend(os.read(master, 65536))
         try:
             wait(lambda: '╭ Workspace' in screen.text())
-            # Open Search before inspecting a session.
-            os.write(master, b'\x02')
+            wait(lambda: '┏Sessions' in screen.text())
             wait(lambda: 'Task first' in screen.text())
             # Wait for discovery and detail readiness before resuming.
             wait(lambda: (home / 'requests.jsonl').exists() and 'thread/read' in (home / 'requests.jsonl').read_text())
@@ -96,13 +95,12 @@ for action in ('normal', 'nonzero', 'ctrl-c', 'sigterm', 'kill-timeout', 'reload
                     wait(lambda: 'Session exited' not in screen.text())
                 wait(lambda: os.tcgetpgrp(master) == child.pid)
                 # Wait for refreshed browser before quitting.
-                wait(lambda: b'Search' in output[return_mark:])
+                wait(lambda: len(output) > return_mark and '┏Open Workspace' in screen.text())
                 if action == 'normal':
-                    # The terminal belongs to its actual resume directory, whose
-                    # listing is empty in this intentionally stale-inventory fixture.
-                    os.write(master, b'\x02')
-                    wait(lambda: 'Folder search' in screen.text())
-                os.write(master, b'q' if action == 'normal' else b'\x03')
+                    # The exit returns to Open Workspace, and Sessions remains available.
+                    os.write(master, b'\x1b2')
+                    wait(lambda: '┏Sessions' in screen.text())
+                os.write(master, b'\x02q' if action == 'normal' else b'\x03')
             wait(lambda: child.poll() is not None)
             assert child.returncode == (75 if action == 'reload' else 0), bytes(output)
             if action == 'reload':
@@ -119,7 +117,7 @@ for action in ('normal', 'nonzero', 'ctrl-c', 'sigterm', 'kill-timeout', 'reload
                     reopened.expect('FAKE CODING SESSION')
                     reopened.send(b'x')
                     reopened.wait(lambda: not Path(f"/proc/{launch['pid']}").exists())
-                    reopened.expect('Folders')
+                    reopened.expect_focus('Open Workspace')
                     reopened.send(b'\x1b~')
                     reopened.expect('No open sessions')
                     reopened.send(b'\x1b~')

@@ -51,14 +51,28 @@ for case in args.cases:
         bindir.mkdir()
         log = root / 'git-calls'
         wrapper = bindir / 'git'
+        # Treat ancestors outside the fixture as non-repositories. Otherwise
+        # activity in the checkout running this probe can wake Tracr's watcher.
         wrapper.write_text('''#!/usr/bin/env python3
-import os,sys
-with open(os.environ['PROBE_LOG'],'a') as log:
-    log.write(next((arg for arg in sys.argv if arg in ('log','show-ref','rev-parse','symbolic-ref','worktree','for-each-ref')), 'other')+'\\n')
-os.execv(os.environ['PROBE_GIT'], [os.environ['PROBE_GIT'], *sys.argv[1:]])
+import os
+import sys
+args = sys.argv[1:]
+directory = os.getcwd()
+if '-C' in args:
+    directory = os.path.join(directory, args[args.index('-C') + 1])
+root = os.environ['PROBE_ROOT']
+in_fixture = os.path.commonpath([root, os.path.realpath(directory)]) == root
+if not in_fixture and 'rev-parse' in args:
+    sys.exit('fatal: not a git repository (or any of the parent directories): .git')
+if in_fixture:
+    with open(os.environ['PROBE_LOG'], 'a') as log:
+        log.write(next((arg for arg in args if arg in ('log','show-ref','rev-parse','symbolic-ref','worktree','for-each-ref')), 'other')+'\\n')
+os.execv(os.environ['PROBE_GIT'], [os.environ['PROBE_GIT'], *args])
 ''')
         wrapper.chmod(0o755)
-        env.update(PATH=str(bindir)+os.pathsep+env['PATH'], PROBE_LOG=str(log), PROBE_GIT=real_git)
+        env.update(PATH=str(bindir)+os.pathsep+env['PATH'], PROBE_LOG=str(log),
+                   PROBE_ROOT=str(root.resolve()), PROBE_GIT=real_git,
+                   GIT_CEILING_DIRECTORIES=str(root.resolve()))
         if case == 'hidden':
             # Hiding Workspace requires a real terminal underneath. Use the
             # disposable Codex host to supply the requested inventory and PTY.

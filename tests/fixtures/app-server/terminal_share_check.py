@@ -180,7 +180,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         assert not exited(new_pid) and not exited(independent_pid)
 
         reopened = Terminal(command)
-        # Folders at the common parent shows sessions from both profiles.
+        # Open Workspace retains session indicators at the common parent.
         observer = Terminal([*command[:-1], str(root)], start_tab='Folders')
         windows.extend([reopened, observer])
         picker(reopened)
@@ -192,24 +192,11 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         reopened.send(b't')
         reopened.wait(lambda: inputs.read_bytes().endswith(b'ust'))
 
-        observer.expect_focus('Folders')
+        observer.expect_focus('Open Workspace')
         observer.expect('Open · Untitled · listed')
-        observer.action('Zoom into selected folder')
-        observer.expect_focus('Folders · ' + str(root))
-        observer.send(b'\x1b[H')
-        def folder_selection():
-            observer.text()
-            rows, cols = observer.dimensions
-            lines = (''.join(observer.cells.get((y, x), ' ') for x in range(cols)) for y in range(rows))
-            return next((line for line in lines if line.partition('┃')[2].startswith('>')), '')
-        observer.wait(lambda: 'tracr-share-' in folder_selection())
-        for _ in range(3):
-            selected = folder_selection()
-            if 'Open · Untitled · listed' in selected:
-                break
-            observer.send(b'\x1b[B')
-            observer.wait(lambda: folder_selection() != selected)
-        assert 'Open · Untitled · listed' in folder_selection()
+        picker(observer)
+        observer.expect('Activity panel (2)')
+        observer.select_open_session('Untitled · listed')
         observer.send(b'\r')
         observer.expect('HISTORY-0199')
         reopened.expect('Read-only')
@@ -323,8 +310,8 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         owner.finish()
         witness.finish()
 
-        # Both windows see an empty folder and press Enter before either can
-        # depend on the next shared-terminal inventory poll.
+        # Confirming the empty workspace in two windows does not launch a session.
+        # After one window creates a session, the other can attach to the same PTY.
         settings['report_new_session_id'] = True
         save_titles()
         empty = root / 'empty'
@@ -333,14 +320,16 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         race = [Terminal(race_command, start_tab='Folders') for _ in range(2)]
         windows.extend(race)
         for window in race:
-            window.expect_focus('Folders')
-            window.workspace_tab('Search')
+            window.confirm_workspace()
             window.expect('No matching sessions')
-            window.workspace_tab('Folders')
-        for window in race:
-            window.send(b'\r')
-        for window in race:
-            window.expect('COMPOSER')
+        assert not any(json.loads(path.read_text())['cwd'] == str(empty)
+                       for path in root.glob('launch-*.json'))
+        race[0].create_session()
+        race[0].expect('COMPOSER')
+        picker(race[1])
+        race[1].select_open_session('Untitled · empty')
+        race[1].send(b'\r')
+        race[1].expect('COMPOSER')
         launches = [json.loads(path.read_text()) for path in root.glob('launch-*.json')]
         created = [launch for launch in launches if launch['cwd'] == str(empty)]
         assert len(created) == 1, created
