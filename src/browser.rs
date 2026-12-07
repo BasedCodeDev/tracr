@@ -417,6 +417,7 @@ pub struct Browser {
     pub deep_search: bool,
     pub search_cache: BTreeMap<SessionKey, crate::search::CachedContent>,
     pub ownership: BTreeMap<PathBuf, crate::git_discovery::Ownership>,
+    project_roots: RefCell<BTreeMap<PathBuf, Option<PathBuf>>>,
     pub git_generation: u64,
     retired_repositories: BTreeSet<PathBuf>,
     repository_candidates: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
@@ -467,6 +468,7 @@ impl Browser {
             deep_search: false,
             search_cache: BTreeMap::new(),
             ownership: BTreeMap::new(),
+            project_roots: RefCell::new(BTreeMap::new()),
             git_generation: 0,
             retired_repositories: BTreeSet::new(),
             repository_candidates: BTreeMap::new(),
@@ -957,6 +959,7 @@ impl Browser {
     }
 
     fn begin_refresh_after(&mut self, stopped: Option<&[SessionKey]>) {
+        self.project_roots.get_mut().clear();
         self.invalidate_catalog();
         self.search_cache.clear();
         self.generation += 1;
@@ -1475,6 +1478,10 @@ impl Browser {
                             })
                         }
                         crate::search::Scope::Group(group) => self.matches_folder(s, group),
+                        crate::search::Scope::Workspace(workspace) => s
+                            .cwd
+                            .as_deref()
+                            .is_some_and(|path| self.workspace_contains_path(workspace, path)),
                         crate::search::Scope::Folder(root) => root.is_some_and(|root| {
                             root.has_root() && root.parent().is_none()
                                 || s.cwd.as_deref().is_some_and(|cwd| {
@@ -1519,6 +1526,59 @@ impl Browser {
         crate::app::visible_sessions(&mut sessions, self.include_archived);
         sessions
     }
+    pub fn workspace_sessions(
+        &self,
+        workspace: &crate::workspace::Workspace,
+        query: &str,
+    ) -> Vec<SessionSummary> {
+        self.search_results_in(query, crate::search::Scope::Workspace(workspace))
+    }
+
+    pub fn invalidate_workspace_membership(&mut self) {
+        self.project_roots.get_mut().clear();
+        self.invalidate_views();
+    }
+
+    pub(crate) fn workspace_contains_path(
+        &self,
+        workspace: &crate::workspace::Workspace,
+        path: &Path,
+    ) -> bool {
+        if !path.is_absolute() {
+            return false;
+        }
+        use crate::git_discovery::Outcome;
+        let ownership = self
+            .ownership
+            .get(path)
+            .and_then(|record| record.effective());
+        match ownership {
+            Some(Outcome::Repository { repository, .. }) => {
+                workspace.common_dir() == Some(repository.common_dir.as_path())
+            }
+            Some(Outcome::NotRepository) if workspace.common_dir().is_none() => {
+                if !workspace.is_project_folder() {
+                    return path == workspace.root;
+                }
+                if !path.starts_with(&workspace.root) {
+                    return false;
+                }
+                self.project_roots
+                    .borrow_mut()
+                    .entry(path.to_owned())
+                    .or_insert_with(|| {
+                        crate::workspace::nearest_marked_root(path).map(Path::to_owned)
+                    })
+                    .as_deref()
+                    == Some(workspace.root.as_path())
+            }
+            // The resolver has already checked these two paths. Other sessions wait
+            // for discovery to establish ownership, including for nested repositories.
+            None => path == workspace.root || path == workspace.selected_path,
+            _ => false,
+        }
+    }
+
     fn matches_folder(&self, session: &SessionSummary, folder: &FolderFilter) -> bool {
         match folder {
             FolderFilter::All => true,

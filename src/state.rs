@@ -121,9 +121,9 @@ pub fn mark_drawer_shortcut_learned(browser_state: &Path) -> io::Result<()> {
 
 fn project_prompt_preference(
     browser_state: &Path,
-    common_dir: &Path,
+    workspace_identity: &Path,
 ) -> io::Result<(PathBuf, PathBuf)> {
-    let identity = fs::canonicalize(common_dir)?;
+    let identity = fs::canonicalize(workspace_identity)?;
     let hash = identity
         .as_os_str()
         .as_bytes()
@@ -141,7 +141,7 @@ fn read_project_prompt_preference(path: &Path, identity: &Path) -> io::Result<bo
     match fs::read(path) {
         Ok(contents) if contents == identity.as_os_str().as_bytes() => Ok(true),
         Ok(_) => Err(io::Error::other(
-            "Project prompt preference has a different repository identity",
+            "Project prompt preference has a different workspace identity",
         )),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
@@ -150,14 +150,17 @@ fn read_project_prompt_preference(path: &Path, identity: &Path) -> io::Result<bo
 
 pub(crate) fn project_prompt_dismissed(
     browser_state: &Path,
-    common_dir: &Path,
+    workspace_identity: &Path,
 ) -> io::Result<bool> {
-    let (path, identity) = project_prompt_preference(browser_state, common_dir)?;
+    let (path, identity) = project_prompt_preference(browser_state, workspace_identity)?;
     read_project_prompt_preference(&path, &identity)
 }
 
-pub(crate) fn dismiss_project_prompt(browser_state: &Path, common_dir: &Path) -> io::Result<()> {
-    let (path, identity) = project_prompt_preference(browser_state, common_dir)?;
+pub(crate) fn dismiss_project_prompt(
+    browser_state: &Path,
+    workspace_identity: &Path,
+) -> io::Result<()> {
+    let (path, identity) = project_prompt_preference(browser_state, workspace_identity)?;
     if read_project_prompt_preference(&path, &identity)? {
         return Ok(());
     }
