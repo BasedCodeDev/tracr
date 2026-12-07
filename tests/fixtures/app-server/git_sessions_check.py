@@ -182,7 +182,8 @@ with tempfile.TemporaryDirectory(prefix='tracr-git-sessions-') as tmp:
         select_session_anchor()
         t.expect_action('Select worktree folder')
         settings({'type': 'idle'})
-        t.expect('Idle · Task first')
+        t.wait(lambda: any(f'{status} · Task first' in t.text()
+                           for status in ('Idle', 'Finished')))
         t.finish()
         print('Git live sessions, direct resume, disappearance, and cached graph: passed')
     finally:

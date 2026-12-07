@@ -28,8 +28,14 @@ with tempfile.TemporaryDirectory(prefix='tracr-worktree-overlay-') as directory:
     executable.chmod(0o755)
     (home / 'fake.json').write_text(json.dumps({'report_size': True, 'read_cwd': str(checkout)}))
     fixture_daemon(home)
-    terminal = Terminal([binary, '--codex-home', directory, '--codex-bin', str(executable), str(checkout)], env)
+    terminal = Terminal([binary, '--codex-home', directory, '--codex-bin', str(executable), str(checkout)],
+                        env, start_tab=None, keep_project_prompt=True)
     try:
+        terminal.expect('Create agent project?')
+        terminal.send(b'\x1b')
+        terminal.wait(lambda: 'Create agent project?' not in terminal.text())
+        terminal.expect_focus('Sessions')
+        terminal.expect('Task first')
         terminal.inspect('ID: first')
         terminal.send(b'\r')
         terminal.expect('FAKE CODING SESSION')

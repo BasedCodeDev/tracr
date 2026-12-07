@@ -47,9 +47,14 @@ with tempfile.TemporaryDirectory(prefix="tracr-workspace-create-") as directory:
         fixture_daemon(home)
         (home / "fake.json").write_text(json.dumps({"read_cwd": str(repo)}))
         args += ["--codex-home", str(home)]
-    t = Terminal([*args, str(repo)], start_tab='Folders')
+    t = Terminal([*args, str(repo)], start_tab=None, keep_project_prompt=True)
     try:
-        t.expect("Folders")
+        t.expect("Create agent project?")
+        t.send(b"\x1b")
+        t.wait(lambda: "Create agent project?" not in t.text())
+        t.expect_focus("Sessions")
+        t.workspace_tab("Git")
+        t.expect_selected_commit("Workspace creation check")
         open_form(t, "Choose session configuration")
         t.send(b"\x1b")
         t.wait(lambda: "Choose session configuration" not in t.text())

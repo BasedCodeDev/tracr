@@ -20,6 +20,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-worktrees-') as tmp:
     env={**os.environ,'XDG_STATE_HOME':str(root/'state')}
     t=Terminal([binary,'--codex-home',str(home),'--codex-bin',fake,str(old)],env)
     try:
+        t.expect('Relink fixture')
         t.inspect('ID: session')
         t.send(b'm');t.expect('[Folders] Worktrees')
         t.wait(lambda:'Loading folders' not in t.text())

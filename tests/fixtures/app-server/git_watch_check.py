@@ -39,12 +39,17 @@ os.execv(os.environ['WATCH_GIT'], [os.environ['WATCH_GIT'], *sys.argv[1:]])
 ''')
     wrapper.chmod(0o755)
     env.update(PATH=str(bindir)+os.pathsep+env['PATH'], WATCH_CALLS=str(calls), WATCH_GIT=real_git)
+    # Do not include the source checkout in this fixture's repository discovery.
+    os.chdir(root)
     t = Terminal([binary, '--fixture', str(fixture), str(project)], env)
     def settle(seconds=1):
         end = time.monotonic()+seconds
         t.wait(lambda: time.monotonic() >= end, timeout=seconds+5)
-    # Status checks are independent of graph/metadata discovery reads.
-    def read_calls(): return [line for line in calls.read_text().splitlines() if ' status ' not in ' '+line+' ']
+    # The enclosing source checkout can receive unrelated notifications from
+    # other tests. Count only Git reads for repositories owned by this fixture.
+    def read_calls():
+        return [line for line in calls.read_text().splitlines()
+                if str(root) + os.sep in line and ' status ' not in ' '+line+' ']
     try:
         t.expect('Search')
         t.workspace_tab('Git')
@@ -84,10 +89,12 @@ os.execv(os.environ['WATCH_GIT'], [os.environ['WATCH_GIT'], *sys.argv[1:]])
         git('-C', str(other), 'branch', 'inactive-change'); settle(2)
         assert len(read_calls()) == mark, read_calls()[mark:]
         assert len(t.output) == before, 'Unexpected unchanged-screen output'
-        t.workspace_tab('Folders')
-        t.send(b'\x1b[A')
-        t.expect('Other initial')
-        t.expect_focus('Folders')
+        t.workspace_tab('Open Workspace')
+        t.send(b'other')
+        t.expect('Filter: other')
+        t.expect(f'{root.name}/other')
+        assert 'Other initial' not in t.text()
+        t.confirm_workspace()
         t.workspace_tab('Git')
         t.expect('Other initial')
         settle()

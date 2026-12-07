@@ -19,8 +19,14 @@ from pty_support import Terminal, fixture_daemon
 
 
 def expect_selected_worktree(terminal, label):
+    terminal.workspace_tab('Open Workspace')
     pattern = re.compile(r'┃>[▾▸│ ]*[├└]─ ⑂ ' + re.escape(label) + r'(?= )')
     terminal.wait(lambda: pattern.search(terminal.text()))
+    terminal.workspace_tab('Sessions')
+
+
+def open_discard(terminal):
+    terminal.action('Discard worktree')
 
 
 def save_state(store, state):
@@ -258,14 +264,14 @@ def check_local_terminals(root, binary):
     t = Terminal([binary, '--codex-home', str(home), '--codex-bin', str(Path(__file__).resolve()),
                   str(worktree)], env)
     try:
+        t.expect(title)
         t.inspect('ID: ' + tid)
         t.send(b'\r')
         t.expect('DISPOSABLE CODING TERMINAL')
         pid = int((home / 'terminal-pid').read_text())
         t.send(b'\x02')
-        t.expect('Folder search')
-        t.workspace_tab('Folders')
-        t.send(b'\x1b[3~')
+        t.expect_focus('Sessions')
+        open_discard(t)
         t.expect('1 terminal in Tracr')
         t.expect(title)
         t.expect('Close listed terminals…')
@@ -356,7 +362,7 @@ def check_writer_recovery(root, binary, scenario):
 
     def launch(folder=worktree):
         return Terminal([binary, '--codex-home', str(home), '--codex-bin',
-                         str(Path(__file__).resolve()), str(folder)], env, start_tab='Folders')
+                         str(Path(__file__).resolve()), str(folder)], env, start_tab='Sessions')
 
     def expect_tip_review(before, after):
         t.expect('Type the branch name')
@@ -373,9 +379,9 @@ def check_writer_recovery(root, binary, scenario):
     t = launch()
     try:
         expect_selected_worktree(t, 'feature *')
-        t.expect_focus('Folders')
+        t.expect_focus('Sessions')
         t.expect_action('Discard worktree')
-        t.send(b'\x1b[3~')
+        open_discard(t)
         t.expect('2 Codex conversations remaining')
         confirm(t)
         t.expect('Codex reports an active writer')
@@ -438,9 +444,8 @@ def check_writer_recovery(root, binary, scenario):
             t = launch(other)
             t.expect('Unfinished discard')
             expect_selected_worktree(t, 'unrelated')
-            t.expect_focus('Folders')
-            t.send(b'\x1b[3~')
-            t.expect('Choose Review unfinished discard from Actions for ')
+            t.expect_focus('Sessions')
+            t.expect_action('Discard worktree', False)
             t.action('Review unfinished discard')
             expect_tip_review(original_tip, refreshed_tip)
             t.send(b'\x1b')
@@ -453,9 +458,9 @@ def check_writer_recovery(root, binary, scenario):
             t = launch()
             t.expect('Unfinished discard')
             expect_selected_worktree(t, 'feature *')
-            t.expect_focus('Folders')
+            t.expect_focus('Sessions')
             t.expect_action('Discard worktree')
-            t.send(b'\x1b[3~')
+            open_discard(t)
             expect_tip_review(original_tip, refreshed_tip)
             t.send(b'\x1b')
             t.wait(lambda: 'Type the branch name' not in t.text())
@@ -539,7 +544,7 @@ def check_fake(root, binary):
 
     def launch(folder):
         return Terminal([binary, '--codex-home', str(home), '--codex-bin',
-                         str(Path(__file__).resolve()), str(folder)], env, start_tab='Folders')
+                         str(Path(__file__).resolve()), str(folder)], env, start_tab='Sessions')
 
     def dialog_text(title='Discard worktree'):
         # Read only the modal so a wrapped message excludes the tree behind it.
@@ -561,7 +566,7 @@ def check_fake(root, binary):
     t = launch(worktree)
     try:
         expect_selected_worktree(t, 'feature *')
-        t.expect_focus('Folders')
+        t.expect_focus('Sessions')
         t.expect_action('Discard worktree')
         for scenario, change, expected in [
             ('unsupported', {'unsupported': True}, 'did not honor the side chat filter'),
@@ -576,7 +581,7 @@ def check_fake(root, binary):
             else:
                 incident['chats'][side[0]].update(change)
             store.write_text(json.dumps(incident))
-            t.send(b'\x1b[3~')
+            open_discard(t)
             t.wait(lambda: expected in dialog_text())
             t.send(b'\x1b')
             t.wait(lambda: expected not in dialog_text())
@@ -586,7 +591,7 @@ def check_fake(root, binary):
         incident = json.loads(store.read_text())
         incident['chats'][parent[0]]['status'] = {'type': 'idle'}
         store.write_text(json.dumps(incident))
-        t.send(b'\x1b[3~')
+        open_discard(t)
         t.expect('No loaded conversation can be released from Tracr right now.')
         t.expect('The shared Codex server could not confirm that this conversation is idle.')
         assert '[ Release idle conversations ]' not in t.text()
@@ -622,8 +627,10 @@ def check_fake(root, binary):
         blank_id = '01a00000-0000-7000-8000-000000000099'
         blank = dict(state['chats'][parent[0]], id=blank_id, name=None, preview='', path=None)
         shared({blank_id: idle}, unsaved={blank_id: blank})
+        t.workspace_tab('Open Workspace')
         t.expect('Idle · Unsaved Codex conversation')
-        t.send(b'\x1b[3~')
+        t.workspace_tab('Sessions')
+        open_discard(t)
         t.expect('Unsaved Codex conversation · Idle')
         t.expect('This unsaved conversation must unload before discard can continue.')
         assert 'Finish active turns' not in t.text()
@@ -640,7 +647,7 @@ def check_fake(root, binary):
                and 'Unsaved Codex conversation' not in t.text())
 
         shared({parent[0]: running, side[0]: waiting, spawned[0]: idle})
-        t.send(b'\x1b[3~')
+        open_discard(t)
         t.expect('Feature conversation · Running')
         assert '[ Release idle conversations ]' not in t.text()
         t.send(b'\x1b[6~')
@@ -659,7 +666,7 @@ def check_fake(root, binary):
         t.send(b'\x1b')
         t.wait(lambda: 'Type the branch name' not in t.text())
         shared({parent[0]: idle}, terminals=[{'processId': 'p1', 'itemId': 'i1', 'command': 'probe', 'cwd': str(worktree)}])
-        t.send(b'\x1b[3~')
+        open_discard(t)
         t.expect('Feature conversation · Idle')
         assert not release_log.exists()
         release()
@@ -702,7 +709,7 @@ def check_fake(root, binary):
             'commit', '--allow-empty', '-qm', 'Nested history', cwd=nested)
 
         def expect_blocked(message):
-            t.send(b'\x1b[3~')
+            open_discard(t)
             t.wait(lambda: message in dialog_text())
             t.send(b'\x1b')
             t.wait(lambda: message not in dialog_text())
@@ -742,7 +749,7 @@ def check_fake(root, binary):
         git('update-index', '--force-remove', 'submodule', cwd=nested)
 
         t.resize(40, 120)
-        t.send(b'\x1b[3~')
+        open_discard(t)
         t.expect('Nested repositories and their Git history will be permanently deleted')
         t.expect('Bare repository .tmp/real3/paginated/codex/.tmp/git-fixture')
         t.expect('Repository nested')
@@ -765,9 +772,9 @@ def check_fake(root, binary):
         assert worktree.exists() and not json.loads(store.read_text())['deleted']
         assert (bare / 'HEAD').is_file() and (nested / '.git').is_dir()
         t.resize(40, 120)
-        t.expect_focus('Folders')
+        t.expect_focus('Sessions')
 
-        t.send(b'\x1b[3~')
+        open_discard(t)
         t.expect('Type the branch name')
         t.send(b'\x1b[6~\x1b[6~')
         t.expect('3 Codex conversations remaining')
@@ -781,7 +788,7 @@ def check_fake(root, binary):
         t.wait(lambda: 'Discard stopped' not in t.text())
         save_state(store, state)
 
-        t.send(b'\x1b[3~')
+        open_discard(t)
         t.expect('Type the branch name')
         git('symbolic-ref', 'HEAD', 'refs/heads/changed-after-review', cwd=bare)
         confirm(t)
@@ -790,7 +797,7 @@ def check_fake(root, binary):
         t.send(b'\x1b')
         t.wait(lambda: 'Discard stopped' not in t.text())
 
-        t.send(b'\x1b[3~')
+        open_discard(t)
         t.expect('Type the branch name')
         t.send(b'\x1b[6~\x1b[6~')
         t.expect('3 Codex conversations remaining')
@@ -887,7 +894,8 @@ def check_selected_sessions(root, binary):
     save_state(other_store, other_state)
     fake_codex = str(Path(__file__).resolve())
     t = Terminal([binary, '--codex-home', str(home), '--codex-home', str(other_home),
-                  '--codex-bin', fake_codex, str(worktree)], env)
+                  '--codex-bin', fake_codex, str(worktree)], env,
+                 start_tab=None, keep_project_prompt=True)
 
     def review():
         t.expect('Permanently delete this Codex session?')
@@ -901,8 +909,21 @@ def check_selected_sessions(root, binary):
     def deleted():
         return json.loads(store.read_text())['deleted']
 
+    def inspect_matching(title, conversation):
+        # Sessions also lists the main checkout, so select the exact row
+        # rather than depending on its position among repository results.
+        t.send(b'/\x15' + title.encode() + b'\t\t')
+        prefix = '> [archived] ' if conversation['archived'] else '> '
+        t.expect(prefix + title)
+        t.inspect('ID: ' + conversation['id'])
+
     try:
-        t.inspect('ID: ' + tid)
+        t.expect('Create agent project?')
+        t.send(b'\x1b')
+        t.wait(lambda: 'Create agent project?' not in t.text())
+        t.expect_focus('Sessions')
+        t.expect('Selected conversation')
+        inspect_matching('Selected conversation', selected)
         t.expect_action('Delete session')
         t.send(b'\x1b[3;2~')
         review()
@@ -921,11 +942,11 @@ def check_selected_sessions(root, binary):
         t.send(b'\x1b')
         t.wait(lambda: 'Session deletion stopped' not in t.text())
 
-        t.inspect('ID: ' + tid)
+        t.inspect('ID: ' + selected['id'])
         t.send(b'\r')
         t.expect('DISPOSABLE CODING TERMINAL')
         t.send(b'\x02')
-        t.expect('Folder search')
+        t.expect_focus('Sessions')
         t.send(b'A')
         t.expect('terminal before archiving.')
         assert not json.loads(store.read_text()).get('archive_requests')
@@ -957,24 +978,24 @@ def check_selected_sessions(root, binary):
         t.expect('Codex session deleted.')
         assert deleted() == [tid]
         assert json.loads(other_store.read_text()) == other_state
-        t.inspect('ID: ' + parent['id'])
+
+        inspect_matching('Parent conversation', parent)
         t.send(b'\x1b[3;2~')
         t.expect('This session has a side chat.')
         assert deleted() == [tid]
         t.send(b'\x1b')
         t.wait(lambda: 'This session has a side chat.' not in t.text())
 
-        t.send(b'a\x1b[H')
-        t.inspect('ID: ' + archived['id'])
+        t.send(b'a')
+        inspect_matching('Archived conversation', archived)
         t.send(b'\x1b[3;2~')
         review()
         t.expect('Status Archived')
         confirm_session()
-        t.wait(lambda: 'Delete session' not in t.text() and 'Archived conversation' not in t.text())
+        t.wait(lambda: 'Delete session' not in t.text() and 'No matching sessions' in t.text())
         assert deleted() == [tid, archived['id']]
 
-        t.send(b'j')
-        t.inspect('ID: ' + uncertain['id'])
+        inspect_matching('Uncertain deletion', uncertain)
         incident = json.loads(store.read_text())
         incident['unverified'] = uncertain['id']
         save_state(store, incident)
@@ -999,6 +1020,10 @@ def check_archive(root, binary):
     home, other_home, folder = (root / name for name in ('codex', 'other-codex', 'project'))
     for path in (home, other_home, folder):
         path.mkdir()
+    # Give the fixture its own non-Git project boundary even when scratch
+    # storage lives beneath an initialized agent project.
+    (folder / '.aiproj').mkdir()
+    (folder / '.aiproj' / 'project').write_text('version = 1\n')
     store, other_store = home / 'threads.json', other_home / 'threads.json'
 
     def chat(n, title, status='notLoaded'):
@@ -1029,35 +1054,41 @@ def check_archive(root, binary):
         assert json.loads(other_store.read_text()) == other_state
         return saved['chats']
 
+    def inspect_archive_row(conversation, *, archived=False):
+        t.send(b'/\x15' + conversation['name'].encode() + b'\t\t')
+        prefix = '> [archived] ' if archived else '> '
+        t.expect(prefix + conversation['name'])
+        t.inspect('ID: ' + conversation['id'])
+
     try:
-        t.inspect('ID: ' + first['id'])
+        t.expect(first['name'])
+        inspect_archive_row(first)
         t.send(b'?shift+a')
         t.expect('Shift+A Archive session')
         t.send(b'\r')
         t.expect('Codex session archived.')
-        t.wait(lambda: first['name'] not in t.text())
-        t.inspect('ID: ' + second['id'])
+        t.expect('No matching sessions')
+        inspect_archive_row(second)
         assert archive_requests(first)[first['id']]['archived']
 
         t.send(b'aA')
         t.wait(lambda: '[archived] ' + second['name'] in t.text())
-        t.inspect('ID: ' + second['id'])
+        inspect_archive_row(second, archived=True)
         t.send(b'A')
         t.expect('This session is already archived.')
         assert archive_requests(first, second)[second['id']]['archived']
         t.send(b'\x1b')
         t.wait(lambda: 'This session is already archived.' not in t.text())
 
-        t.send(b'a\x1b[H')
-        t.inspect('ID: ' + busy['id'])
+        t.send(b'a')
+        inspect_archive_row(busy)
         t.send(b'A')
         t.expect('Finish the active turn in Codex')
         archive_requests(first, second)
         t.send(b'\x1b')
         t.wait(lambda: 'Finish the active turn in Codex' not in t.text())
 
-        t.send(b'j')
-        t.inspect('ID: ' + rejected['id'])
+        inspect_archive_row(rejected)
         t.send(b'A')
         t.expect('injected archive failure')
         t.expect('Copy message')
@@ -1065,8 +1096,7 @@ def check_archive(root, binary):
         t.send(b'\x1b')
         t.wait(lambda: 'injected archive failure' not in t.text())
 
-        t.send(b'j')
-        t.inspect('ID: ' + unverified['id'])
+        inspect_archive_row(unverified)
         t.send(b'A')
         t.expect('Codex archive could not be verified.')
         assert not archive_requests(first, second, rejected, unverified)[unverified['id']]['archived']
@@ -1078,7 +1108,7 @@ def check_archive(root, binary):
         t.send(b'\t\r')
         t.expect('Codex session archived.')
         archive_requests(first, second, rejected, unverified)
-        t.send(b'ra')
+        t.send(b'/\x15\t\tra')
         t.wait(lambda: '[archived] ' + first['name'] in t.text()
                and '[archived] ' + second['name'] in t.text())
         t.finish()
@@ -1172,7 +1202,7 @@ def check_archive_recovery(root, binary):
         t.send(b'\r')
         t.expect('DISPOSABLE CODING TERMINAL')
         t.send(b'\x02')
-        t.expect('Folder search')
+        t.expect_focus('Sessions')
         t.send(b'A')
         t.expect('Close listed terminals…')
         t.send(b'\x1b[Z\r')
@@ -1302,11 +1332,11 @@ def check_native(root, binary, codex):
         server.close()
 
     t = Terminal([binary, '--codex-home', env['CODEX_HOME'], '--codex-bin', codex, str(worktree)],
-                 env, start_tab='Folders')
+                 env, start_tab='Sessions')
     try:
         expect_selected_worktree(t, 'feature *')
         t.expect_action('Discard worktree')
-        t.send(b'\x1b[3~')
+        open_discard(t)
         t.expect('3 Codex conversations remaining')
         confirm(t)
         t.expect('Worktree, local branch, and conversations discarded')

@@ -80,7 +80,8 @@ if os.environ.get('GIT_TEST_GATE_EXPANSION') == '1' and expansion:
     while not (home / 'allow-expansion').exists(): time.sleep(.01)
 blocked = os.environ.get('GIT_TEST_BLOCK')
 if operation == blocked or (blocked == 'expansion' and expansion):
-    if not (operation == 'directory' and (home / 'allow-resume-directory').exists()):
+    delayed = os.environ.get('GIT_TEST_DELAY_BLOCK') == '1'
+    if not delayed or (home / 'block-after-handoff').exists():
         (home / ('pending-' + str(os.getpid()))).write_text(operation)
         while True: signal.pause()
 os.execv(os.environ['GIT_TEST_REAL'], [os.environ['GIT_TEST_REAL'], *args])
@@ -89,7 +90,8 @@ os.execv(os.environ['GIT_TEST_REAL'], [os.environ['GIT_TEST_REAL'], *args])
         env.update(PATH=str(wrapper_dir) + os.pathsep + env['PATH'],
                    GIT_TEST_HOME=str(home), GIT_TEST_REAL=real_git,
                    GIT_TEST_GATE_EXPANSION='1' if action == 'progressive' else '0',
-                   GIT_TEST_BLOCK=operation or '')
+                   GIT_TEST_BLOCK=operation or '',
+                   GIT_TEST_DELAY_BLOCK='1' if action == 'handoff' else '0')
         size = (48, 119) if action in ('presentation', 'follow', 'progressive', 'expansion-quit') else (80, 240)
         config = home / 'config.toml'
         config.write_text('[keybindings]\n"folder.expand" = ["F10"]\n"sessions.refresh" = ["r", "F11"]\n')
@@ -97,17 +99,32 @@ os.execv(os.environ['GIT_TEST_REAL'], [os.environ['GIT_TEST_REAL'], *args])
                             env, start_tab=None, keep_project_prompt=True, size=size)
         try:
             terminal.expect('╭ Workspace')
-            if operation != 'directory':
-                # Only the directory fault blocks the project check. Complete the setup
-                # interaction before testing unrelated shortcuts in the other cases.
-                terminal.expect('Create agent project?')
-                terminal.send(b'\x1b')
-                terminal.wait(lambda: 'Create agent project?' not in terminal.text())
-            # Select Folders explicitly whether the setup prompt left the tree open or collapsed.
-            terminal.send(b'\x1b1')
-            terminal.expect_focus('Folders')
-            if operation != 'directory':
-                terminal.workspace_tab('Git')
+            if operation in ('directory', 'inventory') and action != 'handoff':
+                # The chooser remains responsive while the initial workspace resolves.
+                terminal.expect_focus('Open Workspace')
+                terminal.wait(lambda: bool(list(home.glob('pending-*'))))
+                terminal.send(b'\x1b2')
+                terminal.expect_focus('Open Workspace')
+                assert 'Create agent project?' not in terminal.text()
+                assert '┏Sessions' not in terminal.text() and '┏Git Worktrees' not in terminal.text()
+                if action == 'sigterm':
+                    terminal.child.send_signal(signal.SIGTERM)
+                elif action == 'q':
+                    terminal.action('Quit')
+                else:
+                    terminal.send(b'\x03')
+                terminal.wait(lambda: terminal.child.poll() is not None, timeout=5)
+                assert terminal.child.returncode == 0
+                assert termios.tcgetattr(terminal.slave) == terminal.original
+                terminal.wait(lambda: all(not alive(int(p.name.split('-')[1]))
+                                          for p in home.glob('pending-*')))
+                return
+            terminal.expect('Create agent project?')
+            terminal.send(b'\t\t')
+            terminal.expect('>[ Don’t ask again ]')
+            terminal.send(b'\r')
+            terminal.wait(lambda: 'Create agent project?' not in terminal.text())
+            terminal.workspace_tab('Git')
             if action == 'presentation':
                 terminal.expect('[remote: origin/main]')
                 terminal.expect('[tag: light]'); terminal.expect('[tag: release]')
@@ -150,11 +167,13 @@ os.execv(os.environ['GIT_TEST_REAL'], [os.environ['GIT_TEST_REAL'], *args])
                 terminal.expect_selected_commit('History 099')
                 terminal.workspace_tab('Folders')
                 terminal.send(b'\x1b[A')
+                terminal.confirm_workspace()
                 terminal.workspace_tab('Git')
                 terminal.expect('[HEAD] History 299')
                 terminal.expect(f'[⑃ {main_branch}]')
                 terminal.workspace_tab('Folders')
                 terminal.send(b'\x1b[21~\x1b[B')  # Expand the project and select its linked worktree.
+                terminal.confirm_workspace()
                 terminal.workspace_tab('Git')
                 terminal.expect('[HEAD] History 099')
                 terminal.expect('[⑂ feature]')
@@ -194,71 +213,55 @@ os.execv(os.environ['GIT_TEST_REAL'], [os.environ['GIT_TEST_REAL'], *args])
                 assert termios.tcgetattr(terminal.slave) == terminal.original
                 terminal.wait(lambda: all(not alive(int(p.name.split('-')[1])) for p in home.glob('pending-*')))
                 return
-            if operation:
-                terminal.wait(lambda: bool(list(home.glob('pending-*'))))
-            else:
+            if not operation:
                 terminal.expect('[⑂ feature]')
                 terminal.expect('Lifecy')
                 terminal.expect_action('Commit information')
-                terminal.workspace_tab('Search')
-                terminal.send(b'?')
-                terminal.expect('Open session')
-                terminal.send(b'?')
-                terminal.wait(lambda: 'Actions & shortcuts' not in terminal.text())
+                terminal.workspace_tab('Sessions')
+                terminal.expect_action('Open session')
                 terminal.workspace_tab('Git')
                 terminal.expect('Lifecy')
                 terminal.resize(8, 80)
                 terminal.expect('Git')
                 terminal.resize(80, 240)
                 terminal.expect('Lifecy')
-                terminal.workspace_tab('Folders')
-                terminal.send(b'\r')
-                terminal.expect('Task first')
-            pids = [int(p.name.split('-')[1]) for p in home.glob('pending-*')]
+            elif action != 'handoff':
+                terminal.wait(lambda: bool(list(home.glob('pending-*'))))
             if action in ('walkthrough', 'handoff'):
-                resume_directory = home / 'allow-resume-directory'
-                if operation == 'directory':
-                    # Resume independently resolves the checkout to choose its daemon.
-                    # Let that new probe finish while the original discovery is blocked.
-                    resume_directory.touch()
-                terminal.send(b'\x02')
+                terminal.workspace_tab('Sessions')
+                terminal.send(b'/first')
                 terminal.expect('Task first')
                 terminal.send(b'\r')
                 terminal.wait(lambda: (home / 'launch.json').exists())
-                resume_directory.unlink(missing_ok=True)
                 launch = json.loads((home / 'launch.json').read_text())
                 assert launch['cwd'] == str(linked), launch
                 assert launch['foreground'], launch
                 # Inline sessions keep discovery and filesystem monitoring alive.
                 terminal.expect('FAKE CODING SESSION')
                 terminal.send(b'\x1b`')
-                terminal.workspace_tab('Folders')
+                terminal.workspace_tab('Open Workspace')
                 assert os.tcgetpgrp(terminal.master) == terminal.child.pid
                 if action == 'walkthrough':
-                    # Preserve the selected folder while removing its Git registration.
+                    # The former checkout remains on disk but leaves the Git workspace.
                     (linked / '.git').unlink()
                     git('worktree', 'prune', '--expire', 'now')
                 terminal.send(b'\x1b`x')
                 terminal.expect('Task exited: Success')
-                terminal.workspace_tab('Search')
-                terminal.expect('Task first')
                 if action == 'walkthrough':
-                    terminal.workspace_tab('Folders')
-                    terminal.wait(lambda: all(f'─ {mark} feature' not in terminal.text() for mark in '◇⑂⑃'))
+                    terminal.send(b'\x1b`')
+                    terminal.workspace_tab('Open Workspace')
+                    terminal.wait(lambda: all(f'─ {mark} feature' not in terminal.text()
+                                              for mark in '◇⑂⑃'))
                 else:
-                    if operation == 'history':
-                        terminal.workspace_tab('Git')
-                    else:
-                        terminal.workspace_tab('Folders')
-                        terminal.send(b'\x1b[23~')
-                    terminal.wait(lambda: len(list(home.glob('pending-*'))) > len(pids))
+                    (home / 'block-after-handoff').touch()
+                    terminal.send(b'\x1b`')
+                    terminal.workspace_tab('Git')
+                    terminal.send(b'r')
+                    terminal.wait(lambda: bool(list(home.glob('pending-*'))))
                 terminal.send(b'\x03')
             elif action == 'sigterm':
                 terminal.child.send_signal(signal.SIGTERM)
             else:
-                if action == 'q' and operation == 'directory':
-                    terminal.send(b'\x1b2')
-                    terminal.expect_focus('Search')
                 terminal.send(b'q' if action == 'q' else b'\x03')
             terminal.wait(lambda: terminal.child.poll() is not None)
             assert terminal.child.returncode == 0

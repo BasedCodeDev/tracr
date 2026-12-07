@@ -242,8 +242,18 @@ class Terminal:
         if self.mode_focused(pane):
             return
         if tab == 'Open Workspace':
-            self.send(b'\x1b1')
-            self.expect_focus(pane)
+            retry_at = 0
+
+            def chooser_is_open():
+                nonlocal retry_at
+                if self.mode_focused(pane):
+                    return True
+                if time.monotonic() >= retry_at:
+                    self.send(b'\x1b1')
+                    retry_at = time.monotonic() + .3
+                return False
+
+            self.wait(chooser_is_open)
             return
 
         retry_at = 0
