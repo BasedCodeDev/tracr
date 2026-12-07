@@ -37,6 +37,7 @@ pub(crate) mod mouse;
 mod project_filter;
 mod project_transcripts;
 mod session_navigation;
+mod session_recovery;
 pub(crate) mod working_changes;
 mod workspace_keyboard;
 mod workspace_transfer;
@@ -312,6 +313,7 @@ pub struct TranscriptDialogs {
 #[derive(Default)]
 pub struct AreaDialogs {
     open_sessions: Option<OpenSessionPicker>,
+    session_recovery: Option<session_recovery::Picker>,
     pub terminal_recovery: Option<crate::terminal_recovery::Dialog>,
     pub editing: bool,
     pub search_query: String,
@@ -654,6 +656,8 @@ pub struct View {
     pub actions_hit: std::cell::Cell<Rect>,
     #[doc(hidden)]
     pub open_sessions: Option<OpenSessionPicker>,
+    #[doc(hidden)]
+    pub session_recovery: Option<session_recovery::Picker>,
     pub folder_navigation: FolderNavigation,
     pub project_filter: project_filter::Filter,
     /// Scoped to the displayed frame and its next input; cleared before updates.
@@ -784,6 +788,7 @@ impl Default for View {
             binding_editor: None,
             actions_hit: Default::default(),
             open_sessions: None,
+            session_recovery: None,
             folder_navigation: Default::default(),
             project_filter: Default::default(),
             checkout_preview: Default::default(),
@@ -1220,6 +1225,7 @@ impl View {
     fn swap_area_dialogs(&mut self, dialogs: &mut AreaDialogs) {
         std::mem::swap(&mut self.terminal_recovery, &mut dialogs.terminal_recovery);
         std::mem::swap(&mut self.open_sessions, &mut dialogs.open_sessions);
+        std::mem::swap(&mut self.session_recovery, &mut dialogs.session_recovery);
         std::mem::swap(&mut self.editing, &mut dialogs.editing);
         std::mem::swap(&mut self.search_query, &mut dialogs.search_query);
         std::mem::swap(&mut self.search_selected, &mut dialogs.search_selected);
@@ -1446,6 +1452,8 @@ impl View {
             }
         } else if let Some(modal) = &self.relink {
             Some(Modal::Relink(modal))
+        } else if let Some(picker) = &self.session_recovery {
+            Some(Modal::SessionRecovery(picker))
         } else if self.editing && !self.drawer_open {
             Some(Modal::Search)
         } else if let Some(destination) = &self.creation_destination {
@@ -1501,6 +1509,7 @@ impl View {
             Some(Modal::ChooseFolder(_)) => Surface::Paths,
             Some(Modal::Harness(_)) => Surface::Source,
             Some(Modal::OpenSessions(_)) => Surface::OpenSessions,
+            Some(Modal::SessionRecovery(_)) => Surface::SessionRecovery,
             Some(Modal::WorktreePicker(_)) => Surface::Worktrees,
             Some(Modal::ProjectTranscripts(_)) => Surface::ProjectTranscripts,
             Some(Modal::Relink(_) | Modal::FolderMove(_)) => Surface::Paths,
@@ -2477,6 +2486,7 @@ enum Modal<'a> {
     CommitInfo(&'a crate::commit_info::Dialog),
     WorkingChanges(&'a working_changes::Dialog),
     SessionInfo(&'a InfoModal),
+    SessionRecovery(&'a session_recovery::Picker),
     Relink(&'a RelinkModal),
     Search,
     ChooseFolder(&'a CreationDestination),
@@ -3340,6 +3350,7 @@ fn draw_modal(
         Modal::SessionRelease(modal) => modal.draw_with_hints(frame, &hint),
         Modal::SessionJumpFailure(failure) => failure.draw(frame),
         Modal::OpenSessions(picker) => picker.draw(frame, browser, view, hits),
+        Modal::SessionRecovery(picker) => picker.draw(frame, browser, view, hits),
         Modal::Discard(modal) => modal.draw_with_hints(frame, &hint),
         Modal::WorktreeCreate(modal) => modal.draw_with_hints(frame, &hint),
         Modal::FolderMove(modal) => {
@@ -4603,6 +4614,7 @@ enum Command {
     SwapSession(u64, crate::terminal_host::SwapSource),
     SpectateSession(u64),
     OpenSessions,
+    OpenSessionRecovery,
     ActivityKey(KeyEvent),
     OpenFolderSession,
     CreateWorktree,
@@ -4686,6 +4698,7 @@ fn available_when_folders_hidden(command: Command) -> bool {
         Command::Bindings
             | Command::FolderToggle
             | Command::OpenSessions
+            | Command::OpenSessionRecovery
             | Command::ActivityKey(_)
             | Command::MoveToSession(_)
             | Command::SwapSession(..)
@@ -5267,6 +5280,12 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
         entries.retain(|entry| available_when_folders_hidden(entry.0));
     }
     entries.push((Bindings, "General", "", "Keyboard shortcuts"));
+    entries.push((
+        OpenSessionRecovery,
+        "General",
+        "",
+        "Recover unlinked or unknown sessions",
+    ));
     let tab_section = match view.context() {
         0 => "Folders",
         1 => "Search",
@@ -7691,6 +7710,7 @@ pub enum Action {
     CloseInformation,
     Continue,
     OpenRelink,
+    OpenRecoveryRelink,
     OpenFork,
     OpenFolderMove,
     OpenDiscard,
@@ -9266,6 +9286,9 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
         }
         return Action::Continue;
     }
+    if view.session_recovery.is_some() {
+        return session_recovery::handle_key(browser, view, key);
+    }
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
         return Action::Quit;
     }
@@ -10143,6 +10166,10 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
                     .or_else(|| rows.first().map(|row| row.session.key.clone())),
                 ..OpenSessionPicker::default()
             });
+        }
+        Command::OpenSessionRecovery => {
+            view.session_recovery = Some(session_recovery::Picker::default());
+            view.mouse_scroll.remove(mouse::Surface::SessionRecovery);
         }
         Command::OpenFolderSession => {
             match view.folder_child(browser).cloned() {
@@ -11217,12 +11244,22 @@ pub async fn run_with_browser_settings(
                         Err(e)=>show_relink_failure(&mut view,e,false),
                     },
                     Ok(RelinkResult::Applied(crate::relocation::Outcome::Verified(p)))=>{
-                        view.terminal_recovery=None;view.relink=None;view.git_focus=false;view.focus=1;if p.archived {browser.include_archived=true;}browser.open_folder(p.target.clone());
-                        if view.dialog_area {
-                            view.search_query.clear();
-                            view.search_selected = Some(p.key.clone());
+                        view.terminal_recovery = None;
+                        view.relink = None;
+                        if let Some(picker) = view.session_recovery.as_mut() {
+                            picker.relinked(&p.key);
+                        } else {
+                            view.git_focus = false;
+                            view.focus = 1;
+                            if p.archived { browser.include_archived = true; }
+                            browser.open_folder(p.target.clone());
+                            if view.dialog_area {
+                                view.search_query.clear();
+                                view.search_selected = Some(p.key.clone());
+                            }
+                            browser.selected = Some(p.key.clone());
+                            relocated = Some(p);
                         }
-                        browser.selected=Some(p.key.clone());relocated=Some(p);
                         let mut message = "Session relinked and verified.".to_owned();
                         if let Some(notice) = browser.focus_notice.take() {
                             message.push(' ');
@@ -11791,14 +11828,23 @@ pub async fn run_with_browser_settings(
                             if let Some(task)=relink_task[task_area].take(){task.abort();}
                             view.relink=None;
                         }
-                        Action::OpenRelink | Action::OpenFork => {
+                        Action::OpenRelink | Action::OpenRecoveryRelink | Action::OpenFork => {
                             let fork = action == Action::OpenFork;
-                            let session = if fork { fork_session(&browser, &view) } else { relink_session(&browser, &view) };
+                            let from_recovery = action == Action::OpenRecoveryRelink;
+                            let session = if fork {
+                                fork_session(&browser, &view)
+                            } else if from_recovery {
+                                view.session_recovery.as_ref()
+                                    .ok_or_else(|| "Session recovery is no longer open.".to_owned())
+                                    .and_then(|picker| picker.relink_session(&browser))
+                            } else {
+                                relink_session(&browser, &view)
+                            };
                             let session = match session {
                                 Ok(session) => session,
                                 Err(reason) => { view.message = Some(reason); continue; }
                             };
-                            let branches_only = fork || detached_git_session(&browser, &view);
+                            let branches_only = fork || (!from_recovery && detached_git_session(&browser, &view));
                             let (picker, input) = if branches_only {
                                 let Some(origin) = session.cwd.clone() else { continue; };
                                 (crate::path_picker::Picker::for_branch_checkout(launch_dir.clone(), origin), String::new())

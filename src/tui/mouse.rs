@@ -31,6 +31,7 @@ pub(super) enum Target {
     Worktree(PathBuf),
     ProjectTranscript(PathBuf),
     OpenSession(SessionKey),
+    RecoverySession(SessionKey),
     Source(usize),
     Tab(usize),
     CommitHash(String),
@@ -74,6 +75,7 @@ pub(super) enum Surface {
     Search,
     Source,
     OpenSessions,
+    SessionRecovery,
     Worktrees,
     ProjectTranscripts,
     Paths,
@@ -357,10 +359,12 @@ impl Router {
                     | Surface::Worktrees
                     | Surface::ProjectTranscripts
                     | Surface::OpenSessions
+                    | Surface::SessionRecovery
                     | Surface::Paths
                     | Surface::Source
             ) && !hits.regions.iter().any(|(_, id, _)| id == surface)
                 && !matches!(surface, Surface::OpenSessions if view.open_sessions.is_some())
+                && !matches!(surface, Surface::SessionRecovery if view.session_recovery.is_some())
                 && !matches!(surface, Surface::Search if view.editing)
                 && !matches!(surface, Surface::Worktrees if view.worktree_picker.is_some())
                 && !matches!(surface, Surface::ProjectTranscripts if view.transcript_dialogs.picker.is_some())
@@ -873,6 +877,7 @@ impl Target {
                     | Self::Worktree(_)
                     | Self::ProjectTranscript(_)
                     | Self::OpenSession(_)
+                    | Self::RecoverySession(_)
                     | Self::Source(_)
                     | Self::Path(..)
             )
@@ -1018,6 +1023,12 @@ fn select_target(target: &Target, browser: &mut Browser, view: &mut View) -> boo
                 return false;
             };
             p.selected = Some(key.clone());
+        }
+        Target::RecoverySession(key) => {
+            let Some(picker) = view.session_recovery.as_mut() else {
+                return false;
+            };
+            return picker.select(browser, key);
         }
         Target::Worktree(path) => {
             let Some(p) = view.worktree_picker.as_mut() else {
