@@ -60,8 +60,16 @@ with tempfile.TemporaryDirectory(prefix='tracr-relink-ui-') as tmp:
         t.resize(10, 24);t.expect('Enlarge terminal')
         t.resize(80, 240);t.expect('Review move')
         t.send(b'\x15\x1b[200~'+str(new).encode()+b'\x1b[201~\r');t.expect('Enter confirms')
-        t.send(b'\r');t.expect('Session relinked and verified.');t.expect(str(new))
-        t.expect('Session recovery')
+        # At this size the recovery dialog covers the workspace status line.
+        t.resize(24,80);t.expect('Enter confirms')
+        t.send(b'\r');t.expect('Session recovery')
+        t.expect('Session relinked and verified.')
+        # The full destination may wrap across rows, including inside a path component.
+        def recovery_status():
+            rows = [t.line(row, 1, 79) for row in range(1, 23)]
+            return ''.join(''.join(rows).split())
+        expected = f'Session relinked and verified. Destination: {new}'
+        t.wait(lambda: ''.join(expected.split()) in recovery_status())
         t.wait(lambda:'Unlinked ·' not in t.text())
         t.send(b'\x1b')
         t.wait(lambda:'Session recovery' not in t.text())

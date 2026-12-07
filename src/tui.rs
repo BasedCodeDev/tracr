@@ -937,6 +937,17 @@ impl Default for View {
 }
 
 impl View {
+    fn report_relinked(&mut self, key: &crate::domain::SessionKey, destination: &std::path::Path) {
+        let message = format!(
+            "Session relinked and verified. Destination: {}",
+            destination.display()
+        );
+        if let Some(picker) = &mut self.session_recovery {
+            picker.relinked(key, message.clone());
+        }
+        self.message = Some(message);
+    }
+
     fn session_rows(&self, browser: &Browser) -> std::rc::Rc<SessionRows> {
         let listed = browser.visible_rows();
         if let Some((key, groups, rows)) = &*self.browser_rows.sessions.borrow()
@@ -11739,10 +11750,7 @@ pub async fn run_with_browser_settings(
                     Ok(RelinkResult::FamilyApplied(result)) => match result {
                         Ok(()) => {
                             if let Some(modal) = view.relink.take() {
-                                if let Some(picker) = view.session_recovery.as_mut() {
-                                    picker.relinked(&modal.session.key);
-                                }
-                                view.message = Some(format!("Session relinked and verified. Destination: {}", modal.destination().display()));
+                                view.report_relinked(&modal.session.key, &modal.destination());
                             }
                             browser.invalidate_git();
                             discovery.refresh(&mut browser);
@@ -11757,10 +11765,7 @@ pub async fn run_with_browser_settings(
                     Ok(RelinkResult::Applied(crate::relocation::Outcome::Verified(p)))=>{
                         view.terminal_recovery = None;
                         view.relink = None;
-                        if let Some(picker) = view.session_recovery.as_mut() {
-                            picker.relinked(&p.key);
-                        }
-                        view.message = Some(format!("Session relinked and verified. Destination: {}", p.target.display()));
+                        view.report_relinked(&p.key, &p.target);
                         browser.invalidate_git();
                         discovery.refresh(&mut browser);
                     },
