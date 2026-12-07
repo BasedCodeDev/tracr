@@ -148,7 +148,7 @@ async fn layouts_render_normal_narrow_and_tiny_and_search_keys_are_text() {
             assert!(
                 screen_lines(&terminal)
                     .iter()
-                    .any(|row| row.contains("Workspace"))
+                    .any(|row| row.contains("╭Projects"))
             );
         }
     }
@@ -542,19 +542,21 @@ async fn folder_focus_cycles_within_workspace_until_escape() {
         &mut view,
         KeyEvent::new(KeyCode::Char('1'), KeyModifiers::ALT),
     );
-    browser.folder = FolderFilter::Unlinked;
     let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    handle_key(&mut browser, &mut view, key(KeyCode::End));
+    let last = browser.folder.clone();
+    assert!(matches!(last, FolderFilter::Path(_)));
     handle_key(&mut browser, &mut view, key(KeyCode::Down));
-    assert_eq!(browser.folder, FolderFilter::Unknown);
+    assert_eq!(browser.folder, last);
     handle_key(&mut browser, &mut view, key(KeyCode::Up));
-    assert_eq!(browser.folder, FolderFilter::Unlinked);
-    handle_key(&mut browser, &mut view, key(KeyCode::Enter));
-    assert!(view.drawer_open);
-    assert_eq!(view.focus, 0);
+    assert!(matches!(browser.folder, FolderFilter::Path(_)));
+    assert_ne!(browser.folder, last);
+    handle_key(&mut browser, &mut view, key(KeyCode::Down));
+    assert_eq!(browser.folder, last);
     for code in [KeyCode::Tab, KeyCode::BackTab] {
         handle_key(&mut browser, &mut view, key(code));
         assert_eq!(view.focus, 0);
-        assert_eq!(browser.folder, FolderFilter::Unlinked);
+        assert_eq!(browser.folder, last);
     }
     handle_key(
         &mut browser,
@@ -563,7 +565,7 @@ async fn folder_focus_cycles_within_workspace_until_escape() {
     );
     assert!(view.drawer_open && !view.workspace_sessions);
     assert_eq!(view.message.as_deref(), Some("Open a workspace first."));
-    assert_eq!(browser.folder, FolderFilter::Unlinked);
+    assert_eq!(browser.folder, last);
     handle_key(&mut browser, &mut view, key(KeyCode::Esc));
     assert!(!view.drawer_open);
     assert_eq!(view.focus, 1);
@@ -682,7 +684,7 @@ async fn sessions_search_resumes_a_selected_workspace_result() {
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
     terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
     let text = screen_lines(&terminal).join("\n");
-    assert!(text.contains("┏Sessions"));
+    assert!(text.contains("│New session in "));
     assert!(text.contains("Build tracr") && text.contains("API work"));
     assert!(!text.contains("Unicode café"));
 
@@ -1180,6 +1182,7 @@ async fn border_hint_and_searchable_menu_follow_focus() {
             let lines = screen_lines(&terminal);
             let hints: Vec<_> = lines.iter().filter(|row| row.contains('?')).collect();
             assert_eq!(hints.len(), 1, "{lines:?}");
+            assert!(hints[0].contains("? Actions ╯"), "{}", hints[0]);
             assert!(!hints[0].contains("Quit") && !hints[0].contains("Move"));
             if width >= 80 {
                 view.help = true;
@@ -1961,7 +1964,7 @@ async fn worktree_labels_and_scope_titles_use_repository_identity() {
             .iter()
             .map(|cell| cell.symbol())
             .collect();
-        assert!(text.contains("┏Sessions"));
+        assert!(text.contains(&format!("New session in {path}")));
     }
     let rows = browser.folder_rows();
     assert_eq!(
@@ -2033,12 +2036,12 @@ async fn folder_names_use_the_available_width() {
         terminal.backend_mut().resize(width, height);
         terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
         let lines = screen_lines(&terminal);
-        let heading = lines.iter().find(|row| row.contains("┏Projects")).unwrap();
-        let right = heading.chars().position(|c| c == '┓').unwrap();
+        let heading = lines.iter().find(|row| row.contains("╭Projects")).unwrap();
+        let right = heading.chars().position(|c| c == '╮').unwrap();
         let (y, selected) = lines
             .iter()
             .enumerate()
-            .find(|(_, row)| row.contains("┃> "))
+            .find(|(_, row)| row.contains("│> "))
             .unwrap();
         assert!(selected.contains("feature-with-界"), "{selected}");
         let buffer = terminal.backend().buffer();
@@ -2097,7 +2100,7 @@ async fn workspace_session_content_stays_inside_the_modal() {
                 .draw(|frame| draw(frame, &browser, &workspace_view(1)))
                 .unwrap();
             let rows = screen_lines(&terminal);
-            assert!(rows.iter().any(|row| row.contains("Workspace")));
+            assert!(rows.iter().any(|row| row.contains("╭Projects")));
             assert_eq!(
                 rows.iter().any(|row| row.contains("Long session title")),
                 !empty
@@ -2305,7 +2308,7 @@ async fn focused_folder_ui_shows_scope_and_blocks_navigation_above_root() {
             .map(|c| c.symbol())
             .collect::<String>()
     };
-    assert!(text(&terminal).contains("Projects · /focused/project"));
+    assert!(text(&terminal).contains("Type to filter · /focused/project"));
     assert!(text(&terminal).contains("> project"));
     assert!(!text(&terminal).contains("z Exit zoom"));
     let mut narrow = Terminal::new(TestBackend::new(36, 14)).unwrap();
@@ -2341,7 +2344,11 @@ async fn focused_folder_ui_shows_scope_and_blocks_navigation_above_root() {
     choose_zoom(&mut browser, &mut view, "Zoom out of folder");
     assert!(browser.focus_root.is_none());
     terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
-    assert!(text(&terminal).contains("Projects · Type to filter"));
+    assert!(
+        screen_lines(&terminal)
+            .iter()
+            .any(|line| line.trim_matches([' ', '│']) == "Type to filter")
+    );
 }
 
 #[tokio::test]

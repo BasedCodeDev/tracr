@@ -2742,49 +2742,41 @@ mod tests {
                 assert_eq!(has_arrow("↑"), selected != 0);
                 assert_eq!(has_arrow("↓"), selected != 79);
                 let top = view.git_sessions.borrow().top;
-                let expected_counter = if top > 0 {
-                    format!(" {top} ↑ ")
-                } else {
-                    " 0 ".into()
-                };
-                let expected_width = expected_counter.chars().count();
-                let right = crate::tui::workspace_content(Rect::new(0, 0, width, height)).right();
-                let counter_found = (0..height).any(|y| {
-                    let text: String = (right - 1 - expected_width as u16..right - 1)
-                        .map(|x| buffer[(x, y)].symbol())
-                        .collect();
-                    text == expected_counter
-                        && buffer[(right - 2, y)].fg == Color::Cyan
-                        && buffer[(right - 2, y)].modifier.contains(Modifier::BOLD)
-                });
-                assert!(counter_found, "missing counter {expected_counter:?}");
-                let title_y = (0..height)
-                    .find(|y| {
-                        let text: String = (0..right).map(|x| buffer[(x, *y)].symbol()).collect();
-                        text.contains("Git Worktrees")
-                    })
-                    .unwrap();
-                let bottom = (title_y + 1..height)
-                    .find(|y| matches!(buffer[(right - 1, *y)].symbol(), "┘" | "┛"))
-                    .unwrap();
-                let track = title_y + 2..bottom;
+                let mut indicators = vec![top.to_string()];
+                if selected != 0 {
+                    indicators.push("↑".into());
+                }
+                if selected != 79 {
+                    indicators.push("↓".into());
+                }
+                let expected_counter = format!(" {} ", indicators.join(" "));
+                let area = crate::tui::workspace_content(Rect::new(0, 0, width, height));
+                let right = area.right();
+                let title: String = (area.x..right)
+                    .map(|x| buffer[(x, area.y)].symbol())
+                    .collect();
+                assert!(
+                    title.starts_with(if focused {
+                        "› Git Worktrees"
+                    } else {
+                        "Git Worktrees"
+                    }),
+                    "{title}"
+                );
+                assert!(title.ends_with(&expected_counter), "{title}");
+                let counter = &buffer[(right - 2, area.y)];
+                assert_eq!(counter.fg, Color::Cyan);
+                assert!(counter.modifier.contains(Modifier::BOLD));
+                let track = area.y + 1..area.bottom();
                 let thumb: Vec<_> = track
                     .clone()
                     .filter(|y| {
-                        let cell = &buffer[(right - 2, *y)];
+                        assert_eq!(buffer[(right, *y)].symbol(), "│");
+                        let cell = &buffer[(right - 1, *y)];
                         assert_eq!(cell.symbol(), "🮇");
-                        if cell.fg == Color::Rgb(112, 112, 112) {
-                            assert_eq!(cell.symbol(), "🮇");
-                        }
                         cell.fg == Color::Rgb(112, 112, 112)
                     })
                     .collect();
-                for y in track.clone() {
-                    assert_eq!(
-                        buffer[(right - 1, y)].symbol(),
-                        if focused { "┃" } else { "│" }
-                    );
-                }
                 assert!(!thumb.is_empty());
                 if selected == 0 {
                     assert_eq!(thumb.first(), Some(&track.start));

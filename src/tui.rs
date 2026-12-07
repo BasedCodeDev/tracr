@@ -17028,10 +17028,9 @@ mod cleanup_tests {
         assert!(view.drawer_open);
         assert_eq!(browser.folder, FolderFilter::Path("/project".into()));
         handle_key(&mut browser, &mut view, key(KeyCode::Down));
-        assert_eq!(
-            browser.folder,
-            FolderFilter::Path("/elsewhere/feature".into())
-        );
+        assert_eq!(browser.folder, FolderFilter::Path("/project".into()));
+        // A linked checkout can still be highlighted as the starting location.
+        browser.select_folder(FolderFilter::Path("/elsewhere/feature".into()));
         handle_key(&mut browser, &mut view, key(KeyCode::Left));
         assert_eq!(browser.folder, FolderFilter::Path("/project".into()));
         let expanded = browser.expanded.clone();
