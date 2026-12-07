@@ -465,6 +465,12 @@ pub enum FolderPaneRow {
 }
 
 impl FolderPaneRow {
+    fn can_open_workspace(&self, browser: &Browser) -> bool {
+        matches!(self, Self::Folder(FolderRow { filter: FolderFilter::Path(path), .. })
+            if !matches!(browser.folders.get(path), Some(crate::domain::FolderStatus::Unlinked
+                | crate::domain::FolderStatus::Inaccessible { .. })))
+    }
+
     fn depth(&self) -> usize {
         match self {
             Self::Folder(row) => row.depth,
@@ -6028,25 +6034,23 @@ fn workspace_folder_navigation(
     rows: &[FolderPaneRow],
     current: Option<usize>,
     delta: isize,
-    folders_only: bool,
+    selectable: impl Fn(&&FolderPaneRow) -> bool,
 ) -> Option<&FolderPaneRow> {
     let last = rows.len().checked_sub(1)?;
     let target = current.map_or_else(
         || if delta == isize::MAX { last } else { 0 },
         |index| index.saturating_add_signed(delta).min(last),
     );
-    let selectable =
-        |row: &&FolderPaneRow| !folders_only || matches!(row, FolderPaneRow::Folder(_));
     if delta < 0 {
         rows[..=target]
             .iter()
             .rev()
-            .find(selectable)
+            .find(&selectable)
             .or_else(|| rows[target..].iter().find(selectable))
     } else {
         rows[target..]
             .iter()
-            .find(selectable)
+            .find(&selectable)
             .or_else(|| rows[..target].iter().rev().find(selectable))
     }
 }
@@ -10384,9 +10388,9 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
                 0 => {
                     let rows = view.folder_rows(browser);
                     let current = view.folder_selection(browser, &rows);
-                    if let Some(row) =
-                        workspace_folder_navigation(&rows, current, delta, view.chooser_open())
-                    {
+                    if let Some(row) = workspace_folder_navigation(&rows, current, delta, |row| {
+                        !view.chooser_open() || row.can_open_workspace(browser)
+                    }) {
                         view.select_folder_row(browser, row);
                     }
                 }
@@ -10402,9 +10406,9 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
                 0 => {
                     let rows = view.folder_rows(browser);
                     let delta = if first { isize::MIN } else { isize::MAX };
-                    if let Some(row) =
-                        workspace_folder_navigation(&rows, None, delta, view.chooser_open())
-                    {
+                    if let Some(row) = workspace_folder_navigation(&rows, None, delta, |row| {
+                        !view.chooser_open() || row.can_open_workspace(browser)
+                    }) {
                         view.select_folder_row(browser, row);
                     }
                 }
@@ -12738,9 +12742,13 @@ mod cleanup_tests {
             .draw(|frame| draw_pane(frame, frame.area(), 0, &browser, &view))
             .unwrap();
         press(&mut browser, &mut view, KeyCode::Home);
-        assert_eq!(browser.folder, rows[0].filter);
+        let first_path = rows
+            .iter()
+            .position(|row| matches!(row.filter, FolderFilter::Path(_)))
+            .unwrap();
+        assert_eq!(browser.folder, rows[first_path].filter);
         press(&mut browser, &mut view, KeyCode::PageDown);
-        assert_eq!(browser.folder, rows[7].filter);
+        assert_eq!(browser.folder, rows[first_path + 7].filter);
         press(&mut browser, &mut view, KeyCode::End);
         assert_eq!(browser.folder, rows.last().unwrap().filter);
         press(&mut browser, &mut view, KeyCode::PageUp);
@@ -13622,7 +13630,11 @@ mod cleanup_tests {
         view.folder_rows_snapshot = Some(rows.clone());
         assert!(std::rc::Rc::ptr_eq(&rows, &view.folder_rows(&browser)));
         press(&mut browser, &mut view, KeyCode::Down);
-        assert_eq!(browser.folder, folders[1].filter);
+        let first_path = folders
+            .iter()
+            .find(|row| matches!(row.filter, FolderFilter::Path(_)))
+            .unwrap();
+        assert_eq!(browser.folder, first_path.filter);
         let selected = browser.folder.clone();
         handle_key(
             &mut browser,
@@ -14255,6 +14267,44 @@ mod cleanup_tests {
         press(&mut browser, &mut view, KeyCode::Down);
         assert_eq!(browser.folder, FolderFilter::Path("/worktree".into()));
         assert!(view.folder_child(&browser).is_none());
+    }
+
+    #[tokio::test]
+    async fn chooser_cursor_skips_recovery_groups_and_unavailable_paths() {
+        use crate::domain::FolderStatus;
+        let (mut browser, _) = crate::git_sessions::tests::fixture().await;
+        browser.open_folder("/repo".into());
+        browser.expanded.insert("/repo".into());
+        browser
+            .folders
+            .insert("/worktree".into(), FolderStatus::Unlinked);
+        let mut view = folder_view();
+        let rows = view.folder_rows(&browser);
+        assert!(rows.iter().any(
+            |row| matches!(row, FolderPaneRow::Folder(f) if f.filter == FolderFilter::Unknown)
+        ));
+        assert!(rows.iter().any(|row| matches!(row, FolderPaneRow::Folder(f) if f.filter == FolderFilter::Path("/worktree".into()))));
+        let expected: Vec<_> = rows
+            .iter()
+            .filter_map(|row| match row {
+                FolderPaneRow::Folder(FolderRow {
+                    filter: FolderFilter::Path(path),
+                    ..
+                }) if path != Path::new("/worktree") => Some(FolderFilter::Path(path.clone())),
+                _ => None,
+            })
+            .collect();
+        assert!(!expected.is_empty());
+        press(&mut browser, &mut view, KeyCode::Home);
+        for folder in &expected {
+            assert_eq!(&browser.folder, folder);
+            press(&mut browser, &mut view, KeyCode::Down);
+        }
+        for folder in expected.iter().rev() {
+            assert_eq!(&browser.folder, folder);
+            press(&mut browser, &mut view, KeyCode::Up);
+        }
+        assert_eq!(browser.folder, expected[0]);
     }
 
     #[test]

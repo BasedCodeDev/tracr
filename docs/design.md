@@ -28,6 +28,6 @@ Both shortcut families switch directly between modes, including from Activity. K
 ## Opening a workspace
 
 - `tracr` starts in Open Workspace and highlights the last location or the launch directory. Navigating the tree or filtering projects changes the highlighted candidate. Confirm a folder or worktree row to open its workspace and enter Sessions, regardless of how many sessions it contains.
-- The chooser shows session rows and activity indicators for context. Keyboard navigation skips session rows, and they cannot be activated. Unlinked and Unknown session recovery is available through global Actions, including before a workspace opens.
+- The chooser shows session rows and activity indicators for context. The cursor moves between folder and worktree paths, skipping session rows, terminal summaries, recovery headings, and paths known to be unavailable. Unlinked and Unknown session recovery is available through global Actions, including before a workspace opens.
 - Escape from the chooser before confirmation restores the previous mode and workspace when one exists.
 - `tracr PATH`, including `tracr .`, opens the workspace for the supplied directory directly. A missing directory opens the chooser with a brief message. The direct invocation replaces the `browse` subcommand.
