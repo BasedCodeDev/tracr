@@ -538,6 +538,7 @@ pub async fn preview(
                         version: version.clone(),
                         fingerprint: r::fingerprint(thread),
                         profile,
+                        unnamed_workspace: false,
                         transcript,
                     },
                     title: thread["name"].as_str().unwrap_or(&key.native_id).into(),

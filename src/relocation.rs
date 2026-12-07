@@ -1,7 +1,7 @@
 //! Native single-session relinking. Journals contain metadata, never transcript text.
 pub(crate) mod transcript;
 
-use crate::relocation_profile::Profile;
+use crate::relocation_profile::{Profile, Settings};
 use crate::{config::SourceConfig, domain::*, providers::codex::Rpc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -27,6 +27,8 @@ pub struct Preview {
     pub fingerprint: Value,
     #[serde(default)]
     pub profile: Profile,
+    #[serde(default)]
+    pub unnamed_workspace: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript: Option<Box<TranscriptRelink>>,
 }
@@ -293,6 +295,13 @@ pub(crate) async fn recorded_profile(
     source: &SourceConfig,
     thread: &Value,
 ) -> Result<Profile, String> {
+    Profile::from_native(
+        &recorded_settings(source, thread)
+            .await?
+            .active_permission_profile,
+    )
+}
+async fn recorded_settings(source: &SourceConfig, thread: &Value) -> Result<Settings, String> {
     let path = thread["path"]
         .as_str()
         .ok_or("Codex did not provide a path for permission metadata verification.")?;
@@ -304,7 +313,9 @@ pub(crate) async fn recorded_profile(
         .to_owned();
     tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        tokio::task::spawn_blocking(move || crate::relocation_profile::read(&home, &path, &id)),
+        tokio::task::spawn_blocking(move || {
+            crate::relocation_profile::read_metadata(&home, &path, &id, false)
+        }),
     )
     .await
     .map_err(|_| "Timed out reading permission metadata".to_owned())?
@@ -367,6 +378,9 @@ pub async fn preview(
         {
             return Err("This session cannot be relocated.".into());
         }
+        let saved = recorded_settings(source, &detail).await?;
+        let profile = Profile::from_native(&saved.active_permission_profile)?;
+        let unnamed_workspace = profile == Profile::Legacy && saved.standard_workspace(&old);
         Ok(Preview {
             key: session.key.clone(),
             old,
@@ -375,7 +389,8 @@ pub async fn preview(
             created_at: session.created_at,
             version,
             fingerprint: fingerprint(&thread),
-            profile: recorded_profile(source, &detail).await?,
+            profile,
+            unnamed_workspace,
             transcript: None,
         })
     }
@@ -409,8 +424,14 @@ pub(crate) fn simple_permissions(
             detail,
         })?;
     if expected == Profile::Unknown || active != expected {
-        return Err("The permission profile changed or could not be verified. Refresh and review the session again; profile fallback is not accepted.".into());
+        return Err(format!(
+            "The reviewed permission profile was {}. Codex reported {} on resume. Refresh and review the session again.", expected.label(), active.label()
+        ).into());
     }
+    verify_sandbox(response, cwd, expected)
+}
+
+fn verify_sandbox(response: &Value, cwd: &Path, expected: Profile) -> Result<(), Failure> {
     if expected != Profile::Legacy {
         let sandbox = &response["sandbox"];
         let compatible = match expected {
@@ -665,6 +686,7 @@ async fn execute_locked(
         {
             return Err("Journal changed; inspect it again".into());
         }
+        p = saved.preview.clone();
         saved
     } else {
         Journal {
@@ -723,8 +745,14 @@ async fn execute_locked(
             return Err("Destination changed since preview".into());
         }
         let detail = read(&mut rpc, &p.key.native_id).await?;
-        let recorded = recorded_profile(source, &detail).await?;
-        if recorded != p.profile || p.profile == Profile::Unknown {
+        let saved = recorded_settings(source, &detail).await?;
+        let recorded = Profile::from_native(&saved.active_permission_profile)?;
+        let can_name_workspace = p.unnamed_workspace && p.profile == Profile::Legacy
+            && saved.standard_workspace(&p.old) && j.settings.is_none();
+        let resuming_acquisition = recovery && j.phase == "acquiring-writer"
+            && can_name_workspace && recorded == Profile::Workspace;
+        if (recorded != p.profile && !resuming_acquisition) || p.profile == Profile::Unknown
+            || (p.unnamed_workspace && j.settings.is_none() && !can_name_workspace) {
             return Err("Recorded permission profile changed or is unverified; create a fresh relink preview.".into());
         }
         if recovery && p.profile != Profile::Legacy && !j.permission_validation.as_ref().is_some_and(|v| v.version == 1 && v.profile == p.profile) {
@@ -755,6 +783,23 @@ async fn execute_locked(
             && (!recovery || current != p.target.to_string_lossy())
         {
             return Err("Conflict: current directory changed".into());
+        }
+        if can_name_workspace {
+            verify_sandbox(&before, Path::new(current), Profile::Workspace)?;
+            if Profile::from_native(&before["activePermissionProfile"])? == Profile::Workspace {
+                // Resume may persist a name for an existing unnamed policy. Check
+                // the full saved rules again while we own the writer.
+                let after = recorded_settings(source, &before["thread"]).await?;
+                if Profile::from_native(&after.active_permission_profile)? != Profile::Workspace
+                    || !after.standard_workspace(&p.old) {
+                    return Err("Codex reported Workspace on resume, but its saved permissions do not match the reviewed workspace rules.".into());
+                }
+                p.profile = Profile::Workspace;
+                p.unnamed_workspace = false;
+                j.preview = p.clone();
+            } else if recorded == Profile::Workspace {
+                return Err("The saved Workspace profile was lost on resume. Refresh and review the session again.".into());
+            }
         }
         simple_permissions(&before, Path::new(current), p.profile)?;
         if let Some(expected) = &j.settings {

@@ -57,6 +57,9 @@ async fn real_native_relink() {
         .unwrap();
     let state = root.join("tracr-state");
     let scenario = record["scenario"].as_str().unwrap_or("normal");
+    if scenario == "unnamed-workspace" {
+        assert!(preview.unnamed_workspace);
+    }
     if scenario == "stale" || scenario == "builtin-stale" {
         std::fs::remove_dir_all(&target).unwrap();
     }
@@ -72,6 +75,7 @@ async fn real_native_relink() {
         || scenario == "builtin-locked"
         || scenario.starts_with("shared")
         || scenario == "custom"
+        || scenario == "unnamed-extra-root"
     {
         assert!(
             !matches!(outcome, relocation::Outcome::Verified(_)),
@@ -208,6 +212,7 @@ fn relink_modal_has_separate_confirmation_and_ignores_escape_while_busy() {
         version: "codex-cli 0.169.0".into(),
         fingerprint: serde_json::json!({}),
         profile: tracr::relocation_profile::Profile::Legacy,
+        unnamed_workspace: false,
         transcript: None,
     });
     assert_eq!(

@@ -61,6 +61,45 @@ pub(crate) struct Settings {
     pub cwd: Value,
     pub runtime_workspace_roots: Value,
 }
+impl Settings {
+    /// The concrete unnamed workspace policy emitted by Codex 0.174. Require the
+    /// full policy, including the read-only exceptions, before accepting a new name.
+    pub(crate) fn standard_workspace(&self, cwd: &Path) -> bool {
+        use serde_json::json;
+        if self.cwd != json!(cwd) || self.runtime_workspace_roots != json!([cwd]) {
+            return false;
+        }
+        let special =
+            |kind, access| json!({"path":{"type":"special","value":{"kind":kind}},"access":access});
+        let mut entries = vec![
+            special("root", "read"),
+            json!({"path":{"type":"path","path":cwd},"access":"write"}),
+            special("slash_tmp", "write"),
+            special("tmpdir", "write"),
+        ];
+        for name in [".git", ".agents", ".codex", ".aws"] {
+            entries.push(json!({"path":{"type":"path","path":cwd.join(name)},"access":"read","missing_path_behavior":"skip"}));
+        }
+        let mut policy = self.permission_profile.clone();
+        let Some(actual) = policy
+            .pointer_mut("/file_system/entries")
+            .and_then(Value::as_array_mut)
+        else {
+            return false;
+        };
+        // Codex may repeat a protected path (for example .codex). Only exact
+        // duplicates of recognized rules can be removed from this comparison.
+        let mut seen = vec![false; entries.len()];
+        actual.retain(
+            |entry| match entries.iter().position(|expected| expected == entry) {
+                Some(index) => !std::mem::replace(&mut seen[index], true),
+                None => true,
+            },
+        );
+        policy
+            == json!({"type":"managed","network":"restricted","file_system":{"type":"restricted","entries":entries}})
+    }
+}
 #[derive(Deserialize)]
 struct Identity {
     id: String,
@@ -200,7 +239,12 @@ pub(crate) fn child_settings(home: &Path, path: &Path, id: &str) -> Result<Setti
     read_metadata(home, path, id, true)
 }
 
-fn read_metadata(home: &Path, path: &Path, id: &str, family: bool) -> Result<Settings, String> {
+pub(crate) fn read_metadata(
+    home: &Path,
+    path: &Path,
+    id: &str,
+    family: bool,
+) -> Result<Settings, String> {
     let home = fs::canonicalize(home).map_err(|e| e.to_string())?;
     let plain = match path.extension().and_then(|ext| ext.to_str()) {
         Some("jsonl") => path.to_path_buf(),
