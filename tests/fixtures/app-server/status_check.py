@@ -35,6 +35,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-status-') as tmp:
         t.expect_focus('Sessions')
         settings({'type':'idle'})
         t.wait(lambda:'Approval' not in t.text() and 'Running' not in t.text())
+        # A hidden running session retains its completion until viewed.
         t.expect('Finished')
         settings({'type':'notLoaded'})
         t.expect('Unloaded')
