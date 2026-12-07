@@ -67,11 +67,11 @@ with tempfile.TemporaryDirectory(prefix='tracr-menu-') as tmp:
         t.expect('Search: Search sessions')
         t.send(b'\r\r')  # Search: queued Enter must not select a result.
         t.expect_focus('Sessions')
-        t.expect('┏ Search')
+        t.expect('Search:')
         assert not (home/'launch.json').exists()
         t.send(b'second')
         t.expect('Task second')
-        t.send(b'\x15\x02')
+        t.send(b'\x15')
         t.expect('Task first')
         t.action('Open session')  # Resume explicitly through menu.
         t.wait(lambda: (home/'launch.json').exists())

@@ -62,7 +62,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-reminder-') as directory:
             t.wait(lambda: 'FAKE CODING SESSION' not in t.text())
             t.send(b'\x02')
             t.expect_focus('Search')
-            t.send(b'q')
+            t.send(b'\x03')
             t.wait(lambda: t.child.poll() is not None)
             assert t.child.returncode == 0
         finally:

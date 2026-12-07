@@ -88,6 +88,11 @@ with tempfile.TemporaryDirectory(prefix='tracr-workspace-') as directory:
     t = Terminal(command, env, start_tab=None, size=(38, 180))
     try:
         wait_screen(t, 'Projects', (), ('Create agent project?',))
+        t.send(b'\x1b~')
+        t.expect('╭ Activity panel')
+        t.send(b'\x1b')
+        wait_screen(t, 'Projects', (), ('╭ Activity panel',))
+        t.send(b'\x1b')
         check_hints(t, ['Projects'])
         for unavailable in (b'\x1b[50;6u', b'\x1b[51;6u'):
             t.send(unavailable)
@@ -117,7 +122,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-workspace-') as directory:
     try:
         wait_screen(t, 'Sessions', ('Orchard main session', 'Orchard topic session'),
                     ('Embedded repository session', 'Plain workspace session'))
-        t.expect('New session in ' + str(linked))
+        t.expect('New worktree')
         def actions_position():
             return next((y, line.index('? Actions')) for y, line in t.screen_rows.items()
                         if '╰' in line and '? Actions' in line)
@@ -129,9 +134,15 @@ with tempfile.TemporaryDirectory(prefix='tracr-workspace-') as directory:
         header = t.workspace_header()[1].rstrip()
         assert header.endswith('/orchard╮') and '…' in header and 'Sessions' in header, header
         t.resize(38, 180)
-        t.send(b'/topic')
+        t.send(b'\x04')
+        t.expect('[ ] Deep search')
+        t.send(b'\t ')
+        t.expect('[x] Deep search')
+        t.send(b'\r\x1b[Z')
+        t.expect('[ ] Deep search')
+        t.send(b'\x1b[Btopic')
         wait_screen(t, 'Sessions', ('Orchard topic session',), ('Orchard main session', 'Embedded repository session'))
-        t.send(b'\x02\x1b1')
+        t.send(b'\x1b1')
         t.expect_focus('Projects')
         t.send(b'qjn')
         t.expect('Filter: qjn')
@@ -140,7 +151,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-workspace-') as directory:
         t.wait(lambda: not t.workspace_visible())
         t.send(b'\x1b2')
         wait_screen(t, 'Sessions', ('Orchard topic session',), ('Orchard main session', 'Plain workspace session'))
-        t.send(b'/\x15\x02')
+        t.send(b'\x15')
 
         t.send(b'\x1b[96;6u')
         t.expect('╭ Activity panel')

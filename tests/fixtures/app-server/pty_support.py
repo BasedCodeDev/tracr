@@ -318,6 +318,7 @@ class Terminal:
 
     def expect_action(self, label, present=True):
         self.send(b'?')
+        self.expect('Actions & shortcuts')
         self.expect('Search:')
         self.send(label.encode())
         self.expect(label if present else 'No matching actions')
@@ -327,20 +328,27 @@ class Terminal:
         self.wait(lambda: 'Actions & shortcuts' not in self.text())
     def action(self, label):
         self.send(b'?')
+        self.expect('Actions & shortcuts')
         self.expect('Search:')
         self.send(label.encode())
         self.wait(lambda: self.text().count(label) >= 2)
         self.send(b'\r')
 
-    def create_session(self):
-        self.send(b'n')
+    def expect_creation_dialog(self):
+        self.wait(lambda: 'choose worktree' in self.text() or '╭ New session ' in self.text())
+        if 'choose worktree' in self.text():
+            self.send(b'\r')
         self.expect('╭ New session ')
+
+    def create_session(self):
+        self.action('Create new session')
+        self.expect_creation_dialog()
         self.send(b'\r')
 
     def inspect(self, expected):
         self.wait(self.workspace_visible)
         self.wait(lambda: all(marker not in self.text() for marker in ('Loading', 'refreshing', 'Fetching metadata')) and '? Actions' in self.text())
-        self.send(b'i')
+        self.action('Session information')
         self.expect('Session information')
         if expected.startswith('ID: '):
             self.send(b'\x1b[F')

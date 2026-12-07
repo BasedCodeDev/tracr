@@ -237,7 +237,7 @@ os.execv(os.environ['GIT_TEST_REAL'], [os.environ['GIT_TEST_REAL'], *args])
                 terminal.wait(lambda: bool(list(home.glob('pending-*'))))
             if action in ('walkthrough', 'handoff'):
                 terminal.workspace_tab('Sessions')
-                terminal.send(b'/first')
+                terminal.send(b'first')
                 terminal.expect('Task first')
                 terminal.send(b'\r')
                 terminal.wait(lambda: (home / 'launch.json').exists())

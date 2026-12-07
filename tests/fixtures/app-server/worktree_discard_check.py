@@ -912,9 +912,8 @@ def check_selected_sessions(root, binary):
     def inspect_matching(title, conversation):
         # Sessions also lists the main checkout, so select the exact row
         # rather than depending on its position among repository results.
-        t.send(b'/\x15' + title.encode() + b'\t\t')
-        prefix = '> [archived] ' if conversation['archived'] else '> '
-        t.expect(prefix + title)
+        t.send(b'\x15' + title.encode() + b'\t\t')
+        t.expect(title)
         t.inspect('ID: ' + conversation['id'])
 
     try:
@@ -947,7 +946,7 @@ def check_selected_sessions(root, binary):
         t.expect('DISPOSABLE CODING TERMINAL')
         t.send(b'\x02')
         t.expect_focus('Sessions')
-        t.send(b'A')
+        t.action('Archive session')
         t.expect('terminal before archiving.')
         assert not json.loads(store.read_text()).get('archive_requests')
         t.send(b'\x1b')
@@ -986,7 +985,7 @@ def check_selected_sessions(root, binary):
         t.send(b'\x1b')
         t.wait(lambda: 'This session has a side chat.' not in t.text())
 
-        t.send(b'a')
+        t.action('Show archived sessions')
         inspect_matching('Archived conversation', archived)
         t.send(b'\x1b[3;2~')
         review()
@@ -1032,7 +1031,7 @@ def check_archive(root, binary):
                     status={'type': status, 'activeFlags': []})
 
     first = chat(5, 'Archive from actions')
-    second = chat(4, 'Archive from shortcut')
+    second = chat(4, 'Second archive')
     busy = chat(3, 'Busy conversation', status='active')
     rejected = chat(2, 'Rejected archive')
     unverified = chat(1, 'Unverified archive')
@@ -1054,42 +1053,40 @@ def check_archive(root, binary):
         assert json.loads(other_store.read_text()) == other_state
         return saved['chats']
 
-    def inspect_archive_row(conversation, *, archived=False):
-        t.send(b'/\x15' + conversation['name'].encode() + b'\t\t')
-        prefix = '> [archived] ' if archived else '> '
-        t.expect(prefix + conversation['name'])
+    def inspect_archive_row(conversation):
+        t.send(b'\x15' + conversation['name'].encode() + b'\t\t')
+        t.expect(conversation['name'])
         t.inspect('ID: ' + conversation['id'])
 
     try:
         t.expect(first['name'])
         inspect_archive_row(first)
-        t.send(b'?shift+a')
-        t.expect('Shift+A Archive session')
-        t.send(b'\r')
+        t.action('Archive session')
         t.expect('Codex session archived.')
         t.expect('No matching sessions')
         inspect_archive_row(second)
         assert archive_requests(first)[first['id']]['archived']
 
-        t.send(b'aA')
+        t.action('Show archived sessions')
+        t.action('Archive session')
         t.wait(lambda: '[archived] ' + second['name'] in t.text())
-        inspect_archive_row(second, archived=True)
-        t.send(b'A')
+        inspect_archive_row(second)
+        t.action('Archive session')
         t.expect('This session is already archived.')
         assert archive_requests(first, second)[second['id']]['archived']
         t.send(b'\x1b')
         t.wait(lambda: 'This session is already archived.' not in t.text())
 
-        t.send(b'a')
+        t.action('Hide archived sessions')
         inspect_archive_row(busy)
-        t.send(b'A')
+        t.action('Archive session')
         t.expect('Finish the active turn in Codex')
         archive_requests(first, second)
         t.send(b'\x1b')
         t.wait(lambda: 'Finish the active turn in Codex' not in t.text())
 
         inspect_archive_row(rejected)
-        t.send(b'A')
+        t.action('Archive session')
         t.expect('injected archive failure')
         t.expect('Copy message')
         assert not archive_requests(first, second, rejected)[rejected['id']]['archived']
@@ -1097,7 +1094,7 @@ def check_archive(root, binary):
         t.wait(lambda: 'injected archive failure' not in t.text())
 
         inspect_archive_row(unverified)
-        t.send(b'A')
+        t.action('Archive session')
         t.expect('Codex archive could not be verified.')
         assert not archive_requests(first, second, rejected, unverified)[unverified['id']]['archived']
         # The original request may have succeeded despite unverified readback.
@@ -1108,7 +1105,9 @@ def check_archive(root, binary):
         t.send(b'\t\r')
         t.expect('Codex session archived.')
         archive_requests(first, second, rejected, unverified)
-        t.send(b'/\x15\t\tra')
+        t.send(b'\x15')
+        t.action('Refresh sessions')
+        t.action('Show archived sessions')
         t.wait(lambda: '[archived] ' + first['name'] in t.text()
                and '[archived] ' + second['name'] in t.text())
         t.finish()
@@ -1124,7 +1123,7 @@ def check_archive(root, binary):
     t = Terminal([binary, '--fixture', str(fixture), str(folder)], env)
     try:
         t.expect('Read-only conversation')
-        t.send(b'A')
+        t.action('Archive session')
         t.expect('Could not start archiving.')
         t.expect('Fixture data is browse-only.')
         archive_requests(first, second, rejected, unverified)
@@ -1181,7 +1180,7 @@ def check_archive_recovery(root, binary):
     try:
         t.inspect('ID: ' + tid)
         update(writer_on_read=tid)
-        t.send(b'A')
+        t.action('Archive session')
         t.expect('A Codex client still has this session open.')
         t.expect(f'{tid} already has an active writer')
         assert 'Release idle session…' not in t.text()
@@ -1189,7 +1188,7 @@ def check_archive_recovery(root, binary):
         t.wait(lambda: 'A Codex client still has this session open.' not in t.text())
         counts(0, 0)
         update(writer_on_read=None, writer_on_archive=tid)
-        t.send(b'A')
+        t.action('Archive session')
         t.expect('A Codex client still has this session open.')
         t.send(b'j')
         t.send(b'\x1b')
@@ -1203,7 +1202,7 @@ def check_archive_recovery(root, binary):
         t.expect('DISPOSABLE CODING TERMINAL')
         t.send(b'\x02')
         t.expect_focus('Sessions')
-        t.send(b'A')
+        t.action('Archive session')
         t.expect('Close listed terminals…')
         t.send(b'\x1b[Z\r')
         t.expect('Close 1 terminal?')
@@ -1258,9 +1257,9 @@ def check_native(root, binary, codex):
                   str(folder)], session_env)
     try:
         t.inspect('ID: ' + tid)
-        t.send(b'A')
+        t.action('Archive session')
         t.expect('Codex session archived.')
-        t.send(b'a')
+        t.action('Show archived sessions')
         t.inspect('ID: ' + tid)
         server = probe.Server(codex, fixture_root, session_env)
         try:

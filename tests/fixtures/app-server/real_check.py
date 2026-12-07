@@ -242,7 +242,7 @@ def run_case(binary, codex, home, mode):
         assert os.tcgetpgrp(terminal.master) == terminal.child.pid, 'foreground not restored'
         header = terminal.workspace_header()[1].rstrip().removesuffix('╮')
         assert header.endswith(cwd) or ('…' in header and cwd.endswith(header.rsplit('…', 1)[1])), header
-        terminal.send(b'r')
+        terminal.action('Refresh sessions')
         terminal.wait(lambda: ready(terminal.text(), tid, cwd))
         terminal.finish()
         passed(phase)

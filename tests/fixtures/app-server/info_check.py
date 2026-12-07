@@ -17,7 +17,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-info-') as tmp:
     try:
         t.expect('Relink fixture');t.expect('Idle')
         assert 'Details' not in t.text() and 'ID: session' not in t.text()
-        t.send(b'i');t.expect('Session information');t.expect('c Copy')
+        t.action('Session information');t.expect('Session information');t.expect('c Copy')
         t.send(b'\x1b[C/l');t.expect('Session information')
         assert 'Search sessions' not in t.text() and 'Use this folder' not in t.text()
         t.send(b'c');t.expect('Message copied')

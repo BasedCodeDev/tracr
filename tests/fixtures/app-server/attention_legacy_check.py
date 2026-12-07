@@ -16,7 +16,7 @@ F5 = b'\x1b[15~'
 
 
 def resume(window, thread):
-    window.send(b'/' + thread.encode())
+    window.send(thread.encode())
     window.expect(f'Task {thread}')
     window.send(b'\r')
     window.expect(f'COMPOSER {thread}')

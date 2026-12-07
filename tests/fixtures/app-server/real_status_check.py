@@ -170,9 +170,9 @@ def main():
         terminal=Terminal([binary,'--codex-home',str(home/'codex'),'--codex-bin',codex,str(project)],env)
         terminal.expect('Running');results.append('running')
         release.set()
-        terminal.expect('Waiting for input');results.append('waiting for input')
+        terminal.expect('Input');results.append('waiting for input')
         owner.call('turn/interrupt',{'threadId':thread['id'],'turnId':turn['id']})
-        terminal.wait(lambda:'Waiting for input' not in terminal.text() and 'Running' not in terminal.text());results.append('Idle')
+        terminal.wait(lambda:'Input' not in terminal.text() and 'Running' not in terminal.text());results.append('Idle')
         terminal.finish();assert daemon.poll() is None;
         assert owner.call('thread/read', {'threadId':thread['id'],'includeTurns':False})['thread']['status']['type'] == 'Idle';results.append('shared daemon survives browser exit')
         terminal.close()
@@ -194,12 +194,12 @@ def main():
         assert owner.call('thread/read', {'threadId':local_thread['id'],'includeTurns':False})['thread']['status']['type'] == 'notLoaded'
         observer=Terminal(command,env)
         for window in (terminal, observer):
-            window.expect('Waiting for input')
+            window.expect('Input')
             assert b'\x1b[38;2;255;165;0;' in window.output or b'\x1b[38;2;255;165;0m' in window.output
         finish.set()
         standalone.send({'id':question['id'],'result':{'answers':{'choice':{'answers':['One']}}}})
         for window in (terminal, observer):
-            window.wait(lambda: 'Idle' in window.text() and 'Waiting for input' not in window.text())
+            window.wait(lambda: 'Idle' in window.text() and 'Input' not in window.text())
         standalone.close()
         standalone=None
         for window in (terminal, observer):

@@ -27,11 +27,19 @@ The active tab has a cyan background. Holding Alt reveals `[1]`, `[2]`, and `[3]
 
 The top-right edge shows the highlighted folder path in Projects and the open workspace root in Sessions and Git. On narrow terminals, tabs take priority and the path shortens from the left. Content fills the area inside the border. The Projects filter shows its current query, and Git keeps its history/details divider and focus indicators. Actions occupies a consistent position on the bottom edge, which also carries status messages when needed.
 
-Alt plus backtick opens Activity. Alt+1, Alt+2, and Alt+3 open Projects, Sessions, and Git directly from the coding terminal or another mode. Repeating a mode shortcut keeps that mode open. Escape hides the active modes and returns input to the underlying terminal when present. Foreground dialogs handle Escape first. Shifted shortcuts remain available as compatibility bindings. Requesting Sessions or Git before a workspace opens shows Projects with brief, nonmodal guidance.
+Alt plus backtick opens Activity. Alt+1, Alt+2, and Alt+3 open Projects, Sessions, and Git directly from the coding terminal or another mode. Repeating a mode shortcut keeps that mode open. Foreground dialogs handle Escape first. Before a workspace opens, Escape returns to Projects or keeps Projects visible. With a workspace open, Escape hides modes and returns input to the underlying terminal when present. Shifted shortcuts remain available as compatibility bindings. Requesting Sessions or Git before a workspace opens shows Projects with brief, nonmodal guidance.
 
 ## Opening a workspace
 
 - `tracr` starts in Projects and highlights the last location or the launch directory. Navigating the tree or filtering projects changes the highlighted candidate. Confirm a folder row to open its workspace and enter Sessions, regardless of how many sessions it contains.
 - The chooser shows session rows and activity indicators for context. The cursor moves between workspace candidates, skipping linked worktree rows, session rows, terminal summaries, recovery headings, and paths known to be unavailable. The chooser dims the rows the cursor skips. Unlinked and Unknown session recovery is available through global Actions, including before a workspace opens.
-- Escape hides Projects and discards an unconfirmed workspace change.
+- Escape cancels an unconfirmed workspace change and preserves the open workspace.
 - `tracr PATH`, including `tracr .`, opens the workspace for the supplied directory directly. A missing directory opens the chooser with a brief message. The direct invocation replaces the `browse` subcommand.
+
+## Sessions
+
+Sessions opens with the search field focused and Deep search to its right. An empty query shows the workspace’s sessions across its checkouts, with archives hidden by default. Rows follow Activity’s hierarchy. Status and title take priority, followed by the worktree and the time since the last update when space permits. A matching deep-search excerpt can appear below the row.
+
+Typing in the field or results filters the list. Down from the field selects the first result, and Up from the first result returns to the field. Enter opens the selected session in its own checkout. Tab cycles through search, Deep search, results, New session, and New worktree. Enter or Space on the toggle changes Deep search. Clicking it returns focus to search.
+
+The bottom-right New session button opens the existing checkout chooser. New worktree starts from the opened checkout’s HEAD when worktree creation is available. Pressing **?** opens Actions from either the search field or results, including the command to show archived sessions.

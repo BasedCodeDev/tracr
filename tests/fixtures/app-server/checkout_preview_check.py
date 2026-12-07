@@ -456,7 +456,7 @@ while True:
         settings()
         terminal.send(b'\x02')
         terminal.expect_focus('Sessions')
-        terminal.send(b'/second')
+        terminal.send(b'second')
         terminal.expect('Task second')
         terminal.send(b'\r')
         terminal.wait(lambda: 'second' in json.loads((home / 'launch.json').read_text())['args'])

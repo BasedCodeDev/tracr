@@ -174,7 +174,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         first.wait(lambda: inputs.read_bytes().endswith(b'us'))
 
         for window in windows:
-            window.send(b'\x02q')
+            window.send(b'\x02\x03')
             window.wait(lambda: window.child.poll() is not None)
             assert window.child.returncode == 0
         assert not exited(new_pid) and not exited(independent_pid)

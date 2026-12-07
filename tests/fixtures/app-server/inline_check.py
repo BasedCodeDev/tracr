@@ -79,7 +79,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-inline-') as directory:
         other.send(b'\r')
         other.wait(lambda: not other.workspace_visible())
         assert len(list(home.glob('launch-*.json'))) == 1
-        other.send(b'\x02q')
+        other.send(b'\x02\x03')
         other.wait(lambda: other.child.poll() is not None)
         assert other.child.returncode == 0
         os.kill(first['pid'], 0)
@@ -92,7 +92,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-inline-') as directory:
         terminal.send(b'\x02')
         terminal.expect_focus('Search')
         # Start another session, leaving the first terminal running.
-        terminal.send(b'/second\r')
+        terminal.send(b'second\r')
         terminal.wait(lambda: json.loads((home/'launch.json').read_text())['pid'] != first['pid'])
         second = json.loads((home/'launch.json').read_text())
         terminal.wait(lambda: size(second['pid'])['pid'] == second['pid'] and size(second['pid'])['columns'] == initial_columns)
@@ -125,7 +125,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-inline-') as directory:
         terminal.expect('Activity panel (1)')
         terminal.send(b'\x1b')
         terminal.wait(lambda: 'Activity panel (' not in terminal.text())
-        terminal.send(b'\x02q')
+        terminal.send(b'\x02\x03')
         terminal.wait(lambda: terminal.child.poll() is not None)
         assert terminal.child.returncode == 0
         os.kill(first['pid'], 0)

@@ -154,12 +154,6 @@ async fn layouts_render_normal_narrow_and_tiny_and_search_keys_are_text() {
     }
     let mut view = workspace_view(1);
     view.editing = true;
-    view.search_control = 4;
-    tracr::tui::handle_key(
-        &mut browser,
-        &mut view,
-        KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE),
-    );
     assert_eq!(
         tracr::tui::handle_key(
             &mut browser,
@@ -169,14 +163,6 @@ async fn layouts_render_normal_narrow_and_tiny_and_search_keys_are_text() {
         tracr::tui::Action::Continue
     );
     assert_eq!(view.search_query, "q");
-    assert!(browser.query.is_empty());
-    tracr::tui::handle_key(
-        &mut browser,
-        &mut view,
-        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
-    );
-    assert!(!view.drawer_open);
-    assert_eq!(view.hidden_dialogs.search_query, "q");
     assert!(browser.query.is_empty());
     assert!(tracr::browser::safe_text("\x1b[31m").starts_with("\\u{1b}"));
 }
@@ -567,8 +553,8 @@ async fn folder_focus_cycles_within_workspace_until_escape() {
     assert_eq!(view.message.as_deref(), Some("Open a workspace first."));
     assert_eq!(browser.folder, last);
     handle_key(&mut browser, &mut view, key(KeyCode::Esc));
-    assert!(!view.drawer_open);
-    assert_eq!(view.focus, 1);
+    assert!(view.drawer_open);
+    assert_eq!(view.focus, 0);
 }
 
 #[tokio::test]
@@ -601,7 +587,7 @@ async fn guardian_metadata_is_hidden_without_dropping_other_sessions_or_pages() 
 }
 
 #[test]
-fn escape_closes_drawer_and_closes_help_and_cancels_resume() {
+fn escape_keeps_projects_visible_and_closes_help_and_cancels_resume() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use tracr::tui::{Action, View, handle_key};
     let mut browser = Browser::new(vec![]);
@@ -618,8 +604,8 @@ fn escape_closes_drawer_and_closes_help_and_cancels_resume() {
         handle_key(&mut browser, &mut workspace, escape),
         Action::Continue
     );
-    assert!(!workspace.drawer_open);
-    assert_eq!(workspace.focus, 1);
+    assert!(workspace.drawer_open);
+    assert_eq!(workspace.focus, 0);
     assert_eq!(browser.query, "keep filter");
     let mut view = View {
         focus: 1,
@@ -684,7 +670,7 @@ async fn sessions_search_resumes_a_selected_workspace_result() {
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
     terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
     let text = screen_lines(&terminal).join("\n");
-    assert!(text.contains("│New session in "));
+    assert!(text.contains("New session") && text.contains("New worktree"));
     assert!(text.contains("Build tracr") && text.contains("API work"));
     assert!(!text.contains("Unicode café"));
 
@@ -695,7 +681,6 @@ async fn sessions_search_resumes_a_selected_workspace_result() {
     handle_key(&mut browser, &mut view, key(KeyCode::Up));
     assert_eq!(view.search_selected.as_ref(), Some(&other.key));
 
-    handle_key(&mut browser, &mut view, key(KeyCode::Char('/')));
     for c in "café".chars() {
         handle_key(&mut browser, &mut view, key(KeyCode::Char(c)));
     }
@@ -1091,7 +1076,18 @@ async fn information_modal_is_requested_pinned_scrollable_and_blocks_browser_act
     view.editing = true;
     view.search_control = 4;
     view.search_selected = Some(session.key.clone());
-    handle_key(&mut browser, &mut view, key(KeyCode::Char('i')));
+    let inspect = |browser: &mut Browser, view: &mut View| {
+        handle_key(browser, view, key(KeyCode::Char('?')));
+        view.help_selected = view
+            .help_entries
+            .as_ref()
+            .unwrap()
+            .iter()
+            .position(|entry| entry.label == "Session information")
+            .unwrap();
+        handle_key(browser, view, key(KeyCode::Enter));
+    };
+    inspect(&mut browser, &mut view);
     assert!(view.info.is_some());
     let folder = browser.folder.clone();
     let selected = browser.selected.clone();
@@ -1150,7 +1146,7 @@ async fn information_modal_is_requested_pinned_scrollable_and_blocks_browser_act
     browser.selected = selected;
     view.search_query.clear();
     for close in [KeyCode::Esc, KeyCode::Char('i')] {
-        handle_key(&mut browser, &mut view, key(KeyCode::Char('i')));
+        inspect(&mut browser, &mut view);
         assert_eq!(
             handle_key(&mut browser, &mut view, key(close)),
             Action::CloseInformation
@@ -1952,19 +1948,6 @@ async fn worktree_labels_and_scope_titles_use_repository_identity() {
     ] {
         browser.folder = FolderFilter::Path(path.into());
         assert_eq!(browser.scope_label(), "Sessions");
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 40)).unwrap();
-        terminal
-            .draw(|frame| tracr::tui::draw(frame, &browser, &workspace_view(1)))
-            .unwrap();
-        let text: String = terminal
-            .backend()
-            .buffer()
-            .content
-            .iter()
-            .map(|cell| cell.symbol())
-            .collect();
-        assert!(text.contains(&format!("New session in {path}")));
     }
     let rows = browser.folder_rows();
     assert_eq!(

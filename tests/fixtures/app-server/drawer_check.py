@@ -34,7 +34,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-drawer-') as directory:
         t.send(b'\x1b[96;6u')
         t.expect('╭ Activity panel (0)')
         t.expect('No open sessions')
-        t.send(b'`')
+        t.send(b'\x1b')
         t.wait(lambda: '╭ Activity panel' not in t.text() and not t.workspace_visible())
         t.send(b'\x1b2')
         t.expect_focus('Sessions')
@@ -65,13 +65,13 @@ with tempfile.TemporaryDirectory(prefix='tracr-drawer-') as directory:
             except AssertionError:
                 pass
         t.expect('project/.worktrees/')
-        t.send(b'`')  # The branch field accepts a literal backtick.
+        t.send(b'\x1b')  # The branch field accepts a literal backtick.
         t.expect('`')
         t.send(b'\x1b')
         t.resize(80, 240)
         t.workspace_tab('Sessions')
         t.action('Create new session')
-        t.expect('╭ New session ')
+        t.expect_creation_dialog()
         t.send(b'\r')
         t.wait(lambda: (root / 'launch.json').exists())
         t.expect('COMPOSER')
@@ -107,12 +107,12 @@ with tempfile.TemporaryDirectory(prefix='tracr-drawer-') as directory:
         t.wait(lambda: '╭ Activity panel' not in t.text())
 
         t.action('Create new session')
-        t.expect('╭ New session ')
+        t.expect_creation_dialog()
         t.wait(t.workspace_visible)
         t.send(b'\x1b')
         t.wait(lambda: '╭ New session ' not in t.text())
         t.expect_focus('Sessions')
-        t.send(b'`')
+        t.send(b'\x1b')
         t.wait(lambda: not t.workspace_visible())
         t.send(b'a`')
         t.wait(lambda: inputs.exists() and inputs.read_bytes() == b'vka`')
