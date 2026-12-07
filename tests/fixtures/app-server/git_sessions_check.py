@@ -89,7 +89,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-git-sessions-') as tmp:
         t.expect_focus('Commit information')
         assert 'Git Worktrees' not in t.text()
         t.expect('No extended commit message.')
-        t.send(b'\x1b')
+        t.send(b'\x7f')
         t.expect_focus('Git Worktrees')
         assert 'Commit information' not in t.text()
         t.send(b'i')
@@ -158,12 +158,12 @@ with tempfile.TemporaryDirectory(prefix='tracr-git-sessions-') as tmp:
         t.expect('FAKE CODING SESSION')
         assert json.loads((home/'launch.json').read_text())['pid'] == launch['pid']
         # Reopen the Workspace over the same live child and restore terminal input.
-        t.send(b'\x1b`')
+        t.send(b'\x1b3')
         t.expect('Git Worktrees')
         t.wait(t.workspace_visible)
         t.send(b'\x1b3')
         t.expect_focus('Git Worktrees')
-        t.send(b'\x1b`')
+        t.send(b'\x1b')
         t.wait(lambda: not t.workspace_visible())
         t.expect('FAKE CODING SESSION')
         assert json.loads((home/'launch.json').read_text())['pid'] == launch['pid']

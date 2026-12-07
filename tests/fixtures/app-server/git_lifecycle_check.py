@@ -180,7 +180,7 @@ os.execv(os.environ['GIT_TEST_REAL'], [os.environ['GIT_TEST_REAL'], *args])
                                  if checkout_label in line)
                 col = line.index(checkout_label) + 1
                 terminal.send(f'\x1b[<0;{col};{row + 1}M\x1b[<0;{col};{row + 1}m'.encode())
-                terminal.wait(lambda: terminal.workspace_header()[1].rstrip().endswith(str(linked) + '╮'))
+                terminal.wait(lambda: terminal.workspace_header()[1].rstrip().endswith(f'/{home.name}/{linked.name}╮'))
                 terminal.confirm_workspace()
                 terminal.workspace_tab('Git')
                 terminal.expect('[HEAD] History 099')
@@ -246,23 +246,25 @@ os.execv(os.environ['GIT_TEST_REAL'], [os.environ['GIT_TEST_REAL'], *args])
                 assert launch['foreground'], launch
                 # Inline sessions keep discovery and filesystem monitoring alive.
                 terminal.expect('FAKE CODING SESSION')
-                terminal.send(b'\x1b`')
+                terminal.send(b'\x1b1')
                 terminal.workspace_tab('Projects')
                 assert os.tcgetpgrp(terminal.master) == terminal.child.pid
                 if action == 'walkthrough':
                     # The former checkout remains on disk but leaves the Git workspace.
                     (linked / '.git').unlink()
                     git('worktree', 'prune', '--expire', 'now')
-                terminal.send(b'\x1b`x')
+                terminal.send(b'\x1b')
+                terminal.wait(lambda: not terminal.workspace_visible())
+                terminal.send(b'x')
                 terminal.expect('Task exited: Success')
                 if action == 'walkthrough':
-                    terminal.send(b'\x1b`')
+                    terminal.send(b'\x1b1')
                     terminal.workspace_tab('Projects')
                     terminal.wait(lambda: all(f'─ {mark} feature' not in terminal.text()
                                               for mark in '◇⑂⑃'))
                 else:
                     (home / 'block-after-handoff').touch()
-                    terminal.send(b'\x1b`')
+                    terminal.send(b'\x1b3')
                     terminal.workspace_tab('Git')
                     terminal.send(b'r')
                     terminal.wait(lambda: bool(list(home.glob('pending-*'))))

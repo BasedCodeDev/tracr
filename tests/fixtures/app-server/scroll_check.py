@@ -30,7 +30,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-scroll-') as directory:
         assert 'COMPOSER' not in t.text()
         assert 'HISTORY-0199' not in t.text()
         assert not (home/'terminal-input.bin').exists()
-        t.send(b'\x1b`?')
+        t.send(b'\x1b2?')
         t.expect('Actions & shortcuts')
         t.send(b'\x1b[<64;200;10M' * 5)
         t.send(b'\x1b')

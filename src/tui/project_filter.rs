@@ -76,11 +76,6 @@ pub(super) fn input(browser: &mut Browser, view: &mut View, event: &Event) -> bo
                     view.project_filter.selected = None;
                 }
             }
-            KeyCode::Esc => {
-                if key.kind == KeyEventKind::Press {
-                    view.project_filter = Filter::default();
-                }
-            }
             KeyCode::Enter => {
                 if key.kind == KeyEventKind::Press {
                     activate(browser, view);
@@ -241,7 +236,7 @@ mod tests {
         assert_eq!(browser.folder, folder);
         assert_eq!(browser.selected, selected);
         assert_eq!(view.mouse_folder_top, Some(1));
-        assert_eq!(view.context(), 0);
+        assert!(!view.drawer_open && !view.project_filter.active());
     }
 
     #[test]

@@ -297,8 +297,8 @@ are hidden unless independently referenced by ordinary history or a checkout.
 Stash rows are read-only: Enter describes the stash, and worktree creation is
 unavailable. Creating or removing stashes refreshes the history automatically.
 
-The active Codex terminal fills the coding area. **Alt+backtick** or the
-**[Workspace]** button opens the Workspace menu above it. Press **F5** to launch
+The active Codex terminal fills the coding area. **Alt+1** opens Projects above it. The
+**[Workspace]** button opens the workspace menu. Press **F5** to launch
 the checkout preview for the background session’s checkout. Closing the
 preview returns to the same mode and row. **Shift+F5** edits the launcher
 command.
@@ -321,17 +321,16 @@ Use Up and Down to highlight a folder or project and Enter to open the
 workspace in Sessions. Session rows remain visible in the directory tree for
 context, and navigation skips them. Use Right to expand a folder with children
 and Left to collapse it or move to its parent. Backspace edits the filter.
-Escape clears an active filter, or cancels the chooser and returns to the
-previous mode. With the filter clear, **?** opens Actions.
+Escape hides Projects and cancels an unconfirmed selection. With the filter clear, **?** opens Actions.
 
 ### Workspace shortcuts
 
 | Shortcut | Alternate bindings | Destination |
 |---|---|---|
-| Ctrl+Shift+backtick | Alt+Shift+backtick | Activity |
-| Ctrl+Shift+1 | Alt+1 / Alt+Shift+1 | Projects |
-| Ctrl+Shift+2 | Alt+2 / Alt+Shift+2 | Sessions |
-| Ctrl+Shift+3 | Alt+3 / Alt+Shift+3 | Git |
+| Alt+backtick | Ctrl+Shift+backtick / Alt+Shift+backtick | Activity |
+| Alt+1 | Ctrl+Shift+1 / Alt+Shift+1 | Projects |
+| Alt+2 | Ctrl+Shift+2 / Alt+Shift+2 | Sessions |
+| Alt+3 | Ctrl+Shift+3 / Alt+Shift+3 | Git |
 
 The top border shows the available Projects, Sessions, and Git tabs.
 Sessions lists the current workspace’s conversations. Git shows the current
@@ -339,17 +338,17 @@ repository across its worktrees. Before a workspace opens, the Sessions and
 Git shortcuts take you to Projects. A plain folder workspace has Sessions
 available, and Git becomes available when you open a repository.
 
-Both shortcut families switch modes directly from Activity. Use Alt+1, Alt+2,
-or Alt+3 from Workspace or Activity. The shifted Alt bindings also work
-from the coding terminal. Terminals that
+Use the Alt shortcuts from any mode or the coding terminal. Pressing the
+current mode’s shortcut again keeps it open. **Esc** hides modes and returns
+focus to the underlying terminal when present. Terminals that
 report Alt press and release show bracketed numbers beside the available tabs
 while Alt is held. Tab and Shift+Tab move between controls. An open dialog
 handles its own input.
 
 - A plain **backtick** performs the **Escape** action in Workspace and its
   dialogs. It types a literal backtick in text fields and in the coding terminal.
-  Escape dismisses a child dialog. With a terminal underneath, Escape or
-  **Alt+backtick** closes Workspace and restores terminal input.
+  Escape dismisses a child dialog. With a terminal underneath, Escape
+  closes Workspace and restores terminal input.
 - Workspace tab selections and scroll positions survive toggles and terminal resizes.
   Dialogs belong to the area that opened them: toggling preserves unfinished
   forms in both areas. Background operations continue and their results return
@@ -366,7 +365,7 @@ handles its own input.
   Use Up and Down to select a file and see its full checkout-relative path below the tree. Renames show both paths there. In zoomed Git, select the
   node to show the same overview on the right.
   Press `Enter`, `i`, or `Tab` to focus that pane, then press `Enter` on a changed file or click it
-  to see its diff. Use `←` or `→` to switch between a file’s patches. `Esc` returns from the diff to the file list. When a selected
+  to see its diff. Use `←` or `→` to switch between a file’s patches. `Backspace` returns from the diff to the file list. When a selected
   checkout becomes clean, the node disappears and selection moves to its HEAD.
 - Git Worktrees anchors the default branch's first-parent history in the leftmost
   graph lane and colors that lane and its branch label cyan. Other graph lanes use
@@ -546,11 +545,11 @@ command uses the key in the same context, **Move key** transfers it.
 
 Each edit saves immediately in the active Tracr config, normally
 `~/.config/tracr/config.toml`. For example, these bindings let either
-Alt+backtick or Ctrl+Space open the Workspace menu, including while coding:
+Alt+0 or Ctrl+Space open the Workspace menu, including while coding:
 
 ```toml
 [keybindings]
-"drawer.toggle" = ["Alt+`", "Ctrl+Space"]
+"drawer.toggle" = ["Alt+0", "Ctrl+Space"]
 ```
 
 The first key is primary. An empty list unbinds the command. **Restore defaults**
@@ -650,17 +649,16 @@ Each folder remembers its session view for the current Tracr run. Returning
 to that folder restores its session list or the session you last displayed.
 Parent folders and worktrees have independent views. **Ctrl+B** returns to
 the folder’s history and keeps the session open. **Ctrl+C** still interrupts
-Codex. **Alt+backtick** toggles the Workspace menu, and keyboard input follows focus.
+Codex. Keyboard input follows focus.
 
-Press **Ctrl+Shift+backtick** in the terminal or Workspace to open the **Activity panel**.
+Press **Alt+backtick** in the terminal or Workspace to open the **Activity panel**.
 Projects are ordered by their most recent sent user message. Subagents appear below their
 parent, even across projects, and their input counts toward the parent’s project.
 The Project and Worktree labels stay fixed while project names and their sessions scroll below. Linked
 worktrees share the main checkout’s folder name. Each session shows its branch when
 applicable and the age of its own last input at the far right. An em dash means the age is unknown.
 Use the arrow keys or **j/k** to select a running session and **Enter** to open it.
-Press **Ctrl+Shift+backtick** again, **Esc**, or a plain **backtick** to return to the
-terminal or Workspace tab where you started.
+Press **Esc** to hide Activity and the workspace tabs.
 
 Projects shows open sessions grouped by location. Git shows them below
 each displayed worktree’s HEAD. A new session joins these lists as soon as Tracr verifies its identity.

@@ -53,8 +53,6 @@ impl State {
 }
 
 struct ReturnTo {
-    tab: usize,
-    drawer_open: bool,
     folder: FolderFilter,
     focus_root: Option<PathBuf>,
     selected: Option<crate::domain::SessionKey>,
@@ -90,8 +88,6 @@ impl View {
                     self.workspace.cancel_resolution();
                 }
                 self.workspace.return_to = Some(ReturnTo {
-                    tab: self.content_tab(),
-                    drawer_open: self.drawer_open,
                     folder: browser.folder.clone(),
                     focus_root: browser.focus_root.clone(),
                     selected: browser.selected.clone(),
@@ -116,32 +112,23 @@ impl View {
         true
     }
 
-    fn restore_workspace_location(&mut self, browser: &mut Browser) -> Option<(usize, bool)> {
-        let previous = self.workspace.return_to.take()?;
+    fn restore_workspace_location(&mut self, browser: &mut Browser) {
+        let Some(previous) = self.workspace.return_to.take() else {
+            return;
+        };
         browser.select_folder(previous.folder);
         browser.focus_root = previous.focus_root;
         browser.selected = previous.selected;
         self.folder_rows_snapshot = None;
-        Some((previous.tab, previous.drawer_open))
     }
 
     pub(super) fn cancel_workspace_chooser(&mut self, browser: &mut Browser) {
         self.workspace.cancel_resolution();
         self.message = None;
-        let Some((tab, was_open)) = self.restore_workspace_location(browser) else {
-            if self.workspace.active.is_some() {
-                self.select_workspace_mode(browser, self.content_tab());
-            } else {
-                self.toggle_drawer();
-            }
-            return;
-        };
-        if was_open {
-            self.show_workspace_tab(tab);
-        } else if self.terminals.borrow().active.is_some() {
+        self.restore_workspace_location(browser);
+        self.project_filter = Default::default();
+        if self.drawer_open {
             self.toggle_drawer();
-        } else if self.workspace.active.is_some() {
-            self.select_workspace_mode(browser, tab);
         }
     }
 
@@ -339,7 +326,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn chooser_confirmation_enables_the_scoped_modes_and_escape_restores_them() {
+    async fn chooser_confirmation_enables_scoped_modes_and_escape_hides_the_chooser() {
         let root = tempfile::tempdir().unwrap();
         let checkout = root.path().join("workspace-context");
         std::fs::create_dir(&checkout).unwrap();
@@ -375,7 +362,7 @@ mod tests {
         assert_eq!(view.workspace.active.as_ref().unwrap().root, checkout);
         assert!(!screen(&browser, &view).contains("Git Worktrees"));
         handle_key(&mut browser, &mut view, KeyCode::Esc.into());
-        assert_eq!(view.context(), 2);
+        assert!(!view.drawer_open);
         assert_eq!(browser.folder, FolderFilter::Path(checkout));
     }
 

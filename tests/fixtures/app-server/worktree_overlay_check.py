@@ -72,7 +72,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-worktree-overlay-') as directory:
         label('listed')
         git(checkout, 'switch', 'feature/overlay')
         label('feature/overlay')
-        terminal.send(b'\x1b`')
+        terminal.send(b'\x1b2')
         terminal.wait(terminal.workspace_visible)
         terminal.wait(fullscreen_size)
         terminal.send(b'\x1b')

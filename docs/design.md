@@ -16,10 +16,10 @@ The `.aiproj/project` marker records agent-project setup. On an explicit open wh
 
 | Mode | Purpose | Shortcut |
 |---|---|---|
-| Activity | Find and switch to open sessions across projects in the existing quick-launch view. | `Ctrl+Shift+backtick` |
-| Projects | Choose the workspace for Sessions and Git using the folder tree and project filter. | `Ctrl+Shift+1` |
-| Sessions | List sessions in the open workspace. Search filters this list. | `Ctrl+Shift+2` |
-| Git | View Git history and worktree information for the open repository. | `Ctrl+Shift+3` |
+| Activity | Find and switch to open sessions across projects in the existing quick-launch view. | `Alt+backtick` |
+| Projects | Choose the workspace for Sessions and Git using the folder tree and project filter. | `Alt+1` |
+| Sessions | List sessions in the open workspace. Search filters this list. | `Alt+2` |
+| Git | View Git history and worktree information for the open repository. | `Alt+3` |
 
 Projects, Sessions, and Git share one centered border. The tabs sit on the top-left edge. Projects is always available. Opening a workspace adds Sessions, and opening a Git workspace also adds Git. Activity has its own quick-launch view.
 
@@ -27,11 +27,11 @@ The active tab has a cyan background. Holding Alt reveals `[1]`, `[2]`, and `[3]
 
 The top-right edge shows the highlighted folder path in Projects and the open workspace root in Sessions and Git. On narrow terminals, tabs take priority and the path shortens from the left. Content fills the area inside the border. The Projects filter shows its current query, and Git keeps its history/details divider and focus indicators. Actions occupies a consistent position on the bottom edge, which also carries status messages when needed.
 
-Both shortcut families switch directly between modes, including from Activity. Keep `Alt+Shift+backtick` for Activity and the existing `Alt` and `Alt+Shift` number bindings for workspace navigation. If Sessions or Git is requested before a workspace opens, show Projects. Any guidance is brief on-screen text that leaves the chooser ready for input.
+Alt plus backtick opens Activity. Alt+1, Alt+2, and Alt+3 open Projects, Sessions, and Git directly from the coding terminal or another mode. Repeating a mode shortcut keeps that mode open. Escape hides the active modes and returns input to the underlying terminal when present. Foreground dialogs handle Escape first. Shifted shortcuts remain available as compatibility bindings. Requesting Sessions or Git before a workspace opens shows Projects with brief, nonmodal guidance.
 
 ## Opening a workspace
 
 - `tracr` starts in Projects and highlights the last location or the launch directory. Navigating the tree or filtering projects changes the highlighted candidate. Confirm a folder row to open its workspace and enter Sessions, regardless of how many sessions it contains.
 - The chooser shows session rows and activity indicators for context. The cursor moves between workspace candidates, skipping linked worktree rows, session rows, terminal summaries, recovery headings, and paths known to be unavailable. The chooser dims the rows the cursor skips. Unlinked and Unknown session recovery is available through global Actions, including before a workspace opens.
-- Escape from the chooser before confirmation restores the previous mode and workspace when one exists.
+- Escape hides Projects and discards an unconfirmed workspace change.
 - `tracr PATH`, including `tracr .`, opens the workspace for the supplied directory directly. A missing directory opens the chooser with a brief message. The direct invocation replaces the `browse` subcommand.

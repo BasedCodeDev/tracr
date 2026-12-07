@@ -266,7 +266,8 @@ def main():
         expect_row(observer, 'Synthetic Tracr launch status test.', 'Running')
         observer.send(b'\x1b')
         observer.wait(lambda: 'Activity panel (' not in observer.text())
-        observer.workspace_tab('Projects')
+        observer.send(b'\x1b1')
+        observer.expect_focus('Projects')
         expect_row(observer, 'Synthetic Tracr launch status test.', None)
         expect_row(observer, 'Synthetic Tracr launch status test.', 'Running')
 
@@ -280,7 +281,7 @@ def main():
         release.set()
         expect_row(terminal, f'{name}', 'Idle')
         stop_selected_session(terminal)
-        terminal.send(b'\x1b~')
+        terminal.send(b'\x1b2')
         terminal.workspace_tab('Search')
         terminal.inspect(f"ID: {launched['id']}")
         terminal.send(b'\r')

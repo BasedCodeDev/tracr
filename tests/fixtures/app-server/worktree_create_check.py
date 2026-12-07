@@ -83,7 +83,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-create-worktree-') as directory:
         t.expect('>[ Create worktree ]')
         t.send(b'\r')
         t.expect('FAKE CODING SESSION')
-        t.send(b'\x1b`')
+        t.send(b'\x1b2')
         created = project / '.worktrees/feature/from-folder'
         assert json.loads((home / 'launch.json').read_text())['cwd'] == str(created)
         assert git(created, 'rev-parse', 'HEAD') == head
@@ -104,7 +104,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-create-worktree-') as directory:
         history = project / '.worktrees/from-history'
         t.wait(lambda: history.exists() and json.loads((home / 'launch.json').read_text())['cwd'] == str(history))
         t.wait(lambda: not t.workspace_visible())
-        t.send(b'\x1b`')
+        t.send(b'\x1b3')
         t.workspace_tab('Git')
         assert json.loads((home / 'launch.json').read_text())['cwd'] == str(history)
         assert git(history, 'rev-parse', 'HEAD') == first

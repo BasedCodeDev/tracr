@@ -124,35 +124,21 @@ fn catalog() -> Vec<Binding> {
             target,
         });
     };
-    add(
-        "Global",
-        ALL,
-        "drawer.toggle",
-        "Toggle Workspace menu",
-        "Alt+`",
-    );
-    add(
-        "Global",
-        BROWSE | CODING | OPEN,
-        SESSIONS_TOGGLE,
-        "Toggle Activity panel",
-        "Ctrl+Shift+`|Alt+Shift+`",
-    );
     for (id, label, keys) in [
         (
             "workspace.open",
             "Projects mode",
-            "Ctrl+Shift+1|Alt+1|Alt+Shift+1",
+            "Alt+1|Ctrl+Shift+1|Alt+Shift+1",
         ),
         (
             "workspace.sessions",
             "Sessions mode",
-            "Ctrl+Shift+2|Alt+2|Alt+Shift+2",
+            "Alt+2|Ctrl+Shift+2|Alt+Shift+2",
         ),
         (
             "workspace.git",
             "Git mode",
-            "Ctrl+Shift+3|Alt+3|Alt+Shift+3",
+            "Alt+3|Ctrl+Shift+3|Alt+Shift+3",
         ),
     ] {
         add("Global", BROWSE | CODING | OPEN, id, label, keys);
@@ -395,13 +381,13 @@ fn catalog() -> Vec<Binding> {
         DETAILS,
         "details.return",
         "Focus Git history",
-        "Esc|Backspace|i",
+        "Backspace|i",
     );
     add(
         "Navigation",
-        FOLDERS | GIT | SESS,
+        BROWSE,
         "panel.back",
-        "Return to previous panel",
+        "Hide workspace mode",
         "Esc",
     );
     add(
@@ -574,7 +560,7 @@ fn catalog() -> Vec<Binding> {
         GIT_ZOOM,
         "git.return",
         "Restore Git panel",
-        "Esc|Backspace",
+        "Backspace",
     );
     add(
         "Sessions",
@@ -693,6 +679,25 @@ fn catalog() -> Vec<Binding> {
         "Select worktree list",
         "Right",
     );
+    // A configured workspace toggle still dispatches its original internal key.
+    rows.push(Binding {
+        id: "drawer.toggle",
+        group: "Global",
+        label: "Toggle Workspace menu",
+        scope: ALL,
+        defaults: vec![],
+        target: parse("Alt+`").unwrap(),
+    });
+    rows.push(Binding {
+        id: SESSIONS_TOGGLE,
+        group: "Global",
+        label: "Open Activity mode",
+        scope: BROWSE | CODING | OPEN,
+        defaults: ["Alt+`", PICKER_KEY, "Alt+Shift+`"]
+            .map(str::to_owned)
+            .into(),
+        target: parse(PICKER_KEY).unwrap(),
+    });
     // Keep existing browse-only overrides usable without a shipped shortcut.
     rows.push(Binding {
         id: "sessions.open",
@@ -990,8 +995,7 @@ impl Bindings {
         join_shortcuts(browse, toggle)
     }
     pub(super) fn open_sessions_close_hint(&self) -> String {
-        let close = self.hint("open.close", "Esc");
-        join_shortcuts(close, self.sessions_toggle_hint(OPEN))
+        self.hint("open.close", "Esc")
     }
     // Static footer copy contains a mixture of prose and individual key names.
     // Expand only complete key tokens which have an override in this context.
@@ -1737,13 +1741,13 @@ mod tests {
                 if let Some(tab) = tab {
                     view.show_workspace_tab(tab);
                 }
-                let origin = (view.drawer_open, view.context(), view.focus);
+
                 let old_keys = ["g", "o", "Shift+o", "Alt+g"];
                 for key in old_keys {
                     handle_key(&mut browser, &mut view, parse(key).unwrap());
                     assert!(view.open_sessions.is_none());
                 }
-                for close in [shortcut, KeyCode::Esc.into(), KeyCode::Char('`').into()] {
+                for close in [KeyCode::Esc.into(), KeyCode::Char('`').into()] {
                     handle_key(&mut browser, &mut view, shortcut);
                     assert!(view.open_sessions.is_some());
                     for key in old_keys {
@@ -1752,7 +1756,7 @@ mod tests {
                     }
                     handle_key(&mut browser, &mut view, close);
                     assert!(view.open_sessions.is_none());
-                    assert_eq!((view.drawer_open, view.context(), view.focus), origin);
+                    assert!(!view.drawer_open);
                     assert_eq!(view.terminals.borrow().active, Some(1));
                 }
                 view.help = true;
@@ -1802,6 +1806,8 @@ mod tests {
             assert!(view.open_sessions.is_some());
         }
         handle_key(&mut browser, &mut view, shortcut);
+        assert!(view.open_sessions.is_some());
+        handle_key(&mut browser, &mut view, KeyCode::Esc.into());
         assert!(view.open_sessions.is_none());
         for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
             handle_key(&mut browser, &mut view, KeyEvent { kind, ..shortcut });
@@ -1824,6 +1830,6 @@ mod tests {
         handle_key(&mut browser, &mut view, parse("g").unwrap());
         assert!(view.open_sessions.is_some());
         handle_key(&mut browser, &mut view, shortcut);
-        assert!(view.open_sessions.is_none());
+        assert!(view.open_sessions.is_some());
     }
 }

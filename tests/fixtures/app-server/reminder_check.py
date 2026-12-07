@@ -44,14 +44,15 @@ with tempfile.TemporaryDirectory(prefix='tracr-reminder-') as directory:
                 assert 'Alt+`' not in t.text()
             if launch == 1:
                 t.send(b'\x1b`')
-                t.expect_focus('Search')
+                t.expect('╭ Activity panel')
                 assert 'Alt+`' not in t.text()
                 marker = state/'tracr/drawer-shortcut-learned'
                 t.wait(marker.exists)
-                # These are two independent Workspace toggles.
                 time.sleep(.55)
                 t.send(b'\x1b`')
-                t.wait(lambda: not t.workspace_visible())
+                t.expect('╭ Activity panel')
+                t.send(b'\x1b')
+                t.wait(lambda: '╭ Activity panel' not in t.text() and not t.workspace_visible())
                 assert 'Alt+`' not in t.text()
             t.send(b'\x02')
             t.expect_focus('Search')

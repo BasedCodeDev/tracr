@@ -36,7 +36,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-inline-') as directory:
         terminal.resize(40, 160)
         # Tracr reserves the last row for its terminal controls.
         terminal.wait(lambda: size()['columns'] == 160 and size()['rows'] == 39)
-        terminal.send(b'\x1b`')
+        terminal.send(b'\x1b2')
         terminal.expect_focus('Search')
         terminal.expect_action('Toggle Workspace menu')
         assert terminal.line(0, 0, 19) == 'FAKE CODING SESSION'
@@ -55,12 +55,9 @@ with tempfile.TemporaryDirectory(prefix='tracr-inline-') as directory:
         terminal.wait(lambda: size()['columns'] == 100 and size()['rows'] == 29)
         terminal.workspace_tab('Projects')
         terminal.send(b'\x1b')
-        terminal.expect_focus('Sessions')
-        assert not terminal.mode_focused('Projects')
-        terminal.send(b'\x1b')
         terminal.wait(lambda: not terminal.workspace_visible())
         terminal.send(f'\x1b[<0;{col};30M\x1b[<0;{col};30m'.encode())
-        terminal.expect_focus('Search')
+        terminal.expect_focus('Projects')
         terminal.send(b'\x1b')
         terminal.wait(lambda: not terminal.workspace_visible())
 

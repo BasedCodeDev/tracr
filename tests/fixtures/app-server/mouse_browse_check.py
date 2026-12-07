@@ -142,7 +142,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-pointer-') as directory:
         before = inputs.read_bytes() if inputs.exists() else b''
         report(t, 0, 2, 5)
         report(t, 0, 2, 5, 'm')
-        t.send(b'\x1b`')
+        t.send(b'\x1b')
         t.wait(lambda: not t.workspace_visible())
         assert (inputs.read_bytes() if inputs.exists() else b'') == before
         # The full-size child receives mouse coordinates after dismissal.

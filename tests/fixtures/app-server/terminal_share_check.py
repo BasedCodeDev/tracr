@@ -204,7 +204,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         observer.wait(lambda: inputs.read_bytes().endswith(b'ustb'))
         assert len(list(root.rglob('launch-*.json'))) == 2
 
-        observer.send(b'\x1b`')
+        observer.send(b'\x1b1')
         observer.expect_focus('Projects')
         observer.expect('Open · Untitled · listed')
         picker(observer)
@@ -216,7 +216,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         exit_selected(reopened, independent_pid, 'Open · Task')
         picker(reopened)
         reopened.expect('No open sessions')
-        reopened.send(b'\x1b~')
+        reopened.send(b'\x1b')
         reopened.wait(lambda: 'Activity panel (' not in reopened.text())
         reopened.finish()
         observer.finish()
@@ -305,7 +305,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
             exit_selected(owner, pid, title)
             picker(owner)
         owner.expect('No open sessions')
-        owner.send(b'\x1b~')
+        owner.send(b'\x1b')
         owner.wait(lambda: 'Activity panel (' not in owner.text())
         owner.finish()
         witness.finish()
@@ -339,7 +339,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         exit_selected(race[1], created[0]['pid'], 'Untitled · empty')
         picker(race[1])
         race[1].expect('No open sessions')
-        race[1].send(b'\x1b~')
+        race[1].send(b'\x1b')
         race[1].wait(lambda: 'Activity panel (' not in race[1].text())
         race[0].wait(lambda: 'COMPOSER' not in race[0].text())
         for window in race:

@@ -29,21 +29,22 @@ with tempfile.TemporaryDirectory(prefix='tracr-drawer-') as directory:
     }))
     t = Terminal([binary, '--config', str(config), '--codex-bin', str(fake),
                   '--codex-home', str(root), str(project)], start_tab=None)
-    toggle = b'\x1b`'
     try:
         t.expect_focus('Sessions')
         t.send(b'\x1b[96;6u')
         t.expect('╭ Activity panel (0)')
         t.expect('No open sessions')
         t.send(b'`')
-        t.wait(lambda: '╭ Activity panel' not in t.text())
+        t.wait(lambda: '╭ Activity panel' not in t.text() and not t.workspace_visible())
+        t.send(b'\x1b2')
         t.expect_focus('Sessions')
         t.send(b'\x1b[49;6u')
         t.expect_focus('Projects')
         assert not t.mode_focused('Sessions')
         t.send(b'\x1b')
-        t.expect_focus('Sessions')
-        t.workspace_tab('Git')
+        t.wait(lambda: not t.workspace_visible())
+        t.send(b'\x1b3')
+        t.expect_focus('Git Worktrees')
         t.send(b'\x1b1')
         t.expect_focus('Projects')
         t.send(b'\x1b3')
@@ -79,11 +80,15 @@ with tempfile.TemporaryDirectory(prefix='tracr-drawer-') as directory:
         def size():
             return json.loads((root / 'terminal-size.json').read_text())
         inputs = root / 'terminal-input.bin'
-        t.send(toggle + toggle + b'v')
+        for _ in range(2):
+            t.send(b'\x1b`')
+            t.expect('╭ Activity panel')
+        t.send(b'\x1b')
+        t.wait(lambda: '╭ Activity panel' not in t.text())
+        t.send(b'v')
         t.wait(lambda: inputs.exists() and inputs.read_bytes() == b'v')
         # Direct entry must consume each shortcut before it can reach the child.
-        for chord, pane in [(b'\x1b!', 'Projects'), (b'\x1b[50;4u', 'Search'),
-                            (b'\x1b[51:163;4u', 'Git Worktrees')]:
+        for chord, pane in [(b'\x1b1', 'Projects'), (b'\x1b2', 'Sessions'), (b'\x1b3', 'Git Worktrees')]:
             t.send(chord)
             try:
                 t.expect_focus(pane)
@@ -91,7 +96,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-drawer-') as directory:
                 raise AssertionError(f'{chord!r} did not open {pane}: {error}') from error
             t.send(chord)
             t.expect_focus(pane)
-            t.send(toggle)
+            t.send(b'\x1b')
             t.wait(lambda: not t.workspace_visible())
         t.send(b'k')
         t.wait(lambda: inputs.read_bytes() == b'vk')
@@ -115,17 +120,13 @@ with tempfile.TemporaryDirectory(prefix='tracr-drawer-') as directory:
             t.resize(rows, cols)
             t.wait(lambda: size()['columns'] == cols and size()['rows'] == rows - 1)
             previous = inputs.read_bytes() if inputs.exists() else b''
-            t.send(toggle)
+            t.send(b'\x1b1')
             t.wait(t.workspace_visible)
             t.send(b'\x1b1\x1b[B')
             t.send(b'\x1b~')
             t.expect('╭ Activity panel')
             t.send(b'\x1b')
             t.wait(lambda: '╭ Activity panel' not in t.text())
-            t.expect_focus('Projects')
-            t.send(b'`')
-            t.expect_focus('Sessions')
-            t.send(b'`')
             t.wait(lambda: not t.workspace_visible())
             assert size()['pid'] == launch['pid']
             assert size()['columns'] == cols and size()['rows'] == rows - 1

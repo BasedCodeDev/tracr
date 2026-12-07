@@ -175,8 +175,8 @@ async fn layouts_render_normal_narrow_and_tiny_and_search_keys_are_text() {
         &mut view,
         KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
     );
-    assert!(view.drawer_open && view.editing);
-    assert_eq!(view.search_query, "q");
+    assert!(!view.drawer_open);
+    assert_eq!(view.hidden_dialogs.search_query, "q");
     assert!(browser.query.is_empty());
     assert!(tracr::browser::safe_text("\x1b[31m").starts_with("\\u{1b}"));
 }
@@ -2333,7 +2333,7 @@ async fn focused_folder_ui_shows_scope_and_blocks_navigation_above_root() {
     handle_key(
         &mut browser,
         &mut view,
-        KeyEvent::new(KeyCode::Char('`'), KeyModifiers::ALT),
+        KeyEvent::new(KeyCode::Char('1'), KeyModifiers::ALT),
     );
     handle_key(
         &mut browser,

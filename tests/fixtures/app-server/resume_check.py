@@ -120,7 +120,7 @@ for action in ('normal', 'nonzero', 'ctrl-c', 'sigterm', 'kill-timeout', 'reload
                     reopened.expect_focus('Projects')
                     reopened.send(b'\x1b~')
                     reopened.expect('No open sessions')
-                    reopened.send(b'\x1b~')
+                    reopened.send(b'\x1b')
                     reopened.wait(lambda: 'Activity panel (' not in reopened.text())
                     reopened.finish()
                 finally:

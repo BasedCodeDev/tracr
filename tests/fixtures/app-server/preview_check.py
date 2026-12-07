@@ -104,8 +104,7 @@ def check(binary, codex, root, mode):
         terminal = Terminal([binary, '--codex-home', env['CODEX_HOME'], '--codex-bin', str(wrapper), str(project)], env)
         terminal.resize(40, 160)
         terminal.expect('PREVIEW_ANCHOR')
-        terminal.send(b'\x1b`')
-        terminal.send(b'\x1b[1;3C')
+        terminal.send(b'\x1b3')
         terminal.expect_action('Select worktree folder')
         slow_prepare.touch()
         terminal.send(b'\x1b[B')
@@ -196,7 +195,7 @@ def check(binary, codex, root, mode):
             assert current[field] == baseline[field], field
         assert len(requests) == 4
         checks.append('leaving preview preserves owner and produces no duplicate turns')
-        terminal.send(b'\x1b`\x1b[1;3C')
+        terminal.send(b'\x1b3')
         terminal.send(b'\x1b[H\x1b[B')
         terminal.expect('EXTERNAL_REPLY_4')
         promoted_pid = latest_pid()

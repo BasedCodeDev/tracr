@@ -43,10 +43,10 @@ pub(super) fn normalize_mode_key(
     key
 }
 
-fn numbered_shortcut(key: KeyEvent, alt_unshifted: bool) -> Option<usize> {
+fn numbered_shortcut(key: KeyEvent) -> Option<usize> {
     let shifted = key.modifiers == KeyModifiers::ALT | KeyModifiers::SHIFT
         || key.modifiers == KeyModifiers::CONTROL | KeyModifiers::SHIFT;
-    if (shifted || (alt_unshifted && key.modifiers == KeyModifiers::ALT))
+    if (shifted || key.modifiers == KeyModifiers::ALT)
         && let KeyCode::Char(c @ '1'..='3') = key.code
     {
         return Some((c as u8 - b'1') as usize);
@@ -56,6 +56,14 @@ fn numbered_shortcut(key: KeyEvent, alt_unshifted: bool) -> Option<usize> {
 
 impl View {
     pub(super) fn default_workspace_key(&self, key: KeyEvent) -> KeyEvent {
+        // Explicit bindings already translate to their command's internal key.
+        // Route the new physical Activity default around the former drawer binding.
+        if key.code == KeyCode::Char('`') && key.modifiers == KeyModifiers::ALT {
+            return KeyEvent {
+                modifiers: KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+                ..key
+            };
+        }
         if key.code != KeyCode::Char('`') || !key.modifiers.is_empty() {
             return key;
         }
@@ -127,13 +135,11 @@ impl View {
 
     pub(super) fn workspace_mode_key(&mut self, browser: &mut Browser, key: KeyEvent) -> bool {
         let activity = matches!(self.workflow_modal(), Some(Modal::OpenSessions(_)));
-        let Some(tab) = numbered_shortcut(key, self.drawer_open || activity) else {
+        let Some(tab) = numbered_shortcut(key) else {
             return false;
         };
         let accepts_shortcut = self.checkout_modal().is_none()
-            && (activity
-                || self.workspace_has_input()
-                || (self.terminal_focused() && self.terminals.borrow().active.is_some()));
+            && (activity || self.workspace_has_input() || self.terminal_focused());
         if !accepts_shortcut {
             return false;
         }
@@ -223,15 +229,14 @@ mod tests {
             };
             let normalized = normalize_mode_key(rich.ui(), Some(&rich));
             assert_eq!(normalized.code, KeyCode::Char(base));
-            assert_eq!(numbered_shortcut(normalized, false), Some(tab));
+            assert_eq!(numbered_shortcut(normalized), Some(tab));
             let legacy = KeyEvent::new(KeyCode::Char(shifted), KeyModifiers::ALT);
             assert_eq!(
-                numbered_shortcut(normalize_mode_key(legacy, None), false),
+                numbered_shortcut(normalize_mode_key(legacy, None)),
                 Some(tab)
             );
             let plain_alt = KeyEvent::new(KeyCode::Char(base), KeyModifiers::ALT);
-            assert_eq!(numbered_shortcut(plain_alt, false), None);
-            assert_eq!(numbered_shortcut(plain_alt, true), Some(tab));
+            assert_eq!(numbered_shortcut(plain_alt), Some(tab));
         }
 
         let grave = Key {

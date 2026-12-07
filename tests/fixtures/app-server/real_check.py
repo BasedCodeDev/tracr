@@ -304,8 +304,7 @@ def run_new_case(binary, codex, home):
         terminal.send(b'\x1b~')
         terminal.expect('No open sessions')
         terminal.send(b'\x1b')
-        terminal.wait(lambda: 'Activity panel (' not in terminal.text())
-        terminal.expect_focus('Projects')
+        terminal.wait(lambda: 'Activity panel (' not in terminal.text() and not terminal.workspace_visible())
         terminal.finish()
         result['status'] = 'passed'
     except (AssertionError, RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:

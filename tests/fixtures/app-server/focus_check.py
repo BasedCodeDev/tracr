@@ -33,12 +33,14 @@ with tempfile.TemporaryDirectory(prefix='tracr-folder-focus-') as directory:
         report = home / 'terminal-size.json'
         terminal.wait(report.exists)
         original = json.loads(report.read_text())
-        terminal.send(b'\x1b`')
+        terminal.send(b'\x1b2')
         terminal.wait(terminal.workspace_visible)
         terminal.send(b'\x02')
         terminal.expect_focus('Sessions')
         assert json.loads(report.read_text()) == original
-        terminal.send(b'\x1b`x')
+        terminal.send(b'\x1b')
+        terminal.wait(lambda: not terminal.workspace_visible())
+        terminal.send(b'x')
         terminal.expect('Task exited')
         terminal.finish()
     finally:

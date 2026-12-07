@@ -137,8 +137,8 @@ with tempfile.TemporaryDirectory(prefix='tracr-workspace-') as directory:
         t.expect('Filter: qjn')
         assert actions_position() == actions
         t.send(b'\x1b')
-        t.wait(lambda: 'Filter:' not in t.text())
-        t.send(b'\x1b')
+        t.wait(lambda: not t.workspace_visible())
+        t.send(b'\x1b2')
         wait_screen(t, 'Sessions', ('Orchard topic session',), ('Orchard main session', 'Plain workspace session'))
         t.send(b'/\x15\x02')
 

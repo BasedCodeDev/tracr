@@ -1399,9 +1399,6 @@ impl View {
     }
 
     fn toggle_drawer(&mut self) {
-        if self.drawer_open && self.terminals.borrow().active.is_none() {
-            return;
-        }
         // Keep an active operation attached to its menu until it returns.
         if self.drawer_open
             && self.transferred_workspace.depth() > 0
@@ -2766,7 +2763,7 @@ fn draw_fullscreen_terminal(
     view.drawer_reminder.set(reminder);
     if visible {
         frame.render_widget(
-            Paragraph::new(view.bindings.hint("drawer.toggle", "Alt+`"))
+            Paragraph::new(view.bindings.hint("sessions.toggle", "Alt+`"))
                 .style(Style::default().fg(Color::DarkGray).bg(Color::Black)),
             Rect::new(area.x + 4, area.y + 2, area.width.saturating_sub(4), 1),
         );
@@ -5087,11 +5084,7 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
         entries.push((
             GitReturn,
             "Navigation",
-            if view.git_zoomed {
-                "Esc / Backspace"
-            } else {
-                "Esc"
-            },
+            if view.git_zoomed { "Backspace" } else { "Esc" },
             if view.git_details_focused {
                 "Focus Git history"
             } else if view.git_zoomed {
@@ -5111,7 +5104,7 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
         let actions: &[(KeyCode, &str, &str)] = if let Some(pane) = &view.working_changes {
             if pane.showing_diff() {
                 &[
-                    (KeyCode::Esc, "Esc", "Return to changed files"),
+                    (KeyCode::Backspace, "Backspace", "Return to changed files"),
                     (KeyCode::Up, "↑ / k", "Scroll diff up"),
                     (KeyCode::Down, "↓ / j", "Scroll diff down"),
                 ]
@@ -5151,7 +5144,7 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
             entries.push((CommitDetailsKey(code), section, shortcut, label));
         }
     }
-    entries.push((ToggleDrawer, "Navigation", "Alt+`", "Toggle Workspace menu"));
+    entries.push((ToggleDrawer, "Navigation", "", "Toggle Workspace menu"));
     entries.retain(|entry| !matches!(entry.0, PreviousPane | FolderToggle | GitToggle));
     if view.drawer_open && view.terminals.borrow().active.is_some() {
         entries.insert(
@@ -5299,6 +5292,8 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
             },
             shortcut: if command == OpenSessions {
                 view.bindings.open_sessions_menu_hint(browser, view)
+            } else if command == ToggleDrawer {
+                view.bindings.hint("drawer.toggle", "")
             } else {
                 view.bindings.menu_hint(browser, view, shortcut)
             },
@@ -8983,8 +8978,11 @@ fn open_sessions_shortcut(view: &View, key: KeyEvent) -> bool {
         && matches!(view.workflow_modal(), None | Some(Modal::OpenSessions(_)))
 }
 
-fn toggle_open_sessions(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Action {
-    if key.kind == KeyEventKind::Press && view.open_sessions.take().is_none() {
+fn open_activity(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Action {
+    if key.kind == KeyEventKind::Press && view.open_sessions.is_none() {
+        let mut reminder = view.drawer_reminder.get();
+        reminder.learn();
+        view.drawer_reminder.set(reminder);
         return execute_command(Command::OpenSessions, browser, view);
     }
     Action::Continue
@@ -9027,11 +9025,29 @@ fn handle_mapped_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> A
     action
 }
 fn handle_workspace_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Action {
+    if key.code == KeyCode::Esc
+        && key.modifiers.is_empty()
+        && view.checkout_modal().is_none()
+        && matches!(view.workflow_modal(), None | Some(Modal::OpenSessions(_)))
+        && (view.drawer_open || view.open_sessions.is_some())
+    {
+        if key.kind == KeyEventKind::Press {
+            view.open_sessions = None;
+            if view.drawer_open {
+                if view.chooser_open() {
+                    view.cancel_workspace_chooser(browser);
+                } else {
+                    view.toggle_drawer();
+                }
+            }
+        }
+        return Action::Continue;
+    }
     if view.workspace_mode_key(browser, key) {
         return Action::Continue;
     }
     if open_sessions_shortcut(view, key) {
-        return toggle_open_sessions(browser, view, key);
+        return open_activity(browser, view, key);
     }
     if key.code == KeyCode::F(5)
         && matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT)
@@ -9056,9 +9072,6 @@ fn handle_workspace_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -
     }
     if drawer_shortcut(key) {
         if !view.new_session_dialog && key.kind == KeyEventKind::Press {
-            let mut reminder = view.drawer_reminder.get();
-            reminder.learn();
-            view.drawer_reminder.set(reminder);
             view.toggle_drawer();
         }
         return Action::Continue;
@@ -9789,14 +9802,6 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
             } else {
                 view.select_workspace_mode(browser, 1);
             }
-        }
-        return Action::Continue;
-    }
-    if view.drawer_open && key.code == KeyCode::Esc {
-        if view.context() == 0 {
-            view.cancel_workspace_chooser(browser);
-        } else {
-            view.toggle_drawer();
         }
         return Action::Continue;
     }
@@ -11628,7 +11633,13 @@ pub async fn run_with_browser_settings(
                     if !forward_released_key && let Event::Key(key) = &incoming
                         && open_sessions_shortcut(&view, *key)
                     {
-                        toggle_open_sessions(&mut browser, &mut view, *key);
+                        let learned = view.drawer_reminder.get().learned;
+                        open_activity(&mut browser, &mut view, *key);
+                        if !learned && view.drawer_reminder.get().learned
+                            && let Some(path) = browser.state_path.as_deref()
+                            && let Err(error) = crate::state::mark_drawer_shortcut_learned(path) {
+                            view.message = Some(format!("Could not save shortcut preference: {error}"));
+                        }
                         continue;
                     }
                     if review_captures_input && !view.help
@@ -11641,17 +11652,7 @@ pub async fn run_with_browser_settings(
                         && let Event::Key(key) = &incoming
                         && drawer_shortcut(*key)
                     {
-                        let learned = view.drawer_reminder.get().learned;
                         handle_mapped_key(&mut browser, &mut view, *key);
-                        if !learned && view.drawer_reminder.get().learned {
-                            if let Some(path) = browser.state_path.as_deref() {
-                                if let Err(error) = crate::state::mark_drawer_shortcut_learned(path) {
-                                    let warning = format!("Could not save drawer shortcut preference: {error}");
-                                    view.message = Some(warning.clone());
-                                    browser.state_warning = Some(warning);
-                                }
-                            }
-                        }
                         continue;
                     }
                     if view.terminal_focused() && matches!(&incoming, Event::Key(key) if key.code == KeyCode::Char('b') && key.modifiers == KeyModifiers::CONTROL) {
@@ -16464,7 +16465,7 @@ mod cleanup_tests {
         assert!(view.help);
         press(&mut browser, &mut view, KeyCode::Esc);
         assert!(view.git_details_focused);
-        for code in [KeyCode::Esc, KeyCode::Backspace, KeyCode::Char('i')] {
+        for code in [KeyCode::Backspace, KeyCode::Char('i')] {
             press(&mut browser, &mut view, code);
             assert!(!view.git_details_focused);
             assert!(view.git_zoomed);
@@ -17339,30 +17340,22 @@ mod cleanup_tests {
     }
 
     #[test]
-    fn drawer_shortcut_is_global_and_only_toggles_on_press() {
+    fn default_mode_keys_work_with_no_terminal_and_escape_hides_all_modes() {
         let mut browser = Browser::new(vec![]);
         let mut view = View::default();
-        assert_eq!(view.context(), 1);
-        let key = KeyEvent::new(KeyCode::Char('`'), KeyModifiers::ALT);
-        handle_key(&mut browser, &mut view, key);
-        assert!(view.drawer_open);
-        assert_eq!(view.context(), 0);
-        for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
-            handle_key(&mut browser, &mut view, KeyEvent { kind, ..key });
-            assert!(view.drawer_open);
+        let alt = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT);
+        handle_key(&mut browser, &mut view, alt('1'));
+        assert!(view.chooser_open());
+        for _ in 0..2 {
+            handle_key(&mut browser, &mut view, alt('`'));
+            assert!(view.open_sessions.is_some());
         }
-        handle_key(&mut browser, &mut view, key);
-        assert!(view.drawer_open);
         press(&mut browser, &mut view, KeyCode::Esc);
-        assert!(view.drawer_open);
-        view.terminals.get_mut().active = Some(7);
-        handle_key(&mut browser, &mut view, key);
+        assert!(!view.drawer_open && view.open_sessions.is_none());
+        handle_key(&mut browser, &mut view, alt('2'));
+        assert!(view.chooser_open());
+        press(&mut browser, &mut view, KeyCode::Esc);
         assert!(!view.drawer_open);
-        assert!(view.terminal_focused());
-        assert!(!drawer_shortcut(KeyEvent::new(
-            KeyCode::Char('`'),
-            KeyModifiers::NONE
-        )));
     }
 
     #[tokio::test]
@@ -17673,12 +17666,10 @@ mod cleanup_tests {
         press(&mut browser, &mut view, KeyCode::Esc);
         assert!(!view.help);
         assert!(view.git_zoomed);
-        for code in [KeyCode::Esc, KeyCode::Backspace] {
-            press(&mut browser, &mut view, code);
-            assert!(view.git_zoomed);
-            assert!(view.drawer_open);
-            assert_eq!(view.context(), 2);
-        }
+        press(&mut browser, &mut view, KeyCode::Backspace);
+        assert!(view.git_zoomed);
+        assert!(view.drawer_open);
+        assert_eq!(view.context(), 2);
         for code in [KeyCode::Tab, KeyCode::BackTab] {
             press(&mut browser, &mut view, code);
             assert!(view.git_zoomed);
@@ -17815,11 +17806,6 @@ mod cleanup_tests {
         press(&mut browser, &mut view, KeyCode::Esc);
         assert!(view.drawer_open);
         assert!(view.error_dialog.is_none());
-        press(&mut browser, &mut view, KeyCode::Esc);
-        assert!(view.drawer_open);
-        press(&mut browser, &mut view, KeyCode::Esc);
-        assert_eq!(view.context(), 1);
-        assert!(view.drawer_open);
         press(&mut browser, &mut view, KeyCode::Esc);
         assert!(!view.drawer_open);
         assert_eq!(view.search_query, "main draft");

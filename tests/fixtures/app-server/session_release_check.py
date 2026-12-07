@@ -60,7 +60,8 @@ with tempfile.TemporaryDirectory(prefix='tracr-picker-stop-') as tmp:
         t.expect('No open sessions')
         t.send(b'\x1b')
         t.wait(lambda: 'Activity panel (' not in t.text())
-        t.workspace_tab('Search')
+        t.send(b'\x1b2')
+        t.expect_focus('Sessions')
         t.expect('Unloaded')
         t.send(b'\x1b[3~')
         expect_workspace_message(t, 'This session is already stopped.')
@@ -186,7 +187,7 @@ def check_managed_close(keep_side_loaded):
             t.expect('DISPOSABLE IDLE CODEX TERMINAL')
             saved = snapshots([home])
             saved_side = (home / 'sessions/side-fixture.jsonl').read_bytes()
-            t.send(b'\x1b`')
+            t.send(b'\x1b2')
             t.wait(t.workspace_visible)
             t.workspace_tab('Sessions')
 
