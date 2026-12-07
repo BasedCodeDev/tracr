@@ -465,9 +465,10 @@ pub enum FolderPaneRow {
 }
 
 impl FolderPaneRow {
-    fn can_open_workspace(&self, browser: &Browser) -> bool {
-        matches!(self, Self::Folder(FolderRow { filter: FolderFilter::Path(path), .. })
-            if !matches!(browser.folders.get(path), Some(crate::domain::FolderStatus::Unlinked
+    fn workspace_cursor_target(&self, browser: &Browser) -> bool {
+        matches!(self, Self::Folder(FolderRow { filter: FolderFilter::Path(path), checkout, .. })
+            if !checkout.as_ref().is_some_and(|checkout| checkout.linked)
+            && !matches!(browser.folders.get(path), Some(crate::domain::FolderStatus::Unlinked
                 | crate::domain::FolderStatus::Inaccessible { .. })))
     }
 
@@ -946,7 +947,10 @@ impl View {
         else {
             return;
         };
-        let eligible = |row: &&FolderPaneRow| matches!(row, FolderPaneRow::Folder(f) if matches!(&f.filter, FolderFilter::Path(path) if folders.contains(path)));
+        let eligible = |row: &&FolderPaneRow| {
+            (!self.chooser_open() || row.workspace_cursor_target(browser))
+                && matches!(row, FolderPaneRow::Folder(f) if matches!(&f.filter, FolderFilter::Path(path) if folders.contains(path)))
+        };
         let destination = if forward {
             rows[current + 1..].iter().find(eligible)
         } else {
@@ -10389,7 +10393,7 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
                     let rows = view.folder_rows(browser);
                     let current = view.folder_selection(browser, &rows);
                     if let Some(row) = workspace_folder_navigation(&rows, current, delta, |row| {
-                        !view.chooser_open() || row.can_open_workspace(browser)
+                        !view.chooser_open() || row.workspace_cursor_target(browser)
                     }) {
                         view.select_folder_row(browser, row);
                     }
@@ -10407,7 +10411,7 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
                     let rows = view.folder_rows(browser);
                     let delta = if first { isize::MIN } else { isize::MAX };
                     if let Some(row) = workspace_folder_navigation(&rows, None, delta, |row| {
-                        !view.chooser_open() || row.can_open_workspace(browser)
+                        !view.chooser_open() || row.workspace_cursor_target(browser)
                     }) {
                         view.select_folder_row(browser, row);
                     }
@@ -14207,10 +14211,11 @@ mod cleanup_tests {
             handle_key(browser, view, KeyEvent::new(code, KeyModifiers::CONTROL));
         };
         jump(&mut browser, &mut view, KeyCode::Down);
-        assert_eq!(browser.folder, linked);
+        assert_eq!(browser.folder, parent);
         assert!(view.folder_child(&browser).is_none());
         jump(&mut browser, &mut view, KeyCode::Down);
-        assert_eq!(browser.folder, linked);
+        assert_eq!(browser.folder, parent);
+        browser.select_folder(linked);
         view.bindings = bindings::Bindings::from_config(
             "config.toml".into(),
             r#"[keybindings]
@@ -14238,7 +14243,7 @@ mod cleanup_tests {
     }
 
     #[tokio::test]
-    async fn folder_navigation_skips_conversation_rows_in_both_directions() {
+    async fn folder_navigation_skips_sessions_and_linked_worktrees_in_both_directions() {
         use crate::git_sessions::tests::{add_session, fixture};
         let (mut browser, _) = fixture().await;
         browser.open_folder("/repo".into());
@@ -14260,12 +14265,13 @@ mod cleanup_tests {
                 .iter()
                 .any(|row| matches!(row, FolderPaneRow::Conversation { .. }))
         );
-        browser.select_folder(FolderFilter::Path("/worktree".into()));
+        assert!(view.folder_rows(&browser).iter().any(|row| matches!(row, FolderPaneRow::Folder(f) if f.checkout.as_ref().is_some_and(|checkout| checkout.linked))));
+        browser.select_folder(FolderFilter::Path("/repo/src".into()));
         press(&mut browser, &mut view, KeyCode::Up);
         assert_eq!(browser.folder, FolderFilter::Path("/repo".into()));
         assert!(view.folder_child(&browser).is_none());
         press(&mut browser, &mut view, KeyCode::Down);
-        assert_eq!(browser.folder, FolderFilter::Path("/worktree".into()));
+        assert_eq!(browser.folder, FolderFilter::Path("/repo/src".into()));
         assert!(view.folder_child(&browser).is_none());
     }
 
