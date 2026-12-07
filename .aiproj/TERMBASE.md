@@ -4,21 +4,37 @@
 
 The environment Tracr is being developed to provide for working with AI agents on development tasks. Use ADE rather than IDE when describing this environment.
 
-## Project in the Folders filter
+## Agent project
 
-A local Git repository known to Tracr counts as one project, including its linked worktrees. It qualifies regardless of whether it has sessions or a GitHub remote.
+An initialized project identified by a valid `.aiproj/project` marker. Git identifies the workspace independently of setup, and outside Git the nearest marked directory supplies the project root.
 
-## Non-Git workspace in the Folders filter
+## Workspace
 
-Outside Git, a workspace is the exact working directory recorded by an AI session. Its parent and child directories need their own session evidence to qualify.
+The scope for Sessions and, when available, Git. A Git workspace is one local repository, with linked worktrees presented as branch checkouts. A non-Git workspace is rooted at the nearest marked ancestor or at the selected directory when no project is found.
 
-## Activity panel
+## Project in the Open Workspace filter
 
-The Activity panel is the Tracr panel for finding and switching among open sessions across projects. Earlier versions call it the “Open sessions” picker.
+A known local Git repository counts as one project regardless of sessions or a remote. Outside Git, session working directories provide candidates for opening a workspace.
+
+## Activity mode
+
+The Tracr mode for finding and switching among open sessions across projects. Earlier versions call it the Activity panel or the “Open sessions” picker.
+
+## Open Workspace mode
+
+The Tracr mode for choosing a workspace to open. Earlier versions use the Folders panel as the workspace chooser.
+
+## Sessions mode
+
+The Tracr mode for viewing sessions in the selected workspace. Search filters the session list within that workspace. Earlier versions call this view Search.
+
+## Git mode
+
+The Tracr mode for viewing Git information for the selected workspace.
 
 ## Controlling view
 
-The Tracr view that holds input control for a session and displays it, including when its Workspace or Activity panel covers the terminal. Activating that session from another view attempts to focus its controlling view.
+The Tracr view that holds input control for a session and displays it, including when a workspace mode or Activity covers the terminal. Activating that session from another view attempts to focus its controlling view.
 
 ## Finished
 
