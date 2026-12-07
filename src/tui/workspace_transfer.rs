@@ -228,6 +228,7 @@ pub(super) fn receive(browser: &mut Browser, view: &mut View) -> bool {
     // An inactive menu can own a confirmation from an earlier visit. Put that
     // form aside too, so it cannot capture the incoming menu’s first keystroke.
     view.select_dialog_area(true);
+    view.workspace.cancel_resolution();
     let save_menu = was_open || view.workflow_modal().is_some() || view.workspace.active.is_some();
     let suspended = Suspended {
         menu: save_menu.then(|| MenuState::save(browser, view)),

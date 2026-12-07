@@ -5,8 +5,51 @@ use crate::workspace::Workspace;
 pub struct State {
     pub(super) active: Option<Workspace>,
     pub(super) pending: Option<PathBuf>,
+    pub(super) startup: bool,
     pub(super) handed_off: Option<PathBuf>,
     return_to: Option<ReturnTo>,
+    resolution: Option<Resolution>,
+}
+
+struct Resolution {
+    path: PathBuf,
+    handoff: bool,
+    startup_notice: Option<String>,
+    tasks: tokio::task::JoinSet<Result<Option<Workspace>, String>>,
+}
+
+impl State {
+    fn start_resolution(&mut self, path: PathBuf, handoff: bool, startup_notice: Option<String>) {
+        let mut tasks = tokio::task::JoinSet::new();
+        let selected = path.clone();
+        tasks.spawn(async move { Workspace::resolve(&selected).await });
+        self.resolution = Some(Resolution {
+            path,
+            handoff,
+            startup_notice,
+            tasks,
+        });
+    }
+
+    pub(super) fn resolving(&self) -> bool {
+        self.resolution.is_some()
+    }
+
+    pub(super) fn receiving(&self) -> bool {
+        self.resolution.as_ref().is_some_and(|job| job.handoff)
+    }
+
+    pub(super) fn cancel_resolution(&mut self) {
+        self.pending = None;
+        self.startup = false;
+        self.resolution = None;
+    }
+
+    pub(super) async fn shutdown(&mut self) {
+        if let Some(mut resolution) = self.resolution.take() {
+            resolution.tasks.shutdown().await;
+        }
+    }
 }
 
 struct ReturnTo {
@@ -43,6 +86,9 @@ impl View {
 
         if tab == 0 {
             if !self.chooser_open() {
+                if self.workspace.receiving() {
+                    self.workspace.cancel_resolution();
+                }
                 self.workspace.return_to = Some(ReturnTo {
                     tab: self.content_tab(),
                     drawer_open: self.drawer_open,
@@ -57,6 +103,7 @@ impl View {
                 self.folder_rows_snapshot = None;
             }
         } else {
+            self.workspace.cancel_resolution();
             self.restore_workspace_location(browser);
             if let Some(workspace) = &self.workspace.active
                 && !matches!(&browser.folder, FolderFilter::Path(path) if path == &workspace.selected_path)
@@ -79,6 +126,7 @@ impl View {
     }
 
     pub(super) fn cancel_workspace_chooser(&mut self, browser: &mut Browser) {
+        self.workspace.cancel_resolution();
         self.message = None;
         let Some((tab, was_open)) = self.restore_workspace_location(browser) else {
             if self.workspace.active.is_some() {
@@ -98,16 +146,60 @@ impl View {
     }
 
     pub(super) fn request_workspace(&mut self, path: PathBuf) {
+        self.workspace.cancel_resolution();
         self.workspace.pending = Some(path);
     }
 }
 
-pub(super) async fn receive_context(view: &mut View) {
-    let Some(path) = view.workspace.handed_off.take() else {
+pub(super) fn receive_context(view: &mut View) {
+    if let Some(path) = view.workspace.handed_off.take() {
+        view.workspace.start_resolution(path, true, None);
+    } else {
         view.show_workspace_tab(0);
-        return;
+    }
+}
+
+pub(super) fn poll_resolution(browser: &mut Browser, view: &mut View) -> bool {
+    let started = if let Some(path) = view.workspace.pending.take() {
+        let startup_notice = std::mem::take(&mut view.workspace.startup)
+            .then(|| view.message.clone())
+            .flatten();
+        view.workspace.start_resolution(path, false, startup_notice);
+        true
+    } else {
+        false
     };
-    match Workspace::resolve(&path).await {
+    if view.modal_open() || view.checkout_modal().is_some() {
+        return started;
+    }
+
+    let Some(result) = view
+        .workspace
+        .resolution
+        .as_mut()
+        .and_then(|job| job.tasks.try_join_next())
+    else {
+        return started;
+    };
+    let job = view
+        .workspace
+        .resolution
+        .take()
+        .expect("finished workspace resolution");
+    let result = result.unwrap_or_else(|error| Err(format!("Could not open workspace: {error}")));
+    if job.handoff {
+        finish_handoff(job.path, result, view);
+    } else {
+        finish_open(job.path, result, browser, view);
+        if view.message.is_none() {
+            view.message = job.startup_notice;
+        }
+    }
+    true
+}
+
+fn finish_handoff(path: PathBuf, result: Result<Option<Workspace>, String>, view: &mut View) {
+    match result {
         Ok(Some(workspace)) => {
             let has_git = workspace.common_dir().is_some();
             view.workspace.active = Some(workspace);
@@ -126,8 +218,19 @@ pub(super) async fn receive_context(view: &mut View) {
     }
 }
 
+#[cfg(test)]
 pub(super) async fn open(path: PathBuf, browser: &mut Browser, view: &mut View) {
-    let resolved = match Workspace::resolve(&path).await {
+    let result = Workspace::resolve(&path).await;
+    finish_open(path, result, browser, view);
+}
+
+fn finish_open(
+    path: PathBuf,
+    result: Result<Option<Workspace>, String>,
+    browser: &mut Browser,
+    view: &mut View,
+) {
+    let resolved = match result {
         Ok(Some(workspace)) => workspace,
         Ok(None) => {
             if view.workspace.active.is_none()
@@ -233,6 +336,38 @@ mod tests {
         handle_key(&mut browser, &mut view, KeyCode::Esc.into());
         assert_eq!(view.context(), 2);
         assert_eq!(browser.folder, FolderFilter::Path(checkout));
+    }
+
+    #[tokio::test]
+    async fn cancel_discards_a_pending_open_and_direct_launch_keeps_its_notice() {
+        let root = tempfile::tempdir().unwrap();
+        let checkout = root.path().join("workspace");
+        std::fs::create_dir(&checkout).unwrap();
+        git_fixture(&checkout, &["init"]);
+        let mut browser = Browser::new(vec![]);
+        let mut view = View::default();
+        view.show_workspace_tab(0);
+        view.request_workspace(checkout.clone());
+        assert!(poll_resolution(&mut browser, &mut view));
+        view.cancel_workspace_chooser(&mut browser);
+        assert!(!view.workspace.resolving());
+        assert!(!poll_resolution(&mut browser, &mut view));
+        assert!(view.workspace.active.is_none());
+
+        view.request_workspace(checkout.clone());
+        view.workspace.startup = true;
+        view.message = Some("Unfinished relocation".to_owned());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while view.workspace.active.is_none() {
+                poll_resolution(&mut browser, &mut view);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("workspace resolution completed");
+        assert_eq!(view.context(), 1);
+        assert_eq!(view.workspace.active.as_ref().unwrap().root, checkout);
+        assert_eq!(view.message.as_deref(), Some("Unfinished relocation"));
     }
 
     #[tokio::test]

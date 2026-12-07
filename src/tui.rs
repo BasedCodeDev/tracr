@@ -1405,6 +1405,9 @@ impl View {
         {
             return;
         }
+        if self.drawer_open {
+            self.workspace.cancel_resolution();
+        }
         self.drawer_open = !self.drawer_open;
         self.select_dialog_area(self.drawer_open);
         if self.drawer_open && self.workspace_sessions {
@@ -2322,6 +2325,7 @@ fn browser_footer(area: Rect, browser: &Browser, view: &View) -> (String, u16) {
     } else {
         view.stop_status()
             .or(view.message.as_deref())
+            .or_else(|| view.workspace.resolving().then_some("Opening workspace…"))
             .map(safe_text)
             .unwrap_or_else(|| issues.join(" | "))
     };
@@ -2792,6 +2796,10 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
     let shell = workspace_shell_rect(area);
     let inner = crate::modal::shell(frame, "Workspace", shell.width, shell.height);
     if inner.is_empty() {
+        return;
+    }
+    if view.workspace.receiving() {
+        frame.render_widget(Paragraph::new("Opening workspace…"), inner);
         return;
     }
     let hint_inset = view.tab_hint_inset(shell);
@@ -10608,6 +10616,7 @@ pub async fn run_with_browser_settings(
         ..View::default()
     };
     view.show_workspace_tab(0);
+    view.workspace.startup = explicit_workspace.is_some();
     view.workspace.pending = explicit_workspace;
     view.message = browser.state_warning.take();
     if let Some(settings) = settings {
@@ -10722,8 +10731,8 @@ pub async fn run_with_browser_settings(
     let outcome: Result<(), Box<dyn std::error::Error>> = async {
         loop {
             workspace_transfer::restore_if_closed(&mut browser, &mut view);
-            if let Some(path) = view.workspace.pending.take() {
-                workspace_modes::open(path, &mut browser, &mut view).await;
+            view.select_dialog_area(view.drawer_open);
+            if workspace_modes::poll_resolution(&mut browser, &mut view) {
                 idle.wake();
             }
             // A snapshot must never survive discovery, scope, or tree changes.
@@ -10767,7 +10776,7 @@ pub async fn run_with_browser_settings(
             }
             let received = view.single_stop.is_none() && workspace_transfer::receive(&mut browser, &mut view);
             if received {
-                workspace_modes::receive_context(&mut view).await;
+                workspace_modes::receive_context(&mut view);
             }
             if received && view.task_area() == pending.len() {
                 pending.push(None);
@@ -11536,7 +11545,7 @@ pub async fn run_with_browser_settings(
                 .chain(view.stop_notice.as_ref().and_then(|(_, deadline)| *deadline).filter(|until| *until > std::time::Instant::now()))
                 .chain(platform_discovery.retry_deadline().filter(|_| host.borrow().online())).min();
             }
-            let busy = view.session_preview.borrow().active() || terminal_copy.is_some() || !view.terminals.borrow().is_empty() || browser.loading() || git_discovery.pending() || view.history.loading() || pending.iter().any(Option::is_some) || relink_task.iter().any(Option::is_some) || folder_task.iter().any(Option::is_some)
+            let busy = view.workspace.resolving() || view.session_preview.borrow().active() || terminal_copy.is_some() || !view.terminals.borrow().is_empty() || browser.loading() || git_discovery.pending() || view.history.loading() || pending.iter().any(Option::is_some) || relink_task.iter().any(Option::is_some) || folder_task.iter().any(Option::is_some)
                 || view.relink.is_some() || view.folder_move.is_some() || view.worktree_create.is_some() || view.discard.is_some() || view.single_stop.is_some() || view.session_release.is_some()
                 || view.error_dialog.as_ref().is_some_and(|dialog| dialog.copy_task.is_some())
                 || view.info.as_ref().is_some_and(|info| info.dialog.copy_task.is_some());
@@ -12249,6 +12258,7 @@ pub async fn run_with_browser_settings(
     }
     .await;
     pointer.invalidate(&mut view);
+    view.workspace.shutdown().await;
     view.checkout_preview.shutdown().await;
     view.session_preview.get_mut().shutdown().await;
     view.terminals.get_mut().shutdown().await;
