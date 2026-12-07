@@ -30,6 +30,7 @@ const TERMINAL_UPDATE_WARNING: &str =
     "Terminal updates degraded · Reopen Tracr to restore notifications";
 
 mod activity;
+mod open_highlight;
 mod stop_rows;
 use crate::session_release_ui::StopStatus;
 pub(crate) mod bindings;
@@ -711,6 +712,8 @@ pub struct View {
     #[doc(hidden)]
     pub activity_animation: ActivityAnimation,
     #[doc(hidden)]
+    pub open_highlight: open_highlight::Highlight,
+    #[doc(hidden)]
     pub terminal_background: Option<[u8; 3]>,
     pub session_preview: std::cell::RefCell<crate::session_preview::Controller>,
     #[doc(hidden)]
@@ -831,6 +834,7 @@ impl Default for View {
             relink_selection: None,
             terminal_updates_degraded: false,
             activity_animation: Default::default(),
+            open_highlight: Default::default(),
             terminal_background: None,
             session_preview: Default::default(),
             terminal_recovery: Default::default(),
@@ -2595,6 +2599,7 @@ pub fn draw(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
 fn draw_frame(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mut mouse::HitMap) {
     view.activity_animation
         .begin_frame(std::time::Instant::now(), indicator_color(view));
+    view.open_highlight.row.set(None);
     hits.offsets = view.mouse_scroll.clone();
     view.actions_hit.set(Rect::default());
     let mut reminder = view.drawer_reminder.get();
@@ -2608,6 +2613,17 @@ fn draw_frame(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mut 
 
     let active = view.terminals.borrow().active;
     let modal = view.checkout_modal().or_else(|| view.workflow_modal());
+    let highlight_mode = if view.open_sessions.is_some() {
+        Some(mouse::Surface::OpenSessions)
+    } else if view.drawer_open {
+        Some(match view.context() {
+            0 => mouse::Surface::Folders,
+            1 => mouse::Surface::Sessions,
+            _ => mouse::Surface::Git,
+        })
+    } else {
+        None
+    };
     if active.is_some() {
         draw_fullscreen_terminal(
             frame,
@@ -2641,6 +2657,7 @@ fn draw_frame(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mut 
         hits.block(area, mouse::Target::Barrier);
     }
     if let Some(modal) = modal {
+        view.open_highlight.row.set(None);
         hits.block(
             area,
             match modal {
@@ -2698,6 +2715,13 @@ fn draw_frame(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mut 
             },
         );
     }
+    view.open_highlight.paint(
+        frame,
+        highlight_mode,
+        active,
+        view.terminal_background,
+        std::time::Instant::now(),
+    );
 }
 
 fn draw_fullscreen_terminal(
@@ -3219,6 +3243,21 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
                     .take(body.height.into())
                     .enumerate()
                 {
+                    if let Row::Session { annotation, .. } = row
+                        && state.selected() != Some(y + state.offset())
+                        && view
+                            .terminals
+                            .borrow()
+                            .session_location(&presentation.annotations[*annotation].session.key)
+                            == SessionLocation::Here
+                    {
+                        view.open_highlight.row.set(Some(Rect::new(
+                            body.x,
+                            body.y + y as u16,
+                            body.width,
+                            1,
+                        )));
+                    }
                     if let Some(key) = presentation.key(row, &view.history) {
                         let target = mouse::Target::Git(repo.clone(), key);
                         hits.row(body, y, 1, target.clone());
@@ -3573,6 +3612,7 @@ impl OpenSessionPicker {
             let mut items = Vec::with_capacity(line_count);
             let mut targets = Vec::with_capacity(line_count);
             let mut selected_line = 0;
+            let mut open_item = None;
             let mut feedback_heights = self.feedback_heights.borrow_mut();
             feedback_heights.clear();
             for ((index, row), prefix) in rows.iter().enumerate().zip(prefixes) {
@@ -3592,10 +3632,11 @@ impl OpenSessionPicker {
                 if index == selected {
                     selected_line = items.len();
                 }
-                let indicator = session_indicator(
-                    view,
-                    view.terminals.borrow().session_location(&row.session.key),
-                );
+                let location = view.terminals.borrow().session_location(&row.session.key);
+                if location == SessionLocation::Here && index != selected {
+                    open_item = Some(items.len());
+                }
+                let indicator = session_indicator(view, location);
                 if let Some(feedback) = view.stop_rows.get(&row.session.key) {
                     let [arrow, gap] = indicator;
                     items.push(ListItem::new(feedback.lines(
@@ -3614,6 +3655,7 @@ impl OpenSessionPicker {
                 targets.push(Some(&row.session.key));
             }
             let track = scrollbar::border_track(body, list_area);
+            let lines = scrollbar::ListLines::new(&items);
             if !hits.manual_list(
                 frame,
                 mouse::ListViewport::new(list_area, track, mouse::Surface::OpenSessions),
@@ -3630,7 +3672,6 @@ impl OpenSessionPicker {
                 let mut state = ListState::default()
                     .with_offset(offset)
                     .with_selected(Some(selected_line));
-                let lines = scrollbar::ListLines::new(&items);
                 frame.render_stateful_widget(
                     List::new(items)
                         .highlight_symbol("> ")
@@ -3659,6 +3700,15 @@ impl OpenSessionPicker {
                         mouse::Target::OpenSession((*key).clone()),
                     );
                 }
+            }
+            if let Some(i) = open_item {
+                let top = hits
+                    .offsets
+                    .get(mouse::Surface::OpenSessions)
+                    .map_or(lines.top(self.offset.get()), |top| {
+                        top.min(lines.total().saturating_sub(usize::from(list_area.height)))
+                    });
+                view.open_highlight.list_item(i, &lines, top, list_area);
             }
         }
         if let Some(status) = status {
@@ -6499,9 +6549,8 @@ fn draw_search_body(
     }
     let row_width = usize::from(body.width.saturating_sub(2));
     let row_prefix = |index: usize| prefixes.get(index).map_or("", String::as_str);
-    let workspace_line = |s: &crate::domain::SessionSummary, prefix: &str| {
+    let workspace_line = |s: &crate::domain::SessionSummary, prefix: &str, location| {
         let status = browser.display_status(&s.key, browser.runtime_status(&s.key));
-        let location = view.terminals.borrow().session_location(&s.key);
         let mut status_span = git_session_status_span(view, status);
         if status.runtime == crate::domain::RuntimeStatus::Unknown
             && !status.finished
@@ -6545,14 +6594,18 @@ fn draw_search_body(
             || sessions_worktree(browser, view, s.cwd.as_deref()),
         )
     };
+    let mut open_item = None;
     let mut items: Vec<_> = results
         .iter()
         .enumerate()
         .map(|(index, s)| {
             let prefix = row_prefix(index);
+            let location = view.terminals.borrow().session_location(&s.key);
+            if workspace && location == SessionLocation::Here {
+                open_item = Some(index);
+            }
             if let Some(feedback) = view.stop_rows.get(&s.key) {
-                let indicator =
-                    session_indicator(view, view.terminals.borrow().session_location(&s.key));
+                let indicator = session_indicator(view, location);
                 let [marker, gap] = indicator;
                 let mut lines = feedback.lines(
                     vec![Span::raw(prefix.to_owned()), marker, gap],
@@ -6563,7 +6616,7 @@ fn draw_search_body(
                 return ListItem::new(lines);
             }
             if workspace {
-                let mut lines = vec![workspace_line(s, prefix)];
+                let mut lines = vec![workspace_line(s, prefix, location)];
                 if result_height > 1
                     && let Some(excerpt) = crate::search::excerpt(browser, s, &view.search_query)
                 {
@@ -6606,7 +6659,10 @@ fn draw_search_body(
             ListItem::new(lines)
         })
         .collect();
-    items.extend(terminals.iter().map(|t| {
+    items.extend(terminals.iter().enumerate().map(|(i, t)| {
+        if workspace && t.location == SessionLocation::Here {
+            open_item = Some(results.len() + i);
+        }
         let [marker, gap] = session_indicator(view, t.location);
         if let Some(feedback) = t.key.as_ref().and_then(|key| view.stop_rows.get(key)) {
             return ListItem::new(feedback.lines(
@@ -6697,7 +6753,11 @@ fn draw_search_body(
             let status = browser.runtime_status(&session.key);
             if view.activity_animation.supports(status) {
                 let title = if workspace {
-                    workspace_line(session, row_prefix(i))
+                    workspace_line(
+                        session,
+                        row_prefix(i),
+                        view.terminals.borrow().session_location(&session.key),
+                    )
                 } else {
                     session_title(
                         view,
@@ -6722,6 +6782,15 @@ fn draw_search_body(
             usize::from(body.height),
             lines.top(state.offset()),
         );
+    }
+    if let Some(i) = open_item.filter(|&i| index != Some(i)) {
+        let top = hits
+            .offsets
+            .get(surface)
+            .map_or(lines.top(state.offset()), |top| {
+                top.min(lines.total().saturating_sub(result_height))
+            });
+        view.open_highlight.list_item(i, &lines, top, body);
     }
 }
 
@@ -7114,6 +7183,17 @@ fn draw_pane_targets(
                 .take(visible_rows)
                 .enumerate()
             {
+                if let FolderPaneRow::Conversation { key, .. } = row
+                    && state.selected() != Some(y + state.offset())
+                    && view.terminals.borrow().session_location(key) == SessionLocation::Here
+                {
+                    view.open_highlight.row.set(Some(Rect::new(
+                        list_area.x,
+                        list_area.y + y as u16,
+                        list_area.width,
+                        1,
+                    )));
+                }
                 let target = mouse::folder_target(row);
                 if matches!(row, FolderPaneRow::Folder(_)) || !view.chooser_open() {
                     hits.row(list_area, y, 1, target.clone());
@@ -11691,7 +11771,7 @@ pub async fn run_with_browser_settings(
                 }
             }
             idle.deadline = next_age_update(&browser, &view, size.height)
-                .into_iter().chain(view.drawer_reminder.get().deadline).chain(animation_deadline)
+                .into_iter().chain(view.drawer_reminder.get().deadline).chain(animation_deadline).chain(view.open_highlight.deadline.get())
                 .chain(view.stop_rows.deadline())
                 .chain(view.stop_notice.as_ref().and_then(|(_, deadline)| *deadline).filter(|until| *until > std::time::Instant::now()))
                 .chain(platform_discovery.retry_deadline().filter(|_| host.borrow().online())).min();
