@@ -6922,7 +6922,14 @@ fn draw_pane_targets(
             let items: Vec<_> = folders
                 .iter()
                 .zip(&prefixes)
-                .map(|(row, prefix)| ListItem::new(folder_line(row, prefix)))
+                .map(|(row, prefix)| {
+                    let item = ListItem::new(folder_line(row, prefix));
+                    if view.chooser_open() && !row.workspace_cursor_target(browser) {
+                        item.style(Style::default().add_modifier(Modifier::DIM))
+                    } else {
+                        item
+                    }
+                })
                 .collect();
             frame.render_widget(block, area);
             // Keep the selection centered in the available tree rows.
@@ -14273,6 +14280,45 @@ mod cleanup_tests {
         press(&mut browser, &mut view, KeyCode::Down);
         assert_eq!(browser.folder, FolderFilter::Path("/repo/src".into()));
         assert!(view.folder_child(&browser).is_none());
+    }
+
+    #[tokio::test]
+    async fn chooser_dims_rows_skipped_by_the_cursor() {
+        let (mut browser, _) = crate::git_sessions::tests::fixture().await;
+        browser.open_folder("/repo".into());
+        crate::git_sessions::tests::add_session(
+            &mut browser,
+            "example session",
+            "/repo/src",
+            "/repo",
+            "/repo/.git",
+            RuntimeStatus::Idle,
+            1,
+        );
+        let view = folder_view();
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 20)).unwrap();
+        terminal
+            .draw(|frame| draw_pane(frame, frame.area(), 0, &browser, &view))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        for (label, dim) in [
+            ("Unlinked folders", true),
+            ("feature", true),
+            ("example session", true),
+            ("repo", false),
+            ("src", false),
+        ] {
+            let cell = buffer
+                .content
+                .chunks(80)
+                .find_map(|row| {
+                    row.windows(label.len())
+                        .find(|cells| cells.iter().map(|c| c.symbol()).collect::<String>() == label)
+                        .map(|cells| &cells[0])
+                })
+                .unwrap_or_else(|| panic!("missing chooser label {label}"));
+            assert_eq!(cell.modifier.contains(Modifier::DIM), dim, "{label}");
+        }
     }
 
     #[tokio::test]
