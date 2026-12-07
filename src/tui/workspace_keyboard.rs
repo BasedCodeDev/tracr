@@ -101,14 +101,6 @@ impl View {
         self.workspace_keyboard.alt_down != 0 && self.workspace_has_input()
     }
 
-    pub(super) fn tab_hint_inset(&self, shell: Rect) -> u16 {
-        // Use the existing top padding when possible; keep the title border intact on small screens.
-        u16::from(
-            self.show_tab_hints()
-                && crate::modal::shell_padding(shell.width, shell.height).top == 0,
-        )
-    }
-
     pub(super) fn workspace_modifier_input(&mut self, event: &Event) -> bool {
         if matches!(event, Event::FocusLost) {
             self.workspace_keyboard.alt_down = 0;

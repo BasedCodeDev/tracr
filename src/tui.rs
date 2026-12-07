@@ -11,7 +11,7 @@ use crossterm::{
 use ratatui::{
     Frame, Terminal,
     backend::CrosstermBackend,
-    layout::{Constraint, Direction, Layout, Rect},
+    layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{
@@ -1736,7 +1736,7 @@ fn finish_git_navigation(view: &mut View) {
 }
 
 fn cache_git_preview(frame: &mut Frame<'_>, area: Rect, view: &View, folder: &FolderFilter) {
-    let inner = pane_block("Git Worktrees", false).inner(area);
+    let inner = git_pane_header("Git Worktrees", false).inner(area);
     let mut snapshot = ratatui::buffer::Buffer::empty(Rect::new(0, 0, inner.width, inner.height));
     for y in 0..inner.height {
         for x in 0..inner.width {
@@ -1747,7 +1747,7 @@ fn cache_git_preview(frame: &mut Frame<'_>, area: Rect, view: &View, folder: &Fo
 }
 
 fn draw_git_preview(frame: &mut Frame<'_>, area: Rect, view: &View, folder: &FolderFilter) {
-    let block = pane_block("Git Worktrees", view.git_focus && !view.git_details_focused);
+    let block = git_pane_header("Git Worktrees", view.git_focus && !view.git_details_focused);
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if let Some((_, snapshot)) = view
@@ -1996,27 +1996,45 @@ fn bordered_block<'a>(focused: bool, color: Color) -> Block<'a> {
         .border_style(Style::default().fg(color))
 }
 
+fn git_pane_header(title: &str, focused: bool) -> Block<'static> {
+    let title = if focused {
+        format!("› {title}")
+    } else {
+        title.to_owned()
+    };
+    Block::default()
+        .title(title)
+        .title_style(Style::default().fg(if focused { Color::Cyan } else { Color::Gray }))
+}
+
 /// Keep the counter inside the corners and reserve its columns before truncating the title.
 fn git_history_block(
     area: Rect,
     focused: bool,
     count: Option<usize>,
     more_above: bool,
+    more_below: bool,
 ) -> Block<'static> {
-    let counter = match (count, more_above) {
-        (Some(count), true) => Some(format!(" {count} ↑ ")),
-        (Some(count), false) => Some(format!(" {count} ")),
-        (None, true) => Some(" ↑ ".into()),
-        (None, false) => None,
-    };
-    let available = usize::from(area.width.saturating_sub(2));
+    let mut indicators = Vec::new();
+    if let Some(count) = count {
+        indicators.push(count.to_string());
+    }
+    if more_above {
+        indicators.push("↑".into());
+    }
+    if more_below {
+        indicators.push("↓".into());
+    }
+    let counter = (!indicators.is_empty()).then(|| format!(" {} ", indicators.join(" ")));
+    let available = usize::from(area.width);
     let counter =
         counter.filter(|text| unicode_width::UnicodeWidthStr::width(text.as_str()) <= available);
     let title_width = available.saturating_sub(counter.as_ref().map_or(0, |text| {
         unicode_width::UnicodeWidthStr::width(text.as_str())
     }));
+    let title_width = title_width.saturating_sub(if focused { 2 } else { 0 });
     let title = &"Git Worktrees"[..title_width.min("Git Worktrees".len())];
-    let mut block = pane_block(title, focused);
+    let mut block = git_pane_header(title, focused);
     if let Some(counter) = counter {
         block = block.title(
             Line::from(counter).right_aligned().style(
@@ -2041,7 +2059,7 @@ mod git_counter_tests {
     use ratatui::{buffer::Buffer, widgets::Widget};
 
     #[test]
-    fn narrow_title_reserves_counter_and_corners() {
+    fn narrow_history_heading_reserves_the_counter() {
         let area = Rect::new(0, 0, 12, 5);
         for focused in [false, true] {
             for (count, above, expected) in [
@@ -2051,22 +2069,13 @@ mod git_counter_tests {
                 (None, true, " ↑ "),
             ] {
                 let mut buffer = Buffer::empty(area);
-                git_history_block(area, focused, count, above).render(area, &mut buffer);
-                let start = area.right() - 1 - expected.chars().count() as u16;
-                let text: String = (start..area.right() - 1)
+                git_history_block(area, focused, count, above, false).render(area, &mut buffer);
+                let start = area.right() - expected.chars().count() as u16;
+                let text: String = (start..area.right())
                     .map(|x| buffer[(x, 0)].symbol())
                     .collect();
                 assert_eq!(text, expected);
-                assert_eq!(buffer[(0, 0)].symbol(), if focused { "┏" } else { "┌" });
-                assert_eq!(buffer[(11, 0)].symbol(), if focused { "┓" } else { "┐" });
-                assert_eq!(
-                    buffer[(0, 0)].fg,
-                    if focused {
-                        Color::Rgb(91, 124, 128)
-                    } else {
-                        Color::Rgb(82, 82, 82)
-                    }
-                );
+                assert_eq!(buffer[(0, 0)].symbol(), if focused { "›" } else { "G" });
             }
         }
     }
@@ -2281,7 +2290,7 @@ fn session_metadata(
     Line::from(spans)
 }
 
-fn browser_footer(area: Rect, browser: &Browser, view: &View) -> (String, u16) {
+fn browser_footer(browser: &Browser, view: &View) -> String {
     let mut issues: Vec<_> = browser
         .diagnostics()
         .into_iter()
@@ -2339,23 +2348,14 @@ fn browser_footer(area: Rect, browser: &Browser, view: &View) -> (String, u16) {
             .map(safe_text)
             .unwrap_or_else(|| issues.join(" | "))
     };
-    let message = if view.stop_status().is_none()
+    if view.stop_status().is_none()
         && view.git_watch_error.is_some()
         && !message.contains("Git auto-update unavailable")
     {
         format!("{} | {message}", issues[0])
     } else {
         message
-    };
-    let height = if view.stop_status().is_some() {
-        Paragraph::new(message.as_str())
-            .wrap(Wrap { trim: false })
-            .line_count(area.width.max(1))
-            .min(usize::from(area.height.saturating_sub(1))) as u16
-    } else {
-        u16::from(!message.is_empty())
-    };
-    (message, height)
+    }
 }
 
 fn selected_git_session(browser: &Browser, view: &View) -> Option<crate::git_sessions::Annotation> {
@@ -2785,101 +2785,161 @@ fn workspace_shell_rect(area: Rect) -> Rect {
 }
 
 pub(crate) fn workspace_content(area: Rect) -> Rect {
-    let shell = workspace_shell_rect(area);
-    let inner = Block::bordered()
-        .padding(crate::modal::shell_padding(shell.width, shell.height))
-        .inner(shell);
-    Rect::new(
-        inner.x,
-        inner.y.saturating_add(2),
-        inner.width,
-        inner.height.saturating_sub(2),
-    )
+    Block::bordered().inner(workspace_shell_rect(area))
 }
 
-fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mut mouse::HitMap) {
-    let area = frame.area();
-    if area.width < 12 || area.height < 4 {
-        frame.render_widget(Paragraph::new("tracr: enlarge terminal"), area);
-        return;
-    }
-    let shell = workspace_shell_rect(area);
-    let inner = crate::modal::shell(frame, "Workspace", shell.width, shell.height);
-    if inner.is_empty() {
-        return;
-    }
-    if view.workspace.receiving() {
-        frame.render_widget(Paragraph::new("Opening workspace…"), inner);
-        return;
-    }
-    let hint_inset = view.tab_hint_inset(shell);
-    let tab_y = (inner.y + hint_inset).min(inner.bottom());
+fn draw_workspace_tabs(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    view: &View,
+    hits: &mut mouse::HitMap,
+) -> Rect {
+    let edge = Style::default().fg(Color::Cyan);
     let available = [true, view.workspace.active.is_some(), view.can_open_git()];
-    let mut x = inner.x;
-    for (tab, label) in ["Projects", "Sessions", "Git"].into_iter().enumerate() {
+    let visible = available.iter().filter(|v| **v).count() as u16;
+    let gaps = visible.saturating_sub(1);
+    let label_sets = [
+        ["Projects", "Sessions", "Git"],
+        ["Proj", "Sess", "Git"],
+        ["P", "S", "G"],
+    ];
+    let (labels, hint_width) = label_sets
+        .into_iter()
+        .find_map(|labels| {
+            let text_width: u16 = labels
+                .iter()
+                .zip(available)
+                .filter(|(_, show)| *show)
+                .map(|(label, _)| label.len() as u16)
+                .sum();
+            [4, 3]
+                .into_iter()
+                .find(|width| text_width + visible * width + gaps <= area.width)
+                .map(|width| (labels, width))
+        })
+        .unwrap_or((["P", "S", "G"], 0));
+    let mut x = area.x;
+    let right = area.right();
+    for (tab, label) in labels.into_iter().enumerate() {
         if !available[tab] {
             continue;
         }
-        let width = inner.right().saturating_sub(x).min(label.len() as u16 + 2);
-        if width == 0 || tab_y >= inner.bottom() {
+        let width = right.saturating_sub(x).min(label.len() as u16 + hint_width);
+        if width == 0 {
             break;
         }
-        let field = Rect::new(x, tab_y, width, 1);
+        let field = Rect::new(x, area.y, width, 1);
+        let hint = if view.show_tab_hints() && hint_width >= 3 {
+            format!("[{}]", tab + 1)
+        } else {
+            String::new()
+        };
+        let text = format!("{label}{hint:>width$}", width = usize::from(hint_width));
         let style = if tab == view.context() {
             Style::default().fg(Color::Black).bg(Color::Cyan)
         } else {
-            Style::default().fg(Color::Cyan)
+            edge
         };
-        frame.render_widget(Paragraph::new(label).centered().style(style), field);
+        frame.render_widget(Paragraph::new(text).style(style), field);
         hits.add(field, mouse::Target::WorkspaceTab(tab));
-        if view.show_tab_hints() {
-            frame.render_widget(
-                Paragraph::new((tab + 1).to_string())
-                    .centered()
-                    .style(Style::default().fg(Color::Cyan)),
-                Rect {
-                    y: tab_y.saturating_sub(1),
-                    ..field
-                },
-            );
-        }
         x = field.right().saturating_add(1);
     }
 
-    if tab_y + 1 < inner.bottom() {
-        let path = if view.chooser_open() {
-            match &browser.folder {
-                FolderFilter::Path(path) => Some(path.as_path()),
-                _ => None,
+    Rect::new(x.min(right), area.y, right.saturating_sub(x), 1)
+}
+
+fn draw_workspace_footer(
+    frame: &mut Frame<'_>,
+    shell: Rect,
+    browser: &Browser,
+    view: &View,
+    hits: &mut mouse::HitMap,
+) {
+    draw_action_hint(frame, shell, false, false, view);
+    let y = shell.bottom() - 1;
+    let left = shell.x + 1;
+    let mut right = view.actions_hit.get().x;
+    if view.git_zoomed && view.context() == 2 {
+        for (label, short, command) in [
+            (" z Exit zoom ", " z ", Command::GitZoom),
+            (" i Details ", " i ", Command::CommitInfo),
+        ] {
+            if command == Command::CommitInfo && view.git_details_focused {
+                continue;
             }
-        } else {
-            view.workspace
-                .active
-                .as_ref()
-                .map(|workspace| workspace.root.as_path())
-        };
-        let path = path
-            .map(|path| path_suffix(path, usize::from(inner.width)))
-            .unwrap_or_else(|| "Select a folder".into());
+            let available = usize::from(right.saturating_sub(left));
+            let text = if label.len() <= available {
+                label
+            } else if short.len() <= available {
+                short
+            } else {
+                break;
+            };
+            let width = text.len() as u16;
+            right -= width;
+            let rect = Rect::new(right, y, width, 1);
+            hits.add(rect, mouse::Target::GitCommand(command));
+            frame.render_widget(
+                Paragraph::new(text).style(Style::default().fg(Color::Cyan)),
+                rect,
+            );
+        }
+    }
+    let field = Rect::new(left, y, right.saturating_sub(left), 1);
+    let text = ellipsize(browser_footer(browser, view), usize::from(field.width));
+    frame.render_widget(Paragraph::new(text), field);
+}
+
+fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mut mouse::HitMap) {
+    let screen = frame.area();
+    if screen.width < 12 || screen.height < 4 {
+        frame.render_widget(Paragraph::new("tracr: enlarge terminal"), screen);
+        return;
+    }
+    let shell = workspace_shell_rect(screen);
+    crate::modal::clear_popup(frame, shell);
+    let edge = Style::default().fg(Color::Cyan);
+    frame.render_widget(
+        Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(edge),
+        shell,
+    );
+    let area = workspace_content(screen);
+    let tab_edge = Rect::new(area.x, shell.y, area.width, 1);
+    let path_area = draw_workspace_tabs(frame, tab_edge, view, hits);
+    let projects = (view.chooser_open() && view.project_filter.active())
+        .then(|| browser.project_results(&view.project_filter.query));
+    let path = if let Some(rows) = &projects {
+        view.project_filter
+            .index(rows)
+            .map(|i| rows[i].root.as_path())
+    } else if view.chooser_open() {
+        match &browser.folder {
+            FolderFilter::Path(path) => Some(path.as_path()),
+            _ => None,
+        }
+    } else {
+        view.workspace
+            .active
+            .as_ref()
+            .map(|workspace| workspace.root.as_path())
+    };
+    if let Some(path) = path {
         frame.render_widget(
-            Paragraph::new(path).style(Style::default().fg(Color::Cyan)),
-            Rect::new(inner.x, tab_y + 1, inner.width, 1),
+            Paragraph::new(path_suffix(path, usize::from(path_area.width)))
+                .right_aligned()
+                .style(edge),
+            path_area,
         );
     }
-    let area = Rect::new(
-        inner.x,
-        (tab_y + 2).min(inner.bottom()),
-        inner.width,
-        inner.bottom().saturating_sub(tab_y + 2),
-    );
-    let (message, footer_height) = browser_footer(area, browser, view);
-    let layout = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(1), Constraint::Length(footer_height)])
-        .split(area);
+    draw_workspace_footer(frame, shell, browser, view, hits);
+    if view.workspace.receiving() || area.is_empty() {
+        return;
+    }
     let panels = panel_layout(
-        layout[0],
-        area.height,
+        area,
+        screen.height,
         view,
         browser,
         selected_git_repository(browser).is_some(),
@@ -2895,12 +2955,17 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
             let right_width =
                 usize::from(area.width).saturating_sub(Line::from(path.as_str()).width() + 7);
             let title = ellipsize(working_changes::TITLE.to_owned(), right_width);
-            workspace_block(view.git_details_focused)
-                .title(format!(" {path} "))
+            git_pane_header(&path, view.git_details_focused)
                 .title_top(Line::from(format!(" {title} ")).right_aligned())
         } else {
-            pane_block("Commit information", view.git_details_focused)
+            git_pane_header("Commit information", view.git_details_focused)
         }
+        .borders(if panels.git.is_some() {
+            Borders::LEFT
+        } else {
+            Borders::NONE
+        })
+        .border_style(edge)
         .padding(padding);
         let inner = block.inner(area);
         frame.render_widget(block, area);
@@ -2935,7 +3000,7 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
                 } else {
                     "No Git repository for this directory."
                 })
-                .block(pane_block("Git Worktrees", view.git_focus)),
+                .block(git_pane_header("Git Worktrees", view.git_focus)),
                 git_area,
             );
         } else if expanded && git_preview_pending(browser, view) {
@@ -2947,7 +3012,7 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
                         .notice()
                         .unwrap_or_else(|| "Loading Git history…".into()),
                 )
-                .block(pane_block(
+                .block(git_pane_header(
                     "Git Worktrees",
                     view.git_focus && !view.git_details_focused,
                 )),
@@ -2955,12 +3020,13 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
             );
         } else if expanded {
             use crate::git_sessions::Row;
-            let inner = pane_block("Git Worktrees", view.git_focus && !view.git_details_focused)
-                .inner(git_area);
+            let inner =
+                git_pane_header("Git Worktrees", view.git_focus && !view.git_details_focused)
+                    .inner(git_area);
             let height = usize::from(inner.height);
             view.history.page.set(height.max(1));
             let mut presentation = view.git_sessions.borrow_mut();
-            let mut width = usize::from(git_area.width.saturating_sub(4));
+            let mut width = usize::from(inner.width.saturating_sub(2));
             presentation.width = Some(width);
             presentation.sync_with_retained(browser, &view.history, view.stop_rows.sessions());
             let mut range = presentation.range(height);
@@ -2972,7 +3038,7 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
                 range = presentation.range(height);
             }
             let manual = view.mouse_scroll.get(mouse::Surface::Git);
-            let visible = height.saturating_sub(1);
+            let visible = height;
             if let Some(top) = manual {
                 let start = top.min(presentation.rows.len().saturating_sub(visible));
                 range = start..(start + visible).min(presentation.rows.len());
@@ -3124,22 +3190,20 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
             let mut state = ListState::default().with_selected(
                 (manual.is_none() || range.contains(&presentation.cursor())).then_some(selected),
             );
+            let more_below = range.end < presentation.rows.len()
+                || (!view.history.exhausted && !presentation.rows.is_empty());
+            let history_block = git_history_block(
+                git_area,
+                view.git_focus && !view.git_details_focused,
+                commits_above,
+                range.start > 0,
+                more_below,
+            )
+            .padding(Padding::new(0, u16::from(scrolling), 0, 0));
+            let body = history_block.inner(git_area);
             frame.render_stateful_widget(
                 List::new(items)
-                    .block(
-                        git_history_block(
-                            git_area,
-                            view.git_focus && !view.git_details_focused,
-                            commits_above,
-                            range.start > 0,
-                        )
-                        .padding(ratatui::widgets::Padding::new(
-                            0,
-                            u16::from(scrolling),
-                            1,
-                            0,
-                        )),
-                    )
+                    .block(history_block)
                     .highlight_symbol("> ")
                     .highlight_style(selection_style(
                         view.context() == 2
@@ -3151,14 +3215,6 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
                 &mut state,
             );
             if let Some(repo) = view.history.repository() {
-                let body = git_history_block(git_area, false, commits_above, range.start > 0)
-                    .padding(ratatui::widgets::Padding::new(
-                        0,
-                        u16::from(scrolling),
-                        1,
-                        0,
-                    ))
-                    .inner(git_area);
                 for (y, row) in presentation.rows[range.clone()]
                     .iter()
                     .skip(state.offset())
@@ -3217,25 +3273,13 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
                 frame,
                 mouse::ListViewport::new(
                     inner,
-                    scrollbar::inside_border_track(git_area, inner),
+                    scrollbar::border_track(git_area, inner),
                     mouse::Surface::Git,
                 ),
                 presentation.rows.len(),
                 visible,
                 range.start + state.offset(),
             );
-            if range.end < presentation.rows.len()
-                || (!view.history.exhausted && !presentation.rows.is_empty())
-            {
-                frame.render_widget(
-                    Paragraph::new(" ↓ ").style(
-                        Style::default()
-                            .fg(Color::Cyan)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Rect::new(git_area.right() - 4, git_area.bottom() - 1, 3, 1),
-                );
-            }
         } else {
             hits.add(git_area, mouse::Target::GitPane);
             draw_rail(frame, git_area, panels.mode, " Git Worktrees ");
@@ -3246,6 +3290,8 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
             let title = folder_title(browser, area.width.saturating_sub(2));
             hits.add(area, mouse::Target::FolderPane);
             draw_rail(frame, area, panels.mode, &format!(" {title} "));
+        } else if let Some(rows) = projects {
+            project_filter::draw(frame, area, &rows, view, hits);
         } else {
             draw_pane_targets(frame, area, 0, browser, view, hits);
         }
@@ -3255,65 +3301,8 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
     }
     if let (Some(left), Some(right)) = (panels.git, panels.details) {
         hits.add(
-            Rect::new(left.right() - 1, left.y, 1, left.height),
+            Rect::new(right.x, right.y, 1, right.height),
             mouse::Target::Divider(left.union(right)),
-        );
-    }
-    let focused_area = match view.context() {
-        0 => panels.folders,
-        2 if view.git_details_focused => panels.details,
-        2 => panels.git,
-        _ => None,
-    };
-    if let Some(hint_area) = focused_area.filter(|_| !view.git_details_focused) {
-        draw_action_hint(
-            frame,
-            hint_area,
-            view.terminal_focused() && view.terminals.borrow().active.is_some(),
-            view.context() == 2 && expanded,
-            view,
-        );
-    }
-    if view.git_zoomed && !view.git_details_focused {
-        if let Some(area) = panels
-            .git
-            .filter(|area| area.width >= 24 && area.height > 0)
-        {
-            hits.add(
-                Rect::new(area.x + 1, area.bottom() - 1, 11, 1),
-                mouse::Target::GitCommand(Command::CommitInfo),
-            );
-            frame.render_widget(
-                Paragraph::new(" i Details ").style(Style::default().fg(Color::Cyan)),
-                Rect::new(area.x + 1, area.bottom() - 1, 11, 1),
-            );
-        }
-    }
-    let zoom_hint_area = panels.details.or_else(|| {
-        let git = panels.git.filter(|_| view.git_zoomed)?;
-        // Keep the exit hint between the Drawer and Actions controls.
-        let x = git.x + 20;
-        let width = view.actions_hit.get().x.saturating_sub(x);
-        Some(Rect { x, width, ..git })
-    });
-    if let Some(area) = zoom_hint_area.filter(|area| area.width >= 9 && area.height > 0) {
-        let hint = if area.width >= 21 {
-            " z Exit zoom "
-        } else {
-            " z "
-        };
-        let width = hint.len() as u16;
-        let hint_area = Rect::new(area.right() - width - 1, area.bottom() - 1, width, 1);
-        hits.add(hint_area, mouse::Target::GitCommand(Command::GitZoom));
-        frame.render_widget(
-            Paragraph::new(hint).style(Style::default().fg(Color::Cyan)),
-            hint_area,
-        );
-    }
-    if footer_height > 0 {
-        frame.render_widget(
-            Paragraph::new(message).wrap(Wrap { trim: false }),
-            layout[1],
         );
     }
 }
@@ -6127,16 +6116,8 @@ fn draw_workspace_sessions(
     view: &View,
     hits: &mut mouse::HitMap,
 ) {
-    let block = workspace_block(view.context() == 1).title("Sessions");
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    if view.context() == 1 {
-        draw_action_hint(frame, Rect { height: 1, ..area }, false, false, view);
-        hits.add(view.actions_hit.get(), mouse::Target::Actions);
-    }
-    let controls = crate::modal::collect_controls(|| {
-        draw_search_body(frame, inner, browser, view, hits, true)
-    });
+    let controls =
+        crate::modal::collect_controls(|| draw_search_body(frame, area, browser, view, hits, true));
     for (rect, control) in controls {
         hits.add(rect, mouse::Target::Dialog(DialogOwner::Search, control, 0));
     }
@@ -6359,7 +6340,7 @@ fn draw_search_body(
         );
     }
     const AGE_WIDTH: u16 = 4;
-    let bordered = sections[3].height >= 4;
+    let bordered = !workspace && sections[3].height >= 4;
     let result_block = if bordered {
         block("Results", false)
     } else {
@@ -6735,12 +6716,14 @@ fn folder_conversation_line(
 
 fn folder_title(browser: &Browser, width: u16) -> String {
     use unicode_width::UnicodeWidthStr;
-    let prefix = "Projects · ";
-    let available = usize::from(width).saturating_sub(prefix.width());
-    let Some(root) = browser.focus_root.as_ref().filter(|_| available > 0) else {
-        return "Projects".into();
-    };
-    format!("{prefix}{}", path_suffix(root, available))
+    let title = "Type to filter";
+    match &browser.focus_root {
+        Some(root) => format!(
+            "{title} · {}",
+            path_suffix(root, usize::from(width).saturating_sub(title.width() + 3))
+        ),
+        None => title.into(),
+    }
 }
 
 pub(crate) fn path_suffix(path: &std::path::Path, width: usize) -> String {
@@ -6861,20 +6844,17 @@ fn draw_pane_targets(
     hits: &mut mouse::HitMap,
 ) {
     match pane {
-        0 if view.project_filter.active() => project_filter::draw(frame, area, browser, view, hits),
+        0 if view.project_filter.active() => project_filter::draw(
+            frame,
+            area,
+            &browser.project_results(&view.project_filter.query),
+            view,
+            hits,
+        ),
         0 => {
             let folders = view.folder_rows(browser);
             let selected = view.folder_selection(browser, &folders);
-            let mut title = folder_title(browser, area.width.saturating_sub(2));
-            let hint = " · Type to filter";
-            if project_filter::focused(view)
-                && unicode_width::UnicodeWidthStr::width(title.as_str())
-                    + unicode_width::UnicodeWidthStr::width(hint)
-                    <= usize::from(area.width.saturating_sub(2))
-            {
-                title.push_str(hint);
-            }
-            let block = workspace_block(view.context() == 0).title(title);
+            let block = Block::default().title(folder_title(browser, area.width));
             let list_body = block.inner(area);
             let visible_rows = usize::from(list_body.height);
             let scrolling = folders.len() > visible_rows;
@@ -7008,7 +6988,7 @@ fn draw_pane_targets(
                 frame,
                 mouse::ListViewport::new(
                     list_area,
-                    scrollbar::inside_border_track(area, list_body),
+                    scrollbar::border_track(area, list_body),
                     mouse::Surface::Folders,
                 ),
                 folders.len(),
@@ -11096,14 +11076,8 @@ pub async fn run_with_browser_settings(
             let size = terminal.size()?;
             let area = Rect::new(0, 0, size.width, size.height);
             view.layout_mode.set(LayoutMode::for_size(size.width, size.height));
-            let mut body = workspace_content(area);
-            let inset = view.tab_hint_inset(workspace_shell_rect(area));
-            body.y += inset;
-            body.height = body.height.saturating_sub(inset);
-            let (_, footer_height) = browser_footer(body, &browser, &view);
-            let content_height = body.height.saturating_sub(footer_height);
             let panels = panel_layout(
-                Rect { height: content_height, ..body },
+                workspace_content(area),
                 size.height,
                 &view,
                 &browser,
@@ -11111,7 +11085,7 @@ pub async fn run_with_browser_settings(
             );
             let history_area = panels.git_history_area();
             view.git_size_limited = history_area.is_none();
-            let page = usize::from(history_area.map_or(0, |area| area.height.saturating_sub(3))).max(1);
+            let page = usize::from(history_area.map_or(0, |area| area.height.saturating_sub(1))).max(1);
             git_watch.context(target.clone(), browser.git_generation, history_area.is_some());
             if target.is_none() {
                 view.git_navigation_loading = false;
@@ -12751,11 +12725,11 @@ mod cleanup_tests {
             .unwrap();
         assert_eq!(browser.folder, rows[first_path].filter);
         press(&mut browser, &mut view, KeyCode::PageDown);
-        assert_eq!(browser.folder, rows[first_path + 7].filter);
+        assert_eq!(browser.folder, rows[first_path + 8].filter);
         press(&mut browser, &mut view, KeyCode::End);
         assert_eq!(browser.folder, rows.last().unwrap().filter);
         press(&mut browser, &mut view, KeyCode::PageUp);
-        assert_eq!(browser.folder, rows[rows.len() - 8].filter);
+        assert_eq!(browser.folder, rows[rows.len() - 9].filter);
 
         browser.open_folder("/tmp".into());
         let mut view = View::default();
@@ -13208,7 +13182,7 @@ mod cleanup_tests {
         use crate::git_sessions::tests::{add_session, fixture};
         let (mut browser, history) = fixture().await;
         select_git_fixture(&mut browser, "/repo/.git");
-        for i in 0..12 {
+        for i in 0..24 {
             add_session(
                 &mut browser,
                 &format!("session-{i}"),
@@ -13228,7 +13202,7 @@ mod cleanup_tests {
             ..View::default()
         };
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 10)).unwrap();
-        // The compact drawer gives Git the full height minus its borders and top padding.
+        // The shared frame leaves one content row for the history heading.
         for height in [18, 12] {
             terminal.backend_mut().resize(100, height);
             terminal.resize(Rect::new(0, 0, 100, height)).unwrap();
@@ -13480,19 +13454,10 @@ mod cleanup_tests {
             assert!(!text.contains("Destination commit"));
             assert!(!text.contains("Loading Git"));
             let body = workspace_content(Rect::new(0, 0, width, height));
-            let (_, footer) = browser_footer(body, &browser, &view);
-            let panels = panel_layout(
-                Rect {
-                    height: body.height.saturating_sub(footer),
-                    ..body
-                },
-                height,
-                &view,
-                &browser,
-                true,
-            );
-            let inner = pane_block("Git Worktrees", view.git_focus && !view.git_details_focused)
-                .inner(panels.git.unwrap());
+            let panels = panel_layout(body, height, &view, &browser, true);
+            let inner =
+                git_pane_header("Git Worktrees", view.git_focus && !view.git_details_focused)
+                    .inner(panels.git.unwrap());
             for y in 0..inner.height.min(original.1.area.height) {
                 for x in 0..inner.width.min(original.1.area.width) {
                     // Preserve symbols and all styling, including colored graph
@@ -13611,7 +13576,7 @@ mod cleanup_tests {
         narrow[(2, 0)].set_symbol("界");
         *view.git_preview.borrow_mut() = Some((browser.folder.clone(), narrow));
         terminal
-            .draw(|frame| draw_git_preview(frame, Rect::new(0, 0, 5, 3), &view, &browser.folder))
+            .draw(|frame| draw_git_preview(frame, Rect::new(0, 0, 3, 3), &view, &browser.folder))
             .unwrap();
         assert!(
             !terminal
@@ -17463,7 +17428,7 @@ mod cleanup_tests {
     }
 
     #[tokio::test]
-    async fn numbered_tabs_restore_git_detail_focus_and_render_hints_over_labels() {
+    async fn numbered_tabs_restore_git_detail_focus_and_render_inline_hints() {
         use crossterm::event::ModifierKeyCode::LeftAlt;
         let mut browser = Browser::new(vec![]);
         let mut view = View::default();
@@ -17499,20 +17464,14 @@ mod cleanup_tests {
                     .chunks(width as usize)
                     .map(|line| line.iter().map(|cell| cell.symbol()).collect())
                     .collect();
-                let tab_line = screen
-                    .iter()
-                    .position(|line| {
-                        line.contains("Projects")
-                            && line.contains("Sessions")
-                            && line.contains("Git")
-                    })
-                    .unwrap();
-                assert_eq!(
-                    screen[tab_line - 1].contains('1')
-                        && screen[tab_line - 1].contains('2')
-                        && screen[tab_line - 1].contains('3'),
-                    visible
-                );
+                let header = &screen[workspace_shell_rect(buf.area).y as usize];
+                for (index, label) in ["Projects", "Sessions", "Git"].iter().enumerate() {
+                    assert!(header.contains(label));
+                    assert_eq!(
+                        header.contains(&format!("{label} [{}]", index + 1)),
+                        visible
+                    );
+                }
             }
         }
     }
@@ -17811,7 +17770,7 @@ mod cleanup_tests {
                     .iter()
                     .map(|c| c.symbol())
                     .collect();
-                assert!(screen.contains("Workspace"));
+                assert!(screen.contains("Projects"));
             }
             view.git_zoomed = false;
             let restored = panel_layout(area, height, &view, &browser, true);
@@ -18041,35 +18000,35 @@ mod cleanup_tests {
         let rows = browser.folder_rows();
         let last = rows.len() - 1;
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(160, 9)).unwrap();
-        // Seven tree rows fit between the two borders, centered on screen row four.
+        // Eight tree rows fit below the filter heading.
         for (selected, top, cursor) in [
             (0, 0, 1),
             (3, 0, 4),
-            (10, 7, 4),
-            (11, 8, 4),
-            (10, 7, 4),
-            (last, last - 6, 7),
-            (last - 1, last - 6, 6),
-            (last - 2, last - 6, 5),
-            (last - 3, last - 6, 4),
+            (10, 6, 5),
+            (11, 7, 5),
+            (10, 6, 5),
+            (last, last - 7, 8),
+            (last - 1, last - 7, 7),
+            (last - 2, last - 7, 6),
+            (last - 3, last - 7, 5),
         ] {
             browser.folder = rows[selected].filter.clone();
             terminal
                 .draw(|frame| draw_pane(frame, frame.area(), 0, &browser, &view))
                 .unwrap();
             let buffer = terminal.backend().buffer();
-            assert_eq!(buffer[(1, cursor)].symbol(), ">");
+            assert_eq!(buffer[(0, cursor)].symbol(), ">");
             let first: String = (0..160).map(|x| buffer[(x, 1)].symbol()).collect();
             assert!(first.contains(&rows[top].label), "{first}");
-            let thumb: Vec<_> = (1..8)
-                .filter(|y| buffer[(158, *y)].fg == Color::Rgb(112, 112, 112))
+            let thumb: Vec<_> = (1..9)
+                .filter(|y| buffer[(159, *y)].fg == Color::Rgb(112, 112, 112))
                 .collect();
             assert!(!thumb.is_empty());
             if selected == 0 {
                 assert_eq!(thumb.first(), Some(&1));
             }
             if selected == last {
-                assert_eq!(thumb.last(), Some(&7));
+                assert_eq!(thumb.last(), Some(&8));
             }
             assert_eq!(browser.folder, rows[selected].filter);
         }
@@ -18077,12 +18036,13 @@ mod cleanup_tests {
         browser.folder = rows[10].filter.clone();
         for (height, cursor) in [
             (8, Some(4)),
-            (13, Some(6)),
-            (5, Some(2)),
+            (13, Some(7)),
+            (5, Some(3)),
             (4, Some(2)),
-            (3, Some(1)),
-            (2, None),
-            (9, Some(4)),
+            (3, Some(2)),
+            (2, Some(1)),
+            (1, None),
+            (9, Some(5)),
         ] {
             terminal.backend_mut().resize(160, height);
             terminal.resize(Rect::new(0, 0, 160, height)).unwrap();
@@ -18090,7 +18050,7 @@ mod cleanup_tests {
                 .draw(|frame| draw_pane(frame, frame.area(), 0, &browser, &view))
                 .unwrap();
             if let Some(y) = cursor {
-                assert_eq!(terminal.backend().buffer()[(1, y)].symbol(), ">");
+                assert_eq!(terminal.backend().buffer()[(0, y)].symbol(), ">");
             }
             assert_eq!(browser.folder, rows[10].filter);
         }
@@ -18102,21 +18062,21 @@ mod cleanup_tests {
         terminal
             .draw(|frame| draw_pane(frame, frame.area(), 0, &browser, &view))
             .unwrap();
-        assert_eq!(terminal.backend().buffer()[(1, 7)].symbol(), ">");
+        assert_eq!(terminal.backend().buffer()[(0, 8)].symbol(), ">");
         if let FolderFilter::Path(path) = &browser.folder {
             browser.expanded.insert(path.clone());
         }
         terminal
             .draw(|frame| draw_pane(frame, frame.area(), 0, &browser, &view))
             .unwrap();
-        assert_eq!(terminal.backend().buffer()[(1, 4)].symbol(), ">");
+        assert_eq!(terminal.backend().buffer()[(0, 5)].symbol(), ">");
         // A short list fits without artificial empty space above its rows.
         browser.expanded.clear();
         browser.folder = FolderFilter::Unlinked;
         terminal
             .draw(|frame| draw_pane(frame, frame.area(), 0, &browser, &view))
             .unwrap();
-        assert_eq!(terminal.backend().buffer()[(1, 1)].symbol(), ">");
+        assert_eq!(terminal.backend().buffer()[(0, 1)].symbol(), ">");
     }
 
     #[test]
@@ -18546,7 +18506,7 @@ mod idle_tests {
             message: Some("Session returned".into()),
             ..View::default()
         };
-        let (message, _) = browser_footer(Rect::new(0, 0, 100, 30), &browser, &view);
+        let message = browser_footer(&browser, &view);
         assert!(message.contains("Git auto-update unavailable — r to refresh"));
         assert!(message.contains("native notifications unavailable"));
         assert!(message.contains("Session returned"));
@@ -19052,60 +19012,18 @@ mod action_discovery_tests {
                 view.show_workspace_tab(focus);
                 view.drawer_git = focus == 2;
                 view.normalize_focus();
-                // History can supply its own notice; assert the clean state separately below.
-                let body = workspace_content(Rect::new(0, 0, width, height));
-                let (_, footer) = browser_footer(body, &browser, &view);
                 let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                view.message = Some("Refreshed".into());
                 terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
-                let panels = panel_layout(
-                    Rect {
-                        height: body.height.saturating_sub(footer),
-                        ..body
-                    },
-                    height,
-                    &view,
-                    &browser,
-                    true,
-                );
-                let area = match focus {
-                    0 => panels.folders,
-                    1 => panels.sessions,
-                    _ => panels.git,
-                }
-                .unwrap();
-                if focus != 2 || panels.git_history_area().is_some() {
-                    let corner = &terminal.backend().buffer()[(area.x, area.y)];
-                    assert_eq!(corner.symbol(), "┏");
-                    assert_eq!(corner.fg, Color::Rgb(91, 124, 128));
-                    assert_eq!(corner.bg, Color::Reset);
-                }
+                let shell = workspace_shell_rect(terminal.backend().buffer().area);
                 let rows = lines(&terminal);
-                let hint_y = if focus == 1 {
-                    area.y
-                } else {
-                    area.bottom() - 1
-                };
-                assert!(rows[usize::from(hint_y)].contains('?'));
-                assert_eq!(
-                    rows.iter()
-                        .map(|line| line.matches('?').count())
-                        .sum::<usize>(),
-                    1
-                );
+                let footer = &rows[usize::from(shell.bottom() - 1)];
+                assert!(footer.contains("Refreshed") && footer.contains("? Actions"));
+                assert_eq!(view.actions_hit.get().right(), shell.right() - 1);
+                assert_eq!(view.actions_hit.get().y, shell.bottom() - 1);
             }
         }
-        let mut clean = View::default();
-        let area = Rect::new(0, 0, 80, 24);
-        assert_eq!(browser_footer(area, &browser, &clean).1, 0);
-        browser.focus_root = Some("/synthetic/repo".into());
-        assert_eq!(browser_footer(area, &browser, &clean), (String::new(), 0));
-        clean.message = Some("Refreshed".into());
-        assert_eq!(
-            browser_footer(area, &browser, &clean),
-            ("Refreshed".into(), 1)
-        );
-        clean.message = None;
-        assert_eq!(browser_footer(area, &browser, &clean).1, 0);
+        assert!(browser_footer(&browser, &View::default()).is_empty());
     }
 
     #[test]

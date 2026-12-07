@@ -281,7 +281,7 @@ impl DetailsSplit {
     }
 
     fn set(&mut self, area: Rect, event: MouseEvent) {
-        let at = event.column.saturating_sub(area.x).saturating_add(1);
+        let at = event.column.saturating_sub(area.x);
         self.0 = Some((Self::clamp(at, area.width), area.width.max(1)));
     }
 }
@@ -1167,7 +1167,7 @@ mod tests {
     fn directory_selector_and_content_tabs_have_independent_click_targets() {
         let mut browser = entry_fixture(2, 1);
         super::super::select_git_fixture(&mut browser, "/synthetic/repo");
-        for width in [60, 180] {
+        for width in [30, 60, 180] {
             let mut view = View::default();
             super::super::seed_workspace(&browser, &mut view);
             view.show_workspace_tab(2);
@@ -1185,10 +1185,34 @@ mod tests {
             let search = target(&collapsed, 1);
             let git = target(&collapsed, 2);
             assert_eq!((search.x, search.y), (selector.right() + 1, selector.y));
-            assert_eq!(
-                (search.width, git.width, git.x - search.right()),
-                (10, 5, 1)
-            );
+            let shell = super::super::workspace_shell_rect(display.backend().buffer().area);
+            assert_eq!((selector.x, selector.y), (shell.x + 1, shell.y));
+            assert!(git.right() < shell.right() && search.right() < git.x);
+            let before = display.backend().buffer().clone();
+            view.workspace_keyboard.alt_down = 1;
+            let hinted = render(&mut display, &browser, &view);
+            for (index, field) in [selector, search, git].into_iter().enumerate() {
+                assert_eq!(target(&hinted, index), field);
+                assert_eq!(
+                    hinted.hit(event(Kind::Moved, field.right() - 1, field.y)),
+                    Some(&Target::WorkspaceTab(index))
+                );
+                let cells = display.backend().buffer();
+                let text: String = (field.x..field.right())
+                    .map(|x| cells[(x, field.y)].symbol())
+                    .collect();
+                assert!(text.contains(&format!("[{}]", index + 1)));
+                assert_eq!(
+                    cells[(field.x, field.y)].bg == ratatui::style::Color::Cyan,
+                    index == 2
+                );
+            }
+            for y in shell.y + 1..shell.bottom() {
+                for x in shell.x..shell.right() {
+                    assert_eq!(before[(x, y)], display.backend().buffer()[(x, y)]);
+                }
+            }
+            view.workspace_keyboard.alt_down = 0;
             router.publish(collapsed, &mut view);
             router.dispatch(
                 event(Kind::Down(MouseButton::Left), selector.x, selector.y),

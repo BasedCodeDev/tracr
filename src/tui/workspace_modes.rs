@@ -297,6 +297,47 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn border_path_tracks_the_candidate_filter_result_or_open_workspace_root() {
+        let mut browser = super::super::cleanup_tests::entry_fixture(1, 1);
+        let candidate = PathBuf::from("/places/another-candidate");
+        browser.open_folder(candidate.clone());
+        let mut view = View::default();
+        view.show_workspace_tab(0);
+        view.workspace_keyboard.alt_down = 1;
+        let header = |width, browser: &Browser, view: &View| {
+            let mut terminal =
+                Terminal::new(ratatui::backend::TestBackend::new(width, 18)).unwrap();
+            terminal.draw(|frame| draw(frame, browser, view)).unwrap();
+            let buffer = terminal.backend().buffer();
+            let shell = workspace_shell_rect(buffer.area);
+            (shell.x..shell.right())
+                .map(|x| buffer[(x, shell.y)].symbol())
+                .collect::<String>()
+        };
+        let startup = header(100, &browser, &view);
+        assert!(startup.contains("Projects [1]"));
+        assert!(!startup.contains("[2]") && !startup.contains("[3]"));
+        assert!(startup.ends_with("/places/another-candidate╮"));
+        view.project_filter.query = "tmp".into();
+        assert!(header(100, &browser, &view).ends_with("/tmp╮"));
+        assert!(screen(&browser, &view).contains("Filter: tmp"));
+        view.project_filter = Default::default();
+        let root = PathBuf::from("/very/long/path/to/a/workspace/root");
+        let mut workspace = Workspace::for_test(root.clone(), Some(root.join(".git")));
+        workspace.selected_path = root.join("nested");
+        view.workspace.active = Some(workspace);
+        for tab in [1, 2] {
+            view.show_workspace_tab(tab);
+            assert!(header(100, &browser, &view).ends_with("/very/long/path/to/a/workspace/root╮"));
+            let narrow = header(48, &browser, &view);
+            assert!(
+                narrow.contains("Git [3]") && narrow.contains('…') && narrow.ends_with("root╮"),
+                "{narrow}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn chooser_confirmation_enables_the_scoped_modes_and_escape_restores_them() {
         let root = tempfile::tempdir().unwrap();
