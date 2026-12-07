@@ -1780,6 +1780,11 @@ mod tests {
         handle_key(&mut browser, &mut view, original);
         assert!(view.terminal_focused());
         handle_key(&mut browser, &mut view, parse("Alt+g").unwrap());
+        assert!(view.drawer_open && view.context() == 0);
+        assert_eq!(view.message.as_deref(), Some("Open a workspace first."));
+
+        super::seed_workspace(&browser, &mut view);
+        handle_key(&mut browser, &mut view, parse("Alt+g").unwrap());
         assert!(view.drawer_open && view.context() == 1);
         handle_key(&mut browser, &mut view, parse("Ctrl+Shift+1").unwrap());
         assert!(view.terminal_focused());
