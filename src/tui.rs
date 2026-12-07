@@ -565,12 +565,17 @@ fn session_tree(
         |session| (session, browser.conversation_root(session)),
         &browser.subagent_groups,
     );
+    (order_sessions(sessions, &rows), rows)
+}
+
+fn order_sessions(
+    sessions: Vec<crate::domain::SessionSummary>,
+    rows: &[crate::subagents::Row],
+) -> Vec<crate::domain::SessionSummary> {
     let mut sessions: Vec<_> = sessions.into_iter().map(Some).collect();
-    let visible = rows
-        .iter()
+    rows.iter()
         .map(|row| sessions[row.index].take().expect("unique session row"))
-        .collect();
-    (visible, rows)
+        .collect()
 }
 
 fn session_terminal_rows(
@@ -6104,18 +6109,25 @@ fn search_index(
 }
 
 fn search_rows(browser: &Browser, view: &View) -> Vec<crate::domain::SessionSummary> {
-    if view.workspace_search_visible() {
-        browser.search_results_in(
-            &view.search_query,
-            workspace_search_scope(
-                view,
-                &browser.folder,
-                workspace_folder(browser, view).as_deref(),
-            ),
-        )
-    } else {
-        browser.search_results(&view.search_query)
+    search_presentation(browser, view, view.workspace_search_visible()).0
+}
+
+fn search_presentation(
+    browser: &Browser,
+    view: &View,
+    workspace: bool,
+) -> (
+    Vec<crate::domain::SessionSummary>,
+    Vec<crate::subagents::Row>,
+) {
+    if !workspace {
+        return (browser.search_results(&view.search_query), Vec::new());
     }
+    let folder = workspace_folder(browser, view);
+    let scope = workspace_search_scope(view, &browser.folder, folder.as_deref());
+    let sessions = browser.search_results_in(&view.search_query, scope);
+    let rows = crate::subagents::workspace_layout(&sessions);
+    (order_sessions(sessions, &rows), rows)
 }
 
 fn draw_workspace_sessions(
@@ -6359,7 +6371,9 @@ fn draw_search_body(
     };
     let compact = inner.height < 18;
     let show_progress = browser.deep_search && !view.search_query.trim().is_empty();
-    let results = browser.search_results_in(&view.search_query, scope);
+    let (results, families) = search_presentation(browser, view, workspace);
+    let depths: Vec<_> = families.iter().map(|row| row.depth).collect();
+    let prefixes = crate::subagents::tree_prefixes(&depths);
     let terminals = workspace_terminals(browser, view, &results);
     let (results_area, progress_area) = if workspace {
         let stacked = inner.width < 34 && inner.height >= 4;
@@ -6485,7 +6499,8 @@ fn draw_search_body(
         );
     }
     let row_width = usize::from(body.width.saturating_sub(2));
-    let workspace_line = |s: &crate::domain::SessionSummary| {
+    let row_prefix = |index: usize| prefixes.get(index).map_or("", String::as_str);
+    let workspace_line = |s: &crate::domain::SessionSummary, prefix: &str| {
         let status = browser.display_status(&s.key, browser.runtime_status(&s.key));
         let location = view.terminals.borrow().session_location(&s.key);
         let mut status_span = git_session_status_span(view, status);
@@ -6502,7 +6517,13 @@ fn draw_search_body(
             safe_text(&s.title)
         );
         let [status, title] = conversation_spans(status_span, &label, 0);
-        let mut line = Line::from(vec![marker, gap, status, title]);
+        let mut line = Line::from(vec![
+            Span::raw(prefix.to_owned()),
+            marker,
+            gap,
+            status,
+            title,
+        ]);
         let notice = Line::from(session_folder_notices(browser, s, "Folder changed"));
         if notice.width() > 0 {
             let available = if show_age {
@@ -6527,12 +6548,15 @@ fn draw_search_body(
     };
     let mut items: Vec<_> = results
         .iter()
-        .map(|s| {
+        .enumerate()
+        .map(|(index, s)| {
+            let prefix = row_prefix(index);
             if let Some(feedback) = view.stop_rows.get(&s.key) {
                 let indicator =
                     session_indicator(view, view.terminals.borrow().session_location(&s.key));
+                let [marker, gap] = indicator;
                 let mut lines = feedback.lines(
-                    indicator.to_vec(),
+                    vec![Span::raw(prefix.to_owned()), marker, gap],
                     &safe_text(&s.title),
                     usize::from(body.width.saturating_sub(2)),
                 );
@@ -6540,7 +6564,7 @@ fn draw_search_body(
                 return ListItem::new(lines);
             }
             if workspace {
-                let mut lines = vec![workspace_line(s)];
+                let mut lines = vec![workspace_line(s, prefix)];
                 if result_height > 1
                     && let Some(excerpt) = crate::search::excerpt(browser, s, &view.search_query)
                 {
@@ -6674,7 +6698,7 @@ fn draw_search_body(
             let status = browser.runtime_status(&session.key);
             if view.activity_animation.supports(status) {
                 let title = if workspace {
-                    workspace_line(session)
+                    workspace_line(session, row_prefix(i))
                 } else {
                     session_title(
                         view,
@@ -16330,6 +16354,52 @@ mod cleanup_tests {
             history,
             ..folder_view()
         };
+        let mut sessions_view = selected_workspace_view(&browser, 1);
+        sessions_view.workspace.active = Some(crate::workspace::Workspace::for_test(
+            "/repo".into(),
+            Some(base.into()),
+        ));
+        let (ordered, families) = search_presentation(&browser, &sessions_view, true);
+        let family = ordered.iter().position(|row| row.key == parent).unwrap();
+        let descendants: Vec<_> = ordered
+            .iter()
+            .zip(&families)
+            .skip(family + 1)
+            .take_while(|(_, row)| row.depth > 0)
+            .map(|(session, row)| (&session.key, row.depth))
+            .collect();
+        assert!(descendants.contains(&(&sibling, 1)));
+        assert!(
+            descendants
+                .windows(2)
+                .any(|pair| pair == [(&child, 1), (&grandchild, 2)])
+        );
+        let mut display = Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
+        display
+            .draw(|frame| {
+                draw_workspace_sessions(
+                    frame,
+                    frame.area(),
+                    &browser,
+                    &sessions_view,
+                    &mut mouse::HitMap::default(),
+                )
+            })
+            .unwrap();
+        let nested = display
+            .backend()
+            .buffer()
+            .content
+            .chunks(100)
+            .map(|line| line.iter().map(|cell| cell.symbol()).collect::<String>())
+            .find(|line| line.contains("Nested"))
+            .unwrap();
+        assert!(nested.contains("└─"), "{nested}");
+        sessions_view.search_query = "Nested".into();
+        let (matched, families) = search_presentation(&browser, &sessions_view, true);
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].key, grandchild);
+        assert_eq!(families[0].depth, 0);
         let graph = |browser: &Browser, view: &View| {
             crate::git_sessions::annotations(browser, &view.history)
                 .into_iter()

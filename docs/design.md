@@ -38,7 +38,7 @@ Alt plus backtick opens Activity. Alt+1, Alt+2, and Alt+3 open Projects, Session
 
 ## Sessions
 
-Sessions opens with the search field focused and Deep search to its right. An empty query shows the workspace’s sessions across its checkouts, with archives hidden by default. Rows follow Activity’s hierarchy. Status and title take priority, followed by the worktree and the time since the last update when space permits. A matching deep-search excerpt can appear below the row.
+Sessions opens with the search field focused and Deep search to its right. An empty query shows the workspace’s sessions across its checkouts, with archives hidden by default. As in Activity, sub-agents appear beneath their parent with tree connectors, including across linked worktrees. A search that matches only a child shows that session on its own. Status and title take priority, followed by the worktree and the time since the last update when space permits. A matching deep-search excerpt can appear below the row.
 
 Typing in the field or results filters the list. Down from the field selects the first result, and Up from the first result returns to the field. Enter opens the selected session in its own checkout. Tab cycles through search, Deep search, results, New session, and New worktree. Enter or Space on the toggle changes Deep search. Clicking it returns focus to search.
 
