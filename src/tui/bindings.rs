@@ -343,6 +343,20 @@ fn catalog() -> Vec<Binding> {
         "Select worktree folder / open session",
         "Enter",
     );
+    add(
+        "Git",
+        GIT,
+        "git.previous-merge",
+        "Previous merge commit",
+        "Ctrl+Up",
+    );
+    add(
+        "Git",
+        GIT,
+        "git.next-merge",
+        "Next merge commit",
+        "Ctrl+Down",
+    );
     add("Git", GIT, "git.follow", "Follow selected worktree", "f");
     add(
         "Git",

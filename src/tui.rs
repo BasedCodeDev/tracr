@@ -4716,6 +4716,8 @@ enum Command {
     GitReturn,
     GitUp,
     GitDown,
+    GitPreviousMerge,
+    GitNextMerge,
     GitPageUp,
     GitPageDown,
     GitLeft,
@@ -5142,6 +5144,8 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
             entries.extend([
                 (GitUp, "Git", "↑ / k", "Previous commit/session"),
                 (GitDown, "Git", "↓ / j", "Next commit/session"),
+                (GitPreviousMerge, "Git", "Ctrl+Up", "Previous merge commit"),
+                (GitNextMerge, "Git", "Ctrl+Down", "Next merge commit"),
                 (GitLeft, "Git", "← / h", "Scroll left"),
                 (GitRight, "Git", "l", "Scroll right"),
                 (GitPageUp, "Git", "PageUp", "Previous page"),
@@ -5156,7 +5160,16 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
         entries.retain(|entry| {
             !matches!(
                 entry.0,
-                GitUp | GitDown | GitLeft | GitRight | GitPageUp | GitPageDown | GitHome | GitEnd
+                GitUp
+                    | GitDown
+                    | GitPreviousMerge
+                    | GitNextMerge
+                    | GitLeft
+                    | GitRight
+                    | GitPageUp
+                    | GitPageDown
+                    | GitHome
+                    | GitEnd
             )
         });
         let actions: &[(KeyCode, &str, &str)] = if let Some(pane) = &view.working_changes {
@@ -10112,6 +10125,16 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
             KeyCode::Char('m') if detached_git_session(browser, view) => Command::Relink,
             KeyCode::Char('i') if selected_git_session(browser, view).is_some() => Command::Info,
             KeyCode::Char('i') => Command::CommitInfo,
+            KeyCode::Up | KeyCode::Down if key.modifiers == KeyModifiers::CONTROL => {
+                if view.git_details_focused {
+                    return Action::Continue;
+                }
+                if key.code == KeyCode::Up {
+                    Command::GitPreviousMerge
+                } else {
+                    Command::GitNextMerge
+                }
+            }
             KeyCode::Up | KeyCode::Char('k') => Command::GitUp,
             KeyCode::Down | KeyCode::Char('j') => Command::GitDown,
             KeyCode::Left | KeyCode::Char('h') => Command::GitLeft,
@@ -10219,6 +10242,8 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
                 | Command::CommitInfo
                 | Command::GitUp
                 | Command::GitDown
+                | Command::GitPreviousMerge
+                | Command::GitNextMerge
                 | Command::GitPageUp
                 | Command::GitPageDown
                 | Command::GitHome
@@ -10406,6 +10431,11 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
         Command::GitFollow => {
             view.git_sessions.borrow_mut().follow();
             view.history.follow();
+        }
+        Command::GitPreviousMerge | Command::GitNextMerge => {
+            let mut presentation = view.git_sessions.borrow_mut();
+            presentation.sync_with_retained(browser, &view.history, view.stop_rows.sessions());
+            presentation.jump_to_merge(command == Command::GitNextMerge, &mut view.history);
         }
         Command::GitUp
         | Command::GitDown
@@ -11346,6 +11376,9 @@ pub async fn run_with_browser_settings(
             {
                 let mut presentation = view.git_sessions.borrow_mut();
                 presentation.sync_with_retained(&browser, &view.history, view.stop_rows.sessions());
+                let in_history = view.drawer_open && view.git_focus && !view.git_details_focused
+                    && !view.modal_open() && history_area.is_some();
+                presentation.continue_merge_jump(&mut view.history, in_history);
                 presentation.sync_history_anchor(&mut view.history);
                 if let Some(key) = &view.transferred_workspace.git_row
                     && presentation.select_key(key, &mut view.history) {
@@ -17854,6 +17887,50 @@ mod cleanup_tests {
         assert_eq!(view.search_control, 0);
         execute_command(Command::BackgroundTerminal, &mut browser, &mut view);
         assert_eq!(view.search_control, 0);
+    }
+
+    #[tokio::test]
+    async fn git_ctrl_arrows_skip_sessions_and_select_only_merge_commits() {
+        use crate::git_sessions::{
+            Selection,
+            tests::{add_session, fixture},
+        };
+        let (mut browser, mut history) = fixture().await;
+        history.rows[0].parents.push("second-parent".into());
+        let child = add_session(
+            &mut browser,
+            "Session at merge",
+            "/repo",
+            "/repo",
+            "/repo/.git",
+            RuntimeStatus::Idle,
+            1,
+        );
+        select_git_fixture(&mut browser, "/repo/.git");
+        let mut view = selected_workspace_view(&browser, 2);
+        view.history = history;
+        let mut graph = view.git_sessions.borrow_mut();
+        graph.sync(&browser, &view.history);
+        assert!(graph.select_key(&Selection::Session(child.clone()), &mut view.history));
+        drop(graph);
+        let up = KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL);
+        let down = KeyEvent::new(KeyCode::Down, KeyModifiers::CONTROL);
+        handle_key(&mut browser, &mut view, down);
+        assert_eq!(
+            view.git_sessions.borrow().session().unwrap().session.key,
+            child
+        );
+        handle_key(&mut browser, &mut view, up);
+        assert!(view.git_sessions.borrow().session().is_none());
+        assert_eq!(
+            view.history.rows[view.history.selected].oid.as_deref(),
+            Some("head")
+        );
+        press(&mut browser, &mut view, KeyCode::Down);
+        assert_eq!(
+            view.git_sessions.borrow().session().unwrap().session.key,
+            child
+        );
     }
 
     #[tokio::test]

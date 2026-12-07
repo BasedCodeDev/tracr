@@ -315,10 +315,15 @@ impl History {
         row.oid.is_some()
             && row.oid.as_ref() == self.head.as_ref().and_then(|head| head.oid.as_ref())
     }
+    fn viewport_wants_more(&self) -> bool {
+        self.viewport_end == Some(self.limit) && !self.exhausted && self.error.is_none()
+    }
     pub fn needs_poll(&self) -> bool {
-        self.build
-            .as_ref()
-            .is_some_and(|task| task.handle.is_finished())
+        (self.active && !self.loading() && self.viewport_wants_more())
+            || self
+                .build
+                .as_ref()
+                .is_some_and(|task| task.handle.is_finished())
             || self
                 .head_task
                 .as_ref()
@@ -1131,11 +1136,9 @@ impl History {
                 && self.selectable.len() - self.selectable.partition_point(|i| *i <= self.selected)
                     < self.page.get();
         }
-        let viewport_wants_more =
-            self.viewport_end == Some(self.limit) && !self.exhausted && self.error.is_none();
         if self.task.is_none()
             && self.build.is_none()
-            && (self.refresh || self.extend || seek || viewport_wants_more)
+            && (self.refresh || self.extend || seek || self.viewport_wants_more())
         {
             if let Some(path) = self.path.clone() {
                 let limit = if self.refresh {
@@ -1527,6 +1530,45 @@ mod tests {
             h.rows[h.selected].stash.as_ref().unwrap().selectors,
             ["stash@{0}"]
         );
+    }
+
+    #[tokio::test]
+    async fn merge_jump_loads_older_pages_until_a_merge_or_the_end() {
+        use crate::{browser::Browser, git_sessions::Presentation};
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut history = History::with_backend(Arc::new(Controlled(tx)));
+        let browser = Browser::new(vec![]);
+        let mut graph = Presentation::default();
+        let mut records = rows(305);
+        for i in [5, 272] {
+            records[i].parents.push(format!("{:040x}", i + 2));
+        }
+        for limit in [128, 256, 512] {
+            tick(&mut history).await;
+            let (requested, reply) = rx.try_recv().unwrap();
+            assert_eq!(requested, limit);
+            reply
+                .send(Ok(records[..limit.min(records.len())].to_vec()))
+                .unwrap();
+            finish(&mut history).await;
+            graph.sync(&browser, &history);
+            if limit == 128 {
+                graph.jump_to_merge(true, &mut history);
+                assert_eq!(history.rows[history.selected].subject, "commit 5");
+                graph.jump_to_merge(true, &mut history);
+            } else {
+                graph.continue_merge_jump(&mut history, true);
+            }
+            if limit < 512 {
+                assert!(history.needs_poll());
+                assert_eq!(history.rows[history.selected].subject, "commit 5");
+            }
+        }
+        assert_eq!(history.rows[history.selected].subject, "commit 272");
+        graph.jump_to_merge(true, &mut history);
+        assert_eq!(history.rows[history.selected].subject, "commit 272");
+        graph.jump_to_merge(false, &mut history);
+        assert_eq!(history.rows[history.selected].subject, "commit 5");
     }
 
     #[tokio::test]
