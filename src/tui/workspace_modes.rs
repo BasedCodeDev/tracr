@@ -313,6 +313,16 @@ mod tests {
         let mut workspace = Workspace::for_test(root.clone(), Some(root.join(".git")));
         workspace.selected_path = root.join("nested");
         view.workspace.active = Some(workspace);
+        view.workspace_keyboard.alt_down = 0;
+        assert!(
+            header(100, &browser, &view)
+                .starts_with("╭─[  Projects  ]─[  Sessions  ]─[    Git     ]─")
+        );
+        view.workspace_keyboard.alt_down = 1;
+        assert!(
+            header(100, &browser, &view)
+                .starts_with("╭─[Projects [1]]─[Sessions [2]]─[  Git [3]   ]─")
+        );
         for tab in [1, 2] {
             view.show_workspace_tab(tab);
             assert!(header(100, &browser, &view).ends_with("/very/long/path/to/a/workspace/root╮"));

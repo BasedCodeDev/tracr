@@ -297,7 +297,7 @@ class Terminal:
         labels = {'Projects': ('Projects', 'Proj', 'P'), 'Sessions': ('Sessions', 'Sess', 'S'),
                   'Git': ('Git', 'G')}
         for label in labels[tab]:
-            match = re.search(r'(?<=[╭─])' + label + r'(?=[ ─\[])', line)
+            match = re.search(r'(?<=[╭─])\[ *' + label + r' *(?:\[\d\] *)?\]', line)
             if match:
                 return match.start()
         return None

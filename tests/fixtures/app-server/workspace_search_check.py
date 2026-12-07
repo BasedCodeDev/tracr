@@ -44,13 +44,23 @@ def check_hints(terminal, tabs):
     for number in range(1, 4):
         hint = f'[{number}]'
         if number <= len(tabs):
-            col = positions[number - 1] + len(tabs[number - 1])
+            col = after.index(tabs[number - 1], positions[number - 1]) + len(tabs[number - 1])
             assert after[col:col + 4].strip() == hint, after
             assert terminal.tab_column(after, tabs[number - 1]) == positions[number - 1]
         else:
             assert hint not in after, after
     terminal.send(b'\x1b[57443;3:3u')  # Release.
     terminal.wait(lambda: terminal.workspace_header() == (row, before))
+
+
+def check_header_path(terminal, last_tab, path):
+    _, line = terminal.workspace_header()
+    start = line.index(']', terminal.tab_column(line, last_tab)) + 2
+    field = line[start:line.rindex('╮')]
+    path = str(path)
+    expected = path if len(path) <= len(field) else '…' + path[len(path) - len(field) + 1:]
+    assert field.endswith(expected), line
+    return expected
 
 
 def expect_recovery(terminal, pane):
@@ -128,11 +138,10 @@ with tempfile.TemporaryDirectory(prefix='tracr-workspace-') as directory:
                         if '╰' in line and '? Actions' in line)
         actions = actions_position()
         check_hints(t, ['Projects', 'Sessions', 'Git'])
-        assert t.workspace_header()[1].rstrip().endswith(str(repo) + '╮')
+        check_header_path(t, 'Git', repo)
         t.resize(38, 58)
         t.expect_focus('Sessions')
-        header = t.workspace_header()[1].rstrip()
-        assert header.endswith('/orchard╮') and '…' in header and 'Sessions' in header, header
+        assert check_header_path(t, 'Git', repo).startswith('…')
         t.resize(38, 180)
         t.send(b'\x04')
         t.expect('[ ] Deep search')

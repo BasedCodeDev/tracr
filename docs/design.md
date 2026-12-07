@@ -23,7 +23,7 @@ The `.aiproj/project` marker records agent-project setup. On an explicit open wh
 
 Projects, Sessions, and Git share one centered border. The tabs sit on the top-left edge. Projects is always available. Opening a workspace adds Sessions, and opening a Git workspace also adds Git. Activity has its own quick-launch view.
 
-The active tab has a cyan background. Holding Alt reveals `[1]`, `[2]`, and `[3]` beside the available tab labels. Each tab reserves room for its number so its label and click target stay in place.
+Tab labels are centered in equal-width square brackets. The active tab has a cyan background. Holding Alt reveals `[1]`, `[2]`, and `[3]` beside the available tab labels. Each tab reserves room for its number so its brackets and click target stay in place.
 
 The top-right edge shows the highlighted folder path in Projects and the open workspace root in Sessions and Git. On narrow terminals, tabs take priority and the path shortens from the left. Content fills the area inside the border. The Projects filter shows its current query, and Git keeps its history/details divider and focus indicators. Actions occupies a consistent position on the bottom edge, which also carries status messages when needed.
 

@@ -148,7 +148,7 @@ async fn layouts_render_normal_narrow_and_tiny_and_search_keys_are_text() {
             assert!(
                 screen_lines(&terminal)
                     .iter()
-                    .any(|row| row.contains("╭Projects"))
+                    .any(|row| row.contains("╭─[  Projects  ]"))
             );
         }
     }
@@ -2019,7 +2019,10 @@ async fn folder_names_use_the_available_width() {
         terminal.backend_mut().resize(width, height);
         terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
         let lines = screen_lines(&terminal);
-        let heading = lines.iter().find(|row| row.contains("╭Projects")).unwrap();
+        let heading = lines
+            .iter()
+            .find(|row| row.contains("╭─[  Projects  ]"))
+            .unwrap();
         let right = heading.chars().position(|c| c == '╮').unwrap();
         let (y, selected) = lines
             .iter()
@@ -2083,7 +2086,7 @@ async fn workspace_session_content_stays_inside_the_modal() {
                 .draw(|frame| draw(frame, &browser, &workspace_view(1)))
                 .unwrap();
             let rows = screen_lines(&terminal);
-            assert!(rows.iter().any(|row| row.contains("╭Projects")));
+            assert!(rows.iter().any(|row| row.contains("╭─[  Projects  ]")));
             assert_eq!(
                 rows.iter().any(|row| row.contains("Long session title")),
                 !empty

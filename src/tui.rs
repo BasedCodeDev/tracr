@@ -2818,43 +2818,35 @@ fn draw_workspace_tabs(
     let available = [true, view.workspace.active.is_some(), view.can_open_git()];
     let visible = available.iter().filter(|v| **v).count() as u16;
     let gaps = visible.saturating_sub(1);
-    let label_sets = [
-        ["Projects", "Sessions", "Git"],
-        ["Proj", "Sess", "Git"],
-        ["P", "S", "G"],
+    let layouts = [
+        (["Projects", "Sessions", "Git"], 12),
+        (["Proj", "Sess", "Git"], 8),
+        (["P", "S", "G"], 5),
+        (["P", "S", "G"], 1),
     ];
-    let (labels, hint_width) = label_sets
+    let (labels, inner_width) = layouts
         .into_iter()
-        .find_map(|labels| {
-            let text_width: u16 = labels
-                .iter()
-                .zip(available)
-                .filter(|(_, show)| *show)
-                .map(|(label, _)| label.len() as u16)
-                .sum();
-            [4, 3]
-                .into_iter()
-                .find(|width| text_width + visible * width + gaps <= area.width)
-                .map(|width| (labels, width))
-        })
-        .unwrap_or((["P", "S", "G"], 0));
-    let mut x = area.x;
+        .find(|(_, width)| visible * (width + 2) + gaps <= area.width)
+        .unwrap_or((["P", "S", "G"], 1));
+    let field_width = inner_width + 2;
+    let required = visible * field_width + gaps;
+    let mut x = area.x + u16::from(area.width > required);
     let right = area.right();
     for (tab, label) in labels.into_iter().enumerate() {
-        if !available[tab] {
+        if !available[tab] || (required > area.width && tab != view.context()) {
             continue;
         }
-        let width = right.saturating_sub(x).min(label.len() as u16 + hint_width);
-        if width == 0 {
-            break;
-        }
-        let field = Rect::new(x, area.y, width, 1);
-        let hint = if view.show_tab_hints() && hint_width >= 3 {
-            format!("[{}]", tab + 1)
+        let field = Rect::new(x, area.y, field_width, 1);
+        let label = if view.show_tab_hints() {
+            if inner_width == 1 {
+                (tab + 1).to_string()
+            } else {
+                format!("{label} [{}]", tab + 1)
+            }
         } else {
-            String::new()
+            label.to_owned()
         };
-        let text = format!("{label}{hint:>width$}", width = usize::from(hint_width));
+        let text = format!("[{label:^width$}]", width = usize::from(inner_width));
         let style = if tab == view.context() {
             Style::default().fg(Color::Black).bg(Color::Cyan)
         } else {
@@ -17826,7 +17818,12 @@ mod cleanup_tests {
                     .map(|line| line.iter().map(|cell| cell.symbol()).collect())
                     .collect();
                 let header = &screen[workspace_shell_rect(buf.area).y as usize];
-                for (index, label) in ["Projects", "Sessions", "Git"].iter().enumerate() {
+                let labels = if width == 40 {
+                    ["Proj", "Sess", "Git"]
+                } else {
+                    ["Projects", "Sessions", "Git"]
+                };
+                for (index, label) in labels.iter().enumerate() {
                     assert!(header.contains(label));
                     assert_eq!(
                         header.contains(&format!("{label} [{}]", index + 1)),

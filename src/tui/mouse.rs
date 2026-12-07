@@ -1210,7 +1210,7 @@ mod tests {
             let git = target(&collapsed, 2);
             assert_eq!((search.x, search.y), (selector.right() + 1, selector.y));
             let shell = super::super::workspace_shell_rect(display.backend().buffer().area);
-            assert_eq!((selector.x, selector.y), (shell.x + 1, shell.y));
+            assert_eq!((selector.x, selector.y), (shell.x + 2, shell.y));
             assert!(git.right() < shell.right() && search.right() < git.x);
             let before = display.backend().buffer().clone();
             view.workspace_keyboard.alt_down = 1;

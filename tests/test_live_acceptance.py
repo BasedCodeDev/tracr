@@ -182,7 +182,7 @@ class SimulatedFlowTests(unittest.TestCase):
             executable = Path(temp)/'codex'
             executable.write_bytes(b'fake executable fingerprint')
             cwd = str(home/'old')
-            header = f'╭Projects    ─Sessions    ─Git    ─{cwd}╮'
+            header = f'╭─[  Projects  ]─[  Sessions  ]─[    Git     ]─{cwd}╮'
             browser = f'{header} ? Actions ID: abc Folder: {cwd} Resume: Enter'
             class FakeTerminal:
                 def __init__(self, *args):
