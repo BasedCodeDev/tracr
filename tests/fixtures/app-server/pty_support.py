@@ -72,8 +72,11 @@ def stop_terminal_host():
             os.close(fd)
 
 
+MODE_ALIASES = {'Folders': 'Open Workspace', 'Search': 'Sessions'}
+
+
 class Terminal:
-    def __init__(self, command, env=None, *, start_tab='Search', keep_project_prompt=False,
+    def __init__(self, command, env=None, *, start_tab='Sessions', keep_project_prompt=False,
                  size=(80, 240)):
         self.state = tempfile.TemporaryDirectory(prefix='tracr-pty-state-')
         self.master, self.slave = pty.openpty()
@@ -89,16 +92,14 @@ class Terminal:
         self._startup_frame_pending = not keep_project_prompt
         self._auto_dismiss_project_prompt = not keep_project_prompt
         self._dismissing_project_prompt = False
-        # Fixtures select their starting pane through the UI. Startup tests use None.
         if start_tab:
+            target = MODE_ALIASES.get(start_tab, start_tab)
             self.expect('╭ Workspace')
-            if start_tab == 'Search':
-                self.send(b'\x02')
-            elif start_tab == 'Folders':
-                self.send(b'\x1b1')
+            if target == 'Sessions' and '┏Open Workspace' in self.text():
+                self.confirm_workspace()
             else:
-                raise ValueError(start_tab)
-            self.expect_focus(start_tab)
+                self.workspace_tab(target)
+
     def resize(self, rows, cols):
         changed = getattr(self, 'dimensions', None) != (rows, cols)
         self.dimensions = (rows, cols)
@@ -190,9 +191,8 @@ class Terminal:
                     if self._startup_frame_pending and '╭ Workspace' in screen:
                         self._startup_frame_pending = False
                     visible = 'Create agent project?' in screen
-                    if visible and self._auto_dismiss_project_prompt:
+                    if visible and self._auto_dismiss_project_prompt and not self._dismissing_project_prompt:
                         self._startup_frame_pending = False
-                        self._auto_dismiss_project_prompt = False
                         self._dismissing_project_prompt = True
                         self.send(b'\x1b')
                     elif self._dismissing_project_prompt and not visible:
@@ -203,7 +203,7 @@ class Terminal:
         self.wait(lambda: text in self.text())
     def drawer_focused(self):
         text = self.text()
-        return "┏Folders" in text or "┏Git Worktrees" in text or "┏Git━" in text
+        return "┏Open Workspace" in text or "┏Sessions" in text or "┏Git Worktrees" in text
     def activity_items(self):
         self.text()
         rows, cols = self.dimensions
@@ -229,35 +229,51 @@ class Terminal:
         offset = next(i for i, row in enumerate(sessions()) if title in row)
         self.send(b'\x1b[B' * offset)
         self.wait(lambda: any('> ' in row and title in row for row in self.activity_items()))
+    def confirm_workspace(self):
+        self.expect_focus('Open Workspace')
+        self.send(b'\r')
+        self.expect_focus('Sessions')
+
     def workspace_tab(self, tab):
         self.expect('╭ Workspace')
-        if tab == 'Folders':
-            # Clicking the folder disclosure twice collapses it back to Search.
-            self.send(b'\x1b1')
-            self.expect_focus('Folders')
-            return
+        tab = MODE_ALIASES.get(tab, tab)
         pane = 'Git Worktrees' if tab == 'Git' else tab
+        if self.mode_focused(pane):
+            return
+        if tab == 'Open Workspace':
+            self.send(b'\x1b1')
+            self.expect_focus(pane)
+            return
+
         retry_at = 0
         def select():
             nonlocal retry_at
-            screen = self.text()
-            if '┏' + pane in screen:
+            if self.mode_focused(pane):
                 return True
-            # Git discovery may enable its fixed tab after the first frame.
-            if time.monotonic() >= retry_at:
-                for row in range(self.dimensions[0]):
-                    line = ''.join(self.cells.get((row, col), ' ') for col in range(self.dimensions[1]))
-                    if 'Search' in line and 'Git' in line:
-                        col = line.index(tab) + 1
-                        self.send(f'\x1b[<0;{col};{row + 1}M\x1b[<0;{col};{row + 1}m'.encode())
-                        retry_at = time.monotonic() + .3
-                        break
+            if time.monotonic() < retry_at:
+                return False
+            self.text()
+            for row in range(self.dimensions[0]):
+                line = ''.join(self.cells.get((row, col), ' ') for col in range(self.dimensions[1]))
+                if 'Open Workspace' in line and 'Sessions' in line:
+                    if tab == 'Git' and 'Git' not in line:
+                        return False
+                    col = line.index(tab) + 1
+                    self.send(f'\x1b[<0;{col};{row + 1}M\x1b[<0;{col};{row + 1}m'.encode())
+                    retry_at = time.monotonic() + .3
+                    break
             return False
         self.wait(select)
 
+    def mode_focused(self, pane):
+        pane = next((new + pane[len(old):] for old, new in MODE_ALIASES.items()
+                     if pane == old or pane.startswith(old + ' ·')), pane)
+        return '┏' + pane in self.text()
+
     def expect_focus(self, pane):
         # Later cursor positioning can follow the frame that drew the focused border.
-        self.expect('┏' + pane)
+        self.wait(lambda: self.mode_focused(pane))
+
     def expect_action(self, label, present=True):
         self.send(b'?')
         self.expect('Search:')

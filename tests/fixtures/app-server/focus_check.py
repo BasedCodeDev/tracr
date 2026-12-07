@@ -26,7 +26,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-folder-focus-') as directory:
     terminal = Terminal(args+[str(listed)], env)
     try:
         terminal.inspect('ID: first')
-        terminal.expect('Folder search')
+        terminal.expect_focus('Sessions')
         terminal.expect(str(listed))
         terminal.send(b'\r')
         terminal.expect('FAKE CODING SESSION')
@@ -36,7 +36,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-folder-focus-') as directory:
         terminal.send(b'\x1b`')
         terminal.expect('╭ Workspace')
         terminal.send(b'\x02')
-        terminal.expect('Folder search')
+        terminal.expect_focus('Sessions')
         assert json.loads(report.read_text()) == original
         terminal.send(b'\x1b`x')
         terminal.expect('Task exited')
@@ -47,7 +47,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-folder-focus-') as directory:
     for path in (outside, listed):
         terminal = Terminal(args + [str(path)], env)
         try:
-            terminal.expect('Folder search')
+            terminal.expect_focus('Sessions')
             terminal.expect(str(path))
             if path == outside:
                 terminal.expect('No matching sessions')
@@ -58,11 +58,11 @@ with tempfile.TemporaryDirectory(prefix='tracr-folder-focus-') as directory:
         finally:
             terminal.close()
     # Tree zoom is stored per launch folder, independently of the selected Search result.
-    terminal = Terminal(args + [str(outside)], env, start_tab='Folders')
+    terminal = Terminal(args + [str(outside)], env, start_tab='Open Workspace')
     try:
-        terminal.expect_focus('Folders · Type to filter')
+        terminal.expect_focus('Open Workspace · Type to filter')
         terminal.action('Zoom into selected folder')
-        terminal.expect_focus('Folders · ' + str(outside))
+        terminal.expect_focus('Open Workspace · ' + str(outside))
         terminal.finish()
     finally:
         terminal.close()
@@ -71,9 +71,9 @@ with tempfile.TemporaryDirectory(prefix='tracr-folder-focus-') as directory:
         for path, zoomed in [(listed, False), (outside, True), (listed, False)]:
             with chdir(path):
                 terminal = Terminal(args + ([str(path)] if explicit else []), env,
-                                    start_tab='Folders')
+                                    start_tab='Open Workspace')
                 try:
-                    terminal.expect_focus('Folders · ' + (str(path) if zoomed else 'Type to filter'))
+                    terminal.expect_focus('Open Workspace · ' + (str(path) if zoomed else 'Type to filter'))
                     if zoomed:
                         terminal.expect(str(path))
                     terminal.finish()

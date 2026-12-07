@@ -56,9 +56,9 @@ with tempfile.TemporaryDirectory(prefix='tracr-pointer-') as directory:
     config = home / 'config.toml'
     config.write_text('')
     t = Terminal([binary, '--config', str(config), '--codex-home', str(home),
-                  '--codex-bin', str(fake), str(project)], env, start_tab='Folders')
+                  '--codex-bin', str(fake), str(project)], env, start_tab='Open Workspace')
     try:
-        t.expect_focus('Folders')
+        t.expect_focus('Open Workspace')
         t.workspace_tab('Git')
         click(t, 'Mouse fixture commit', button=2)
         click(t, 'Commit information')
@@ -97,20 +97,20 @@ with tempfile.TemporaryDirectory(prefix='tracr-pointer-') as directory:
         t.send(b'z')
         t.wait(lambda: 'z Exit zoom' not in t.text())
         t.workspace_tab('Search')
-        t.expect('Folder search')
+        t.expect_focus('Sessions')
         click(t, '? Actions')
         t.expect('Actions & shortcuts')
         t.send(b'search sess')
         t.expect('Search: search sess')
         click(t, 'Search sessions')
-        t.expect('Folder search')
+        t.expect_focus('Sessions')
         t.send(b'Task')
         t.expect('Task first')
         click(t, 'Task second', count=2)
         t.wait(lambda: 'COMPOSER' in t.text() and '╭ Workspace' not in t.text())
         assert json.loads((home / 'launch.json').read_text())['args'][-1] == 'second'
         t.send(b'\x02')
-        t.expect('Folder search')
+        t.expect_focus('Sessions')
         t.send(b'/\x15second\r')
         t.wait(lambda: 'COMPOSER' in t.text() and '╭ Workspace' not in t.text())
         assert len(list(home.glob('launch-*.json'))) == 1

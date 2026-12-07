@@ -152,7 +152,9 @@ impl View {
             if !self.drawer_open {
                 // Let a suspended workspace dialog keep ownership when reopening.
                 self.select_dialog_area(true);
-                let has_dialog = self.modal_open() || self.checkout_modal().is_some();
+                self.drawer_open = true;
+                let has_dialog = !self.workspace_has_input();
+                self.drawer_open = false;
                 self.select_dialog_area(false);
                 if has_dialog {
                     self.toggle_drawer();
@@ -195,6 +197,26 @@ impl View {
 mod tests {
     use super::*;
     use crate::terminal_input::Key;
+
+    #[test]
+    fn direct_shortcut_resumes_a_suspended_workspace_dialog() {
+        let mut browser = Browser::new(vec![]);
+        let mut view = selected_workspace_view(&browser, 1);
+        view.terminals.get_mut().active = Some(7);
+        view.error_dialog = Some(crate::error_dialog::ErrorDialog::information(
+            "Workspace result",
+            "Review the result",
+        ));
+        view.toggle_drawer();
+        assert!(!view.drawer_open);
+        assert!(view.error_dialog.is_none());
+
+        let chooser = KeyEvent::new(KeyCode::Char('1'), KeyModifiers::ALT | KeyModifiers::SHIFT);
+        assert!(view.workspace_mode_key(&mut browser, chooser));
+        assert!(view.drawer_open);
+        assert_eq!(view.context(), 1);
+        assert!(matches!(view.workflow_modal(), Some(Modal::Error(_))));
+    }
 
     #[test]
     fn mode_shortcuts_normalize_rich_and_legacy_keys() {

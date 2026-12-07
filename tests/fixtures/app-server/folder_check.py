@@ -45,34 +45,32 @@ with tempfile.TemporaryDirectory(prefix='tracr-folder-') as tmp:
                                  cwd=root, stdin=slave, stdout=slave, stderr=slave,
                                  preexec_fn=setup, env={**os.environ, 'TERM':'xterm-256color',
                                                         'XDG_RUNTIME_DIR': terminal_runtime(),
-                                                        'CARGO_NET_OFFLINE':'true'})
+                                                        'CARGO_NET_OFFLINE':'true', 'GIT_CEILING_DIRECTORIES': str(root.parent)})
         output = bytearray()
         screen = Terminal.__new__(Terminal)
         screen.output = output
         try:
             deadline = time.monotonic() + 20
-            markers = ('DIRECTMATCH', 'CHILDMATCH') if path == '.' else ('No matching sessions',)
-            opened_sessions = False
-            while not opened_sessions or any(marker not in screen.text() for marker in markers) or 'Folder search' not in screen.text():
-                if not opened_sessions and '╭ Workspace' in screen.text():
-                    os.write(master, b'\x02')
-                    opened_sessions = True
+            markers = ('┏Sessions', 'DIRECTMATCH') if path == '.' else ('┏Open Workspace', 'Folder not found')
+            while any(marker not in screen.text() for marker in markers):
                 assert child.poll() is None, screen.text()[-1500:]
                 assert time.monotonic() < deadline, screen.text()[-1500:]
                 if select.select([master], [], [], .1)[0]:
                     output.extend(os.read(master, 65536))
-            assert 'SIBLINGEXCLUDED' not in screen.text()
+            if path == '.':
+                assert 'CHILDMATCH' not in screen.text()
+                assert 'SIBLINGEXCLUDED' not in screen.text()
             if path == '.':
                 assert b'DIRECTMATCH' in output
             # Enter on fixtures must display the browse-only reason, proving session focus.
-            os.write(master, b'\r')
             if path == '.':
+                os.write(master, b'\r')
                 deadline = time.monotonic() + 10
                 while 'fixture data is browse-only' not in screen.text():
                     assert time.monotonic() < deadline, bytes(output[-2000:])
                     if select.select([master], [], [], .05)[0]:
                         output.extend(os.read(master, 65536))
-            os.write(master, b'q')
+            os.write(master, b'\x03')
             child.wait(timeout=10)
             assert child.returncode == 0
             assert termios.tcgetattr(slave) == original
