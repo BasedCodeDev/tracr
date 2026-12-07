@@ -17,7 +17,7 @@ if sys.argv[1:2] == ['resume']:
 
     tid = sys.argv[-1]
     root_id = settings.get('session_id', 'session')
-    assert settings.get('managed') and (tid == root_id or tid in settings['members']), sys.argv
+    assert (settings.get('managed') or settings.get('hosted_client')) and (tid == root_id or tid in settings['members']), sys.argv
     suffix = '' if tid == root_id else '-' + tid
 
     def detach(_signal, _frame):
@@ -177,14 +177,14 @@ if sys.argv[1:]==['app-server','proxy']:
                 save_settings(settings)
                 result={} if mode=='malformed' else {'terminated':mode!='false_removed'}
             elif method == 'thread/settings/update':
-                assert params['threadId'] == 'session' and settings['loaded']
+                assert params['threadId'] == settings.get('session_id', 'session') and settings['loaded']
                 settings['cwd'] = params['cwd']
                 save_settings(settings)
                 result = {}
             elif method == 'thread/resume' and 'config' not in params:
-                assert params == {'threadId': 'session', 'excludeTurns': True} and settings['loaded']
+                assert params == {'threadId': settings.get('session_id', 'session'), 'excludeTurns': True} and settings['loaded']
                 cwd = settings['cwd']
-                thread = dict(id='session', createdAt=100, cwd=cwd, path=str(home/'sessions/fixture.jsonl'),
+                thread = dict(id=tid, createdAt=100, cwd=cwd, path=str(home/'sessions/fixture.jsonl'),
                               source='cli', historyMode='legacy', canAcceptDirectInput=True,
                               environments=[dict(environmentId='local', cwd=cwd, runtimeWorkspaceRoots=[cwd])])
                 result = dict(thread=thread, cwd=cwd, runtimeWorkspaceRoots=[cwd], model='probe',

@@ -8414,9 +8414,23 @@ fn relink_unavailable(browser: &Browser) -> Option<String> {
 }
 
 fn relink_session(browser: &Browser, view: &View) -> Result<crate::domain::SessionSummary, String> {
-    let session = match view.context() {
-        1 => selected_saved_row(browser, view).ok_or("Select a session first.")?,
-        _ => selected_session_details(browser, view)?,
+    let session = if view.context() == 1 && view.drawer_open && view.editing {
+        let rows = search_rows(browser, view);
+        let terminals = workspace_terminals(browser, view, &rows);
+        let index = search_index(view, &rows, &terminals).ok_or("Select a session first.")?;
+        if let Some(row) = rows.get(index) {
+            row.clone()
+        } else {
+            terminals
+                .get(index - rows.len())
+                .and_then(|terminal| terminal.key.as_ref())
+                .and_then(|key| session_details(browser, key))
+                .ok_or("Waiting for Codex to identify this session.")?
+        }
+    } else if view.context() == 1 && view.selected_session_terminal(browser).is_none() {
+        selected_saved_row(browser, view).ok_or("Select a session first.")?
+    } else {
+        selected_session_details(browser, view)?
     };
     if let Some(reason) = relink_blocker(browser, &session) {
         return Err(reason);
@@ -10251,10 +10265,7 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
         return Action::Continue;
     }
     if view.context() == 1
-        && matches!(
-            command,
-            Command::Relink | Command::ArchiveSession | Command::DeleteSession
-        )
+        && matches!(command, Command::ArchiveSession | Command::DeleteSession)
         && view.selected_session_terminal(browser).is_some()
     {
         return Action::Continue;
