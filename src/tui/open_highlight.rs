@@ -359,13 +359,21 @@ mod tests {
                 display
                     .draw(|frame| crate::tui::draw(frame, &browser, view))
                     .unwrap();
-                let marker = display
-                    .backend()
-                    .buffer()
-                    .content
-                    .iter()
-                    .find(|c| c.symbol() == "▣")
+                let buffer = display.backend().buffer();
+                let mut rows = buffer.content.chunks(usize::from(buffer.area.width));
+                let row = rows
+                    .clone()
+                    .find(|row| row.iter().any(|c| c.symbol() == "▣"))
                     .unwrap();
+                assert_eq!(row.iter().any(|c| c.symbol() == ">"), control == 4);
+                assert_eq!(
+                    rows.any(|row| {
+                        let text = row.iter().map(|c| c.symbol()).collect::<String>();
+                        text.contains("Search: ▏")
+                    }),
+                    control == 0
+                );
+                let marker = row.iter().find(|c| c.symbol() == "▣").unwrap();
                 assert_ne!(marker.bg, Color::Reset);
                 assert_eq!(marker.bg == selected_bg, control == 4);
                 assert_eq!(view.open_highlight.deadline.get().is_some(), sweeping);

@@ -951,6 +951,7 @@ pub(super) mod tests {
                 view.terminals.get_mut().poll();
                 for surface in ["Sessions", "Search"] {
                     view.show_workspace_tab(usize::from(surface == "Search"));
+                    view.search_control = 4;
                     let mut display =
                         ratatui::Terminal::new(ratatui::backend::TestBackend::new(88, 24)).unwrap();
                     display

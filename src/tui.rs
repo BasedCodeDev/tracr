@@ -6253,17 +6253,16 @@ fn sessions_search_controls(frame: &mut Frame<'_>, area: Rect, browser: &Browser
     ));
     line.spans
         .extend(graph_viewport(vec![Span::raw(query)], offset, width).spans);
+    // Keep the caret inside the field while animated rows repaint elsewhere.
+    if focused && width > 0 {
+        line.spans
+            .push(Span::styled("▏", Style::default().fg(Color::Cyan)));
+    }
     frame.render_widget(line, field);
     crate::modal::control(
         field,
         crate::modal::Control::Field(0, view.search_query.len()),
     );
-    if focused && !field.is_empty() {
-        frame.set_cursor_position((
-            field.x + label.len() as u16 + length.min(width.saturating_sub(1)) as u16,
-            field.y,
-        ));
-    }
     let style = if view.search_control == 3 {
         Style::default().fg(Color::Black).bg(Color::Cyan)
     } else {
@@ -6717,6 +6716,7 @@ fn draw_search_body(
     };
     frame.render_widget(result_block, results_area);
     let selection_hidden = workspace && view.search_control != 4;
+    let symbol = if selection_hidden { "  " } else { "> " };
     let highlight = if selection_hidden {
         Style::default()
     } else {
@@ -6727,7 +6727,7 @@ fn draw_search_body(
     };
     if !hits.manual_list(
         frame,
-        mouse::ListViewport::new(body, track, surface),
+        mouse::ListViewport::new(body, track, surface).with_symbol(symbol),
         &items,
         index,
         highlight,
@@ -6736,7 +6736,7 @@ fn draw_search_body(
         frame.render_stateful_widget(
             List::new(items)
                 .highlight_style(highlight)
-                .highlight_symbol("> "),
+                .highlight_symbol(symbol),
             body,
             &mut state,
         );
