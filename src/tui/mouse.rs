@@ -636,12 +636,10 @@ impl Router {
                 Some(Action::Continue)
             }
             Some(Target::Actions) if event.kind == Kind::Down(MouseButton::Left) => {
-                if view.drawer_open {
-                    if view.context() == 1 {
-                        view.search_control = 8;
-                    } else if let Some(focus) = view.actions_focus_mut() {
-                        *focus = true;
-                    }
+                if view.drawer_open
+                    && let Some(focus) = view.actions_focus_mut()
+                {
+                    *focus = true;
                 }
                 super::open_help(browser, view);
                 Some(Action::Continue)
@@ -761,11 +759,19 @@ fn dialog_control(target: &Target, browser: &mut Browser, view: &mut View) -> Op
         Help => view.help_control = if button { i + 1 } else { 0 },
         Search => {
             if view.drawer_open && view.context() == 1 && button {
-                view.search_control = i + 6;
+                view.search_control = match control {
+                    Button(_, "New session") => 6,
+                    Button(_, "New worktree") => 7,
+                    _ => return None,
+                };
             } else if matches!(control, DeepSearch) {
                 browser.deep_search = !browser.deep_search;
                 view.search_selected = None;
-                view.search_control = 3;
+                view.search_control = if view.workspace_search_visible() {
+                    0
+                } else {
+                    3
+                };
             } else {
                 view.search_control = if button { i + 1 } else { 0 };
             }
@@ -966,10 +972,18 @@ fn select_target(target: &Target, browser: &mut Browser, view: &mut View) -> boo
             view.selected_session_terminal = None;
         }
         Target::TerminalRow(id)
-            if super::session_terminal_rows(browser, view, &browser.visible())
-                .iter()
-                .any(|t| t.id == *id) =>
+            if if view.workspace_search_visible() {
+                super::workspace_terminals(browser, view, &super::search_rows(browser, view))
+            } else {
+                super::session_terminal_rows(browser, view, &browser.visible())
+            }
+            .iter()
+            .any(|t| t.id == *id) =>
         {
+            if view.workspace_search_visible() {
+                view.search_control = 4;
+                view.search_selected = None;
+            }
             view.session_create_folder = None;
             view.selected_session_terminal = Some(*id)
         }

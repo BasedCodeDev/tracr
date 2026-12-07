@@ -127,7 +127,7 @@ impl View {
         self.message = None;
         self.restore_workspace_location(browser);
         self.project_filter = Default::default();
-        if self.drawer_open {
+        if self.drawer_open && self.workspace.active.is_some() {
             self.toggle_drawer();
         }
     }
@@ -250,7 +250,6 @@ fn finish_open(
     view.workspace.active = Some(resolved);
     browser.open_folder(path);
     view.select_workspace_mode(browser, 1);
-    view.search_control = 4;
     if view.error_dialog.is_none()
         && !creation_sources(browser).is_empty()
         && let Some(target) = view

@@ -1737,6 +1737,7 @@ mod tests {
             assert_eq!(name(shortcut).as_deref(), Some(label));
             for tab in [None, Some(0), Some(1), Some(2)] {
                 let mut view = View::default();
+                super::seed_workspace(&browser, &mut view);
                 view.terminals.get_mut().active = Some(1);
                 if let Some(tab) = tab {
                     view.show_workspace_tab(tab);
@@ -1798,6 +1799,7 @@ mod tests {
     async fn open_sessions_shortcut_respects_event_kind_and_existing_bindings() {
         let (mut browser, _) = crate::git_sessions::tests::fixture().await;
         let mut view = View::default();
+        super::seed_workspace(&browser, &mut view);
         let shortcut = parse(PICKER_KEY).unwrap();
         handle_key(&mut browser, &mut view, shortcut);
         assert!(view.open_sessions.is_some());

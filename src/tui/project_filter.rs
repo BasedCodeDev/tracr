@@ -236,7 +236,7 @@ mod tests {
         assert_eq!(browser.folder, folder);
         assert_eq!(browser.selected, selected);
         assert_eq!(view.mouse_folder_top, Some(1));
-        assert!(!view.drawer_open && !view.project_filter.active());
+        assert!(view.chooser_open() && !view.project_filter.active());
     }
 
     #[test]

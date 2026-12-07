@@ -815,10 +815,7 @@ impl Default for View {
             drawer_git: Default::default(),
             tree_over_git: false,
             dialog_area: Default::default(),
-            hidden_dialogs: AreaDialogs {
-                search_control: 4,
-                ..Default::default()
-            },
+            hidden_dialogs: Default::default(),
             workspace_keyboard: Default::default(),
             layout_mode: Default::default(),
             terminals: Default::default(),
@@ -1367,6 +1364,9 @@ impl View {
             self.transferred_workspace.git_row = None;
         }
         self.editing = self.workspace_sessions;
+        if self.workspace_sessions {
+            self.search_control = 0;
+        }
         self.normalize_focus();
     }
 
@@ -1419,6 +1419,9 @@ impl View {
         self.select_dialog_area(self.drawer_open);
         if self.drawer_open && self.workspace_sessions {
             self.editing = true;
+            if !self.modal_open() {
+                self.search_control = 0;
+            }
         }
         self.normalize_focus();
     }
@@ -5275,6 +5278,19 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
         1 => "Sessions",
         _ => "Git",
     };
+    if view.workspace_search_visible() {
+        for (command, _, shortcut, _) in &mut entries {
+            *shortcut = match command {
+                Quit => "Ctrl-C",
+                PreviousItem => "↑",
+                NextItem => "↓",
+                Search | Refresh | Archives | Create | Recover | Info | Relink | ForkSession
+                | ArchiveSession => "",
+                ReleaseSession => "Delete",
+                _ => *shortcut,
+            };
+        }
+    }
     let mut entries: Vec<_> = entries
         .into_iter()
         .map(|(command, section, shortcut, label)| MenuEntry {
@@ -7812,6 +7828,7 @@ pub enum Action {
     ResumeSelected,
     CancelResume,
     CreateNew(usize),
+    ChooseSessionWorktree,
     RetryWorktreeSession,
     ReadProjectTranscript,
     ChooseTranscriptWorktree,
@@ -8467,6 +8484,9 @@ fn create_session(browser: &mut Browser, view: &mut View) -> Action {
         view.message = Some(reason);
         return Action::Continue;
     }
+    if view.workspace_search_visible() && view.can_open_git() {
+        return Action::ChooseSessionWorktree;
+    }
     if view.drawer_open {
         let folder = if view.context() == 1 {
             workspace_folder(browser, view)
@@ -8644,42 +8664,9 @@ async fn handle_project_action(action: Action, browser: &mut Browser, view: &mut
             return Ok::<_, String>(None);
         }
 
-        let repository = crate::git::inventory(&checkout.common_dir).await?;
-        let matches: Vec<_> = repository
-            .worktrees
-            .iter()
-            .filter(|w| !w.bare && !w.prunable && w.path.is_dir())
-            .cloned()
-            .collect();
-        if matches.is_empty() {
-            return Err("No available worktrees for this project.".into());
-        }
-        if !matches.iter().any(|w| {
-            crate::project::Checkout {
-                root: w.path.clone(),
-                common_dir: checkout.common_dir.clone(),
-            }
-            .initialized()
-                == Ok(true)
-        }) {
-            checkout.initialized()?;
-            return Err("Create a project in this repository first.".into());
-        }
-        let selected = matches
-            .iter()
-            .position(|w| w.path == checkout.root)
-            .unwrap_or_default();
-        let name = crate::project::name(&repository);
-        browser.repository_errors.remove(&checkout.common_dir);
-        browser.install_repository(repository);
-        Ok(Some(WorktreePicker {
-            offset: Default::default(),
-            repository: checkout.common_dir,
-            purpose: WorktreePurpose::ProjectSession(name),
-            matches,
-            selected,
-            page_size: Default::default(),
-        }))
+        new_session_worktree_picker(browser, &checkout.common_dir, &checkout.root, true)
+            .await
+            .map(Some)
     }
     .await;
 
@@ -8691,6 +8678,58 @@ async fn handle_project_action(action: Action, browser: &mut Browser, view: &mut
         Ok(None) => {}
         Err(error) => view.message = Some(error),
     }
+}
+
+async fn new_session_worktree_picker(
+    browser: &mut Browser,
+    common_dir: &Path,
+    opened_path: &Path,
+    require_project: bool,
+) -> Result<WorktreePicker, String> {
+    let repository = crate::git::inventory(common_dir).await?;
+    let matches: Vec<_> = repository
+        .worktrees
+        .iter()
+        .filter(|w| !w.bare && !w.prunable && w.path.is_dir())
+        .cloned()
+        .collect();
+    if matches.is_empty() {
+        return Err("No available worktrees for this project.".into());
+    }
+    if require_project
+        && !matches.iter().any(|w| {
+            crate::project::Checkout {
+                root: w.path.clone(),
+                common_dir: common_dir.to_owned(),
+            }
+            .initialized()
+                == Ok(true)
+        })
+    {
+        crate::project::Checkout {
+            root: opened_path.to_owned(),
+            common_dir: common_dir.to_owned(),
+        }
+        .initialized()?;
+        return Err("Create a project in this repository first.".into());
+    }
+    let selected = matches
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| opened_path.starts_with(&w.path))
+        .max_by_key(|(_, w)| w.path.components().count())
+        .map_or(0, |(i, _)| i);
+    let name = crate::project::name(&repository);
+    browser.repository_errors.remove(common_dir);
+    browser.install_repository(repository);
+    Ok(WorktreePicker {
+        offset: Default::default(),
+        repository: common_dir.to_owned(),
+        purpose: WorktreePurpose::ProjectSession(name),
+        matches,
+        selected,
+        page_size: Default::default(),
+    })
 }
 
 async fn open_project_transcripts(browser: &Browser, view: &mut View) {
@@ -9033,12 +9072,14 @@ fn handle_workspace_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -
     {
         if key.kind == KeyEventKind::Press {
             view.open_sessions = None;
-            if view.drawer_open {
-                if view.chooser_open() {
-                    view.cancel_workspace_chooser(browser);
-                } else {
-                    view.toggle_drawer();
-                }
+            if view.drawer_open && view.transferred_workspace.depth() > 0 {
+                view.toggle_drawer();
+            } else if view.chooser_open() {
+                view.cancel_workspace_chooser(browser);
+            } else if view.workspace.active.is_none() {
+                view.select_workspace_mode(browser, 0);
+            } else if view.drawer_open {
+                view.toggle_drawer();
             }
         }
         return Action::Continue;
@@ -9542,71 +9583,31 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
         }
         return Action::Continue;
     }
-    let workspace = view.drawer_open && view.context() == 1;
-    let list_focus = workspace && view.search_control == 4;
-    let search_key = matches!(
-        key.code,
-        KeyCode::Esc
-            | KeyCode::Up
-            | KeyCode::Down
-            | KeyCode::Home
-            | KeyCode::End
-            | KeyCode::PageUp
-            | KeyCode::PageDown
-            | KeyCode::Enter
-            | KeyCode::Tab
-            | KeyCode::BackTab
-            | KeyCode::Char('/' | 'j' | 'k' | 'n' | 'a' | '?')
-    ) || key.modifiers == KeyModifiers::CONTROL
-        && matches!(key.code, KeyCode::Char('d' | 'u'));
-    if view.editing && (!list_focus || search_key) {
-        let key = if list_focus {
-            match key.code {
-                KeyCode::Char('j') => KeyEvent {
-                    code: KeyCode::Down,
-                    ..key
-                },
-                KeyCode::Char('k') => KeyEvent {
-                    code: KeyCode::Up,
-                    ..key
-                },
-                _ => key,
-            }
-        } else {
-            key
-        };
+    let workspace = view.workspace_search_visible();
+    let list_command = workspace
+        && view.search_control == 4
+        && matches!(key.code, KeyCode::Delete | KeyCode::F(_));
+    if view.editing && !list_command {
         let results = search_rows(browser, view);
         let terminals = workspace_terminals(browser, view, &results);
         if workspace {
-            let in_list = view.search_control == 4;
             match key.code {
-                KeyCode::Esc => {
-                    view.toggle_drawer();
-                    return Action::Continue;
-                }
-                KeyCode::Char('/') if in_list => {
-                    view.search_control = 0;
-                    return Action::Continue;
-                }
-                KeyCode::Char('?') if in_list => {
+                KeyCode::Char('?') if (key.modifiers - KeyModifiers::SHIFT).is_empty() => {
                     return execute_command(Command::Help, browser, view);
                 }
-                KeyCode::Char('n') if in_list => return create_session(browser, view),
-                KeyCode::Char('a') if in_list => {
-                    browser.include_archived = !browser.include_archived;
-                    return Action::Continue;
-                }
-                KeyCode::Enter | KeyCode::Char(' ') if view.search_control >= 5 => {
-                    match view.search_control {
-                        6 => browser.include_archived = !browser.include_archived,
-                        7 => return create_session(browser, view),
-                        8 => return execute_command(Command::Help, browser, view),
-                        _ => {}
+                KeyCode::Enter | KeyCode::Char(' ') if matches!(view.search_control, 6 | 7) => {
+                    if key.kind == KeyEventKind::Press {
+                        let command = if view.search_control == 6 {
+                            Command::Create
+                        } else {
+                            Command::CreateWorktree
+                        };
+                        return execute_command(command, browser, view);
                     }
                     return Action::Continue;
                 }
                 KeyCode::Tab | KeyCode::BackTab => {
-                    let controls = [0, 3, 4, 6, 7, 8];
+                    let controls = [0, 3, 4, 6, 7];
                     let mut i = controls
                         .iter()
                         .position(|c| *c == view.search_control)
@@ -9617,17 +9618,37 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
                             true,
                             true,
                             true,
-                            true,
-                            workspace_folder(browser, view).is_some()
-                                && !creation_sources(browser).is_empty(),
-                            true,
+                            unavailable(Command::Create, browser, view).is_none(),
+                            worktree_unavailable(browser, view).is_none(),
                         ],
                         key.code == KeyCode::BackTab || key.modifiers.contains(KeyModifiers::SHIFT),
                     );
                     view.search_control = controls[i];
                     return Action::Continue;
                 }
-                KeyCode::Up | KeyCode::Down if view.search_control == 0 => view.search_control = 4,
+                KeyCode::Down if view.search_control == 0 => {
+                    if !results.is_empty() || !terminals.is_empty() {
+                        view.search_control = 4;
+                        view.search_selected = results.first().map(|row| row.key.clone());
+                        view.selected_session_terminal = terminals
+                            .first()
+                            .filter(|_| results.is_empty())
+                            .map(|row| row.id);
+                    }
+                    return Action::Continue;
+                }
+                KeyCode::Up
+                    if view.search_control == 4
+                        && search_index(view, &results, &terminals).unwrap_or(0) == 0 =>
+                {
+                    view.search_control = 0;
+                    return Action::Continue;
+                }
+                KeyCode::Char(' ') if view.search_control == 3 => {}
+                KeyCode::Char(_) if (key.modifiers - KeyModifiers::SHIFT).is_empty() => {
+                    view.search_control = 0;
+                    view.selected_session_terminal = None;
+                }
                 _ => {}
             }
         }
@@ -9647,7 +9668,7 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
                 );
                 view.search_control = controls[index];
             }
-            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char('d') if !workspace && key.modifiers.contains(KeyModifiers::CONTROL) => {
                 browser.deep_search = !browser.deep_search;
                 view.search_selected = None;
             }
@@ -10006,7 +10027,7 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
     match command {
         Command::ActivityKey(key) => {
             if unavailable(command, browser, view).is_none() {
-                return handle_area_key(browser, view, key);
+                return handle_workspace_key(browser, view, key);
             }
         }
 
@@ -10041,9 +10062,7 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
             return Action::Continue;
         }
         Command::BackgroundTerminal => {
-            if view.select_workspace_mode(browser, 1) {
-                view.search_control = 4;
-            }
+            view.select_workspace_mode(browser, 1);
         }
         Command::GitSelectWorktree => {
             if view.git_hidden
@@ -11552,7 +11571,7 @@ pub async fn run_with_browser_settings(
             let notification_fd = host.borrow().notification_fd();
             if backlogged && notification_fd.is_none() {tokio::time::sleep(wait).await;}
             else if input_reader.poll_with_display(wait, notification_fd, !backlogged)? {
-                let packet=if view.coalesce_navigation() { input_reader.read_list_navigation(!project_filter::focused(&view))? } else { input_reader.read()? };
+                let packet=if view.coalesce_navigation() { input_reader.read_list_navigation(!project_filter::focused(&view) && !view.workspace_search_visible())? } else { input_reader.read()? };
                 if matches!(&packet.event, Event::Key(KeyEvent {kind: KeyEventKind::Press, ..}) | Event::Mouse(crossterm::event::MouseEvent {kind: crossterm::event::MouseEventKind::Down(_), ..})) {
                     view.stop_notice = None;
                 }
@@ -11658,7 +11677,6 @@ pub async fn run_with_browser_settings(
                     if view.terminal_focused() && matches!(&incoming, Event::Key(key) if key.code == KeyCode::Char('b') && key.modifiers == KeyModifiers::CONTROL) {
                         if matches!(&incoming, Event::Key(key) if key.kind == KeyEventKind::Press) {
                             view.select_workspace_mode(&mut browser, 1);
-                            view.search_control = 4;
                         }
                         continue;
                     }
@@ -12086,6 +12104,16 @@ pub async fn run_with_browser_settings(
                         }
                         Action::OpenProjectTranscripts => open_project_transcripts(&browser, &mut view).await,
                         Action::ReadProjectTranscript => read_project_transcript(&browser, &mut view),
+                        Action::ChooseSessionWorktree => {
+                            if let Some(workspace) = &view.workspace.active
+                                && let Some(common_dir) = workspace.common_dir()
+                            {
+                                match new_session_worktree_picker(&mut browser, common_dir, &workspace.selected_path, false).await {
+                                    Ok(picker) => view.worktree_picker = Some(picker),
+                                    Err(error) => view.message = Some(error),
+                                }
+                            }
+                        }
                         Action::ChooseTranscriptWorktree => choose_transcript_worktree(&mut browser, &mut view).await,
                         Action::RetryWorktreeSession => {
                             let Some((path, source)) = view.error_dialog.take().and_then(|mut dialog| dialog.retry_worktree_session.take()) else { continue; };
@@ -14561,11 +14589,12 @@ mod cleanup_tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect::<String>();
-        assert!(screen.contains("New session in /tmp"));
+        assert!(screen.contains("New session"));
         assert!(screen.contains("Session 0"));
 
+        view.search_control = 6;
         assert_eq!(
-            handle_area_key(&mut browser, &mut view, KeyCode::Char('n').into()),
+            handle_area_key(&mut browser, &mut view, KeyCode::Enter.into()),
             Action::Continue
         );
         assert_eq!(view.creation_folder.as_deref(), Some(Path::new("/tmp")));
@@ -15013,7 +15042,7 @@ mod cleanup_tests {
                 .into_iter()
                 .find(|entry| entry.command == Command::Create)
                 .unwrap();
-            assert!(entry.shortcut.contains('n'));
+            assert!(entry.shortcut.is_empty());
             assert_eq!(entry.label, "Create new session");
             assert_eq!(
                 choose_action(&mut browser, &mut view, Command::Create),
@@ -15213,6 +15242,8 @@ mod cleanup_tests {
         assert!(text.contains("First terminal"));
         assert!(text.contains("Second terminal"));
 
+        press(&mut browser, &mut view, KeyCode::Down);
+        assert_eq!(view.selected_session_terminal(&browser), Some(first));
         press(&mut browser, &mut view, KeyCode::Down);
         assert_eq!(view.selected_session_terminal(&browser), Some(second));
         assert_eq!(enter(&mut browser, &mut view), Action::Continue);
@@ -15434,6 +15465,38 @@ mod cleanup_tests {
                 .any(|entry| entry.command == Command::NewProjectSession)
         );
         view.show_workspace_tab(1);
+        for control in [3, 4, 6, 7] {
+            press(&mut browser, &mut view, KeyCode::Tab);
+            assert_eq!(view.search_control, control);
+        }
+        assert_eq!(enter(&mut browser, &mut view), Action::Continue);
+        assert!(view.worktree_create.is_some());
+        press(&mut browser, &mut view, KeyCode::Esc);
+        press(&mut browser, &mut view, KeyCode::BackTab);
+        assert_eq!(
+            enter(&mut browser, &mut view),
+            Action::ChooseSessionWorktree
+        );
+        let common_dir = view
+            .workspace
+            .active
+            .as_ref()
+            .unwrap()
+            .common_dir()
+            .unwrap();
+        let mut picker = new_session_worktree_picker(&mut browser, common_dir, &linked, false)
+            .await
+            .unwrap();
+        assert_eq!(picker.matches.len(), 2);
+        assert_eq!(picker.matches[picker.selected].path, linked);
+        picker.selected = picker
+            .matches
+            .iter()
+            .position(|w| w.path == folder)
+            .unwrap();
+        view.worktree_picker = Some(picker);
+        assert_eq!(enter(&mut browser, &mut view), Action::CreateNew(0));
+        assert_eq!(view.creation_folder.take(), Some(folder.clone()));
 
         browser.launch_folder = Some(folder.join("nested"));
         let state = temp.path().join("state/browser-state.json");
@@ -17340,7 +17403,7 @@ mod cleanup_tests {
     }
 
     #[test]
-    fn default_mode_keys_work_with_no_terminal_and_escape_hides_all_modes() {
+    fn escape_keeps_projects_visible_until_a_workspace_is_open() {
         let mut browser = Browser::new(vec![]);
         let mut view = View::default();
         let alt = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT);
@@ -17351,11 +17414,55 @@ mod cleanup_tests {
             assert!(view.open_sessions.is_some());
         }
         press(&mut browser, &mut view, KeyCode::Esc);
-        assert!(!view.drawer_open && view.open_sessions.is_none());
+        assert!(view.chooser_open() && view.open_sessions.is_none());
         handle_key(&mut browser, &mut view, alt('2'));
         assert!(view.chooser_open());
         press(&mut browser, &mut view, KeyCode::Esc);
-        assert!(!view.drawer_open);
+        assert!(view.chooser_open());
+    }
+
+    #[test]
+    fn sessions_search_routes_printable_keys_actions_and_control_focus() {
+        let mut browser = entry_fixture(2, 1);
+        let mut view = View::default();
+        seed_workspace(&browser, &mut view);
+        view.select_workspace_mode(&mut browser, 1);
+        let first = search_rows(&browser, &view)[0].key.clone();
+        assert_eq!(view.search_control, 0);
+        press(&mut browser, &mut view, KeyCode::Char('?'));
+        assert!(view.help);
+        assert!(!browser.include_archived);
+        assert!(
+            menu_entries(&browser, &view)
+                .iter()
+                .any(|e| e.command == Command::Archives)
+        );
+        press(&mut browser, &mut view, KeyCode::Esc);
+        press(&mut browser, &mut view, KeyCode::Down);
+        assert_eq!(view.search_selected.as_ref(), Some(&first));
+        assert_eq!(view.search_control, 4);
+        press(&mut browser, &mut view, KeyCode::Up);
+        assert_eq!(view.search_control, 0);
+        press(&mut browser, &mut view, KeyCode::Down);
+        for ch in "jk/na` Q".chars() {
+            press(&mut browser, &mut view, KeyCode::Char(ch));
+            assert_eq!(view.search_control, 0);
+        }
+        assert_eq!(view.search_query, "jk/na` Q");
+        press(&mut browser, &mut view, KeyCode::Tab);
+        assert_eq!(view.search_control, 3);
+        press(&mut browser, &mut view, KeyCode::Char(' '));
+        assert!(browser.deep_search);
+        handle_key(
+            &mut browser,
+            &mut view,
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL),
+        );
+        assert!(browser.deep_search);
+        for control in [4, 6, 0] {
+            press(&mut browser, &mut view, KeyCode::Tab);
+            assert_eq!(view.search_control, control);
+        }
     }
 
     #[tokio::test]
@@ -17400,11 +17507,10 @@ mod cleanup_tests {
         press(&mut browser, &mut view, KeyCode::Esc);
         handle_key(&mut browser, &mut view, alt('2'));
         assert_eq!(view.context(), 1);
-        assert_eq!(view.search_control, 4);
+        assert_eq!(view.search_control, 0);
         press(&mut browser, &mut view, KeyCode::Tab);
-        assert_eq!(view.search_control, 6);
+        assert_eq!(view.search_control, 3);
         press(&mut browser, &mut view, KeyCode::BackTab);
-        press(&mut browser, &mut view, KeyCode::Char('/'));
         press(&mut browser, &mut view, KeyCode::Char('x'));
         handle_key(&mut browser, &mut view, alt('3'));
         assert_eq!(view.context(), 1);
@@ -17416,7 +17522,7 @@ mod cleanup_tests {
         assert_eq!(view.search_query, "x");
         assert_eq!(view.search_control, 0);
         execute_command(Command::BackgroundTerminal, &mut browser, &mut view);
-        assert_eq!(view.search_control, 4);
+        assert_eq!(view.search_control, 0);
     }
 
     #[tokio::test]
@@ -17507,7 +17613,7 @@ mod cleanup_tests {
         for _ in 0..2 {
             handle_key(&mut browser, &mut view, direct('2'));
             assert_eq!(view.context(), 1);
-            assert_eq!(view.search_control, 4);
+            assert_eq!(view.search_control, 0);
             assert_eq!(view.search_query, "fixture");
             assert_eq!(view.search_selected.as_ref(), Some(&selected));
         }

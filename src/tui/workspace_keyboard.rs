@@ -86,10 +86,7 @@ impl View {
                     || dialog.picker.as_ref().is_some_and(|p| p.focus != 0)
             }
             Some(_) => true,
-            None => {
-                self.drawer_open
-                    && !(self.workspace_sessions && self.editing && self.search_control == 0)
-            }
+            None => self.drawer_open && !(self.workspace_sessions && self.editing),
         };
         if exits {
             KeyEvent {
@@ -179,7 +176,6 @@ impl View {
         self.drawer_open
             && match self.context() {
                 0 => self.workspace_keyboard.folder_actions,
-                1 => self.search_control == 8,
                 2 if !self.git_zoomed => self.workspace_keyboard.git_actions,
                 _ => false,
             }
