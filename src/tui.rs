@@ -3742,7 +3742,7 @@ fn session_checkout<'a>(browser: &'a Browser, cwd: &Path) -> Option<SessionCheck
 }
 
 impl SessionCheckout<'_> {
-    fn branch(&self, view: Option<&View>, width: usize) -> Line<'static> {
+    fn branch(&self, view: Option<&View>) -> Line<'static> {
         let mut line = Line::default();
         if let Some(tree) = self.tree
             && let Some(name) = tree
@@ -3756,9 +3756,7 @@ impl SessionCheckout<'_> {
                 line.spans
                     .extend([branch_glyph(view, status), Span::raw(" ")]);
             }
-            let name_width = width.saturating_sub(line.width());
-            line.spans
-                .push(Span::raw(ellipsize(safe_text(name), name_width)));
+            line.spans.push(Span::raw(safe_text(name)));
         }
         line
     }
@@ -3774,7 +3772,11 @@ fn open_session_labels(
     };
     let (branch, project) = match session_checkout(browser, cwd) {
         Some(checkout) => (
-            checkout.branch(view, OPEN_SESSION_WORKTREE_WIDTH),
+            clip_folder_line(
+                checkout.branch(view),
+                OPEN_SESSION_WORKTREE_WIDTH,
+                Style::default(),
+            ),
             checkout
                 .inventory
                 .worktrees
@@ -3877,16 +3879,24 @@ fn session_columns(
     if width <= OPEN_SESSION_AGE_WIDTH + OPEN_SESSION_GAP {
         return Line::from(format!("{age:>width$}"));
     }
-    let show_branch = open_session_worktree_end(width).is_some();
-    let title_width = session_title_column_width(width);
+    let mut title_width = session_title_column_width(width);
+    let branch = open_session_worktree_end(width).map(|_| {
+        let spare = title_width.saturating_sub(line.width());
+        let branch = clip_folder_line(
+            branch(),
+            OPEN_SESSION_WORKTREE_WIDTH + spare,
+            Style::default(),
+        );
+        title_width -= branch.width().saturating_sub(OPEN_SESSION_WORKTREE_WIDTH);
+        branch
+    });
     let mut line = clip_folder_line(line, title_width, Style::default());
     line.spans.push(Span::raw(
         " ".repeat(title_width - line.width() + OPEN_SESSION_GAP),
     ));
-    if show_branch {
-        let branch = branch();
+    if let Some(branch) = branch {
         line.spans.push(Span::raw(
-            " ".repeat(OPEN_SESSION_WORKTREE_WIDTH - branch.width()),
+            " ".repeat(OPEN_SESSION_WORKTREE_WIDTH.saturating_sub(branch.width())),
         ));
         line.spans.extend(branch.spans);
         line.spans.push(Span::raw(" "));
@@ -6157,7 +6167,7 @@ fn sessions_worktree(browser: &Browser, view: &View, cwd: Option<&Path>) -> Line
                     | crate::domain::FolderStatus::Inaccessible { .. }
             )
         );
-        let branch = checkout.branch(Some(view), OPEN_SESSION_WORKTREE_WIDTH);
+        let branch = checkout.branch(Some(view));
         if !branch.spans.is_empty() {
             return branch;
         }
@@ -6165,14 +6175,11 @@ fn sessions_worktree(browser: &Browser, view: &View, cwd: Option<&Path>) -> Line
             fallback = &tree.path;
         }
     }
-    Line::from(ellipsize(
-        safe_text(
-            &fallback
-                .file_name()
-                .unwrap_or(fallback.as_os_str())
-                .to_string_lossy(),
-        ),
-        OPEN_SESSION_WORKTREE_WIDTH,
+    Line::from(safe_text(
+        &fallback
+            .file_name()
+            .unwrap_or(fallback.as_os_str())
+            .to_string_lossy(),
     ))
 }
 
@@ -13031,12 +13038,19 @@ mod cleanup_tests {
             RuntimeStatus::Idle,
             1,
         );
+        let branch = "feature/session-layout-improvements";
+        browser
+            .repositories
+            .get_mut(Path::new("/repo/.git"))
+            .unwrap()
+            .worktrees[1]
+            .branch = Some(format!("refs/heads/{branch}"));
         browser.open_folder("/worktree".into());
         let view = View {
             search_control: 0,
             ..Default::default()
         };
-        for width in [80_u16, 38, 24] {
+        for width in [100_u16, 55, 38, 24] {
             let mut display = Terminal::new(ratatui::backend::TestBackend::new(width, 6)).unwrap();
             display
                 .draw(|frame| {
@@ -13061,8 +13075,9 @@ mod cleanup_tests {
                 "{rows:?}"
             );
             assert!(rows[1].contains("Idle · Compact"), "{rows:?}");
-            assert_eq!(rows[1].contains("feature"), width == 80, "{rows:?}");
-            assert_eq!(!view.search_repositories.borrow().is_empty(), width == 80);
+            assert_eq!(rows[1].contains(branch), width == 100, "{rows:?}");
+            assert_eq!(rows[1].contains("feature/"), width >= 55, "{rows:?}");
+            assert_eq!(!view.search_repositories.borrow().is_empty(), width >= 55);
             view.search_repositories.borrow_mut().clear();
             assert_eq!(
                 view.search_page.borrow().height,
