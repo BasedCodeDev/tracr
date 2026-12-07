@@ -1,4 +1,4 @@
-"""Worktree view fills a path and keeps the normal relink confirmation boundary."""
+"""External checkouts are selectable under their project in the move destination tree."""
 import json
 import os
 from pathlib import Path
@@ -22,28 +22,21 @@ with tempfile.TemporaryDirectory(prefix='tracr-worktrees-') as tmp:
     try:
         t.expect('Relink fixture')
         t.inspect('ID: session')
-        t.action('Move session');t.expect('[Folders] Worktrees')
-        t.wait(lambda:'Loading folders' not in t.text())
-        t.send(b'\x1b[C');t.expect('Folders [Worktrees]')
-        # The browser behind the modal can already show this branch. Wait for
-        # the picker row itself before sending navigation keys.
-        t.expect('external worktree · feature/worktree')
-        t.wait(lambda:'Loading worktrees' not in t.text())
-        t.send(b'\x1b[B');t.expect('> project (main) · main')
-        t.send(b'\x1b[B');t.expect('> external worktree · feature/worktree')
-        t.send(b'\r')
-        t.send(b'\x1b[D');t.expect('[Folders] Worktrees')
-        assert 'Enter confirms' not in t.text()
+        t.action('Move session');t.expect('Review move')
+        t.expect('project · main')
+        t.send(b'\x1b[C');t.expect('external worktree · feature/worktree')
+        t.send(b'\x1b[B');t.expect(str(new))
+        t.send(b'\r');t.expect('Enter confirms')
         assert json.loads(native.read_text())['cwd']==str(old)
-        t.send(b'\x1b[C');t.expect('Folders [Worktrees]')
-        t.expect('> external worktree · feature/worktree')
-        t.wait(lambda:'Loading worktrees' not in t.text())
-        t.resize(24,60);t.expect('[Worktrees]')
-        t.send(b'\t\t\r');t.expect('Enter confirms')
+        t.send(b'\x1b');t.expect('Review move');t.expect(str(new))
+        t.resize(24,60);t.expect('Review move')
+        t.resize(80,240);t.expect(str(new))
+        t.send(b'\r');t.expect('Enter confirms')
         assert json.loads(native.read_text())['cwd']==str(old)
-        t.send(b'\r');t.expect('Session relinked and verified.')
+        t.send(b'\r');t.expect('Session relinked and verified.');t.expect(str(new))
+        t.expect_focus('Search')
         assert json.loads(native.read_text())['cwd']==str(new)
         assert old.is_dir() and new.is_dir()
         t.finish()
     finally:t.close()
-print('worktree tabs, path selection, resize and explicit relink confirmation: passed')
+print('project tree, external worktree selection, resize and explicit relink confirmation: passed')

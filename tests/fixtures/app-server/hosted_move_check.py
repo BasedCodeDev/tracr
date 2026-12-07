@@ -34,11 +34,9 @@ with tempfile.TemporaryDirectory(prefix='tracr-hosted-move-') as tmp:
             history = home / 'sessions' / 'fixture.jsonl'
             original = history.read_bytes()
             def move_from_search(window, destination):
-                window.send(b'm')
-                window.expect('Use this folder')
-                window.send(b'\x15' + str(destination).encode() + b'\r')
-                window.expect('>[ Use this folder ]')
-                window.send(b'\r')
+                window.action('Move session')
+                window.expect('Review move')
+                window.send(b'\t' + str(destination).encode() + b'\r')
                 window.expect('Move through the loaded session')
                 window.send(b'\r')
                 window.expect('Session relinked and verified.')

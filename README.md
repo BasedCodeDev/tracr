@@ -850,25 +850,26 @@ python3 -B scripts/check_codex_live_move.py --codex /absolute/path/to/codex --tr
 
 ## Relink or relocate a session
 
-Select the session and choose **Move session** from Actions. Supply an
-existing directory for a standalone session using the folder tree or the editable **New folder** field
-(absolute, `~/…`, or relative to tracr's launch directory).
+Select the session and choose **Move session** from Actions.
+The destination tree includes known projects and their linked worktrees, including
+checkouts stored outside the project directory. The picker starts at the session’s
+folder when available, then its project, or the top of the tree.
 
-- Up/Down selects a folder and fills the path field, including while typing.
-- Enter in the picker tree expands or collapses the folder.
-- Tab switches between the path field, tree, **Cancel**, and **Use this folder**.
-- Type or paste a path to reveal it in the tree. Ctrl+U clears the field.
-- Enter in the field focuses **Use this folder**; Enter on that button opens
-  the preview. Esc cancels.
-
-The tree starts at the closest existing parent of the original folder. It includes
-hidden directories and loads expanded folders in the background.
+- Use the project filter to narrow the tree. Up and Down highlight rows and show
+  their full paths. Left and Right collapse and expand folders.
+- Press Enter on a destination to review the move. With the mouse, select a row
+  and choose **Review move**.
+- Tab from the tree to **Enter path** to type or paste an existing directory,
+  including one outside the tree. Relative paths resolve from Tracr’s launch
+  directory. Check the displayed path and press Enter to review it.
+- A missing or inaccessible destination leaves the picker open for correction.
+  From the review, **Back** or Esc restores the selection, filter and path draft.
 
 The review shows the selected conversation and its saved descendants. Each row
 shows its relationship, current folder and destination. Children in the parent's
 original folder and children with missing folders follow their parent. A child in
 another accessible checkout keeps that checkout. Selecting a managed child
-directly targets its immediate parent's current folder. Selecting a parent already
+directly opens a review showing its immediate parent and inherited destination. Selecting a parent already
 at the destination can repair children left in a retired worktree. If the immediate parent is archived, start the review from that parent so its temporary restoration and affected children are visible.
 
 Choose **Stop and relink** to approve the listed changes. Tracr moves parents
@@ -877,8 +878,8 @@ them. For a managed child, Tracr stops the reviewed turn and background commands
 temporarily archives the child to unload it when necessary, and resumes its
 original ID in the destination. Originally archived members return to the archive
 after their descendants finish. New work that would need stopping requires
-another review. On success, the workspace opens the destination and selects the
-original conversation.
+another review. After verification, Tracr reports the destination and returns to
+the workspace or recovery view where you started.
 
 Tracr verifies the persisted directory, ownership, and supported permissions.
 The review supports legacy and paginated history with a verified single local
@@ -915,19 +916,8 @@ See [relocation compatibility](docs/codex-relocation-compatibility.md) for the n
 mechanism, supported permission profiles, and validation. Built-in profile checks cover
 the production implementation and its real-Codex acceptance cases.
 
-The session relink picker has **Folders** and **Worktrees** views. With the list
-focused, Left selects Folders and Right selects Worktrees without wrapping;
-within the path field those keys move the
-caret. Worktrees lists all Git-registered checkouts for the session’s original
-repository, including external locations. Up/Down or Enter fills the destination
-with the selected worktree root; **Use this folder** still opens the preview,
-and confirmation is required before relinking.
-
-Each view remembers its own path. Returning to Folders restores the path and
-tree position from before visiting Worktrees. Git discovery requires the original
-session folder to exist in a repository; otherwise use Folders manually.
-Missing worktrees are unavailable, and worktree selections are rechecked before
-preview. This feature does not create, delete, or move Git worktrees.
+When moving a session from a detached checkout in the Git view, choose a branch
+checkout of the same repository. This restriction also applies to **Enter path**.
 
 ## One-command verification
 
@@ -1096,7 +1086,7 @@ confirm the remaining cleanup.
 ## Move a folder and its sessions
 
 Open the source folder’s workspace and choose **Move folder** from Sessions
-Actions. Choose a destination using the same directory browser as relinking.
+Actions. Choose a destination using the directory browser.
 End the path with `/` to preserve the original folder name: moving `project`
 to `/archive/` produces `/archive/project`. Without a trailing slash, the path
 is the exact new location, so `/archive/renamed` also renames the folder.

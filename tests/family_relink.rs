@@ -45,6 +45,12 @@ async fn native_family_relink() {
     }
     if matches!(mode.as_str(), "parent" | "recovery") {
         assert!(plan.review_text().contains("Side chat"));
+    } else {
+        let parent = env::var("TRACR_TEST_FAMILY_PARENT").unwrap();
+        assert!(plan.review_text().contains(&format!(
+            "Destination from parent {parent}: {}",
+            target.display()
+        )));
     }
     let recovering = mode.ends_with("recovery");
     let journal_path = state.join("family-relink.json");

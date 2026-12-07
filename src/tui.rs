@@ -63,6 +63,22 @@ pub struct RelinkModal {
     pub fork: bool,
 }
 impl RelinkModal {
+    fn can_go_back(&self) -> bool {
+        self.reviewing() && self.picker.is_some() && !self.recovery && !self.fork
+    }
+
+    fn destination(&self) -> &Path {
+        self.family
+            .as_ref()
+            .map(crate::family_relink::Plan::destination)
+            .or_else(|| {
+                self.preview
+                    .as_ref()
+                    .map(|preview| preview.target.as_path())
+            })
+            .unwrap_or_else(|| Path::new(&self.input))
+    }
+
     fn reviewing(&self) -> bool {
         self.family.is_some() || self.preview.is_some() || (self.fork && self.picker.is_none())
     }
@@ -145,9 +161,10 @@ fn show_relink_failure(view: &mut View, failure: crate::relocation::Failure, nee
             &modal
                 .session
                 .cwd
+                .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
-            &modal.input,
+            &modal.destination().display().to_string(),
             &failure,
             needs_recovery,
         ));
@@ -4283,6 +4300,8 @@ fn draw_relink(
             .error
             .as_deref()
             .unwrap_or("Checking native state… Please wait.")
+    } else if modal.can_go_back() {
+        "Enter confirms • Esc back"
     } else if modal.reviewing() {
         "Enter confirms • Esc cancels"
     } else {
@@ -4317,7 +4336,11 @@ fn draw_relink(
     modal_actions(
         frame,
         regions.actions,
-        "Cancel",
+        if modal.can_go_back() {
+            "Back"
+        } else {
+            "Cancel"
+        },
         if modal.fork {
             "Fork session"
         } else if modal.family.is_some() {
@@ -9735,6 +9758,17 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
             view.relink_back = !view.relink_back;
             return Action::Continue;
         }
+        if modal.can_go_back()
+            && (key.code == KeyCode::Esc
+                || (view.relink_back && matches!(key.code, KeyCode::Enter | KeyCode::Char(' '))))
+        {
+            modal.family = None;
+            modal.preview = None;
+            modal.error = None;
+            view.relink_back = false;
+            view.relink_scroll = 0;
+            return Action::Continue;
+        }
         if modal.reviewing()
             && view.relink_back
             && matches!(key.code, KeyCode::Enter | KeyCode::Char(' '))
@@ -11060,7 +11094,6 @@ pub async fn run_with_browser_settings(
             Err(error) => view.message = Some(format!("Cannot inspect discard journal: {error}")),
         }
     }
-    let mut relocated: Option<crate::relocation::Preview> = None;
     let mut git_discovery = crate::git_discovery::Controller::default();
     let mut status_monitor = crate::worktree_status::Monitor::default();
     let mut git_watch = crate::git_watch::Monitor::default();
@@ -11696,7 +11729,7 @@ pub async fn run_with_browser_settings(
                         if let Some(modal) = view.relink.as_mut() { modal.busy=false; }
                     }
                     Ok(RelinkResult::Preview(result))=>match result {
-                        Ok(p)=>if let Some(modal)=view.relink.as_mut(){modal.busy=false;if p.selected_has_parent(){modal.picker=None;}modal.input=p.destination().display().to_string();modal.family=Some(p);view.relink_back=false;view.relink_scroll=0;},
+                        Ok(p)=>if let Some(modal)=view.relink.as_mut(){modal.busy=false;if p.selected_has_parent(){modal.picker=None;}modal.family=Some(p);view.relink_back=false;view.relink_scroll=0;},
                         Err(e)=>{
                             let recovering=view.relink.as_ref().is_some_and(|m|m.recovery);
                             show_relink_failure(&mut view,e,recovering);
@@ -11704,20 +11737,12 @@ pub async fn run_with_browser_settings(
                     },
                     Ok(RelinkResult::FamilyApplied(result)) => match result {
                         Ok(()) => {
-                            if let Some(m) = view.relink.take() {
-                                let folder = PathBuf::from(m.input);
-                                if m.session.archived { browser.include_archived = true; }
-                                view.git_focus = false;
-                                view.focus = 1;
-                                if view.dialog_area {
-                                    view.search_query.clear();
-                                    view.search_selected = Some(m.session.key.clone());
+                            if let Some(modal) = view.relink.take() {
+                                if let Some(picker) = view.session_recovery.as_mut() {
+                                    picker.relinked(&modal.session.key);
                                 }
-                                browser.open_folder(folder.clone());
-                                browser.selected = Some(m.session.key.clone());
-                                folder_relocated = Some((folder, Some(m.session.key)));
+                                view.message = Some(format!("Session relinked and verified. Destination: {}", modal.destination().display()));
                             }
-                            view.message=Some("Session relinked and verified.".into());
                             browser.invalidate_git();
                             discovery.refresh(&mut browser);
                         }
@@ -11733,24 +11758,8 @@ pub async fn run_with_browser_settings(
                         view.relink = None;
                         if let Some(picker) = view.session_recovery.as_mut() {
                             picker.relinked(&p.key);
-                        } else {
-                            view.git_focus = false;
-                            view.focus = 1;
-                            if p.archived { browser.include_archived = true; }
-                            browser.open_folder(p.target.clone());
-                            if view.dialog_area {
-                                view.search_query.clear();
-                                view.search_selected = Some(p.key.clone());
-                            }
-                            browser.selected = Some(p.key.clone());
-                            relocated = Some(p);
                         }
-                        let mut message = "Session relinked and verified.".to_owned();
-                        if let Some(notice) = browser.focus_notice.take() {
-                            message.push(' ');
-                            message.push_str(&notice);
-                        }
-                        view.message = Some(message);
+                        view.message = Some(format!("Session relinked and verified. Destination: {}", p.target.display()));
                         browser.invalidate_git();
                         discovery.refresh(&mut browser);
                     },
@@ -11772,8 +11781,6 @@ pub async fn run_with_browser_settings(
                     browser.open_folder(path);
                     if selected.as_ref().is_some_and(|k|browser.visible().iter().any(|s|&s.key==k)){browser.selected=selected;}
                 }
-                if let Some(p)=relocated.take(){browser.open_folder(p.target);browser.selected=Some(p.key);}
-
             }
             if let Some(destination) = &mut view.creation_destination {
                 destination.picker.tick(&mut destination.input);

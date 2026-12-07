@@ -56,6 +56,12 @@ impl Plan {
     }
     pub fn review_text(&self) -> String {
         let mut rows = Vec::new();
+        if let Some(parent) = &self.entries[0].member.parent {
+            rows.push(format!(
+                "Destination from parent {parent}: {}",
+                self.destination().display()
+            ));
+        }
         for entry in &self.entries {
             let m = &entry.member;
             let action = match &entry.operation {

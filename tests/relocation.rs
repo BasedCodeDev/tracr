@@ -215,6 +215,30 @@ fn relink_modal_has_separate_confirmation_and_ignores_escape_while_busy() {
         unnamed_workspace: false,
         transcript: None,
     });
+    let preview = modal.preview.clone();
+    let picker = tracr::path_picker::Picker::for_relink("/launch".into(), None);
+    modal.picker = Some(picker);
+    modal.input = "edited path draft".into();
+    let focus = modal.picker.as_ref().unwrap().focus;
+    for back in [KeyCode::Esc, KeyCode::Enter] {
+        let modal = view.relink.as_mut().unwrap();
+        modal.preview = preview.clone();
+        if back == KeyCode::Enter {
+            tui::handle_key(&mut browser, &mut view, key(KeyCode::Tab));
+        }
+        assert_eq!(
+            tui::handle_key(&mut browser, &mut view, key(back)),
+            Action::Continue
+        );
+        let modal = view.relink.as_ref().unwrap();
+        assert!(modal.preview.is_none());
+        assert_eq!(modal.input, "edited path draft");
+        assert_eq!(modal.picker.as_ref().unwrap().focus, focus);
+    }
+    let modal = view.relink.as_mut().unwrap();
+    modal.preview = preview;
+    modal.picker = None;
+    modal.recovery = true;
     assert_eq!(
         tui::handle_key(&mut browser, &mut view, key(KeyCode::Enter)),
         Action::ApplyRelink

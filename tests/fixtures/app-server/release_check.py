@@ -22,10 +22,8 @@ def check(binary, initial, *, cancel=False):
         try:
             t.inspect('ID: session')
             t.action('Move session')
-            t.expect('Use this folder')
-            t.send(b'\x15' + str(target).encode() + b'\r')
-            t.expect('>[ Use this folder ]')
-            t.send(b'\r')
+            t.expect('Review move')
+            t.send(b'\t' + str(target).encode() + b'\r')
             t.expect('Move through the loaded session')
             t.expect('Enter confirms')
             assert json.loads(native.read_text()) == original
