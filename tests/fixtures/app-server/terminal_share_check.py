@@ -27,7 +27,7 @@ def picker(window):
 def exit_selected(window, pid, title):
     window.select_open_session(title)
     window.send(b'\r')
-    window.wait(lambda: 'Activity panel (' not in window.text() and '╭ Workspace' not in window.text())
+    window.wait(lambda: 'Activity panel (' not in window.text() and not window.workspace_visible())
     window.expect('COMPOSER')
     window.send(b'x')
     window.wait(lambda: exited(pid))
@@ -81,7 +81,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
                           start_tab='Projects')
         windows.append(second)
         for window in windows:
-            window.wait(window.drawer_focused)
+            window.wait(window.workspace_visible)
             window.workspace_tab('Search')
         first.inspect('ID: first')
         first.create_session()
@@ -242,7 +242,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         windows.extend([owner, witness])
         owner.inspect('ID: first')
         owner.create_session()
-        owner.wait(lambda: '╭ Workspace' not in owner.text())
+        owner.wait(lambda: not owner.workspace_visible())
         owner.expect('COMPOSER')
         first_title_pid = launch()['pid']
         owner.send(b'?1')
@@ -256,7 +256,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         witness.expect('Open · Explain the parser')
 
         owner.create_session()
-        owner.wait(lambda: launch()['pid'] != first_title_pid and '╭ Workspace' not in owner.text())
+        owner.wait(lambda: launch()['pid'] != first_title_pid and not owner.workspace_visible())
         owner.expect('COMPOSER')
         settings['session_titles'][thread_id(1)]['name'] = 'Parser notes'
         settings['session_titles'][thread_id(2)] = {
@@ -282,7 +282,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         owner.wait(lambda: thread_id(2) in requests.read_text()[offset:])
         owner.select_open_session(r'Documentation\u{1b}')
         owner.send(b'\r')
-        owner.wait(lambda: 'Activity panel (' not in owner.text() and '╭ Workspace' not in owner.text())
+        owner.wait(lambda: 'Activity panel (' not in owner.text() and not owner.workspace_visible())
         owner.expect('COMPOSER')
         owner.send(b'3\x02')
         owner.expect('Untitled · listed')

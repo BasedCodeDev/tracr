@@ -137,7 +137,7 @@ def launch(t, title):
     t.send(activity)
     t.select_open_session(title)
     t.send(b'\r')
-    t.wait(lambda: 'Activity panel (' not in t.text() and '╭ Workspace' not in t.text())
+    t.wait(lambda: 'Activity panel (' not in t.text() and not t.workspace_visible())
     t.expect('DISPOSABLE IDLE CODEX TERMINAL')
 
 

@@ -215,11 +215,8 @@ def main():
         launch_command = [binary, '--codex-home', str(home / 'codex'),
                           '--codex-bin', codex, str(launch_project)]
         terminal = Terminal(launch_command, env)
-        terminal.expect('Create new session')
-        terminal.workspace_tab('Projects')
-        terminal.action('Create new session')
-        terminal.expect('╭ New session ')
-        terminal.send(b'\r')
+        terminal.expect_focus('Sessions')
+        terminal.create_session()
         terminal.expect('OpenAI Codex')
         terminal.send(b'Synthetic Tracr launch status test.\r')
         terminal.wait(received.is_set)
@@ -316,7 +313,7 @@ def main():
         expect_row(observer, 'Switched Codex conversation.', None)
         expect_row(observer, 'Switched Codex conversation.', 'Running')
         terminal.send(b'\x02')
-        terminal.expect('Enter Open')
+        terminal.expect_focus('Sessions')
         assert 'Open here · Enter Open' not in terminal.text()
         terminal.send(b'\x1b~')
         terminal.expect('Activity panel (1)')

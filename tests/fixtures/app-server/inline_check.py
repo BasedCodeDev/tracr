@@ -27,7 +27,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-inline-') as directory:
         first = json.loads((home/'launch.json').read_text())
         terminal.expect('FAKE CODING SESSION')
         assert 'Alt+F' not in terminal.text()
-        assert 'Ctrl+B Browser' not in terminal.text()
+        assert not terminal.workspace_visible()
         assert os.tcgetpgrp(terminal.master) == terminal.child.pid
         def size(pid=first['pid']):
             return json.loads((home/f'terminal-size-{pid}.json').read_text())
@@ -43,7 +43,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-inline-') as directory:
         assert size()['columns'] == 160
         assert size()['rows'] == 39
         terminal.send(b'\x1b')
-        terminal.wait(lambda: '╭ Workspace' not in terminal.text())
+        terminal.wait(lambda: not terminal.workspace_visible())
 
         # The Workspace footer button opens the same modal at narrower sizes.
         terminal.resize(30, 100)
@@ -56,13 +56,13 @@ with tempfile.TemporaryDirectory(prefix='tracr-inline-') as directory:
         terminal.workspace_tab('Projects')
         terminal.send(b'\x1b')
         terminal.expect_focus('Sessions')
-        assert '┏Projects' not in terminal.text()
+        assert not terminal.mode_focused('Projects')
         terminal.send(b'\x1b')
-        terminal.wait(lambda: '╭ Workspace' not in terminal.text())
+        terminal.wait(lambda: not terminal.workspace_visible())
         terminal.send(f'\x1b[<0;{col};30M\x1b[<0;{col};30m'.encode())
         terminal.expect_focus('Search')
         terminal.send(b'\x1b')
-        terminal.wait(lambda: '╭ Workspace' not in terminal.text())
+        terminal.wait(lambda: not terminal.workspace_visible())
 
         terminal.resize(80, 240)
         terminal.wait(lambda: size()['columns'] == initial_columns)
@@ -80,14 +80,14 @@ with tempfile.TemporaryDirectory(prefix='tracr-inline-') as directory:
         other.send(b'\x02')
         other.expect_focus('Search')
         other.send(b'\r')
-        other.wait(lambda: '╭ Workspace' not in other.text())
+        other.wait(lambda: not other.workspace_visible())
         assert len(list(home.glob('launch-*.json'))) == 1
         other.send(b'\x02q')
         other.wait(lambda: other.child.poll() is not None)
         assert other.child.returncode == 0
         os.kill(first['pid'], 0)
         terminal.send(b'\r')
-        terminal.wait(lambda: '╭ Workspace' not in terminal.text())
+        terminal.wait(lambda: not terminal.workspace_visible())
         terminal.resize(70, 220)
         terminal.wait(lambda: size()['columns'] == 220)
         terminal.resize(80, 240)
@@ -107,7 +107,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-inline-') as directory:
         terminal.expect('Open · Task')
         terminal.send(b'\r')
         terminal.wait(lambda: 'Activity panel (' not in terminal.text() and 'FAKE CODING SESSION' in terminal.text())
-        terminal.wait(lambda: '╭ Workspace' not in terminal.text())
+        terminal.wait(lambda: not terminal.workspace_visible())
         terminal.send(b'\x02\x1b~')
         terminal.expect('Activity panel (')
         terminal.send(b'\r')
@@ -120,7 +120,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-inline-') as directory:
         for launch in (first, second): os.kill(launch['pid'], 0)
         terminal.select_open_session('Task second')
         terminal.send(b'\r')
-        terminal.wait(lambda: '╭ Workspace' not in terminal.text() and 'FAKE CODING SESSION' in terminal.text())
+        terminal.wait(lambda: not terminal.workspace_visible() and 'FAKE CODING SESSION' in terminal.text())
         terminal.send(b'x')
         terminal.wait(lambda: not Path(f'/proc/{second["pid"]}').exists())
         terminal.wait(lambda: 'FAKE CODING SESSION' not in terminal.text())

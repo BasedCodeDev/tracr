@@ -38,7 +38,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-scroll-') as directory:
         # Wheel events outside the menu still belong to the modal.
         t.send(b'\x1b[<64;2;10M\x1b[<64;200;10M')
         t.send(b'\x1b')
-        t.wait(lambda: '╭ Workspace' not in t.text())
+        t.wait(lambda: not t.workspace_visible())
         t.expect('60 lines')
         t.send(b'\x1b[<64;200;10M')
         t.expect('63 lines')

@@ -135,20 +135,16 @@ os.execv(git, [git, *args])
                     raise
 
     def header(*, dialog=False, focused=False, lines=None):
-        corners = [('╭', '╮')] if dialog else [('┏', '┓')]
-        if not dialog and not focused:
-            corners.append(('┌', '┐'))
         if lines is None:
             lines = screen_lines()
-        for left, right in corners:
-            suffix = ' Working changes ' + right
-            position = locate(suffix, lines)
-            if position is None:
-                continue
+        left, right = ('╭', '╮') if dialog else ('│', '│')
+        suffix = ' Working changes ' + right
+        position = locate(suffix, lines)
+        if position:
             row, end = position
             line = lines[row]
             start = line.rfind(left, 0, end)
-            if start >= 0:
+            if start >= 0 and (not focused or line.startswith('› ', start + 1)):
                 return row, start, line[start:end + len(suffix)]
         return None
 
@@ -157,7 +153,7 @@ os.execv(git, [git, *args])
             position = header(dialog=dialog)
             if not position:
                 return False
-            title = position[2][1:].split(' Working changes ')[0].rstrip('─━').strip()
+            title = position[2][1:].removeprefix('› ').split(' Working changes ')[0].rstrip('─━').strip()
             path = '~/' + checkout.relative_to(root).as_posix()
             if elided:
                 prefix, separator, suffix = title.partition('…')

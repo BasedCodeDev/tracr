@@ -98,7 +98,7 @@ os.execv(os.environ['GIT_TEST_REAL'], [os.environ['GIT_TEST_REAL'], *args])
         terminal = Terminal([binary, '--config', str(config), '--codex-home', str(home), '--codex-bin', str(executable), str(project if action == 'presentation' else linked)],
                             env, start_tab=None, keep_project_prompt=True, size=size)
         try:
-            terminal.expect('╭ Workspace')
+            terminal.wait(terminal.workspace_visible)
             if operation in ('directory', 'inventory') and action != 'handoff':
                 # The chooser remains responsive while the initial workspace resolves.
                 terminal.expect_focus('Projects')
@@ -106,7 +106,7 @@ os.execv(os.environ['GIT_TEST_REAL'], [os.environ['GIT_TEST_REAL'], *args])
                 terminal.send(b'\x1b2')
                 terminal.expect_focus('Projects')
                 assert 'Create agent project?' not in terminal.text()
-                assert '┏Sessions' not in terminal.text() and '┏Git Worktrees' not in terminal.text()
+                assert not terminal.mode_focused('Sessions') and '› Git Worktrees' not in terminal.text()
                 if action == 'sigterm':
                     terminal.child.send_signal(signal.SIGTERM)
                 elif action == 'q':
@@ -172,7 +172,15 @@ os.execv(os.environ['GIT_TEST_REAL'], [os.environ['GIT_TEST_REAL'], *args])
                 terminal.expect('[HEAD] History 299')
                 terminal.expect(f'[⑃ {main_branch}]')
                 terminal.workspace_tab('Projects')
-                terminal.send(b'\x1b[21~\x1b[B')  # Expand the project and select its linked worktree.
+                checkout_label = '⑂ feature'
+                if checkout_label not in terminal.text():
+                    terminal.send(b'\x1b[21~')
+                terminal.expect(checkout_label)
+                row, line = next((y, line) for y, line in terminal.screen_rows.items()
+                                 if checkout_label in line)
+                col = line.index(checkout_label) + 1
+                terminal.send(f'\x1b[<0;{col};{row + 1}M\x1b[<0;{col};{row + 1}m'.encode())
+                terminal.wait(lambda: terminal.workspace_header()[1].rstrip().endswith(str(linked) + '╮'))
                 terminal.confirm_workspace()
                 terminal.workspace_tab('Git')
                 terminal.expect('[HEAD] History 099')

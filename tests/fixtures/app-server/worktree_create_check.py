@@ -103,7 +103,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-create-worktree-') as directory:
         t.send(b'from-history\r\r\r')
         history = project / '.worktrees/from-history'
         t.wait(lambda: history.exists() and json.loads((home / 'launch.json').read_text())['cwd'] == str(history))
-        t.wait(lambda: '╭ Workspace' not in t.text())
+        t.wait(lambda: not t.workspace_visible())
         t.send(b'\x1b`')
         t.workspace_tab('Git')
         assert json.loads((home / 'launch.json').read_text())['cwd'] == str(history)

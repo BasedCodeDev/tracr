@@ -365,7 +365,7 @@ while True:
         paste(terminal, 'blocked-paste')
         click(terminal, 0, 0)
         terminal.expect('Preview running')
-        assert not terminal.drawer_focused()
+        assert not terminal.workspace_visible()
         assert running(first['leader'])
         assert received() == before
         assert (checkout / 'launches').read_text().splitlines() == ['live']

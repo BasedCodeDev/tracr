@@ -34,7 +34,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-folder-focus-') as directory:
         terminal.wait(report.exists)
         original = json.loads(report.read_text())
         terminal.send(b'\x1b`')
-        terminal.expect('╭ Workspace')
+        terminal.wait(terminal.workspace_visible)
         terminal.send(b'\x02')
         terminal.expect_focus('Sessions')
         assert json.loads(report.read_text()) == original
@@ -60,9 +60,10 @@ with tempfile.TemporaryDirectory(prefix='tracr-folder-focus-') as directory:
     # Tree zoom is stored per launch folder, independently of the selected Search result.
     terminal = Terminal(args + [str(outside)], env, start_tab='Projects')
     try:
-        terminal.expect_focus('Projects · Type to filter')
+        terminal.expect_focus('Projects')
+        terminal.expect('Type to filter')
         terminal.action('Zoom into selected folder')
-        terminal.expect_focus('Projects · ' + str(outside))
+        terminal.expect('Type to filter · ' + str(outside))
         terminal.finish()
     finally:
         terminal.close()
@@ -73,9 +74,12 @@ with tempfile.TemporaryDirectory(prefix='tracr-folder-focus-') as directory:
                 terminal = Terminal(args + ([str(path)] if explicit else []), env,
                                     start_tab='Projects')
                 try:
-                    terminal.expect_focus('Projects · ' + (str(path) if zoomed else 'Type to filter'))
+                    terminal.expect_focus('Projects')
                     if zoomed:
-                        terminal.expect(str(path))
+                        terminal.expect('Type to filter · ' + str(path))
+                    else:
+                        terminal.expect('Type to filter')
+                        assert 'Type to filter · ' not in terminal.text()
                     terminal.finish()
                 finally:
                     terminal.close()

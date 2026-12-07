@@ -102,12 +102,11 @@ os.execv(os.environ['PROBE_GIT'], [os.environ['PROBE_GIT'], *args])
             else:
                 term.expect('Build tracr')
             if case != 'plain':
-                term.expect(' Git ')
                 term.workspace_tab('Git')
                 term.expect('[HEAD]')
             if case == 'hidden':
                 term.send(b'\x1b`')
-                term.wait(lambda: '╭ Workspace' not in term.text())
+                term.wait(lambda: not term.workspace_visible())
             pause(3)
             start_calls = len(calls())
             before = cpu()
@@ -129,7 +128,7 @@ os.execv(os.environ['PROBE_GIT'], [os.environ['PROBE_GIT'], *args])
                 child_cpu_percent=round(100*(after[1]-before[1])/hz/elapsed,3),
                 idle_git_commands=idle_calls,
                 terminal_output_bytes=output_bytes, input_response_ms=response_ms)), flush=True)
-            term.expect('╭ Workspace')
+            term.wait(term.workspace_visible)
             term.finish()
         finally:
             term.close()

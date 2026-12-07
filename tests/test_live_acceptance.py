@@ -22,6 +22,8 @@ class AcceptanceTests(unittest.TestCase):
                 else:
                     self.state = {b'\x02': 'Open here', b'\x1b~': 'Activity panel (1)',
                                   b'\r': 'Coding session', b'/exit': '› /exit'}[data]
+            def workspace_visible(self): return self.state in ('Open here', 'Projects')
+            def expect_focus(self, tab): assert self.state == tab
             def expect(self, text): assert text in self.state
             def text(self): return self.state
             def wait(self, predicate, timeout=15): assert predicate()
@@ -180,20 +182,32 @@ class SimulatedFlowTests(unittest.TestCase):
             executable = Path(temp)/'codex'
             executable.write_bytes(b'fake executable fingerprint')
             cwd = str(home/'old')
-            browser = f'Projects · {cwd} Sessions ? Actions ID: abc Folder: {cwd} Resume: Enter > old (1)'
+            header = f'╭Projects    ─Sessions    ─Git    ─{cwd}╮'
+            browser = f'{header} ? Actions ID: abc Folder: {cwd} Resume: Enter'
             class FakeTerminal:
                 def __init__(self, *args):
                     self.output = bytearray(browser.encode())
                     self.child = types.SimpleNamespace(pid=50, returncode=0)
                     self.master = 3
                     self.state = browser
+                    self.tab = 'Sessions'
                     self.interrupts = 0
                     self.refreshing = False
+                def workspace_visible(self):
+                    return header in self.state
+                def workspace_header(self):
+                    return (0, header) if self.workspace_visible() else None
+                def expect_focus(self, tab):
+                    assert self.workspace_visible() and self.tab == tab
+                def workspace_tab(self, tab):
+                    assert self.workspace_visible()
+                    self.tab = tab
                 def text(self):
                     return self.state
                 def send(self, data):
                     if data == b'\r' and self.state == '› /exit':
                         self.state = browser
+                        self.tab = 'Projects'
                     elif data == b'\r':
                         self.state = 'Coding session'
                         self.output.extend(b'Coding session')

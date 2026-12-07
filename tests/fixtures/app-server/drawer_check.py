@@ -40,7 +40,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-drawer-') as directory:
         t.expect_focus('Sessions')
         t.send(b'\x1b[49;6u')
         t.expect_focus('Projects')
-        assert '┏Sessions' not in t.text()
+        assert not t.mode_focused('Sessions')
         t.send(b'\x1b')
         t.expect_focus('Sessions')
         t.workspace_tab('Git')
@@ -92,7 +92,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-drawer-') as directory:
             t.send(chord)
             t.expect_focus(pane)
             t.send(toggle)
-            t.wait(lambda: '╭ Workspace' not in t.text())
+            t.wait(lambda: not t.workspace_visible())
         t.send(b'k')
         t.wait(lambda: inputs.read_bytes() == b'vk')
         t.send(b'\x1b[96;4u')
@@ -103,12 +103,12 @@ with tempfile.TemporaryDirectory(prefix='tracr-drawer-') as directory:
 
         t.action('Create new session')
         t.expect('╭ New session ')
-        t.expect('╭ Workspace')
+        t.wait(t.workspace_visible)
         t.send(b'\x1b')
         t.wait(lambda: '╭ New session ' not in t.text())
         t.expect_focus('Sessions')
         t.send(b'`')
-        t.wait(lambda: '╭ Workspace' not in t.text())
+        t.wait(lambda: not t.workspace_visible())
         t.send(b'a`')
         t.wait(lambda: inputs.exists() and inputs.read_bytes() == b'vka`')
         for rows, cols in [(80, 240), (30, 100), (16, 40)]:
@@ -116,7 +116,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-drawer-') as directory:
             t.wait(lambda: size()['columns'] == cols and size()['rows'] == rows - 1)
             previous = inputs.read_bytes() if inputs.exists() else b''
             t.send(toggle)
-            t.expect('╭ Workspace')
+            t.wait(t.workspace_visible)
             t.send(b'\x1b1\x1b[B')
             t.send(b'\x1b~')
             t.expect('╭ Activity panel')
@@ -126,13 +126,13 @@ with tempfile.TemporaryDirectory(prefix='tracr-drawer-') as directory:
             t.send(b'`')
             t.expect_focus('Sessions')
             t.send(b'`')
-            t.wait(lambda: '╭ Workspace' not in t.text())
+            t.wait(lambda: not t.workspace_visible())
             assert size()['pid'] == launch['pid']
             assert size()['columns'] == cols and size()['rows'] == rows - 1
             t.send(b'a')
             t.wait(lambda: inputs.exists() and inputs.read_bytes() == previous + b'a')
         # Click the terminal footer. Input is now owned by the menu.
         t.send(f'\x1b[<0;2;{rows}M\x1b[<0;2;{rows}m'.encode())
-        t.expect('╭ Workspace')
+        t.wait(t.workspace_visible)
     finally:
         t.close()

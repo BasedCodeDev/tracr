@@ -107,12 +107,12 @@ with tempfile.TemporaryDirectory(prefix='tracr-pointer-') as directory:
         t.send(b'Task')
         t.expect('Task first')
         click(t, 'Task second', count=2)
-        t.wait(lambda: 'COMPOSER' in t.text() and '╭ Workspace' not in t.text())
+        t.wait(lambda: 'COMPOSER' in t.text() and not t.workspace_visible())
         assert json.loads((home / 'launch.json').read_text())['args'][-1] == 'second'
         t.send(b'\x02')
         t.expect_focus('Sessions')
         t.send(b'/\x15second\r')
-        t.wait(lambda: 'COMPOSER' in t.text() and '╭ Workspace' not in t.text())
+        t.wait(lambda: 'COMPOSER' in t.text() and not t.workspace_visible())
         assert len(list(home.glob('launch-*.json'))) == 1
         t.send(b'x')
         t.expect('Task exited: Success')
@@ -133,9 +133,9 @@ with tempfile.TemporaryDirectory(prefix='tracr-pointer-') as directory:
         t.wait(lambda: 'Session information' not in t.text())
         t.send(b'/\x15\x02')
         click(t, 'Task first', count=2)
-        t.wait(lambda: 'COMPOSER' in t.text() and '╭ Workspace' not in t.text())
+        t.wait(lambda: 'COMPOSER' in t.text() and not t.workspace_visible())
         click(t, '[Workspace]')
-        t.expect('╭ Workspace')
+        t.wait(t.workspace_visible)
         size = home / 'terminal-size.json'
         t.wait(lambda: json.loads(size.read_text())['columns'] == t.dimensions[1])
         # A click outside the Workspace menu belongs to the overlay.
@@ -143,7 +143,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-pointer-') as directory:
         report(t, 0, 2, 5)
         report(t, 0, 2, 5, 'm')
         t.send(b'\x1b`')
-        t.wait(lambda: '╭ Workspace' not in t.text())
+        t.wait(lambda: not t.workspace_visible())
         assert (inputs.read_bytes() if inputs.exists() else b'') == before
         # The full-size child receives mouse coordinates after dismissal.
         report(t, 0, 94, 5)

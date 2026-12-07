@@ -187,7 +187,7 @@ def check_managed_close(keep_side_loaded):
             saved = snapshots([home])
             saved_side = (home / 'sessions/side-fixture.jsonl').read_bytes()
             t.send(b'\x1b`')
-            t.expect('╭ Workspace')
+            t.wait(t.workspace_visible)
             t.workspace_tab('Sessions')
 
             def review_release():

@@ -79,7 +79,7 @@ with tempfile.TemporaryDirectory(prefix="tracr-bindings-") as directory:
         assert inputs.read_bytes() == before + b"a"
 
         terminal.send(b"\x00")
-        terminal.expect('╭ Workspace')
+        terminal.wait(terminal.workspace_visible)
         terminal.send(b"\x1b[21~")
         terminal.expect("COMPOSER")
         terminal.send(b"\x1b`a")

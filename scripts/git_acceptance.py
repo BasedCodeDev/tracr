@@ -78,7 +78,7 @@ def main():
             for case, project, selected, marker in [
                 ('linear', linear, linear, 'Commit 29999'), ('wide', wide, wide, 'Merge 63'),
                 ('old-head', linear, old, 'Commit 04999'), ('cancel-expansion', linear, linear, 'Commit 29999')]:
-                case_dir = root/case; case_dir.mkdir(exist_ok=True)
+                case_dir = root/('probe-' + case); case_dir.mkdir()
                 fixture = case_dir/'catalog.json'
                 session = json.loads((ROOT/'tests/fixtures/sessions/catalog.json').read_text())['sessions'][0]
                 session.update(cwd=str(selected), archived=False)
@@ -88,7 +88,7 @@ def main():
                 wrapper.write_text('''#!/usr/bin/env python3
 import json,os,signal,sys
 with open(os.environ['ACCEPT_CALLS'],'a') as f: f.write(json.dumps(sys.argv[1:])+'\\n')
-if os.environ.get('ACCEPT_BLOCK') == '1' and 'log' in sys.argv and '--max-count=256' in sys.argv:
+if os.path.exists(os.environ['ACCEPT_BLOCK']) and 'log' in sys.argv:
     with open(os.environ['ACCEPT_PENDING'],'w') as f: f.write(str(os.getpid()))
     while True: signal.pause()
 os.execv(os.environ['ACCEPT_GIT'], [os.environ['ACCEPT_GIT'], *sys.argv[1:]])
@@ -96,32 +96,34 @@ os.execv(os.environ['ACCEPT_GIT'], [os.environ['ACCEPT_GIT'], *sys.argv[1:]])
                 wrapper.chmod(0o755)
                 test_env = {**env, 'PATH': str(bindir)+os.pathsep+env['PATH'], 'ACCEPT_GIT': real_git,
                             'ACCEPT_CALLS': str(calls), 'ACCEPT_PENDING': str(blocked),
-                            'ACCEPT_BLOCK': '1' if case == 'cancel-expansion' else '0'}
+                            'ACCEPT_BLOCK': str(case_dir/'block-expansion')}
                 start = time.monotonic()
-                term = Terminal([binary, '--fixture', str(fixture), str(selected)], test_env)
+                term = Terminal([binary, '--fixture', str(fixture), str(selected)], test_env, start_tab='Git')
                 def pause(seconds):
                     end = time.monotonic()+seconds
                     term.wait(lambda: time.monotonic() >= end, timeout=seconds+5)
-                def selected_commit(oid):
-                    term.text()
-                    for row in range(80):
-                        line = ''.join(term.cells.get((row, col), ' ') for col in range(240))
-                        if '> ' in line and oid in line: return True
-                    return False
                 def commands(): return [json.loads(line) for line in calls.read_text().splitlines()] if calls.exists() else []
                 def limits(): return [int(arg.split('=')[1]) for command in commands() if 'log' in command for arg in command if arg.startswith('--max-count=')]
                 result = {'case': case, 'commits': counts[project]}
                 try:
-                    term.expect(marker); term.expect('following HEAD')
+                    term.expect_focus('Git Worktrees')
+                    term.expect_selected_commit(marker)
                     result['initial_display_ms'] = round(1000*(time.monotonic()-start), 2)
                     pause(1)
-                    assert limits() and limits()[0] == 128, limits()
-                    if case != 'old-head': assert max(limits()) == 128, limits()
+                    # The initial window covers four visible pages, with a floor of 128.
+                    initial_limit = limits()[0]
+                    header_row, _ = term.workspace_header()
+                    footer_row = next(y for y, line in term.screen_rows.items() if '╰' in line and '? Actions' in line)
+                    assert initial_limit == max(128, 4 * (footer_row - header_row - 2)), limits()
+                    if case != 'old-head': assert max(limits()) == initial_limit, limits()
                     else:
                         assert max(limits()) >= 25000, limits()
-                        term.expect('[HEAD] [old]')
+                        term.expect('[HEAD]')
+                        term.expect('[⑂ old]')
                     if case != 'old-head':
-                        term.send(b'\t'); start = time.monotonic(); term.send(b'\x1b[F')
+                        if case == 'cancel-expansion':
+                            (case_dir/'block-expansion').touch()
+                        start = time.monotonic(); term.send(b'\x1b[F')
                         if case == 'cancel-expansion':
                             term.wait(blocked.exists)
                             pid = int(blocked.read_text()); term.finish()
@@ -130,16 +132,15 @@ os.execv(os.environ['ACCEPT_GIT'], [os.environ['ACCEPT_GIT'], *sys.argv[1:]])
                             else: raise AssertionError('Expansion Git process survived exit')
                             result['cancelled_and_reaped'] = True
                         else:
-                            term.wait(lambda: 256 in limits()); term.wait(lambda: 'loading more' not in term.text())
+                            term.wait(lambda: max(limits()) > initial_limit); term.wait(lambda: 'loading more' not in term.text())
                             result['expansion_ms'] = round(1000*(time.monotonic()-start), 2)
-                            # Current native traversal selects commit 128 on End and preserves it on replacement.
-                            commits = git(project, 'log', '--format=%H', '--all', '--topo-order', '--max-count=256').splitlines()
-                            term.wait(lambda: selected_commit(commits[127][:7]))
-                            term.send(b'\x1b[B'); term.wait(lambda: selected_commit(commits[128][:7]))
-                            term.send(b'\x1b[H\x1b[C'); term.expect('f follow HEAD')
-                            term.send(b'f'); term.expect('following HEAD'); term.expect(marker)
+                            # End selects the last commit of the first window, even after expansion.
+                            commits = git(project, 'log', '--format=%s', '--all', '--topo-order', f'--max-count={initial_limit + 1}').splitlines()
+                            term.expect_selected_commit(commits[initial_limit - 1])
+                            term.send(b'\x1b[B'); term.expect_selected_commit(commits[initial_limit])
+                            term.send(b'f'); term.expect_selected_commit(marker)
                     if case != 'cancel-expansion':
-                        pause(1)
+                        pause(3)
                         def cpu():
                             fields = Path(f'/proc/{term.child.pid}/stat').read_text().split()
                             return int(fields[13])+int(fields[14]), int(fields[15])+int(fields[16])

@@ -43,7 +43,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-folder-') as tmp:
             fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
         child = subprocess.Popen([runner, '--config', 'config.toml', '--fixture', 'catalog.json', path],
                                  cwd=root, stdin=slave, stdout=slave, stderr=slave,
-                                 preexec_fn=setup, env={**os.environ, 'TERM':'xterm-256color',
+                                 preexec_fn=setup, env={**{k: v for k, v in os.environ.items() if k != 'NO_COLOR'}, 'TERM':'xterm-256color',
                                                         'XDG_RUNTIME_DIR': terminal_runtime(),
                                                         'CARGO_NET_OFFLINE':'true', 'GIT_CEILING_DIRECTORIES': str(root.parent)})
         output = bytearray()
@@ -51,8 +51,8 @@ with tempfile.TemporaryDirectory(prefix='tracr-folder-') as tmp:
         screen.output = output
         try:
             deadline = time.monotonic() + 20
-            markers = ('┏Sessions', 'DIRECTMATCH') if path == '.' else ('┏Projects', 'Folder not found')
-            while any(marker not in screen.text() for marker in markers):
+            pane, marker = ('Sessions', 'DIRECTMATCH') if path == '.' else ('Projects', 'Folder not found')
+            while not screen.mode_focused(pane) or marker not in screen.text():
                 assert child.poll() is None, screen.text()[-1500:]
                 assert time.monotonic() < deadline, screen.text()[-1500:]
                 if select.select([master], [], [], .1)[0]:

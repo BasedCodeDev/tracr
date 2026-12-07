@@ -169,7 +169,7 @@ class Fixture:
         assert [record.get('count') for record in self.trace_events(terminal, stage, event)] == [count]
 
     def focus_sessions(self, terminal):
-        terminal.wait(terminal.drawer_focused)
+        terminal.wait(terminal.workspace_visible)
         terminal.send(b'\x1b[C')
         terminal.expect_focus('Search')
         terminal.expect('Task first')

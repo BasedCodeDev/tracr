@@ -29,9 +29,9 @@ FRAME = re.compile(rb'\x1b\[\?25[lh]')
 
 
 class BenchmarkWindow(Terminal):
-    def __init__(self, command, env, size):
+    def __init__(self, command, env, size, *, direct=False):
         self.size = size
-        super().__init__(command, env, start_tab=None)
+        super().__init__(command, env, start_tab=None, keep_project_prompt=direct)
 
     def resize(self, rows, cols):
         # Set the requested dimensions before spawning, so timed tests need no resize.
@@ -136,7 +136,11 @@ def idle_activity(window):
 def scroll_burst(window, args, wheel, down, state):
     if wheel:
         code = 65 if down else 64
-        press = f'\x1b[<{code};{args.size[1] - 10};8M'.encode()
+        window.text()
+        row, line = next((y, line) for y, line in sorted(window.screen_rows.items())
+                         if 'Bench session ' in line)
+        col = line.index('Bench session ') + 1
+        press = f'\x1b[<{code};{col};{row + 1}M'.encode()
         repeat, release = press, b''
     else:
         direction = 'B' if down else 'A'
@@ -210,15 +214,13 @@ def browser(args, directory, env):
     command = [args.binary, str(folder), '--fixture', str(fixture)]
     window = BenchmarkWindow(command, env, args.size)
     try:
-        window.workspace_tab('Projects')
-        window.send(b'\x1b[C')
-        window.expect_focus('Search')
-        window.expect(f'Bench session {args.folders:05d}')
+        window.workspace_tab('Sessions')
+        window.expect('Bench session 00001')
         time.sleep(1.0)
         first = selected(0)
         if not first.search(window.text()):
             key_latency(window, b'\x1b[H', confirms=first.search)
-        key_latency(window, b'\x1b[B', confirms=selected(args.folders).search)
+        key_latency(window, b'\x1b[B', confirms=selected(1).search)
         key_latency(window, b'\x1b[A', confirms=first.search)
 
         discovery.begin(window)
@@ -228,7 +230,7 @@ def browser(args, directory, env):
             time.sleep(.025)
             down = i % 2 == 0
             key = b'\x1b[B' if down else b'\x1b[A'
-            target = selected(args.folders if down else 0)
+            target = selected(1 if down else 0)
             active = not discovery.settled()
             nav.append(elapsed_ms(*key_latency(window, key, confirms=target.search)))
             if active:
@@ -343,10 +345,8 @@ def embedded(args, directory, env):
     ]
     window = BenchmarkWindow(command, env, args.size)
     try:
-        window.workspace_tab('Projects')
+        window.workspace_tab('Sessions')
         window.expect('Task first')
-        window.send(b'\x1b[C')
-        window.expect_focus('Search')
 
         def read_requested():
             requests = directory / 'requests.jsonl'
@@ -374,7 +374,7 @@ def embedded(args, directory, env):
         if args.discovery == 'active' and discovery.settled():
             raise RuntimeError('Git discovery settled before the embedded samples finished')
         window.send(b'!')
-        window.expect('Search')
+        window.wait(window.workspace_visible)
         window.finish()
         timings = {'end_to_end': [], 'key_to_child': [], 'echo_to_pty': []}
         records = echo_log.read_text().splitlines()
@@ -484,14 +484,11 @@ def real_composer(args, directory):
             command = [args.binary, '--codex-home', env['CODEX_HOME'], '--codex-bin', args.codex, str(project)]
         else:
             command = [args.codex, '--cd', str(project)]
-        window = BenchmarkWindow(command, env, size)
+        window = BenchmarkWindow(command, env, size, direct=mode == 'direct')
         try:
             if mode == 'embedded':
-                window.workspace_tab('Projects')
-                window.expect('Create new session')
-                window.send(b'\x1b[C')
-                window.expect_focus('Search')
-                window.send(b'\r')
+                window.workspace_tab('Sessions')
+                window.create_session()
             def composer_ready():
                 text = window.text()
                 if blocker := startup_blocker(text):
@@ -517,7 +514,7 @@ def real_composer(args, directory):
             window.expect('› /exit')
             window.send(b'\r')
             if mode == 'embedded':
-                window.expect('Create new session')
+                window.wait(window.workspace_visible)
                 window.finish()
             else:
                 window.wait(lambda: window.child.poll() is not None)

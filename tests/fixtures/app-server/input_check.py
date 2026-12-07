@@ -55,7 +55,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-real-input-') as temp:
         terminal.send(b'\x1b[<65;200;10M'*40)
         terminal.wait(lambda: 'HISTORY-0249' in terminal.text() and 'type to return' not in terminal.text())
         terminal.send(b'\x1b`')
-        terminal.expect('╭ Workspace')
+        terminal.wait(terminal.workspace_visible)
         terminal.send(b'\x1b~')
         terminal.expect('Activity panel (')
         terminal.send(b'\r')
