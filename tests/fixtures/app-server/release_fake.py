@@ -100,7 +100,10 @@ if sys.argv[1:]==['app-server','proxy']:
             member = settings.get('members', {}).get(tid)
             target = settings if member is None else member
             if method.startswith(('thread/', 'turn/')) and 'threadId' in params:
-                assert tid in {settings.get('session_id', 'session'), 'side-fixture', *settings.get('members', {})}, params
+                allowed = {settings.get('session_id', 'session'), 'side-fixture', *settings.get('members', {})}
+                if settings.get('managed_spawn') and method == 'thread/read':
+                    allowed.add('parent')
+                assert tid in allowed, params
             if method == 'initialize':
                 if (params['clientInfo']['name'] == 'tracr_release'
                         and settings.pop('unload_before_stop', False)):
