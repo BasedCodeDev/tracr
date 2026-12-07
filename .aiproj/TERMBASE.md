@@ -12,7 +12,7 @@ An initialized project identified by a valid `.aiproj/project` marker. Git ident
 
 The scope for Sessions and, when available, Git. A Git workspace is one local repository, with linked worktrees presented as branch checkouts. A non-Git workspace is rooted at the nearest marked ancestor or at the selected directory when no project is found.
 
-## Project in the Open Workspace filter
+## Project in the Projects filter
 
 A known local Git repository counts as one project regardless of sessions or a remote. Outside Git, session working directories provide candidates for opening a workspace.
 
@@ -20,9 +20,9 @@ A known local Git repository counts as one project regardless of sessions or a r
 
 The Tracr mode for finding and switching among open sessions across projects. Earlier versions call it the Activity panel or the “Open sessions” picker.
 
-## Open Workspace mode
+## Projects mode
 
-The Tracr mode for choosing a workspace to open. Earlier versions use the Folders panel as the workspace chooser.
+The Tracr mode for choosing a workspace to open. Earlier names for this chooser include Open Workspace and Folders.
 
 ## Sessions mode
 
