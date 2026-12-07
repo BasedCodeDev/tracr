@@ -222,6 +222,12 @@ mod linux {
         fn herdr(&self, socket: &str, method: &str, params: Value) -> Result<Value, FocusError>;
         fn socket(&self, path: &str) -> Result<SocketIdentity, FocusError>;
         fn client(&self, socket: &str) -> Result<Client, FocusError>;
+        fn client_window(
+            &self,
+            socket: &str,
+            client: Client,
+            instance: String,
+        ) -> Result<Window, FocusError>;
     }
 
     struct Local;
@@ -296,6 +302,29 @@ mod linux {
             let transport = transport.to_str().ok_or(FocusError::Unsupported)?;
             let sockets = run("ss", &["-xnpH"])?;
             attached_client(&sockets, transport)
+        }
+
+        fn client_window(
+            &self,
+            socket: &str,
+            client: Client,
+            instance: String,
+        ) -> Result<Window, FocusError> {
+            // Herdr consumes OSC title updates sent to its nested pane tty.
+            // Probe the current attachment's outer terminal instead.
+            if client.pid == process::id() {
+                return Err(FocusError::Unsupported);
+            }
+            let path = format!("/proc/{}/fd/1", client.pid);
+            let mut terminal = OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NOCTTY)
+                .open(path)
+                .map_err(platform)?;
+            if !terminal.is_terminal() || self.client(socket)? != client {
+                return Err(FocusError::Stale);
+            }
+            discover_window(self, instance, &mut terminal)
         }
     }
 
@@ -506,24 +535,8 @@ mod linux {
             let server = Local.socket(&socket)?;
             let client = Local.client(&socket)?;
             let info = pane_info(&Local, &socket, "pane.get", &id)?;
-            // Write the transient marker to the attached client's outer tty.
-            // Herdr consumes OSC title updates sent to its nested pane tty.
             let window = instance
-                .map(|instance| {
-                    if client.pid == process::id() {
-                        return Err(FocusError::Unsupported);
-                    }
-                    let path = format!("/proc/{}/fd/1", client.pid);
-                    let mut terminal = OpenOptions::new()
-                        .write(true)
-                        .custom_flags(libc::O_NOCTTY)
-                        .open(path)
-                        .map_err(self::platform)?;
-                    if !terminal.is_terminal() || Local.client(&socket)? != client {
-                        return Err(FocusError::Stale);
-                    }
-                    discover_window(&Local, instance, &mut terminal)
-                })
+                .map(|instance| Local.client_window(&socket, client, instance))
                 .transpose()?;
             let pane = Pane {
                 socket,
@@ -665,11 +678,26 @@ mod linux {
 
     fn activate(
         platform: &impl Platform,
-        destination: Destination,
+        mut destination: Destination,
         instance: Option<&str>,
         caller_socket: Option<&str>,
         revalidate: &mut dyn FnMut() -> Result<(), FocusError>,
     ) -> Result<(), FocusError> {
+        // A pane survives client detach/reattach. Resolve its new outer window
+        // from the single live attachment, even if the old window still exists.
+        if let Some(pane) = &mut destination.pane {
+            if platform.socket(&pane.socket)? != pane.server {
+                return Err(FocusError::Stale);
+            }
+            let client = platform.client(&pane.socket)?;
+            if client != pane.client {
+                if let Some(window) = &mut destination.window {
+                    let instance = instance.ok_or(FocusError::Unsupported)?;
+                    *window = platform.client_window(&pane.socket, client, instance.to_owned())?;
+                }
+                pane.client = client;
+            }
+        }
         if let Some(window) = &destination.window {
             if instance != Some(window.instance.as_str()) {
                 return Err(FocusError::Stale);
@@ -766,6 +794,18 @@ mod linux {
                 assert_eq!(method, expected);
                 assert_eq!(params, expected_params);
                 Ok(response)
+            }
+
+            fn client_window(
+                &self,
+                socket: &str,
+                client: Client,
+                instance: String,
+            ) -> Result<Window, FocusError> {
+                assert_eq!(socket, "/tmp/herdr.sock");
+                assert_eq!(client, self.client(socket)?);
+                assert_eq!(instance, "hypr-instance");
+                Ok(window())
             }
 
             fn socket(&self, _: &str) -> Result<SocketIdentity, FocusError> {
@@ -1078,6 +1118,41 @@ mod linux {
                 Err(FocusError::Stale)
             );
             platform.assert_finished();
+        }
+
+        #[test]
+        fn reattached_herdr_client_resolves_its_current_window_from_either_origin() {
+            for caller in [None, Some("/tmp/herdr.sock")] {
+                let platform = Fixture::default();
+                let mut target = herdr_destination();
+                target.pane.as_mut().unwrap().client.socket_inode = 99;
+                target.window.as_mut().unwrap().stable_id = "18000001".into();
+                platform.commands.borrow_mut().extend([
+                    (vec!["-j", "clients"], CLIENTS),
+                    (vec!["dispatch", DISPATCH], "ok"),
+                    (vec!["-j", "activewindow"], MATCH),
+                ]);
+                let params = json!({"pane_id":"w8:p2"});
+                let pane = json!({"pane":{"pane_id":"w8:p2","terminal_id":"t42","workspace_id":"w8","tab_id":"w8:t3"}});
+                platform.requests.borrow_mut().extend([
+                    ("pane.get", params.clone(), pane.clone()),
+                    ("pane.focus", params, pane),
+                    ("session.snapshot", json!({}), json!({"snapshot":{
+                        "focused_pane_id":"w8:p2","focused_workspace_id":"w8","focused_tab_id":"w8:t3"
+                    }})),
+                ]);
+                assert_eq!(
+                    activate(
+                        &platform,
+                        target,
+                        Some("hypr-instance"),
+                        caller,
+                        &mut || Ok(())
+                    ),
+                    Ok(())
+                );
+                platform.assert_finished();
+            }
         }
 
         #[test]
