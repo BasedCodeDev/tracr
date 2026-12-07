@@ -108,9 +108,8 @@ with tempfile.TemporaryDirectory(prefix='tracr-drawer-') as directory:
 
         t.action('Create new session')
         t.expect_creation_dialog()
-        t.wait(t.workspace_visible)
         t.send(b'\x1b')
-        t.wait(lambda: '╭ New session ' not in t.text())
+        t.wait(lambda: 'choose worktree' not in t.text() and '╭ New session ' not in t.text())
         t.expect_focus('Sessions')
         t.send(b'\x1b')
         t.wait(lambda: not t.workspace_visible())
