@@ -34,7 +34,9 @@ const GIT_HISTORY: Scope = GIT | GIT_ZOOM;
 const FOLDERS: Scope = FOLDER | CHILD;
 const BROWSE: Scope = FOLDERS | SESS | GIT_HISTORY | DETAILS;
 const ALL: Scope = !0;
-const PICKER_KEY: &str = "Alt+Shift+`";
+const PICKER_KEY: &str = "Ctrl+Shift+`";
+#[cfg(test)]
+const LEGACY_PICKER_KEY: &str = "Alt+Shift+`";
 const SESSIONS_TOGGLE: &str = "sessions.toggle";
 
 fn scope(browser: &Browser, view: &View) -> Scope {
@@ -134,8 +136,27 @@ fn catalog() -> Vec<Binding> {
         BROWSE | CODING | OPEN,
         SESSIONS_TOGGLE,
         "Toggle Activity panel",
-        PICKER_KEY,
+        "Ctrl+Shift+`|Alt+Shift+`",
     );
+    for (id, label, keys) in [
+        (
+            "workspace.open",
+            "Open Workspace mode",
+            "Ctrl+Shift+1|Alt+1|Alt+Shift+1",
+        ),
+        (
+            "workspace.sessions",
+            "Sessions mode",
+            "Ctrl+Shift+2|Alt+2|Alt+Shift+2",
+        ),
+        (
+            "workspace.git",
+            "Git mode",
+            "Ctrl+Shift+3|Alt+3|Alt+Shift+3",
+        ),
+    ] {
+        add("Global", BROWSE | CODING | OPEN, id, label, keys);
+    }
     add(
         "Global",
         BROWSE | CODING,
@@ -739,22 +760,17 @@ fn parse(s: &str) -> Option<KeyEvent> {
 }
 
 pub(super) fn sessions_toggle_key(key: KeyEvent) -> bool {
-    let shifted_alt = KeyModifiers::ALT | KeyModifiers::SHIFT;
-    match key.code {
-        KeyCode::Char('~') => key.modifiers == KeyModifiers::ALT || key.modifiers == shifted_alt,
-        KeyCode::Char('`') => key.modifiers == shifted_alt,
-        _ => false,
-    }
+    let key = super::workspace_keyboard::normalize_mode_key(key, None);
+    key.code == KeyCode::Char('`')
+        && (key.modifiers == KeyModifiers::ALT | KeyModifiers::SHIFT
+            || key.modifiers == KeyModifiers::CONTROL | KeyModifiers::SHIFT)
 }
 
 fn name(key: KeyEvent) -> Option<String> {
+    let key = super::workspace_keyboard::normalize_mode_key(key, None);
     let mut mods = key.modifiers;
     let base = match key.code {
         KeyCode::Char(' ') => "Space".into(),
-        KeyCode::Char('~') if mods.contains(KeyModifiers::ALT) => {
-            mods.insert(KeyModifiers::SHIFT);
-            "`".into()
-        }
         KeyCode::Char(c) if c.is_ascii_alphabetic() => {
             if c.is_ascii_uppercase() {
                 mods.insert(KeyModifiers::SHIFT);
@@ -847,11 +863,11 @@ impl Bindings {
         for (i, row) in ROWS.iter().enumerate() {
             for other in &ROWS[..i] {
                 if row.scope & other.scope != 0
-                    && !sessions_toggle_default_yields(&out, row, other)
-                    && !sessions_toggle_default_yields(&out, other, row)
-                    && let Some(key) = effective(&out, row)
-                        .iter()
-                        .find(|k| effective(&out, other).contains(k))
+                    && let Some(key) = effective(&out, row).iter().find(|key| {
+                        effective(&out, other).contains(key)
+                            && !mode_default_yields(&out, row, other, key)
+                            && !mode_default_yields(&out, other, row, key)
+                    })
                 {
                     return Err(format!("{} and {} both use {key}", row.id, other.id));
                 }
@@ -956,13 +972,17 @@ impl Bindings {
     }
     fn sessions_toggle_hint(&self, context: Scope) -> String {
         let row = ROWS.iter().find(|row| row.id == SESSIONS_TOGGLE).unwrap();
-        if ROWS.iter().any(|other| {
-            other.scope & context != 0
-                && sessions_toggle_default_yields(&self.overrides, row, other)
-        }) {
-            return String::new();
-        }
-        effective(&self.overrides, row).join(" / ")
+        effective(&self.overrides, row)
+            .iter()
+            .filter(|key| {
+                !ROWS.iter().any(|other| {
+                    other.scope & context != 0
+                        && mode_default_yields(&self.overrides, row, other, key)
+                })
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" / ")
     }
     pub(super) fn open_sessions_menu_hint(&self, browser: &Browser, view: &View) -> String {
         let browse = self.hint("sessions.open", "");
@@ -1065,12 +1085,12 @@ fn effective<'a>(map: &'a Overrides, row: &'a Binding) -> &'a Vec<String> {
 }
 
 // Existing explicit bindings take precedence over the newly shipped default.
-fn sessions_toggle_default_yields(map: &Overrides, toggle: &Binding, other: &Binding) -> bool {
-    toggle.id == SESSIONS_TOGGLE
-        && !map.contains_key(SESSIONS_TOGGLE)
+fn mode_default_yields(map: &Overrides, mode: &Binding, other: &Binding, key: &str) -> bool {
+    (mode.id == SESSIONS_TOGGLE || mode.id.starts_with("workspace."))
+        && !map.contains_key(mode.id)
         && map
             .get(other.id)
-            .is_some_and(|keys| toggle.defaults.iter().any(|key| keys.contains(key)))
+            .is_some_and(|keys| keys.iter().any(|k| k == key))
 }
 
 fn join_shortcuts(first: String, second: String) -> String {
@@ -1695,12 +1715,22 @@ mod tests {
     fn picker_defaults_respect_origin_and_foreground_dialogs() {
         let mut browser = Browser::new(vec![]);
         let shortcuts = [
-            KeyEvent::new(KeyCode::Char('~'), KeyModifiers::ALT),
-            KeyEvent::new(KeyCode::Char('~'), KeyModifiers::ALT | KeyModifiers::SHIFT),
-            parse(PICKER_KEY).unwrap(),
+            (
+                KeyEvent::new(KeyCode::Char('~'), KeyModifiers::ALT),
+                LEGACY_PICKER_KEY,
+            ),
+            (parse(LEGACY_PICKER_KEY).unwrap(), LEGACY_PICKER_KEY),
+            (
+                KeyEvent::new(
+                    KeyCode::Char('~'),
+                    KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+                ),
+                PICKER_KEY,
+            ),
+            (parse(PICKER_KEY).unwrap(), PICKER_KEY),
         ];
-        for shortcut in shortcuts {
-            assert_eq!(name(shortcut).as_deref(), Some(PICKER_KEY));
+        for (shortcut, label) in shortcuts {
+            assert_eq!(name(shortcut).as_deref(), Some(label));
             for tab in [None, Some(0), Some(1), Some(2)] {
                 let mut view = View::default();
                 view.terminals.get_mut().active = Some(1);
@@ -1732,6 +1762,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn mode_shortcut_remaps_respect_existing_bindings_and_released_defaults() {
+        let mut browser = Browser::new(vec![]);
+        let mut view = View::default();
+        view.terminals.get_mut().active = Some(7);
+        view.bindings = Bindings::from_config(
+            "config.toml".into(),
+            r#"[keybindings]
+"workspace.sessions" = ["Alt+g"]
+"drawer.toggle" = ["Ctrl+Shift+1"]
+"#,
+        )
+        .unwrap();
+        let original = parse("Ctrl+Shift+2").unwrap();
+        assert_eq!(view.bindings.translate(&browser, &view, original), None);
+        handle_key(&mut browser, &mut view, original);
+        assert!(view.terminal_focused());
+        handle_key(&mut browser, &mut view, parse("Alt+g").unwrap());
+        assert!(view.drawer_open && view.context() == 1);
+        handle_key(&mut browser, &mut view, parse("Ctrl+Shift+1").unwrap());
+        assert!(view.terminal_focused());
+    }
+
     #[tokio::test]
     async fn open_sessions_shortcut_respects_event_kind_and_existing_bindings() {
         let (mut browser, _) = crate::git_sessions::tests::fixture().await;
@@ -1755,15 +1808,13 @@ mod tests {
             "[keybindings]\n\"sessions.refresh\" = [\"Alt+~\"]\n\"sessions.open\" = [\"g\"]",
         )
         .unwrap();
-        assert_eq!(
-            view.bindings.translate(&browser, &view, shortcut),
-            parse("r")
-        );
+        let legacy = parse(LEGACY_PICKER_KEY).unwrap();
+        assert_eq!(view.bindings.translate(&browser, &view, legacy), parse("r"));
         assert!(
             !view
                 .bindings
                 .open_sessions_menu_hint(&browser, &view)
-                .contains(PICKER_KEY)
+                .contains(LEGACY_PICKER_KEY)
         );
         handle_key(&mut browser, &mut view, parse("g").unwrap());
         assert!(view.open_sessions.is_some());

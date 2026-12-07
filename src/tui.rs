@@ -8916,9 +8916,10 @@ fn stop_session_key(key: KeyEvent) -> bool {
 }
 
 pub fn handle_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Action {
-    if view.workspace_input(browser, &Event::Key(key).into()) {
+    if view.workspace_modifier_input(&Event::Key(key)) {
         return Action::Continue;
     }
+    let key = workspace_keyboard::normalize_mode_key(key, None);
     if view.continuation_input(&Event::Key(key)) {
         return Action::Continue;
     }
@@ -8942,6 +8943,9 @@ fn handle_mapped_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> A
     action
 }
 fn handle_workspace_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Action {
+    if view.workspace_mode_key(browser, key) {
+        return Action::Continue;
+    }
     if open_sessions_shortcut(view, key) {
         return toggle_open_sessions(browser, view, key);
     }
@@ -11468,11 +11472,19 @@ pub async fn run_with_browser_settings(
                 if matches!(&packet.event, Event::Key(KeyEvent {kind: KeyEventKind::Press, ..}) | Event::Mouse(crossterm::event::MouseEvent {kind: crossterm::event::MouseEventKind::Down(_), ..})) {
                     view.stop_notice = None;
                 }
-                if view.workspace_input(&browser, &packet) {
+                if view.workspace_modifier_input(&packet.event) {
                     idle.wake();
                     continue;
                 }
                 let mut incoming = packet.event;
+                let mut unnormalized_mode_key = None;
+                if let Event::Key(key) = &mut incoming {
+                    let normalized = workspace_keyboard::normalize_mode_key(*key, packet.key.as_ref());
+                    if packet.key.is_none() && *key != normalized {
+                        unnormalized_mode_key = Some(crate::terminal_input::Key::from_event(*key));
+                    }
+                    *key = normalized;
+                }
                 if view.continuation_input(&incoming) {
                     idle.wake();
                     continue;
@@ -11530,6 +11542,11 @@ pub async fn run_with_browser_settings(
                         continue;
                     }
                     if !forward_released_key && let Event::Key(key) = &incoming
+                        && view.workspace_mode_key(&browser, *key)
+                    {
+                        continue;
+                    }
+                    if !forward_released_key && let Event::Key(key) = &incoming
                         && open_sessions_shortcut(&view, *key)
                     {
                         toggle_open_sessions(&mut browser, &mut view, *key);
@@ -11567,10 +11584,11 @@ pub async fn run_with_browser_settings(
                     let previous_terminal = view.terminals.borrow().active;
                     let wants_preview = matches!(&incoming, Event::Key(key)
                         if key.code == KeyCode::F(5) && matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT));
+                    let terminal_key = packet.key.as_ref().or(unnormalized_mode_key.as_ref());
                     let terminal_input = if forward_released_key {
-                        view.terminals.borrow_mut().forward_input(&incoming, packet.key.as_ref())
+                        view.terminals.borrow_mut().forward_input(&incoming, terminal_key)
                     } else if view.terminal_focused() && !wants_preview {
-                        view.terminals.borrow_mut().input_rich(&incoming, packet.key.as_ref())
+                        view.terminals.borrow_mut().input_rich(&incoming, terminal_key)
                     } else { Ok(crate::inline_terminal::Input::Pass) };
                     match terminal_input {
                         Ok(result @ (crate::inline_terminal::Input::Consumed | crate::inline_terminal::Input::Reattached)) => {
@@ -17449,15 +17467,11 @@ mod cleanup_tests {
             let mut terminal =
                 Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
             for (kind, visible) in [(KeyEventKind::Press, true), (KeyEventKind::Release, false)] {
-                view.workspace_input(
-                    &browser,
-                    &Event::Key(KeyEvent::new_with_kind(
-                        KeyCode::Modifier(LeftAlt),
-                        KeyModifiers::ALT,
-                        kind,
-                    ))
-                    .into(),
-                );
+                view.workspace_modifier_input(&Event::Key(KeyEvent::new_with_kind(
+                    KeyCode::Modifier(LeftAlt),
+                    KeyModifiers::ALT,
+                    kind,
+                )));
                 terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
                 let buf = terminal.backend().buffer();
                 let screen: Vec<String> = buf
@@ -17549,14 +17563,56 @@ mod cleanup_tests {
         assert!(view.drawer_open && view.help);
         assert_eq!(view.context(), 1);
         for c in ['1', '2', '3'] {
-            assert!(!view.workspace_input(&browser, &Event::Key(direct(c)).into()));
+            assert!(!view.workspace_mode_key(&browser, direct(c)));
+        }
+    }
+
+    #[test]
+    fn mode_keys_switch_directly_from_activity_over_workspace_and_terminal() {
+        let mut browser = Browser::new(vec![]);
+        select_git_fixture(&mut browser, "/synthetic/repo");
+        let ctrl_shift = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
+        for origin in [None, Some(0)] {
+            for (keys, modifiers) in [
+                (['1', '2', '3'], ctrl_shift),
+                (['1', '2', '3'], KeyModifiers::ALT),
+                (['!', '@', '#'], KeyModifiers::ALT),
+            ] {
+                for (tab, digit) in keys.into_iter().enumerate() {
+                    let mut view = View::default();
+                    view.terminals.get_mut().active = Some(7);
+                    if let Some(origin) = origin {
+                        view.show_workspace_tab(origin);
+                    }
+                    handle_key(
+                        &mut browser,
+                        &mut view,
+                        KeyEvent::new(KeyCode::Char('`'), ctrl_shift),
+                    );
+                    assert!(view.open_sessions.is_some());
+                    let mode = KeyEvent::new(KeyCode::Char(digit), modifiers);
+                    handle_key(
+                        &mut browser,
+                        &mut view,
+                        KeyEvent {
+                            kind: KeyEventKind::Release,
+                            ..mode
+                        },
+                    );
+                    assert!(view.open_sessions.is_some());
+                    handle_key(&mut browser, &mut view, mode);
+                    assert!(view.open_sessions.is_none());
+                    assert!(view.drawer_open);
+                    assert_eq!(view.context(), tab);
+                    assert_eq!(view.terminals.borrow().active, Some(7));
+                }
+            }
         }
     }
 
     #[test]
     fn workspace_hints_require_a_standalone_alt_and_clear_on_blur() {
         use crossterm::event::ModifierKeyCode::{LeftAlt, RightAlt};
-        let browser = Browser::new(vec![]);
         let mut view = View::default();
         view.show_workspace_tab(0);
         let modifier = |side, kind| {
@@ -17565,17 +17621,16 @@ mod cleanup_tests {
                 KeyModifiers::ALT,
                 kind,
             ))
-            .into()
         };
         assert!(!view.show_tab_hints());
-        view.workspace_input(&browser, &modifier(LeftAlt, KeyEventKind::Press));
-        view.workspace_input(&browser, &modifier(RightAlt, KeyEventKind::Press));
-        view.workspace_input(&browser, &modifier(LeftAlt, KeyEventKind::Release));
+        view.workspace_modifier_input(&modifier(LeftAlt, KeyEventKind::Press));
+        view.workspace_modifier_input(&modifier(RightAlt, KeyEventKind::Press));
+        view.workspace_modifier_input(&modifier(LeftAlt, KeyEventKind::Release));
         assert!(view.show_tab_hints());
-        view.workspace_input(&browser, &modifier(RightAlt, KeyEventKind::Release));
+        view.workspace_modifier_input(&modifier(RightAlt, KeyEventKind::Release));
         assert!(!view.show_tab_hints());
-        view.workspace_input(&browser, &modifier(RightAlt, KeyEventKind::Press));
-        view.workspace_input(&browser, &Event::FocusLost.into());
+        view.workspace_modifier_input(&modifier(RightAlt, KeyEventKind::Press));
+        view.workspace_modifier_input(&Event::FocusLost);
         assert!(!view.show_tab_hints());
     }
 
