@@ -50,7 +50,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-hosted-move-') as tmp:
             # there sees the terminal row while the saved chat is listed in new.
             other = terminal(root, old, [home])
             try:
-                other.expect('Hosted chat open')
+                other.expect('idle · Hosted chat')
                 move_from_search(other, old)
             finally:
                 other.close()
