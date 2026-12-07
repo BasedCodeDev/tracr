@@ -22,13 +22,18 @@ for action in ('q', 'ctrl-c', 'sigterm', 'reload'):
     def child_setup():
         os.setsid()
         fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
-    child = subprocess.Popen([binary, '--fixture', fixture],
+    args = [binary, '--fixture', fixture]
+    ready = b'Open Workspace'
+    if action == 'q':
+        args.append(control.name)
+        ready = '┏Sessions'.encode()
+    child = subprocess.Popen(args,
                              stdin=slave, stdout=slave, stderr=slave,
                              preexec_fn=child_setup, env={**os.environ, 'TERM':'xterm-256color', 'XDG_RUNTIME_DIR': terminal_runtime(), **({'TRACR_DEV_CONTROL': control.name} if action == 'reload' else {})})
     try:
         output = b''
         deadline = time.monotonic() + 10
-        while b'Search' not in output:
+        while ready not in output:
             if child.poll() is not None or time.monotonic() > deadline:
                 raise AssertionError(f'TUI did not start: {output!r}')
             if select.select([master], [], [], 0.1)[0]:
@@ -40,7 +45,7 @@ for action in ('q', 'ctrl-c', 'sigterm', 'reload'):
             # Wait until the signal handler is installed (the first frame follows setup).
             child.send_signal(signal.SIGTERM)
         else:
-            os.write(master, b'\x1b2q' if action == 'q' else b'\x03')
+            os.write(master, b'q' if action == 'q' else b'\x03')
         deadline = time.monotonic() + 10
         while child.poll() is None:
             if time.monotonic() > deadline:
