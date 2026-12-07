@@ -7,18 +7,38 @@ from pty_support import Terminal
 
 binary=str(Path(sys.argv[1]).resolve())
 fake=str(Path(__file__).with_name('relink_fake.py').resolve())
+
+
+def open_recovery(terminal):
+    terminal.expect_focus('Open Workspace')
+    terminal.action('Recover unlinked or unknown sessions')
+    terminal.expect('Session recovery')
+    terminal.expect('Unlinked ·')
+
+
+def inspect_recovery_session(terminal):
+    terminal.send(b'i')
+    terminal.expect('Session information')
+    terminal.send(b'\x1b[F')
+    terminal.expect('Session ID session')
+    terminal.send(b'i')
+    terminal.wait(lambda: 'Session information' not in terminal.text())
+
+
 with tempfile.TemporaryDirectory(prefix='tracr-relink-ui-') as tmp:
     root=Path(tmp);home=root/'codex';home.mkdir();new=root/'new folder';new.mkdir()
+    (new/'.aiproj').mkdir()
+    (new/'.aiproj/project').write_text('version = 1\n')
     old=root/'missing';state=root/'state'
     (home/'native.json').write_text(json.dumps({'cwd':str(old),'archived':False,'profile':':workspace'}))
-    env={'PATH':'/usr/bin:/bin','HOME':str(root),'XDG_STATE_HOME':str(state)}
+    env={'PATH':'/usr/bin:/bin','HOME':str(root),'XDG_STATE_HOME':str(state),
+         'GIT_CEILING_DIRECTORIES':str(root)}
     command=[binary,'--codex-home',str(home),'--codex-bin',fake,str(old)]
-    t=Terminal(command,env)
+    t=Terminal(command,env,start_tab=None)
     try:
-        t.inspect('ID: session')
-        t.expect('Unlinked')
-        t.inspect('Folder missing — Enter or m to move session.')
-        t.expect_action('Move session');t.expect_action('Inspect/recover relocation', False)
+        t.expect_focus('Open Workspace')
+        t.expect('Folder not found')
+        t.expect_action('Inspect/recover relocation', False)
         t.send(b'u?');t.expect('Actions & shortcuts')
         assert 'Inspect/recover relocation' not in t.text()
         t.send(b'\x1b');t.wait(lambda:'Actions & shortcuts' not in t.text())
@@ -26,7 +46,9 @@ with tempfile.TemporaryDirectory(prefix='tracr-relink-ui-') as tmp:
         t.resize(24, 36)
         t.expect('? Actions')
         t.resize(80, 240)
-        t.send(b'm');t.expect('New folder');t.expect('Use this folder')
+        open_recovery(t)
+        inspect_recovery_session(t)
+        t.send(b'\r');t.expect('New folder');t.expect('Use this folder')
         t.wait(lambda:'Loading folders' not in t.text())
         t.send(b'\x1b[B')
         t.wait(lambda:'Loading folders' not in t.text())
@@ -42,8 +64,11 @@ with tempfile.TemporaryDirectory(prefix='tracr-relink-ui-') as tmp:
         t.resize(80, 240);t.expect('Use this folder')
         t.send(b'\x15\x1b[200~'+str(new).encode()+b'\x1b[201~\r');t.expect('>[ Use this folder ]');t.send(b'\r');t.expect('Enter confirms')
         t.send(b'\r');t.expect('Session relinked and verified.')
-        t.inspect('ID: session')
-        t.wait(lambda:'Unlinked' not in t.text())
+        t.expect('Session recovery')
+        t.wait(lambda:'Unlinked ·' not in t.text())
+        t.send(b'\x1b')
+        t.wait(lambda:'Session recovery' not in t.text())
+        t.expect_focus('Open Workspace')
         assert json.loads((home/'native.json').read_text())['cwd']==str(new)
         t.finish()
     finally:t.close()
@@ -69,15 +94,27 @@ with tempfile.TemporaryDirectory(prefix='tracr-relink-ui-') as tmp:
     journals=list((state/'tracr/relocations').glob('*.json'));assert len(journals)==1
     data=json.loads(journals[0].read_text());data['phase']='verifying';journals[0].write_text(json.dumps(data))
     command[-1]=str(new)
-    t=Terminal(command,env,start_tab='Folders')
+    t=Terminal(command,env,start_tab=None)
     try:
+        t.expect_focus('Sessions')
+        t.expect('unfinished relocation')
+        t.finish()
+    finally:t.close()
+    t=Terminal(command[:-1],env,start_tab=None)
+    try:
+        t.expect_focus('Open Workspace')
         t.expect('unfinished relocation')
         t.action('Inspect/recover relocation')
         # The action label also appears in the menu and the underlying status line.
         t.expect('>[ Continue recovery ]')
         t.send(b'\r');t.expect('Session relinked and verified.')
-        t.send(b'\x02');t.expect('Folder search')
-        t.inspect('ID: session');t.expect_action('Inspect/recover relocation', False);t.finish()
+        t.expect_action('Inspect/recover relocation', False)
+        t.finish()
+    finally:t.close()
+    t=Terminal(command,env)
+    try:
+        t.inspect('ID: session')
+        t.finish()
     finally:t.close()
     requests=(home/'requests.jsonl').read_text()
     assert 'turn/start' not in requests
@@ -90,6 +127,8 @@ with tempfile.TemporaryDirectory(prefix='tracr-relink-ui-') as tmp:
         t.send(b'\x15'+str(child).encode()+b'\r');t.expect('>[ Use this folder ]');t.send(b'\r');t.expect('Enter confirms')
         t.expect('Project files stay where they are.')
         t.send(b'\r');t.expect('Session relinked and verified.')
+        t.expect('Relink fixture')
+        t.expect(str(child))
         t.inspect('ID: session')
         assert json.loads((home/'native.json').read_text())['cwd']==str(child)
         assert (new/'sentinel').read_text()=='unchanged'
@@ -105,16 +144,19 @@ for uncertain in (False, True):
         native={'cwd':str(old),'archived':False}
         native.update({'fail_after_update':True} if uncertain else {'profile':'test-profile'})
         (home/'native.json').write_text(json.dumps(native))
-        env={'PATH':'/usr/bin:/bin','HOME':str(root),'XDG_STATE_HOME':str(state)}
+        env={'PATH':'/usr/bin:/bin','HOME':str(root),'XDG_STATE_HOME':str(state),
+         'GIT_CEILING_DIRECTORIES':str(root)}
         copier=root/'wl-copy'
         copier.write_text("#!/usr/bin/python3\nimport json,os,sys,time\ntext=sys.stdin.read()\ntime.sleep(.2)\nwith open(os.environ['COPY_CAPTURE'],'a') as f:f.write(json.dumps(text)+'\\n')\n")
         copier.chmod(0o755)
         capture=root/'copies.jsonl'
         env.update({'PATH':str(root)+':/usr/bin:/bin','WAYLAND_DISPLAY':'tracr-test','COPY_CAPTURE':str(capture)})
         command=[binary,'--codex-home',str(home),'--codex-bin',fake,str(old)]
-        t=Terminal(command,env)
+        t=Terminal(command,env,start_tab=None)
         try:
-            t.inspect('ID: session');t.send(b'm');t.expect('New folder')
+            open_recovery(t)
+            inspect_recovery_session(t)
+            t.send(b'\r');t.expect('New folder')
             t.send(b'\x15'+str(new).encode()+b'\r');t.expect('>[ Use this folder ]');t.send(b'\r')
             if uncertain:
                 t.expect('Enter confirms');t.send(b'\r')
@@ -141,6 +183,8 @@ for uncertain in (False, True):
             t.send(b'\x1b[H');t.resize(80,240);t.expect('! Relink failed')
             t.send(b'\x1b' if uncertain else b'\r')
             t.wait(lambda: '! Relink failed' not in t.text())
+            t.send(b'\x1b')
+            t.wait(lambda: 'Session recovery' not in t.text())
             if uncertain:t.expect_action('Inspect/recover relocation')
             else:t.expect_action('Inspect/recover relocation', False)
             t.finish()
@@ -154,10 +198,18 @@ for uncertain in (False, True):
         requests=(home/'requests.jsonl').read_text()
         if not uncertain:assert 'thread/settings/update' not in requests
         # A rejected attempt is terminal, not unfinished recovery on restart.
-        t=Terminal(command,env,start_tab='Folders' if uncertain else 'Search')
+        t=Terminal(command[:-1] if uncertain else command,env,start_tab=None)
         try:
-            t.inspect('ID: session') if not uncertain else t.expect('unfinished relocation')
-            if not uncertain:assert 'unfinished relocation' not in t.text()
+            t.expect_focus('Open Workspace')
+            if uncertain:
+                t.expect('unfinished relocation')
+                t.expect_action('Inspect/recover relocation')
+            else:
+                t.expect_action('Inspect/recover relocation', False)
+                open_recovery(t)
+                inspect_recovery_session(t)
+                t.send(b'\x1b')
+                t.wait(lambda: 'Session recovery' not in t.text())
             t.finish()
         finally:t.close()
 print('persistent rejection and recovery dialogs: passed')

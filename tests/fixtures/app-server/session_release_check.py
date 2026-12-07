@@ -129,8 +129,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-folder-release-') as tmp:
     t = terminal(root, project, locations)
     try:
         t.inspect('ID: session')
-        t.send(b'\x1b1')
-        t.expect_focus('Folders')
+        t.expect_focus('Sessions')
         t.expect('⑂ feature')
         saved = snapshots(locations)
         t.action('Stop sessions…')
@@ -189,8 +188,7 @@ def check_managed_close(keep_side_loaded):
             saved_side = (home / 'sessions/side-fixture.jsonl').read_bytes()
             t.send(b'\x1b`')
             t.expect('╭ Workspace')
-            t.send(b'\x1b1')
-            t.expect_focus('Folders')
+            t.workspace_tab('Sessions')
 
             def review_release():
                 t.action('Stop sessions…')

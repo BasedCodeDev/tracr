@@ -66,7 +66,9 @@ with tempfile.TemporaryDirectory(prefix='tracr-menu-') as tmp:
         t.send(b'Search sessions')
         t.expect('Search: Search sessions')
         t.send(b'\r\r')  # Search: queued Enter must not select a result.
-        t.expect('Folder search')
+        t.expect_focus('Sessions')
+        t.expect('┏ Search')
+        assert not (home/'launch.json').exists()
         t.send(b'second')
         t.expect('Task second')
         t.send(b'\x15\x02')

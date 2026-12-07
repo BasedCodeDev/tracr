@@ -142,25 +142,28 @@ with tempfile.TemporaryDirectory(prefix='tracr-create-') as directory:
         t.expect('FAKE CODING SESSION')
         launch = json.loads((homes[1]/'launch.json').read_text())
         assert launch['cwd'] == str(destination), launch
-        assert json.loads(saved.read_text())['folder'] == str(destination)
+        # Choosing a one-off launch destination leaves the selected workspace open.
+        assert json.loads(saved.read_text())['folder'] == str(project)
         t.send(b'x')
         t.expect_focus('Folders')
         t.finish()
     finally:
         t.close()
-    for extra, expected in [([], destination), ([str(root/'missing')], root/'missing')]:
-        t = Terminal(single+extra, env)
+    for extra in ([], [str(root/'missing')]):
+        t = Terminal(single+extra, env, start_tab=None)
         try:
-            t.expect('New session in ' + str(expected))
+            t.expect_focus('Open Workspace')
             if extra:
-                t.create_session()
-                t.expect('Cannot create a session')
-                t.send(b'\x1b')
-                t.wait(lambda: '╭ New session ' not in t.text())
+                t.expect('Folder not found')
+                assert not t.mode_focused('Sessions')
+            else:
+                t.expect(str(project))
+                t.confirm_workspace()
+                t.expect('New session in ' + str(project))
             t.finish()
         finally:
             t.close()
-    assert json.loads(saved.read_text())['folder'] == str(root/'missing')
+    assert json.loads(saved.read_text())['folder'] == str(project)
     for content in [None, 'invalid']:
         if content is None:
             saved.unlink()
@@ -171,7 +174,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-create-') as directory:
             t.expect_focus('Folders')
             if content:
                 t.expect('Invalid browser state')
-            t.send(b'\x02')
+            t.confirm_workspace()
             t.expect('New session in ' + os.getcwd())
             t.finish()
         finally:
