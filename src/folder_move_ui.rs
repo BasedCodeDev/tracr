@@ -52,7 +52,7 @@ pub fn unavailable(browser: &Browser) -> Option<String> {
     }
     match &browser.folder {
         FolderFilter::Path(p) if p.is_dir() => None,
-        _ => Some("Select an existing folder in the Folders pane.".into()),
+        _ => Some("Select an existing folder in Projects.".into()),
     }
 }
 pub struct Modal {

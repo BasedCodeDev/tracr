@@ -47,12 +47,12 @@ with tempfile.TemporaryDirectory(prefix='tracr-create-') as directory:
     for home in homes:
         args += ['--codex-home', str(home)]
     env = {**os.environ, 'XDG_STATE_HOME': str(state), 'GIT_CEILING_DIRECTORIES': str(root)}
-    t = Terminal(args+[str(project)], env, start_tab='Folders')
+    t = Terminal(args+[str(project)], env, start_tab='Projects')
     try:
-        t.expect_focus('Folders')
+        t.expect_focus('Projects')
         t.send(b'\x02')
-        t.expect('New session in ' + str(project))
-        t.send(b'n')
+        t.expect_focus('Sessions')
+        t.action('Create new session')
         t.expect('╭ New session ')
         expect_creation_folder(t, project)
         t.send(b'\x1b')
@@ -71,10 +71,10 @@ with tempfile.TemporaryDirectory(prefix='tracr-create-') as directory:
         saved = state/'tracr/browser-state.json'
         assert json.loads(saved.read_text())['folder'] == str(project)
         t.send(b'x')
-        t.expect_focus('Folders')
+        t.expect_focus('Projects')
         t.send(b'\x02')
-        t.expect('New session in ' + str(project))
-        t.send(b'n')
+        t.expect_focus('Sessions')
+        t.action('Create new session')
         t.expect('╭ New session ')
         expect_creation_folder(t, project)
         t.send(b'\x1b')
@@ -86,18 +86,18 @@ with tempfile.TemporaryDirectory(prefix='tracr-create-') as directory:
     single = [binary, '--config', str(config), '--codex-bin', str(fake), '--codex-home', str(homes[1])]
     t = Terminal(single+[str(project)], env)
     try:
-        t.expect('New session in ' + str(project))
+        t.expect_focus('Sessions')
         t.create_session()
         t.expect('FAKE CODING SESSION')
         launch=json.loads((homes[1]/'launch.json').read_text())
         assert launch['args'][:3] == ['--cd', str(project), '--approve-for-me']
         assert launch['cwd'] == str(project)
         t.send(b'x')
-        t.expect_focus('Folders')
+        t.expect_focus('Projects')
         t.send(b'\x02')
-        t.expect('New session in ' + str(project))
+        t.expect_focus('Sessions')
         (homes[1]/'launch.json').unlink()
-        t.wait(lambda: '> New session' in t.text() and 'refreshing' not in t.text())
+        t.wait(lambda: 'New session' in t.text() and 'refreshing' not in t.text())
         t.send(b'\r')
         t.wait(lambda: (homes[1]/'launch.json').exists() or 'Wait for this source to finish loading' in t.text())
         if not (homes[1]/'launch.json').exists():
@@ -107,11 +107,11 @@ with tempfile.TemporaryDirectory(prefix='tracr-create-') as directory:
         assert 'resume' in json.loads((homes[1]/'launch.json').read_text())['args']
         t.expect('FAKE CODING SESSION')
         t.send(b'x')
-        t.expect_focus('Folders')
+        t.expect_focus('Projects')
         t.send(b'\x02')
-        t.expect('New session in ' + str(project))
+        t.expect_focus('Sessions')
         def choose_destination():
-            t.send(b'n')
+            t.action('Create new session')
             t.expect('╭ New session ')
             expect_creation_folder(t, project)
             t.send(b'\t')
@@ -128,8 +128,8 @@ with tempfile.TemporaryDirectory(prefix='tracr-create-') as directory:
         choose_destination()
         t.send(b'\x1b')
         t.wait(lambda: '╭ New session ' not in t.text())
-        t.expect('New session in ' + str(project))
-        t.expect('> New session')
+        t.expect_focus('Sessions')
+        t.expect('New session')
         choose_destination()
         fake.chmod(0o644)
         try:
@@ -142,37 +142,40 @@ with tempfile.TemporaryDirectory(prefix='tracr-create-') as directory:
         t.expect('FAKE CODING SESSION')
         launch = json.loads((homes[1]/'launch.json').read_text())
         assert launch['cwd'] == str(destination), launch
-        assert json.loads(saved.read_text())['folder'] == str(destination)
+        # Choosing a one-off launch destination leaves the selected workspace open.
+        assert json.loads(saved.read_text())['folder'] == str(project)
         t.send(b'x')
-        t.expect_focus('Folders')
+        t.expect_focus('Projects')
         t.finish()
     finally:
         t.close()
-    for extra, expected in [([], destination), ([str(root/'missing')], root/'missing')]:
-        t = Terminal(single+extra, env)
+    for extra in ([], [str(root/'missing')]):
+        t = Terminal(single+extra, env, start_tab=None)
         try:
-            t.expect('New session in ' + str(expected))
+            t.expect_focus('Projects')
             if extra:
-                t.create_session()
-                t.expect('Cannot create a session')
-                t.send(b'\x1b')
-                t.wait(lambda: '╭ New session ' not in t.text())
+                t.expect('Folder not found')
+                assert not t.mode_focused('Sessions')
+            else:
+                t.expect(str(project))
+                t.confirm_workspace()
+                t.expect_focus('Sessions')
             t.finish()
         finally:
             t.close()
-    assert json.loads(saved.read_text())['folder'] == str(root/'missing')
+    assert json.loads(saved.read_text())['folder'] == str(project)
     for content in [None, 'invalid']:
         if content is None:
             saved.unlink()
         else:
             saved.write_text(content)
-        t = Terminal(args, env, start_tab='Folders')
+        t = Terminal(args, env, start_tab='Projects')
         try:
-            t.expect_focus('Folders')
+            t.expect_focus('Projects')
             if content:
                 t.expect('Invalid browser state')
-            t.send(b'\x02')
-            t.expect('New session in ' + os.getcwd())
+            t.confirm_workspace()
+            t.expect_focus('Sessions')
             t.finish()
         finally:
             t.close()

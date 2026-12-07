@@ -35,6 +35,27 @@ pub(crate) fn layout<'a, T>(
     describe: impl Fn(&'a T) -> (&'a SessionSummary, Option<&'a Path>),
     overrides: &BTreeMap<SessionKey, bool>,
 ) -> Vec<Row> {
+    layout_with(items, describe, overrides, |child, parent| {
+        child.is_some() && child == parent
+    })
+}
+
+/// All sessions here already belong to the same filtered workspace result set.
+pub(crate) fn workspace_layout(items: &[SessionSummary]) -> Vec<Row> {
+    layout_with(
+        items,
+        |session| (session, None),
+        &BTreeMap::new(),
+        |_, _| true,
+    )
+}
+
+fn layout_with<'a, T>(
+    items: &'a [T],
+    describe: impl Fn(&'a T) -> (&'a SessionSummary, Option<&'a Path>),
+    overrides: &BTreeMap<SessionKey, bool>,
+    related_roots: impl Fn(Option<&Path>, Option<&Path>) -> bool,
+) -> Vec<Row> {
     let items: Vec<_> = items.iter().map(describe).collect();
     if !items.iter().any(|(session, _)| session.subagent.is_some()) {
         return (0..items.len())
@@ -54,7 +75,7 @@ pub(crate) fn layout<'a, T>(
         .enumerate()
         .map(|(i, (session, root))| {
             let parent = *indices.get(&session.parent_key()?)?;
-            (parent != i && root.is_some() && *root == items[parent].1).then_some(parent)
+            (parent != i && related_roots(*root, items[parent].1)).then_some(parent)
         })
         .collect();
     let mut children = vec![Vec::new(); items.len()];

@@ -143,7 +143,7 @@ def run(binary, root, count, seconds):
         def open_window():
             calls = root / f'calls-{len(windows)}'
             calls.touch()
-            term = Terminal([str(binary), 'browse', '--fixture', str(catalog), str(repo)],
+            term = Terminal([str(binary), '--fixture', str(catalog), str(repo)],
                             {**env, 'MEASURE_CALLS': str(calls)})
             stack.callback(term.close)
             windows.append(term)
@@ -175,11 +175,10 @@ def run(binary, root, count, seconds):
         second, _ = open_window()
         settle()
         snapshot('two')
-        first.workspace_tab('Folders')
+        first.workspace_tab('Projects')
         first.send(b'other')
         first.expect('> other')
-        first.send(b'\r')
-        first.expect('other initial')
+        first.confirm_workspace()
         first.workspace_tab('Git')
         first.expect('other initial')
         settle()

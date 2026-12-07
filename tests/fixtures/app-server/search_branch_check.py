@@ -1,4 +1,4 @@
-"""Refresh branch details for a nested result while Search stays open."""
+"""Refresh branch details for a nested result while Sessions stays open."""
 import json
 import os
 import subprocess
@@ -36,16 +36,16 @@ with tempfile.TemporaryDirectory(prefix="search-") as directory:
         "key": {"provider": "codex", "source_id": "fixture", "native_id": "topic"},
         "cwd": str(nested), "title": "Nested result", "created_at": 1, "updated_at": 1,
         "archived": False}]}))
-    # The scoped parent is outside Git. Only its Search result belongs to the repo.
-    t = Terminal([binary, "browse", "--fixture", str(catalog), str(root)], env, size=(48, 420))
+    # Open the repository workspace and track a nested session in its external worktree.
+    t = Terminal([binary, "--fixture", str(catalog), str(main)], env, size=(48, 420))
     try:
         t.expect("Nested result")
-        t.expect("⑂ topic · " + str(nested))
+        t.expect("Nested result ⑂ topic")
         git(main, "merge", "--no-ff", "-qm", "merge topic", "topic")
-        t.expect("⑃ topic · " + str(nested))
+        t.expect("Nested result ⑃ topic")
         git(topic, "commit", "--allow-empty", "-qm", "reopen topic")
-        t.expect("⑂ topic · " + str(nested))
+        t.expect("Nested result ⑂ topic")
         t.finish()
     finally:
         t.close()
-print("Search tracked the open, merged and reopened checkout in place")
+print("Sessions tracked the open, merged and reopened checkout in place")

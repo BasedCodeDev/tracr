@@ -51,14 +51,28 @@ for case in args.cases:
         bindir.mkdir()
         log = root / 'git-calls'
         wrapper = bindir / 'git'
+        # Treat ancestors outside the fixture as non-repositories. Otherwise
+        # activity in the checkout running this probe can wake Tracr's watcher.
         wrapper.write_text('''#!/usr/bin/env python3
-import os,sys
-with open(os.environ['PROBE_LOG'],'a') as log:
-    log.write(next((arg for arg in sys.argv if arg in ('log','show-ref','rev-parse','symbolic-ref','worktree','for-each-ref')), 'other')+'\\n')
-os.execv(os.environ['PROBE_GIT'], [os.environ['PROBE_GIT'], *sys.argv[1:]])
+import os
+import sys
+args = sys.argv[1:]
+directory = os.getcwd()
+if '-C' in args:
+    directory = os.path.join(directory, args[args.index('-C') + 1])
+root = os.environ['PROBE_ROOT']
+in_fixture = os.path.commonpath([root, os.path.realpath(directory)]) == root
+if not in_fixture and 'rev-parse' in args:
+    sys.exit('fatal: not a git repository (or any of the parent directories): .git')
+if in_fixture:
+    with open(os.environ['PROBE_LOG'], 'a') as log:
+        log.write(next((arg for arg in args if arg in ('log','show-ref','rev-parse','symbolic-ref','worktree','for-each-ref')), 'other')+'\\n')
+os.execv(os.environ['PROBE_GIT'], [os.environ['PROBE_GIT'], *args])
 ''')
         wrapper.chmod(0o755)
-        env.update(PATH=str(bindir)+os.pathsep+env['PATH'], PROBE_LOG=str(log), PROBE_GIT=real_git)
+        env.update(PATH=str(bindir)+os.pathsep+env['PATH'], PROBE_LOG=str(log),
+                   PROBE_ROOT=str(root.resolve()), PROBE_GIT=real_git,
+                   GIT_CEILING_DIRECTORIES=str(root.resolve()))
         if case == 'hidden':
             # Hiding Workspace requires a real terminal underneath. Use the
             # disposable Codex host to supply the requested inventory and PTY.
@@ -69,7 +83,7 @@ os.execv(os.environ['PROBE_GIT'], [os.environ['PROBE_GIT'], *sys.argv[1:]])
             command = [binary, '--codex-bin', str(Path(__file__).with_name('fake.py').resolve()),
                        '--codex-home', str(root), str(selected)]
         else:
-            command = [binary, 'browse', '--fixture', str(fixture), str(selected)]
+            command = [binary, '--fixture', str(fixture), str(selected)]
         term = Terminal(command, env)
         def pause(seconds):
             end = time.monotonic()+seconds
@@ -88,12 +102,11 @@ os.execv(os.environ['PROBE_GIT'], [os.environ['PROBE_GIT'], *sys.argv[1:]])
             else:
                 term.expect('Build tracr')
             if case != 'plain':
-                term.expect(' Git ')
                 term.workspace_tab('Git')
                 term.expect('[HEAD]')
             if case == 'hidden':
-                term.send(b'\x1b`')
-                term.wait(lambda: '╭ Workspace' not in term.text())
+                term.send(b'\x1b')
+                term.wait(lambda: not term.workspace_visible())
             pause(3)
             start_calls = len(calls())
             before = cpu()
@@ -107,7 +120,7 @@ os.execv(os.environ['PROBE_GIT'], [os.environ['PROBE_GIT'], *sys.argv[1:]])
             idle_calls = dict(Counter(calls()[start_calls:]))
             mark = len(term.output)
             response_start = time.monotonic()
-            term.send(b'\x1b`' if case == 'hidden' else b'\x1b1')
+            term.send(b'\x1b1')
             term.wait(lambda: len(term.output) > mark)
             response_ms = round(1000*(time.monotonic()-response_start), 2)
             print(json.dumps(dict(binary=binary, case=case, sessions=args.sessions, seconds=round(elapsed,2),
@@ -115,7 +128,7 @@ os.execv(os.environ['PROBE_GIT'], [os.environ['PROBE_GIT'], *sys.argv[1:]])
                 child_cpu_percent=round(100*(after[1]-before[1])/hz/elapsed,3),
                 idle_git_commands=idle_calls,
                 terminal_output_bytes=output_bytes, input_response_ms=response_ms)), flush=True)
-            term.expect('╭ Workspace')
+            term.wait(term.workspace_visible)
             term.finish()
         finally:
             term.close()

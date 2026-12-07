@@ -106,7 +106,7 @@ impl Details {
         let mut lines = Vec::new();
         let muted = Style::default().add_modifier(Modifier::DIM);
         match tab {
-            0 => {
+            1 => {
                 section(&mut lines, "MESSAGE");
                 let body = self
                     .message
@@ -147,7 +147,7 @@ impl Details {
                     );
                 }
             }
-            1 => {
+            0 => {
                 if self.parents.split_whitespace().count() > 1 {
                     append(&mut lines, "Compared with the first parent", width, muted);
                     lines.push(Line::default());
@@ -484,7 +484,7 @@ impl Dialog {
             draw_placeholder(
                 frame,
                 inner,
-                &hint("Enlarge terminal to view details.\nEsc history · y copy hash"),
+                &hint("Enlarge terminal to view details.\nTab history · y copy hash"),
             );
             return;
         }
@@ -589,11 +589,7 @@ impl Dialog {
             Paragraph::new(Line::from(identity)).wrap(ratatui::widgets::Wrap { trim: false }),
             areas[1],
         );
-        let labels = if width < 45 {
-            ["1 Info", "2 Files", "3 Details"]
-        } else {
-            ["1 Overview", "2 Files", "3 Details"]
-        };
+        let labels = ["1 Files", "2 Info", "3 Details"];
         let mut x = areas[2].x;
         for (i, label) in labels.iter().enumerate() {
             let w = label.len() as u16 + 2;
@@ -715,13 +711,13 @@ impl Dialog {
         }
         let hints = if embedded {
             if hash_focused && width < 42 {
-                "Enter hash · c details · Esc"
+                "Enter hash · c details · Tab history"
             } else if width < 42 {
                 "1–3 tabs · c details · y hash"
             } else if hash_focused {
-                "Enter copy hash · c details · Esc history"
+                "Enter copy hash · c details · Tab history"
             } else {
-                "1–3 tabs · c details · y hash · Esc history"
+                "1–3 tabs · c details · y hash · Tab history"
             }
         } else if width < 45 {
             "Tab actions · c details · y hash"
@@ -969,8 +965,8 @@ mod tests {
                 let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
                 assert!(!text.contains("Tab actions"));
                 if area.width >= 45 && area.height >= 14 {
-                    assert!(text.contains("Esc history"));
-                    assert!(text.contains("2 Files"));
+                    assert!(text.contains("Tab history"));
+                    assert!(text.contains("1 Files") && text.contains("2 Info"));
                 }
             }
         }
@@ -984,18 +980,23 @@ mod tests {
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         for (width, height) in [(120, 40), (80, 24), (40, 18), (36, 16), (20, 8), (1, 1)] {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-            for (shortcut, label) in [('1', "1 "), ('2', "2 Files"), ('3', "3 Details")] {
+            for (shortcut, label, content) in [
+                ('1', "1 Files", "src/commit_info.rs"),
+                ('2', "2 Info", "MESSAGE"),
+                ('3', "3 Details", "abc123def456789"),
+            ] {
                 info.key(key(KeyCode::Char(shortcut)));
                 terminal.draw(|frame| info.draw(frame)).unwrap();
                 let buffer = terminal.backend().buffer();
                 let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
                 if width >= 36 && height >= 16 {
                     assert!(
-                        text.contains("1 ")
-                            && text.contains("2 Files")
+                        text.contains("1 Files")
+                            && text.contains("2 Info")
                             && text.contains("3 Details"),
                         "{width}x{height}: {text}"
                     );
+                    assert!(text.contains(content), "{width}x{height}: {text}");
                     assert!(text.contains("Close") && text.contains("y hash"), "{text}");
                     let selected: String = buffer
                         .content

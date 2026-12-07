@@ -27,7 +27,7 @@ def picker(window):
 def exit_selected(window, pid, title):
     window.select_open_session(title)
     window.send(b'\r')
-    window.wait(lambda: 'Activity panel (' not in window.text() and '╭ Workspace' not in window.text())
+    window.wait(lambda: 'Activity panel (' not in window.text() and not window.workspace_visible())
     window.expect('COMPOSER')
     window.send(b'x')
     window.wait(lambda: exited(pid))
@@ -75,13 +75,13 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
                                    'PATH': str(root) + os.pathsep + os.environ['PATH'],
                                    'WAYLAND_DISPLAY': 'test-clipboard',
                                    'TRACR_FIXTURE_CLIPBOARD': str(clipboard)},
-                         start_tab='Folders')
+                         start_tab='Projects')
         windows.append(first)
         second = Terminal(other_command, {**os.environ, 'TRACR_FIXTURE_LAUNCH_TOKEN': 'second'},
-                          start_tab='Folders')
+                          start_tab='Projects')
         windows.append(second)
         for window in windows:
-            window.wait(window.drawer_focused)
+            window.wait(window.workspace_visible)
             window.workspace_tab('Search')
         first.inspect('ID: first')
         first.create_session()
@@ -108,7 +108,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         picker(second)
         second.expect('Untitled · listed')
         second.expect('Open · Task')
-        second.expect('other/listed')
+        second.wait(lambda: any('▣ Open · Task first' in row for row in second.activity_items()))
         second.resize(80, 145)
         second.select_open_session('Untitled · listed')
         second.send(b'\r')
@@ -174,14 +174,14 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         first.wait(lambda: inputs.read_bytes().endswith(b'us'))
 
         for window in windows:
-            window.send(b'\x02q')
+            window.send(b'\x02\x03')
             window.wait(lambda: window.child.poll() is not None)
             assert window.child.returncode == 0
         assert not exited(new_pid) and not exited(independent_pid)
 
         reopened = Terminal(command)
-        # Folders at the common parent shows sessions from both profiles.
-        observer = Terminal([*command[:-1], str(root)], start_tab='Folders')
+        # Projects retains session indicators at the common parent.
+        observer = Terminal([*command[:-1], str(root)], start_tab='Projects')
         windows.extend([reopened, observer])
         picker(reopened)
         reopened.expect('Activity panel (2)')
@@ -192,24 +192,11 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         reopened.send(b't')
         reopened.wait(lambda: inputs.read_bytes().endswith(b'ust'))
 
-        observer.expect_focus('Folders')
+        observer.expect_focus('Projects')
         observer.expect('Open · Untitled · listed')
-        observer.action('Zoom into selected folder')
-        observer.expect_focus('Folders · ' + str(root))
-        observer.send(b'\x1b[H')
-        def folder_selection():
-            observer.text()
-            rows, cols = observer.dimensions
-            lines = (''.join(observer.cells.get((y, x), ' ') for x in range(cols)) for y in range(rows))
-            return next((line for line in lines if line.partition('┃')[2].startswith('>')), '')
-        observer.wait(lambda: 'tracr-share-' in folder_selection())
-        for _ in range(3):
-            selected = folder_selection()
-            if 'Open · Untitled · listed' in selected:
-                break
-            observer.send(b'\x1b[B')
-            observer.wait(lambda: folder_selection() != selected)
-        assert 'Open · Untitled · listed' in folder_selection()
+        picker(observer)
+        observer.expect('Activity panel (2)')
+        observer.select_open_session('Untitled · listed')
         observer.send(b'\r')
         observer.expect('HISTORY-0199')
         reopened.expect('Read-only')
@@ -217,8 +204,8 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         observer.wait(lambda: inputs.read_bytes().endswith(b'ustb'))
         assert len(list(root.rglob('launch-*.json'))) == 2
 
-        observer.send(b'\x1b`')
-        observer.expect_focus('Folders')
+        observer.send(b'\x1b1')
+        observer.expect_focus('Projects')
         observer.expect('Open · Untitled · listed')
         picker(observer)
         exit_selected(observer, new_pid, 'Untitled · listed')
@@ -229,7 +216,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         exit_selected(reopened, independent_pid, 'Open · Task')
         picker(reopened)
         reopened.expect('No open sessions')
-        reopened.send(b'\x1b~')
+        reopened.send(b'\x1b')
         reopened.wait(lambda: 'Activity panel (' not in reopened.text())
         reopened.finish()
         observer.finish()
@@ -251,11 +238,11 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         save_titles()
         (root / 'created.json').unlink(missing_ok=True)
         owner = Terminal(command)
-        witness = Terminal([*other_command[:-1], str(root)], start_tab='Folders')
+        witness = Terminal([*other_command[:-1], str(root)], start_tab='Projects')
         windows.extend([owner, witness])
         owner.inspect('ID: first')
         owner.create_session()
-        owner.wait(lambda: '╭ Workspace' not in owner.text())
+        owner.wait(lambda: not owner.workspace_visible())
         owner.expect('COMPOSER')
         first_title_pid = launch()['pid']
         owner.send(b'?1')
@@ -269,7 +256,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         witness.expect('Open · Explain the parser')
 
         owner.create_session()
-        owner.wait(lambda: launch()['pid'] != first_title_pid and '╭ Workspace' not in owner.text())
+        owner.wait(lambda: launch()['pid'] != first_title_pid and not owner.workspace_visible())
         owner.expect('COMPOSER')
         settings['session_titles'][thread_id(1)]['name'] = 'Parser notes'
         settings['session_titles'][thread_id(2)] = {
@@ -295,7 +282,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         owner.wait(lambda: thread_id(2) in requests.read_text()[offset:])
         owner.select_open_session(r'Documentation\u{1b}')
         owner.send(b'\r')
-        owner.wait(lambda: 'Activity panel (' not in owner.text() and '╭ Workspace' not in owner.text())
+        owner.wait(lambda: 'Activity panel (' not in owner.text() and not owner.workspace_visible())
         owner.expect('COMPOSER')
         owner.send(b'3\x02')
         owner.expect('Untitled · listed')
@@ -318,29 +305,31 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
             exit_selected(owner, pid, title)
             picker(owner)
         owner.expect('No open sessions')
-        owner.send(b'\x1b~')
+        owner.send(b'\x1b')
         owner.wait(lambda: 'Activity panel (' not in owner.text())
         owner.finish()
         witness.finish()
 
-        # Both windows see an empty folder and press Enter before either can
-        # depend on the next shared-terminal inventory poll.
+        # Confirming the empty workspace in two windows does not launch a session.
+        # After one window creates a session, the other can attach to the same PTY.
         settings['report_new_session_id'] = True
         save_titles()
         empty = root / 'empty'
         empty.mkdir()
         race_command = [*command[:-1], str(empty)]
-        race = [Terminal(race_command, start_tab='Folders') for _ in range(2)]
+        race = [Terminal(race_command, start_tab='Projects') for _ in range(2)]
         windows.extend(race)
         for window in race:
-            window.expect_focus('Folders')
-            window.workspace_tab('Search')
+            window.confirm_workspace()
             window.expect('No matching sessions')
-            window.workspace_tab('Folders')
-        for window in race:
-            window.send(b'\r')
-        for window in race:
-            window.expect('COMPOSER')
+        assert not any(json.loads(path.read_text())['cwd'] == str(empty)
+                       for path in root.glob('launch-*.json'))
+        race[0].create_session()
+        race[0].expect('COMPOSER')
+        picker(race[1])
+        race[1].select_open_session('Untitled · empty')
+        race[1].send(b'\r')
+        race[1].expect('COMPOSER')
         launches = [json.loads(path.read_text()) for path in root.glob('launch-*.json')]
         created = [launch for launch in launches if launch['cwd'] == str(empty)]
         assert len(created) == 1, created
@@ -350,7 +339,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         exit_selected(race[1], created[0]['pid'], 'Untitled · empty')
         picker(race[1])
         race[1].expect('No open sessions')
-        race[1].send(b'\x1b~')
+        race[1].send(b'\x1b')
         race[1].wait(lambda: 'Activity panel (' not in race[1].text())
         race[0].wait(lambda: 'COMPOSER' not in race[0].text())
         for window in race:

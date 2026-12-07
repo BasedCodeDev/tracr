@@ -170,9 +170,9 @@ def main():
         terminal=Terminal([binary,'--codex-home',str(home/'codex'),'--codex-bin',codex,str(project)],env)
         terminal.expect('Running');results.append('running')
         release.set()
-        terminal.expect('Waiting for input');results.append('waiting for input')
+        terminal.expect('Input');results.append('waiting for input')
         owner.call('turn/interrupt',{'threadId':thread['id'],'turnId':turn['id']})
-        terminal.wait(lambda:'Waiting for input' not in terminal.text() and 'Running' not in terminal.text());results.append('Idle')
+        terminal.wait(lambda:'Input' not in terminal.text() and 'Running' not in terminal.text());results.append('Idle')
         terminal.finish();assert daemon.poll() is None;
         assert owner.call('thread/read', {'threadId':thread['id'],'includeTurns':False})['thread']['status']['type'] == 'Idle';results.append('shared daemon survives browser exit')
         terminal.close()
@@ -194,12 +194,12 @@ def main():
         assert owner.call('thread/read', {'threadId':local_thread['id'],'includeTurns':False})['thread']['status']['type'] == 'notLoaded'
         observer=Terminal(command,env)
         for window in (terminal, observer):
-            window.expect('Waiting for input')
+            window.expect('Input')
             assert b'\x1b[38;2;255;165;0;' in window.output or b'\x1b[38;2;255;165;0m' in window.output
         finish.set()
         standalone.send({'id':question['id'],'result':{'answers':{'choice':{'answers':['One']}}}})
         for window in (terminal, observer):
-            window.wait(lambda: 'Idle' in window.text() and 'Waiting for input' not in window.text())
+            window.wait(lambda: 'Idle' in window.text() and 'Input' not in window.text())
         standalone.close()
         standalone=None
         for window in (terminal, observer):
@@ -215,11 +215,8 @@ def main():
         launch_command = [binary, '--codex-home', str(home / 'codex'),
                           '--codex-bin', codex, str(launch_project)]
         terminal = Terminal(launch_command, env)
-        terminal.expect('Create new session')
-        terminal.workspace_tab('Folders')
-        terminal.action('Create new session')
-        terminal.expect('╭ New session ')
-        terminal.send(b'\r')
+        terminal.expect_focus('Sessions')
+        terminal.create_session()
         terminal.expect('OpenAI Codex')
         terminal.send(b'Synthetic Tracr launch status test.\r')
         terminal.wait(received.is_set)
@@ -269,7 +266,8 @@ def main():
         expect_row(observer, 'Synthetic Tracr launch status test.', 'Running')
         observer.send(b'\x1b')
         observer.wait(lambda: 'Activity panel (' not in observer.text())
-        observer.workspace_tab('Folders')
+        observer.send(b'\x1b1')
+        observer.expect_focus('Projects')
         expect_row(observer, 'Synthetic Tracr launch status test.', None)
         expect_row(observer, 'Synthetic Tracr launch status test.', 'Running')
 
@@ -283,7 +281,7 @@ def main():
         release.set()
         expect_row(terminal, f'{name}', 'Idle')
         stop_selected_session(terminal)
-        terminal.send(b'\x1b~')
+        terminal.send(b'\x1b2')
         terminal.workspace_tab('Search')
         terminal.inspect(f"ID: {launched['id']}")
         terminal.send(b'\r')
@@ -316,7 +314,7 @@ def main():
         expect_row(observer, 'Switched Codex conversation.', None)
         expect_row(observer, 'Switched Codex conversation.', 'Running')
         terminal.send(b'\x02')
-        terminal.expect('Enter Open')
+        terminal.expect_focus('Sessions')
         assert 'Open here · Enter Open' not in terminal.text()
         terminal.send(b'\x1b~')
         terminal.expect('Activity panel (1)')

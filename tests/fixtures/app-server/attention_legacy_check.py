@@ -16,7 +16,7 @@ F5 = b'\x1b[15~'
 
 
 def resume(window, thread):
-    window.send(b'/' + thread.encode())
+    window.send(thread.encode())
     window.expect(f'Task {thread}')
     window.send(b'\r')
     window.expect(f'COMPOSER {thread}')
@@ -91,6 +91,6 @@ with tempfile.TemporaryDirectory(prefix='tracr-retired-attention-') as directory
     for window in (first, second):
         window.send(b'x')
         window.expect('Task exited: Success')
-        window.expect('╭ Workspace')
+        window.wait(window.workspace_visible)
         window.finish()
 print('retired Attention shortcuts, manual sessions, and independent checkout preview: passed')

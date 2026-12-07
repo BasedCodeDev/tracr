@@ -12,6 +12,7 @@ pub(crate) enum Scope<'a> {
     BrowserFocus,
     Folder(Option<&'a Path>),
     Group(&'a crate::browser::FolderFilter),
+    Workspace(&'a crate::workspace::Workspace),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -315,10 +315,15 @@ impl History {
         row.oid.is_some()
             && row.oid.as_ref() == self.head.as_ref().and_then(|head| head.oid.as_ref())
     }
+    fn viewport_wants_more(&self) -> bool {
+        self.viewport_end == Some(self.limit) && !self.exhausted && self.error.is_none()
+    }
     pub fn needs_poll(&self) -> bool {
-        self.build
-            .as_ref()
-            .is_some_and(|task| task.handle.is_finished())
+        (self.active && !self.loading() && self.viewport_wants_more())
+            || self
+                .build
+                .as_ref()
+                .is_some_and(|task| task.handle.is_finished())
             || self
                 .head_task
                 .as_ref()
@@ -549,6 +554,41 @@ impl History {
             spans.push(Span::styled("]", style));
         }
         Line::from(spans)
+    }
+
+    /// Find the nearest local branch tip at or above this graph row. History is
+    /// topologically ordered, so a loaded ancestor's descendants precede it.
+    pub(crate) fn previous_open_branch(&self, last: usize) -> Option<&str> {
+        let main = self.mainline.as_ref()?;
+        let default_branch = main
+            .reference
+            .strip_prefix("refs/heads/")
+            .map(crate::browser::safe_text);
+        let mut merged = std::collections::HashSet::new();
+        let mut nearest = None;
+        for row in self.rows.get(..=last)? {
+            let Some(oid) = row.oid.as_deref().filter(|_| row.stash.is_none()) else {
+                continue;
+            };
+            let first_parent = main.ancestry.contains(oid);
+            let side_history = merged.remove(oid);
+            if first_parent || side_history {
+                merged.extend(row.parents.iter().map(String::as_str));
+            }
+            // As with checkout classification, a branch on the first-parent
+            // line can be freshly created or fast-forwarded and counts as open.
+            if (first_parent || !side_history)
+                && self.references.get(oid).is_some_and(|labels| {
+                    labels.iter().any(|label| {
+                        label.kind == crate::git::RefKind::Local
+                            && Some(label.name.as_str()) != default_branch.as_deref()
+                    })
+                })
+            {
+                nearest = Some(oid);
+            }
+        }
+        nearest
     }
 
     pub(crate) fn reference_labels(&self, oid: &str) -> Vec<&crate::git::RefLabel> {
@@ -1131,11 +1171,9 @@ impl History {
                 && self.selectable.len() - self.selectable.partition_point(|i| *i <= self.selected)
                     < self.page.get();
         }
-        let viewport_wants_more =
-            self.viewport_end == Some(self.limit) && !self.exhausted && self.error.is_none();
         if self.task.is_none()
             && self.build.is_none()
-            && (self.refresh || self.extend || seek || viewport_wants_more)
+            && (self.refresh || self.extend || seek || self.viewport_wants_more())
         {
             if let Some(path) = self.path.clone() {
                 let limit = if self.refresh {
@@ -1527,6 +1565,109 @@ mod tests {
             h.rows[h.selected].stash.as_ref().unwrap().selectors,
             ["stash@{0}"]
         );
+    }
+
+    #[test]
+    fn upward_merge_jump_continues_through_open_local_branch_tips() {
+        use crate::{
+            browser::Browser,
+            git::{RefKind, RefLabel},
+            git_sessions::Presentation,
+        };
+        let oid = |i: usize| format!("{i:040x}");
+        let mut records = rows(10);
+        // 0 and 1 are open tips. The default tip (2) merged 3, whose ancestor
+        // (4) still has a branch name. Row 6 is a fresh branch on mainline.
+        for (i, parents) in [
+            (0, vec![7]),
+            (1, vec![7]),
+            (2, vec![6, 3]),
+            (3, vec![4]),
+            (4, vec![7]),
+            (5, vec![7]),
+            (6, vec![7]),
+            (7, vec![8, 9]),
+        ] {
+            records[i].parents = parents.into_iter().map(oid).collect();
+        }
+        let mut history = History::default();
+        history.replace(records, 128);
+        history.mainline = Some(Arc::new(crate::git::Mainline {
+            reference: "refs/heads/main".into(),
+            tip: oid(2),
+            ancestry: [2, 6, 7, 8].map(oid).into_iter().collect(),
+        }));
+        history.set_references(
+            [
+                (0, RefKind::Local, "one"),
+                (1, RefKind::Local, "two"),
+                (2, RefKind::Local, "main"),
+                (4, RefKind::Local, "landed"),
+                (5, RefKind::Remote, "origin/remote-only"),
+                (6, RefKind::Local, "fresh"),
+            ]
+            .into_iter()
+            .map(|(i, kind, name)| {
+                (
+                    oid(i),
+                    vec![RefLabel {
+                        kind,
+                        name: name.into(),
+                    }],
+                )
+            })
+            .collect(),
+        );
+        assert_eq!(history.previous_open_branch(5), Some(oid(1).as_str()));
+        assert_eq!(history.previous_open_branch(6), Some(oid(6).as_str()));
+        history.selected = 7;
+        let mut graph = Presentation::default();
+        graph.sync(&Browser::new(vec![]), &history);
+        for expected in [2, 1, 0, 0] {
+            graph.jump_to_merge(false, &mut history);
+            assert_eq!(history.selected, expected);
+        }
+        graph.jump_to_merge(true, &mut history);
+        assert_eq!(history.selected, 2);
+    }
+
+    #[tokio::test]
+    async fn merge_jump_loads_older_pages_until_a_merge_or_the_end() {
+        use crate::{browser::Browser, git_sessions::Presentation};
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut history = History::with_backend(Arc::new(Controlled(tx)));
+        let browser = Browser::new(vec![]);
+        let mut graph = Presentation::default();
+        let mut records = rows(305);
+        for i in [5, 272] {
+            records[i].parents.push(format!("{:040x}", i + 2));
+        }
+        for limit in [128, 256, 512] {
+            tick(&mut history).await;
+            let (requested, reply) = rx.try_recv().unwrap();
+            assert_eq!(requested, limit);
+            reply
+                .send(Ok(records[..limit.min(records.len())].to_vec()))
+                .unwrap();
+            finish(&mut history).await;
+            graph.sync(&browser, &history);
+            if limit == 128 {
+                graph.jump_to_merge(true, &mut history);
+                assert_eq!(history.rows[history.selected].subject, "commit 5");
+                graph.jump_to_merge(true, &mut history);
+            } else {
+                graph.continue_merge_jump(&mut history, true);
+            }
+            if limit < 512 {
+                assert!(history.needs_poll());
+                assert_eq!(history.rows[history.selected].subject, "commit 5");
+            }
+        }
+        assert_eq!(history.rows[history.selected].subject, "commit 272");
+        graph.jump_to_merge(true, &mut history);
+        assert_eq!(history.rows[history.selected].subject, "commit 272");
+        graph.jump_to_merge(false, &mut history);
+        assert_eq!(history.rows[history.selected].subject, "commit 5");
     }
 
     #[tokio::test]
@@ -2742,49 +2883,43 @@ mod tests {
                 assert_eq!(has_arrow("↑"), selected != 0);
                 assert_eq!(has_arrow("↓"), selected != 79);
                 let top = view.git_sessions.borrow().top;
-                let expected_counter = if top > 0 {
-                    format!(" {top} ↑ ")
-                } else {
-                    " 0 ".into()
-                };
-                let expected_width = expected_counter.chars().count();
-                let right = crate::tui::workspace_content(Rect::new(0, 0, width, height)).right();
-                let counter_found = (0..height).any(|y| {
-                    let text: String = (right - 1 - expected_width as u16..right - 1)
-                        .map(|x| buffer[(x, y)].symbol())
-                        .collect();
-                    text == expected_counter
-                        && buffer[(right - 2, y)].fg == Color::Cyan
-                        && buffer[(right - 2, y)].modifier.contains(Modifier::BOLD)
-                });
-                assert!(counter_found, "missing counter {expected_counter:?}");
-                let title_y = (0..height)
-                    .find(|y| {
-                        let text: String = (0..right).map(|x| buffer[(x, *y)].symbol()).collect();
-                        text.contains("Git Worktrees")
-                    })
-                    .unwrap();
-                let bottom = (title_y + 1..height)
-                    .find(|y| matches!(buffer[(right - 1, *y)].symbol(), "┘" | "┛"))
-                    .unwrap();
-                let track = title_y + 2..bottom;
+                let mut indicators = vec![top.to_string()];
+                if selected != 0 {
+                    indicators.push("↑".into());
+                }
+                if selected != 79 {
+                    indicators.push("↓".into());
+                }
+                let expected_counter = format!(" {} ", indicators.join(" "));
+                let area = crate::tui::workspace_content(Rect::new(0, 0, width, height));
+                let right = (area.x..area.right())
+                    .find(|&x| buffer[(x, area.y)].symbol() == "│")
+                    .unwrap_or(area.right());
+                let title: String = (area.x..right)
+                    .map(|x| buffer[(x, area.y)].symbol())
+                    .collect();
+                assert!(
+                    title.starts_with(if focused {
+                        "› Git Worktrees"
+                    } else {
+                        "Git Worktrees"
+                    }),
+                    "{title}"
+                );
+                assert!(title.ends_with(&expected_counter), "{title}");
+                let counter = &buffer[(right - 2, area.y)];
+                assert_eq!(counter.fg, Color::Cyan);
+                assert!(counter.modifier.contains(Modifier::BOLD));
+                let track = area.y + 1..area.bottom();
                 let thumb: Vec<_> = track
                     .clone()
                     .filter(|y| {
-                        let cell = &buffer[(right - 2, *y)];
+                        assert_eq!(buffer[(right, *y)].symbol(), "│");
+                        let cell = &buffer[(right - 1, *y)];
                         assert_eq!(cell.symbol(), "🮇");
-                        if cell.fg == Color::Rgb(112, 112, 112) {
-                            assert_eq!(cell.symbol(), "🮇");
-                        }
                         cell.fg == Color::Rgb(112, 112, 112)
                     })
                     .collect();
-                for y in track.clone() {
-                    assert_eq!(
-                        buffer[(right - 1, y)].symbol(),
-                        if focused { "┃" } else { "│" }
-                    );
-                }
                 assert!(!thumb.is_empty());
                 if selected == 0 {
                     assert_eq!(thumb.first(), Some(&track.start));

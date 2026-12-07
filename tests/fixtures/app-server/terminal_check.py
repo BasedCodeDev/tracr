@@ -1,60 +1,38 @@
 """Verify terminal attributes are restored when the compiled TUI exits."""
-import fcntl
 import os
-import pty
-import select
 import signal
-import struct
-import subprocess
 import sys
 import termios
-import time
 import tempfile
 from pathlib import Path
-from pty_support import terminal_runtime
+from pty_support import Terminal
 
 binary, fixture = sys.argv[1:]
-for action in ('q', 'ctrl-c', 'sigterm', 'reload'):
+for action in ('menu', 'ctrl-c', 'sigterm', 'reload'):
     control = tempfile.TemporaryDirectory(prefix='tracr-reload-test-')
-    master, slave = pty.openpty()
-    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 30, 120, 0, 0))
-    original = termios.tcgetattr(slave)
-    def child_setup():
-        os.setsid()
-        fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
-    child = subprocess.Popen([binary, 'browse', '--fixture', fixture],
-                             stdin=slave, stdout=slave, stderr=slave,
-                             preexec_fn=child_setup, env={**os.environ, 'TERM':'xterm-256color', 'XDG_RUNTIME_DIR': terminal_runtime(), **({'TRACR_DEV_CONTROL': control.name} if action == 'reload' else {})})
+    args = [binary, '--fixture', fixture]
+    if action == 'menu':
+        args.append(control.name)
+    env = dict(os.environ)
+    if action == 'reload':
+        env['TRACR_DEV_CONTROL'] = control.name
+    terminal = Terminal(args, env, start_tab=None, size=(30, 120))
     try:
-        output = b''
-        deadline = time.monotonic() + 10
-        while b'Search' not in output:
-            if child.poll() is not None or time.monotonic() > deadline:
-                raise AssertionError(f'TUI did not start: {output!r}')
-            if select.select([master], [], [], 0.1)[0]:
-                output += os.read(master, 65536)
+        terminal.expect_focus('Sessions' if action == 'menu' else 'Projects')
         if action == 'reload':
             assert (Path(control.name) / 'ready').exists()
             (Path(control.name) / 'request').touch()
         elif action == 'sigterm':
-            # Wait until the signal handler is installed (the first frame follows setup).
-            child.send_signal(signal.SIGTERM)
+            terminal.child.send_signal(signal.SIGTERM)
+        elif action == 'menu':
+            terminal.action('Quit tracr')
         else:
-            os.write(master, b'\x1b2q' if action == 'q' else b'\x03')
-        deadline = time.monotonic() + 10
-        while child.poll() is None:
-            if time.monotonic() > deadline:
-                raise AssertionError(f'TUI failed to exit ({action}); tail: {output[-1500:]!r}')
-            if select.select([master], [], [], 0.1)[0]:
-                output += os.read(master, 65536)
-        assert child.returncode == (75 if action == 'reload' else 0), output
+            terminal.send(b'\x03')
+        terminal.wait(lambda: terminal.child.poll() is not None)
+        assert terminal.child.returncode == (75 if action == 'reload' else 0), terminal.text()
         if action == 'reload':
             assert (Path(control.name) / 'ack').exists()
-        assert termios.tcgetattr(slave) == original, 'terminal attributes not restored'
+        assert termios.tcgetattr(terminal.slave) == terminal.original, 'terminal attributes not restored'
     finally:
-        if child.poll() is None:
-            child.kill()
-        child.wait()
-        os.close(master)
-        os.close(slave)
+        terminal.close()
         control.cleanup()

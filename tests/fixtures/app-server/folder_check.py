@@ -17,10 +17,10 @@ from pty_support import Terminal, terminal_runtime
 
 binary = str(Path(sys.argv[1]).resolve())
 project = Path(__file__).resolve().parents[3]
-for args in [[''], ['one', 'two'], ['list', '.'], [str(project / 'Cargo.toml')]]:
+for args in [[''], ['one', 'two'], ['browse', '.'], ['list', '.'], [str(project / 'Cargo.toml')]]:
     result = subprocess.run([binary, *args], capture_output=True)
     assert result.returncode == 2, (args, result.stderr)
-for args in [['.'], ['../missing'], ['/missing'], ['a b'], ['./list'], ['--', '-folder'], ['browse', 'list']]:
+for args in [['.'], ['../missing'], ['/missing'], ['a b'], ['./list'], ['--', '-folder']]:
     result = subprocess.run([binary, *args], capture_output=True)
     assert result.returncode == 1 and b'requires a terminal' in result.stderr, (args, result.stderr)
 
@@ -41,40 +41,36 @@ with tempfile.TemporaryDirectory(prefix='tracr-folder-') as tmp:
         def setup():
             os.setsid()
             fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
-        child = subprocess.Popen([runner, '--config', 'config.toml', 'browse', '--fixture', 'catalog.json', path],
+        child = subprocess.Popen([runner, '--config', 'config.toml', '--fixture', 'catalog.json', path],
                                  cwd=root, stdin=slave, stdout=slave, stderr=slave,
-                                 preexec_fn=setup, env={**os.environ, 'TERM':'xterm-256color',
+                                 preexec_fn=setup, env={**{k: v for k, v in os.environ.items() if k != 'NO_COLOR'}, 'TERM':'xterm-256color',
                                                         'XDG_RUNTIME_DIR': terminal_runtime(),
-                                                        'CARGO_NET_OFFLINE':'true'})
+                                                        'CARGO_NET_OFFLINE':'true', 'GIT_CEILING_DIRECTORIES': str(root.parent)})
         output = bytearray()
         screen = Terminal.__new__(Terminal)
         screen.output = output
         try:
             deadline = time.monotonic() + 20
-            marker = 'DIRECTMATCH' if path == '.' else 'No matching sessions'
-            opened_sessions = False
-            while marker not in screen.text() or not opened_sessions or 'Folder search' not in screen.text():
-                if not opened_sessions and '╭ Workspace' in screen.text():
-                    os.write(master, b'\x02')
-                    opened_sessions = True
+            pane, marker = ('Sessions', 'DIRECTMATCH') if path == '.' else ('Projects', 'Folder not found')
+            while not screen.mode_focused(pane) or marker not in screen.text():
                 assert child.poll() is None, screen.text()[-1500:]
                 assert time.monotonic() < deadline, screen.text()[-1500:]
                 if select.select([master], [], [], .1)[0]:
                     output.extend(os.read(master, 65536))
-            assert 'SIBLINGEXCLUDED' not in screen.text()
             if path == '.':
-                assert 'CHILDMATCH' in screen.text()
+                assert 'CHILDMATCH' not in screen.text()
+                assert 'SIBLINGEXCLUDED' not in screen.text()
             if path == '.':
                 assert b'DIRECTMATCH' in output
             # Enter on fixtures must display the browse-only reason, proving session focus.
-            os.write(master, b'\r')
             if path == '.':
+                os.write(master, b'\r')
                 deadline = time.monotonic() + 10
                 while 'fixture data is browse-only' not in screen.text():
                     assert time.monotonic() < deadline, bytes(output[-2000:])
                     if select.select([master], [], [], .05)[0]:
                         output.extend(os.read(master, 65536))
-            os.write(master, b'q')
+            os.write(master, b'\x03')
             child.wait(timeout=10)
             assert child.returncode == 0
             assert termios.tcgetattr(slave) == original

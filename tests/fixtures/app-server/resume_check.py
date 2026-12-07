@@ -37,7 +37,7 @@ for action in ('normal', 'nonzero', 'ctrl-c', 'sigterm', 'kill-timeout', 'reload
         command = [binary, '--codex-home', directory, '--codex-bin', str(executable), str(home / 'listed')]
         child = subprocess.Popen(command,
                                  stdin=slave, stdout=slave, stderr=slave, preexec_fn=setup,
-                                 env={**os.environ, 'XDG_STATE_HOME': str(home/'state'), 'XDG_RUNTIME_DIR': terminal_runtime(), 'TERM': 'xterm-256color', **({'TRACR_DEV_CONTROL': directory} if action == 'reload' else {})})
+                                 env={**{k: v for k, v in os.environ.items() if k != 'NO_COLOR'}, 'XDG_STATE_HOME': str(home/'state'), 'XDG_RUNTIME_DIR': terminal_runtime(), 'TERM': 'xterm-256color', **({'TRACR_DEV_CONTROL': directory} if action == 'reload' else {})})
         output = bytearray()
         screen = Terminal.__new__(Terminal)
         screen.output = output
@@ -49,19 +49,20 @@ for action in ('normal', 'nonzero', 'ctrl-c', 'sigterm', 'kill-timeout', 'reload
                 if select.select([master], [], [], .05)[0]:
                     output.extend(os.read(master, 65536))
         try:
-            wait(lambda: '╭ Workspace' in screen.text())
-            # Open Search before inspecting a session.
-            os.write(master, b'\x02')
+            wait(lambda: screen.workspace_visible())
+            wait(lambda: screen.mode_focused('Sessions'))
             wait(lambda: 'Task first' in screen.text())
             # Wait for discovery and detail readiness before resuming.
             wait(lambda: (home / 'requests.jsonl').exists() and 'thread/read' in (home / 'requests.jsonl').read_text())
-            os.write(master,b'i')
+            os.write(master,b'?')
+            wait(lambda: 'Actions & shortcuts' in screen.text())
+            os.write(master,b'Session information\r')
             wait(lambda: "Folder differs from Codex's current resume destination." in screen.text())
             os.write(master,b'i')
             wait(lambda: 'Session information' not in screen.text())
             session_id = 'first'
             if action == 'normal':
-                os.write(master, b'/second\r')
+                os.write(master, b'second\r')
                 wait(lambda: 'Session folder changed' in screen.text())
                 assert not (home / 'launch.json').exists()
                 wait(lambda: "Folder differs from Codex's current resume destination." in screen.text())
@@ -96,13 +97,12 @@ for action in ('normal', 'nonzero', 'ctrl-c', 'sigterm', 'kill-timeout', 'reload
                     wait(lambda: 'Session exited' not in screen.text())
                 wait(lambda: os.tcgetpgrp(master) == child.pid)
                 # Wait for refreshed browser before quitting.
-                wait(lambda: b'Search' in output[return_mark:])
+                wait(lambda: len(output) > return_mark and screen.mode_focused('Projects'))
                 if action == 'normal':
-                    # The terminal belongs to its actual resume directory, whose
-                    # listing is empty in this intentionally stale-inventory fixture.
-                    os.write(master, b'\x02')
-                    wait(lambda: 'Folder search' in screen.text())
-                os.write(master, b'q' if action == 'normal' else b'\x03')
+                    # The exit returns to Projects, and Sessions remains available.
+                    os.write(master, b'\x1b2')
+                    wait(lambda: screen.mode_focused('Sessions'))
+                os.write(master, b'\x03')
             wait(lambda: child.poll() is not None)
             assert child.returncode == (75 if action == 'reload' else 0), bytes(output)
             if action == 'reload':
@@ -119,10 +119,10 @@ for action in ('normal', 'nonzero', 'ctrl-c', 'sigterm', 'kill-timeout', 'reload
                     reopened.expect('FAKE CODING SESSION')
                     reopened.send(b'x')
                     reopened.wait(lambda: not Path(f"/proc/{launch['pid']}").exists())
-                    reopened.expect('Folders')
+                    reopened.expect_focus('Projects')
                     reopened.send(b'\x1b~')
                     reopened.expect('No open sessions')
-                    reopened.send(b'\x1b~')
+                    reopened.send(b'\x1b')
                     reopened.wait(lambda: 'Activity panel (' not in reopened.text())
                     reopened.finish()
                 finally:

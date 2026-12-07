@@ -30,11 +30,13 @@ with tempfile.TemporaryDirectory(prefix='tracr-reload-move-') as directory:
     fake.chmod(0o755)
     control = root / 'control'
     control.mkdir()
-    terminal = Terminal([binary, '--codex-home', str(home), '--codex-bin', str(fake), str(old)],
+    config = root / 'config.toml'
+    config.write_text('[keybindings]\n"drawer.toggle" = ["Alt+0"]\n')
+    terminal = Terminal([binary, '--config', str(config), '--codex-home', str(home), '--codex-bin', str(fake), str(old)],
                         {**os.environ, 'TRACR_DEV_CONTROL': str(control), 'XDG_STATE_HOME': str(root / 'state')})
     try:
         terminal.inspect('ID: session')
-        terminal.workspace_tab('Folders')
+        terminal.expect_focus('Sessions')
         terminal.action('Move folder')
         terminal.expect('Destination folder')
         terminal.send(b'\x1b[Z\x15' + str(destination).encode() + b'\r')
@@ -44,7 +46,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-reload-move-') as directory:
         terminal.expect('Enter confirms')
         terminal.send(b'\r')
         terminal.wait(lambda: (home / 'updating').exists())
-        terminal.send(b'\x1b`')  # Hidden operations still finish before reload.
+        terminal.send(b'\x1b0')  # Hidden operations still finish before reload.
         (control / 'request').touch()
         time.sleep(1)
         assert terminal.child.poll() is None

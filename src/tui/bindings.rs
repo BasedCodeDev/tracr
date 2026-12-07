@@ -26,15 +26,15 @@ const RELEASE: Scope = 1 << 18;
 const RECOVERY: Scope = 1 << 19;
 const MOVE_RECOVERY: Scope = 1 << 20;
 const WORKTREE_PICK: Scope = 1 << 21;
-const GIT_ZOOM: Scope = 1 << 22;
 const PATH_LIST: Scope = 1 << 24;
 const PATH_INPUT: Scope = 1 << 25;
 const PATH_PICKER: Scope = PATH_LIST | PATH_INPUT;
-const GIT_HISTORY: Scope = GIT | GIT_ZOOM;
 const FOLDERS: Scope = FOLDER | CHILD;
-const BROWSE: Scope = FOLDERS | SESS | GIT_HISTORY | DETAILS;
+const BROWSE: Scope = FOLDERS | SESS | GIT | DETAILS;
 const ALL: Scope = !0;
-const PICKER_KEY: &str = "Alt+Shift+`";
+const PICKER_KEY: &str = "Ctrl+Shift+`";
+#[cfg(test)]
+const LEGACY_PICKER_KEY: &str = "Alt+Shift+`";
 const SESSIONS_TOGGLE: &str = "sessions.toggle";
 
 fn scope(browser: &Browser, view: &View) -> Scope {
@@ -88,12 +88,11 @@ fn scope(browser: &Browser, view: &View) -> Scope {
                 CODING & !SELECTED_TEXT
             }
         }
-        None if view.git_zoomed && view.git_details_focused => DETAILS,
+        None if view.git_details_focused => DETAILS,
         None => match view.context() {
             0 if view.folder_child(browser).is_some() => CHILD,
             0 => FOLDER,
             1 => SESS,
-            _ if view.git_zoomed => GIT_ZOOM,
             _ => GIT,
         },
     }
@@ -122,20 +121,25 @@ fn catalog() -> Vec<Binding> {
             target,
         });
     };
-    add(
-        "Global",
-        ALL,
-        "drawer.toggle",
-        "Toggle Workspace menu",
-        "Alt+`",
-    );
-    add(
-        "Global",
-        BROWSE | CODING | OPEN,
-        SESSIONS_TOGGLE,
-        "Toggle Activity panel",
-        PICKER_KEY,
-    );
+    for (id, label, keys) in [
+        (
+            "workspace.open",
+            "Projects mode",
+            "Alt+1|Ctrl+Shift+1|Alt+Shift+1",
+        ),
+        (
+            "workspace.sessions",
+            "Sessions mode",
+            "Alt+2|Ctrl+Shift+2|Alt+Shift+2",
+        ),
+        (
+            "workspace.git",
+            "Git mode",
+            "Alt+3|Ctrl+Shift+3|Alt+Shift+3",
+        ),
+    ] {
+        add("Global", BROWSE | CODING | OPEN, id, label, keys);
+    }
     add(
         "Global",
         BROWSE | CODING,
@@ -224,94 +228,88 @@ fn catalog() -> Vec<Binding> {
     );
     add(
         "Browsing",
-        CHILD | SESS | GIT_HISTORY | OPEN,
+        CHILD | SESS | GIT | OPEN,
         "session.stop",
         "Stop session",
         "Delete|x|Shift+u",
     );
     add(
         "Browsing",
-        FOLDERS | GIT_HISTORY,
+        FOLDERS | GIT,
         "worktree.create",
         "Create worktree",
         "w",
     );
     add(
-        "Folders",
+        "Projects",
         FOLDER,
         "worktree.info",
         "Worktree information",
         "i",
     );
     add(
-        "Folders",
+        "Projects",
         FOLDER,
         "worktree.discard",
         "Discard worktree…",
         "Delete",
     );
     add(
-        "Folders",
+        "Projects",
         FOLDER,
         "folder.stop",
         "Stop sessions…",
         "Shift+u",
     );
-    add("Folders", FOLDERS, "folder.move", "Move folder", "m");
+    add("Projects", FOLDERS, "folder.move", "Move folder", "m");
     add(
-        "Folders",
+        "Projects",
         FOLDERS,
         "folder.focus",
         "Zoom into or out of selected folder",
         "z",
     );
     add(
-        "Folders",
+        "Projects",
         FOLDERS,
         "folder.left",
         "Collapse folder / select parent",
         "Left|h",
     );
-    add("Folders", FOLDER, "folder.expand", "Expand folder", "l");
+    add("Projects", FOLDER, "folder.expand", "Expand folder", "l");
     add(
-        "Folders",
+        "Projects",
         FOLDERS,
         "folder.right",
         "Expand folder / focus Sessions",
         "Right",
     );
     add(
-        "Folders",
+        "Projects",
         FOLDERS,
         "folder.enter",
-        "Open location / session",
+        "Open workspace",
         "Enter",
     );
     add(
-        "Folders",
+        "Projects",
         FOLDERS,
         "folder.collapse",
-        "Collapse or expand Folders pane",
+        "Collapse or expand Projects pane",
         "b",
     );
     add(
-        "Folders",
+        "Projects",
         FOLDERS | SESS,
         "discard.recover",
         "Review unfinished discard",
         "Shift+d",
     );
     add("Sessions", SESS, "session.resume", "Open session", "Enter");
+    add("Sessions", SESS | GIT, "session.move", "Move session", "m");
     add(
         "Sessions",
-        SESS | GIT_HISTORY,
-        "session.move",
-        "Move session",
-        "m",
-    );
-    add(
-        "Sessions",
-        CHILD | SESS | GIT_HISTORY,
+        CHILD | SESS | GIT,
         "session.fork-worktree",
         "Fork into worktree",
         "Shift+f",
@@ -333,38 +331,45 @@ fn catalog() -> Vec<Binding> {
     add("Sessions", SESS, "sessions.drawer", "Focus drawer", "Left");
     add(
         "Git",
-        GIT_HISTORY,
+        GIT,
         "git.info",
         "Show information for selection",
         "i",
     );
     add(
         "Git",
-        GIT_HISTORY,
+        GIT,
         "git.open",
         "Select worktree folder / open session",
         "Enter",
     );
     add(
         "Git",
-        GIT_HISTORY,
-        "git.follow",
-        "Follow selected worktree",
-        "f",
+        GIT,
+        "git.previous-merge",
+        "Previous merge or unmerged branch",
+        "Ctrl+Up",
     );
-    add("Git", GIT_HISTORY, "git.local-zoom", "Toggle Git zoom", "z");
     add(
         "Git",
-        GIT_HISTORY,
+        GIT,
+        "git.next-merge",
+        "Next merge commit",
+        "Ctrl+Down",
+    );
+    add("Git", GIT, "git.follow", "Follow selected worktree", "f");
+    add(
+        "Git",
+        GIT,
         "git.collapse",
         "Collapse or expand Git history",
         "b",
     );
-    add("Git", GIT_HISTORY, "git.left", "Scroll left", "Left|h");
-    add("Git", GIT_HISTORY, "git.right", "Scroll right", "l");
+    add("Git", GIT, "git.left", "Scroll left", "Left|h");
+    add("Git", GIT, "git.right", "Scroll right", "l");
     add(
         "Git",
-        GIT_HISTORY,
+        GIT,
         "git.details",
         "Focus session or commit details",
         "Right",
@@ -374,13 +379,13 @@ fn catalog() -> Vec<Binding> {
         DETAILS,
         "details.return",
         "Focus Git history",
-        "Esc|Backspace|i",
+        "Backspace|i",
     );
     add(
         "Navigation",
-        FOLDERS | GIT | SESS,
+        BROWSE,
         "panel.back",
-        "Return to previous panel",
+        "Hide workspace mode",
         "Esc",
     );
     add(
@@ -413,14 +418,14 @@ fn catalog() -> Vec<Binding> {
     );
     add(
         "Navigation",
-        FOLDERS | SESS | GIT_HISTORY | OPEN,
+        FOLDERS | SESS | GIT | OPEN,
         "list.up",
         "Previous item / scroll up",
         "Up|k",
     );
     add(
         "Navigation",
-        FOLDERS | SESS | GIT_HISTORY | OPEN,
+        FOLDERS | SESS | GIT | OPEN,
         "list.down",
         "Next item / scroll down",
         "Down|j",
@@ -451,14 +456,14 @@ fn catalog() -> Vec<Binding> {
         );
     }
     add(
-        "Folders",
+        "Projects",
         FOLDERS,
         "folders.previous-session-folder",
         "Previous folder with open sessions",
         "Ctrl+Up",
     );
     add(
-        "Folders",
+        "Projects",
         FOLDERS,
         "folders.next-session-folder",
         "Next folder with open sessions",
@@ -547,13 +552,6 @@ fn catalog() -> Vec<Binding> {
         "details.down",
         "Scroll details down",
         "Down|j",
-    );
-    add(
-        "Git",
-        GIT_ZOOM,
-        "git.return",
-        "Restore Git panel",
-        "Esc|Backspace",
     );
     add(
         "Sessions",
@@ -672,6 +670,25 @@ fn catalog() -> Vec<Binding> {
         "Select worktree list",
         "Right",
     );
+    // A configured workspace toggle still dispatches its original internal key.
+    rows.push(Binding {
+        id: "drawer.toggle",
+        group: "Global",
+        label: "Toggle Workspace menu",
+        scope: ALL,
+        defaults: vec![],
+        target: parse("Alt+`").unwrap(),
+    });
+    rows.push(Binding {
+        id: SESSIONS_TOGGLE,
+        group: "Global",
+        label: "Open Activity mode",
+        scope: BROWSE | CODING | OPEN,
+        defaults: ["Alt+`", PICKER_KEY, "Alt+Shift+`"]
+            .map(str::to_owned)
+            .into(),
+        target: parse(PICKER_KEY).unwrap(),
+    });
     // Keep existing browse-only overrides usable without a shipped shortcut.
     rows.push(Binding {
         id: "sessions.open",
@@ -739,22 +756,17 @@ fn parse(s: &str) -> Option<KeyEvent> {
 }
 
 pub(super) fn sessions_toggle_key(key: KeyEvent) -> bool {
-    let shifted_alt = KeyModifiers::ALT | KeyModifiers::SHIFT;
-    match key.code {
-        KeyCode::Char('~') => key.modifiers == KeyModifiers::ALT || key.modifiers == shifted_alt,
-        KeyCode::Char('`') => key.modifiers == shifted_alt,
-        _ => false,
-    }
+    let key = super::workspace_keyboard::normalize_mode_key(key, None);
+    key.code == KeyCode::Char('`')
+        && (key.modifiers == KeyModifiers::ALT | KeyModifiers::SHIFT
+            || key.modifiers == KeyModifiers::CONTROL | KeyModifiers::SHIFT)
 }
 
 fn name(key: KeyEvent) -> Option<String> {
+    let key = super::workspace_keyboard::normalize_mode_key(key, None);
     let mut mods = key.modifiers;
     let base = match key.code {
         KeyCode::Char(' ') => "Space".into(),
-        KeyCode::Char('~') if mods.contains(KeyModifiers::ALT) => {
-            mods.insert(KeyModifiers::SHIFT);
-            "`".into()
-        }
         KeyCode::Char(c) if c.is_ascii_alphabetic() => {
             if c.is_ascii_uppercase() {
                 mods.insert(KeyModifiers::SHIFT);
@@ -819,7 +831,14 @@ impl Bindings {
                 .ok_or("Expected [keybindings] table")?
                 .iter()
             {
-                if matches!(id, "attention.next" | "attention.done" | "attention.queue") {
+                if matches!(
+                    id,
+                    "attention.next"
+                        | "attention.done"
+                        | "attention.queue"
+                        | "git.local-zoom"
+                        | "git.return"
+                ) {
                     continue;
                 }
                 if !ROWS.iter().any(|r| r.id == id) {
@@ -847,11 +866,11 @@ impl Bindings {
         for (i, row) in ROWS.iter().enumerate() {
             for other in &ROWS[..i] {
                 if row.scope & other.scope != 0
-                    && !sessions_toggle_default_yields(&out, row, other)
-                    && !sessions_toggle_default_yields(&out, other, row)
-                    && let Some(key) = effective(&out, row)
-                        .iter()
-                        .find(|k| effective(&out, other).contains(k))
+                    && let Some(key) = effective(&out, row).iter().find(|key| {
+                        effective(&out, other).contains(key)
+                            && !mode_default_yields(&out, row, other, key)
+                            && !mode_default_yields(&out, other, row, key)
+                    })
                 {
                     return Err(format!("{} and {} both use {key}", row.id, other.id));
                 }
@@ -926,6 +945,14 @@ impl Bindings {
         view: &View,
         key: KeyEvent,
     ) -> Option<KeyEvent> {
+        if let KeyCode::Char(c) = key.code
+            && !c.is_control()
+            && (key.modifiers - KeyModifiers::SHIFT).is_empty()
+            && (matches!(view.search_control, 0 | 4) || c == '?')
+            && view.workspace_search_input()
+        {
+            return Some(key);
+        }
         if self.overrides.is_empty() {
             return Some(view.default_workspace_key(key));
         }
@@ -956,13 +983,17 @@ impl Bindings {
     }
     fn sessions_toggle_hint(&self, context: Scope) -> String {
         let row = ROWS.iter().find(|row| row.id == SESSIONS_TOGGLE).unwrap();
-        if ROWS.iter().any(|other| {
-            other.scope & context != 0
-                && sessions_toggle_default_yields(&self.overrides, row, other)
-        }) {
-            return String::new();
-        }
-        effective(&self.overrides, row).join(" / ")
+        effective(&self.overrides, row)
+            .iter()
+            .filter(|key| {
+                !ROWS.iter().any(|other| {
+                    other.scope & context != 0
+                        && mode_default_yields(&self.overrides, row, other, key)
+                })
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" / ")
     }
     pub(super) fn open_sessions_menu_hint(&self, browser: &Browser, view: &View) -> String {
         let browse = self.hint("sessions.open", "");
@@ -970,8 +1001,7 @@ impl Bindings {
         join_shortcuts(browse, toggle)
     }
     pub(super) fn open_sessions_close_hint(&self) -> String {
-        let close = self.hint("open.close", "Esc");
-        join_shortcuts(close, self.sessions_toggle_hint(OPEN))
+        self.hint("open.close", "Esc")
     }
     // Static footer copy contains a mixture of prose and individual key names.
     // Expand only complete key tokens which have an override in this context.
@@ -1056,7 +1086,6 @@ fn scope_for_menu(browser: &Browser, v: &View) -> Scope {
         0 => FOLDER,
         1 => SESS,
         _ if v.git_details_focused => DETAILS,
-        _ if v.git_zoomed => GIT_ZOOM,
         _ => GIT,
     }
 }
@@ -1065,12 +1094,12 @@ fn effective<'a>(map: &'a Overrides, row: &'a Binding) -> &'a Vec<String> {
 }
 
 // Existing explicit bindings take precedence over the newly shipped default.
-fn sessions_toggle_default_yields(map: &Overrides, toggle: &Binding, other: &Binding) -> bool {
-    toggle.id == SESSIONS_TOGGLE
-        && !map.contains_key(SESSIONS_TOGGLE)
+fn mode_default_yields(map: &Overrides, mode: &Binding, other: &Binding, key: &str) -> bool {
+    (mode.id == SESSIONS_TOGGLE || mode.id.starts_with("workspace."))
+        && !map.contains_key(mode.id)
         && map
             .get(other.id)
-            .is_some_and(|keys| toggle.defaults.iter().any(|key| keys.contains(key)))
+            .is_some_and(|keys| keys.iter().any(|k| k == key))
 }
 
 fn join_shortcuts(first: String, second: String) -> String {
@@ -1106,7 +1135,7 @@ pub struct Editor {
 impl Editor {
     pub(super) fn open(view: &View) -> Self {
         let preferred_group = match view.context() {
-            0 => "Folders",
+            0 => "Projects",
             1 => "Sessions",
             _ => "Git",
         };
@@ -1622,7 +1651,7 @@ mod tests {
         ROWS.iter().position(|r| r.id == id).unwrap()
     }
     #[test]
-    fn retired_attention_bindings_do_not_invalidate_other_overrides() {
+    fn retired_bindings_do_not_invalidate_other_overrides() {
         let bindings = Bindings::from_config(
             PathBuf::from("tracr.toml"),
             r#"
@@ -1630,6 +1659,8 @@ mod tests {
 "attention.next" = ["F12"]
 "attention.done" = ["F7"]
 "attention.queue" = ["Shift+F5"]
+"git.local-zoom" = ["z"]
+"git.return" = ["Backspace"]
 "session.background" = ["F12"]
 "#,
         )
@@ -1695,25 +1726,36 @@ mod tests {
     fn picker_defaults_respect_origin_and_foreground_dialogs() {
         let mut browser = Browser::new(vec![]);
         let shortcuts = [
-            KeyEvent::new(KeyCode::Char('~'), KeyModifiers::ALT),
-            KeyEvent::new(KeyCode::Char('~'), KeyModifiers::ALT | KeyModifiers::SHIFT),
-            parse(PICKER_KEY).unwrap(),
+            (
+                KeyEvent::new(KeyCode::Char('~'), KeyModifiers::ALT),
+                LEGACY_PICKER_KEY,
+            ),
+            (parse(LEGACY_PICKER_KEY).unwrap(), LEGACY_PICKER_KEY),
+            (
+                KeyEvent::new(
+                    KeyCode::Char('~'),
+                    KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+                ),
+                PICKER_KEY,
+            ),
+            (parse(PICKER_KEY).unwrap(), PICKER_KEY),
         ];
-        for shortcut in shortcuts {
-            assert_eq!(name(shortcut).as_deref(), Some(PICKER_KEY));
+        for (shortcut, label) in shortcuts {
+            assert_eq!(name(shortcut).as_deref(), Some(label));
             for tab in [None, Some(0), Some(1), Some(2)] {
                 let mut view = View::default();
+                super::seed_workspace(&browser, &mut view);
                 view.terminals.get_mut().active = Some(1);
                 if let Some(tab) = tab {
                     view.show_workspace_tab(tab);
                 }
-                let origin = (view.drawer_open, view.context(), view.focus);
+
                 let old_keys = ["g", "o", "Shift+o", "Alt+g"];
                 for key in old_keys {
                     handle_key(&mut browser, &mut view, parse(key).unwrap());
                     assert!(view.open_sessions.is_none());
                 }
-                for close in [shortcut, KeyCode::Esc.into(), KeyCode::Char('`').into()] {
+                for close in [KeyCode::Esc.into(), KeyCode::Char('`').into()] {
                     handle_key(&mut browser, &mut view, shortcut);
                     assert!(view.open_sessions.is_some());
                     for key in old_keys {
@@ -1722,7 +1764,7 @@ mod tests {
                     }
                     handle_key(&mut browser, &mut view, close);
                     assert!(view.open_sessions.is_none());
-                    assert_eq!((view.drawer_open, view.context(), view.focus), origin);
+                    assert!(!view.drawer_open);
                     assert_eq!(view.terminals.borrow().active, Some(1));
                 }
                 view.help = true;
@@ -1732,10 +1774,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn mode_shortcut_remaps_respect_existing_bindings_and_released_defaults() {
+        let mut browser = Browser::new(vec![]);
+        let mut view = View::default();
+        view.terminals.get_mut().active = Some(7);
+        view.bindings = Bindings::from_config(
+            "config.toml".into(),
+            r#"[keybindings]
+"workspace.sessions" = ["Alt+g"]
+"drawer.toggle" = ["Ctrl+Shift+1"]
+"#,
+        )
+        .unwrap();
+        let original = parse("Ctrl+Shift+2").unwrap();
+        assert_eq!(view.bindings.translate(&browser, &view, original), None);
+        handle_key(&mut browser, &mut view, original);
+        assert!(view.terminal_focused());
+        handle_key(&mut browser, &mut view, parse("Alt+g").unwrap());
+        assert!(view.drawer_open && view.context() == 0);
+        assert_eq!(view.message.as_deref(), Some("Open a workspace first."));
+
+        super::seed_workspace(&browser, &mut view);
+        handle_key(&mut browser, &mut view, parse("Alt+g").unwrap());
+        assert!(view.drawer_open && view.context() == 1);
+        handle_key(&mut browser, &mut view, parse("Ctrl+Shift+1").unwrap());
+        assert!(view.terminal_focused());
+    }
+
     #[tokio::test]
     async fn open_sessions_shortcut_respects_event_kind_and_existing_bindings() {
         let (mut browser, _) = crate::git_sessions::tests::fixture().await;
         let mut view = View::default();
+        super::seed_workspace(&browser, &mut view);
         let shortcut = parse(PICKER_KEY).unwrap();
         handle_key(&mut browser, &mut view, shortcut);
         assert!(view.open_sessions.is_some());
@@ -1744,30 +1815,33 @@ mod tests {
             assert!(view.open_sessions.is_some());
         }
         handle_key(&mut browser, &mut view, shortcut);
+        assert!(view.open_sessions.is_some());
+        handle_key(&mut browser, &mut view, KeyCode::Esc.into());
         assert!(view.open_sessions.is_none());
         for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
             handle_key(&mut browser, &mut view, KeyEvent { kind, ..shortcut });
             assert!(view.open_sessions.is_none());
         }
 
+        assert!(view.chooser_open());
+        view.select_workspace_mode(&mut browser, 1);
+        handle_key(&mut browser, &mut view, KeyCode::Tab.into());
         view.bindings = Bindings::from_config(
             "config.toml".into(),
             "[keybindings]\n\"sessions.refresh\" = [\"Alt+~\"]\n\"sessions.open\" = [\"g\"]",
         )
         .unwrap();
-        assert_eq!(
-            view.bindings.translate(&browser, &view, shortcut),
-            parse("r")
-        );
+        let legacy = parse(LEGACY_PICKER_KEY).unwrap();
+        assert_eq!(view.bindings.translate(&browser, &view, legacy), parse("r"));
         assert!(
             !view
                 .bindings
                 .open_sessions_menu_hint(&browser, &view)
-                .contains(PICKER_KEY)
+                .contains(LEGACY_PICKER_KEY)
         );
         handle_key(&mut browser, &mut view, parse("g").unwrap());
         assert!(view.open_sessions.is_some());
         handle_key(&mut browser, &mut view, shortcut);
-        assert!(view.open_sessions.is_none());
+        assert!(view.open_sessions.is_some());
     }
 }

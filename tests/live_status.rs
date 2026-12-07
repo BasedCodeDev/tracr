@@ -394,14 +394,14 @@ fn folder_activity_rolls_up_while_status_appears_in_sessions() {
         .iter()
         .map(|c| c.symbol())
         .collect();
-    assert!(text.contains("Waiting"));
+    assert!(text.contains("Approval"), "{text}");
     assert!(
         terminal
             .backend()
             .buffer()
             .content
             .iter()
-            .any(|cell| cell.symbol() == "W" && cell.fg == Color::Rgb(255, 165, 0))
+            .any(|cell| cell.symbol() == "A" && cell.fg == Color::Rgb(255, 165, 0))
     );
     browser.apply(Update::Live {
         poll_started: std::time::Instant::now(),

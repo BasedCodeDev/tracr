@@ -182,9 +182,13 @@ while True:
         'PATH': str(home) + os.pathsep + os.environ['PATH'],
         'WAYLAND_DISPLAY': 'test-clipboard',
         'TRACR_FIXTURE_CLIPBOARD': str(clipboard),
-    }, start_tab='Folders')
+    }, start_tab=None, keep_project_prompt=True)
     try:
-        terminal.expect_focus('Folders')
+        terminal.expect('Create agent project?')
+        terminal.send(b'\x1b')
+        terminal.wait(lambda: 'Create agent project?' not in terminal.text())
+        terminal.expect_focus('Sessions')
+        terminal.workspace_tab('Projects')
         terminal.expect('Task first')
         assert not (home / 'launch.json').exists()
         command_path.unlink()
@@ -286,13 +290,12 @@ while True:
         terminal.expect('Check approval')
         assert '**Check approval**' not in terminal.text()
         assert 'INCOMPLETE-REPLY' not in terminal.text()
-        terminal.expect('python3 ./preview.py live')
         terminal.expect('>[ Launch ]')
         lines = [terminal.line(i) for i in range(terminal.dimensions[0])]
         def row(text):
             return next(i for i, line in enumerate(lines) if text in line)
         assert row('What to review') < row('Check approval') < row('Launch details')
-        assert row('Launch details') < row('Checkout') < row('python3 ./preview.py live')
+        assert row('Launch details') < row('Checkout')
         heading_row = next(i for i, line in enumerate(lines) if 'Launch checkout preview?' in line)
         session_row = next(i for i, line in enumerate(lines) if 'Task first' in line and i > heading_row)
         border = lines[heading_row].index('╭')
@@ -300,6 +303,9 @@ while True:
         assert 'feature' not in lines[session_row]
         assert session_row == heading_row + 2
         assert lines[session_row].index('Task first') == border + 3
+        # The isolated checkout path can wrap past the bottom of the body.
+        terminal.send(b'\x1b[6~')
+        terminal.expect('python3 ./preview.py live')
         terminal.send(b'\x1b[19~\t')  # F8 leaves the review open.
         terminal.expect('>[ Cancel ]')
         terminal.send(b'\x1b')
@@ -359,7 +365,7 @@ while True:
         paste(terminal, 'blocked-paste')
         click(terminal, 0, 0)
         terminal.expect('Preview running')
-        assert not terminal.drawer_focused()
+        assert not terminal.workspace_visible()
         assert running(first['leader'])
         assert received() == before
         assert (checkout / 'launches').read_text().splitlines() == ['live']
@@ -413,6 +419,7 @@ while True:
         command_path.write_text('command = ["python3", "./preview.py", "fail"]\n')
         terminal.send(F5)
         terminal.expect('Launch checkout preview?')
+        terminal.send(b'\x1b[6~')
         terminal.expect('python3 ./preview.py fail')
         approve(terminal)
         failed = preview_moment(terminal, 'fail')
@@ -448,8 +455,8 @@ while True:
         # A running preview survives a local session switch in the same Tracr.
         settings()
         terminal.send(b'\x02')
-        terminal.expect('Search')
-        terminal.send(b'/second')
+        terminal.expect_focus('Sessions')
+        terminal.send(b'second')
         terminal.expect('Task second')
         terminal.send(b'\r')
         terminal.wait(lambda: 'second' in json.loads((home / 'launch.json').read_text())['args'])

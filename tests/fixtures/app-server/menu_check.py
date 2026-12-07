@@ -66,17 +66,19 @@ with tempfile.TemporaryDirectory(prefix='tracr-menu-') as tmp:
         t.send(b'Search sessions')
         t.expect('Search: Search sessions')
         t.send(b'\r\r')  # Search: queued Enter must not select a result.
-        t.expect('Folder search')
+        t.expect_focus('Sessions')
+        t.expect('Search:')
+        assert not (home/'launch.json').exists()
         t.send(b'second')
         t.expect('Task second')
-        t.send(b'\x15\x02')
+        t.send(b'\x15')
         t.expect('Task first')
         t.action('Open session')  # Resume explicitly through menu.
         t.wait(lambda: (home/'launch.json').exists())
         assert json.loads((home/'launch.json').read_text())['args'][-1] == 'first'
         t.send(b'x')
         t.wait(lambda: 'FAKE CODING SESSION' not in t.text())
-        t.expect_focus('Folders')
+        t.expect_focus('Projects')
         t.action('Quit tracr')
         t.wait(lambda: t.child.poll() is not None)
         assert t.child.returncode == 0

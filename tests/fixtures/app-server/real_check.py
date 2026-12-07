@@ -50,7 +50,7 @@ def history_visible(text, expected_messages):
 
 
 def ready(text, tid, cwd):
-    return ('Search' in text and 'Folders' in text
+    return ('Sessions' in text and 'Projects' in text
             and 'Fetching metadata' not in text and 'Loading' not in text and 'refreshing' not in text
             and '? Actions' in text)
 
@@ -102,7 +102,7 @@ def return_to_browser(terminal):
     terminal.send(b'\x1b~')
     terminal.expect('Activity panel (1)')
     terminal.send(b'\r')
-    terminal.wait(lambda: 'Activity panel (' not in terminal.text() and 'Open here' not in terminal.text())
+    terminal.wait(lambda: 'Activity panel (' not in terminal.text() and not terminal.workspace_visible())
     exit_session(terminal)
 
 
@@ -111,7 +111,7 @@ def exit_session(terminal):
     terminal.send(b'/exit')
     terminal.expect('› /exit')
     terminal.send(b'\r')
-    terminal.expect('Folders')
+    terminal.expect_focus('Projects')
 
 
 def stop_selected_session(terminal):
@@ -214,7 +214,7 @@ def run_case(binary, codex, home, mode):
         phase = 'startup'
         mark = len(terminal.output)
         terminal.send(b'\r')
-        terminal.wait(lambda: 'Open here' not in terminal.text())
+        terminal.wait(lambda: not terminal.workspace_visible())
         handoff = mark
         def started():
             text = screen_since(terminal, handoff)
@@ -222,7 +222,7 @@ def run_case(binary, codex, home, mode):
             blocker = startup_blocker(raw)
             if blocker:
                 raise Blocked(blocker)
-            assert 'Ctrl+B Browser' not in terminal.text(), 'Tracr border visible while coding'
+            assert not terminal.workspace_visible(), 'Workspace visible while coding'
             return history_visible(text, fixture['expected_messages']) and os.tcgetpgrp(terminal.master) == terminal.child.pid
         terminal.wait(started, timeout=30)
         passed(phase, foreground_group=os.tcgetpgrp(terminal.master))
@@ -236,11 +236,13 @@ def run_case(binary, codex, home, mode):
         passed(phase)
         phase = 'return-to-browser'
         return_to_browser(terminal)
+        terminal.workspace_tab('Sessions')
         terminal.wait(lambda: ready(terminal.text(), tid, cwd))
         terminal.inspect('ID: ' + tid)
         assert os.tcgetpgrp(terminal.master) == terminal.child.pid, 'foreground not restored'
-        assert re.search(r'> [│ ]*(?:[├└]─ )?old\b', terminal.text()), 'selected folder not restored'
-        terminal.send(b'r')
+        header = terminal.workspace_header()[1].rstrip().removesuffix('╮')
+        assert header.endswith(cwd) or ('…' in header and cwd.endswith(header.rsplit('…', 1)[1])), header
+        terminal.action('Refresh sessions')
         terminal.wait(lambda: ready(terminal.text(), tid, cwd))
         terminal.finish()
         passed(phase)
@@ -277,10 +279,10 @@ def run_new_case(binary, codex, home):
     result = {'mode': 'new-session', 'status': 'failed', 'phases': []}
     try:
         terminal = Terminal([binary, '--codex-home', str(home/'codex'), '--codex-bin', codex, str(project)], env)
-        terminal.expect('Create new session')
+        terminal.expect_focus('Sessions')
         mark = len(terminal.output)
-        terminal.send(b'\r')
-        terminal.wait(lambda: 'Open here' not in terminal.text())
+        terminal.create_session()
+        terminal.wait(lambda: not terminal.workspace_visible())
         handoff = mark
         def started():
             raw = terminal.output[handoff:].decode(errors='replace')
@@ -295,15 +297,14 @@ def run_new_case(binary, codex, home):
         # A blank standalone session may have no saved identity yet.
         # It remains available in its folder until Codex saves it or exits.
         terminal.send(b'\x02')
-        terminal.expect('Enter Open')
+        terminal.expect_focus('Sessions')
         terminal.send(b'\r')
         terminal.expect('OpenAI Codex')
         exit_session(terminal)
         terminal.send(b'\x1b~')
         terminal.expect('No open sessions')
         terminal.send(b'\x1b')
-        terminal.wait(lambda: 'Activity panel (' not in terminal.text())
-        terminal.expect('Folders')
+        terminal.wait(lambda: 'Activity panel (' not in terminal.text() and not terminal.workspace_visible())
         terminal.finish()
         result['status'] = 'passed'
     except (AssertionError, RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:

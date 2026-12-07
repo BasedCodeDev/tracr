@@ -72,8 +72,11 @@ def stop_terminal_host():
             os.close(fd)
 
 
+MODE_ALIASES = {'Search': 'Sessions'}
+
+
 class Terminal:
-    def __init__(self, command, env=None, *, start_tab='Search', keep_project_prompt=False,
+    def __init__(self, command, env=None, *, start_tab='Sessions', keep_project_prompt=False,
                  size=(80, 240)):
         self.state = tempfile.TemporaryDirectory(prefix='tracr-pty-state-')
         self.master, self.slave = pty.openpty()
@@ -82,23 +85,24 @@ class Terminal:
         def setup():
             os.setsid()
             fcntl.ioctl(self.slave, termios.TIOCSCTTY, 0)
+        env = dict(os.environ if env is None else env)
+        env.pop('NO_COLOR', None)  # Tab focus is indicated by its cyan background.
         self.child = subprocess.Popen(command, stdin=self.slave, stdout=self.slave, stderr=self.slave,
-                                      preexec_fn=setup, env={**(env if env is not None else os.environ), 'XDG_RUNTIME_DIR': terminal_runtime(), 'XDG_STATE_HOME': ((env or {}).get('XDG_STATE_HOME') if (env or {}).get('XDG_STATE_HOME') != os.environ.get('XDG_STATE_HOME') else None) or self.state.name, 'TERM':'xterm-256color'})
+                                      preexec_fn=setup, env={**env, 'XDG_RUNTIME_DIR': terminal_runtime(), 'XDG_STATE_HOME': ((env or {}).get('XDG_STATE_HOME') if (env or {}).get('XDG_STATE_HOME') != os.environ.get('XDG_STATE_HOME') else None) or self.state.name, 'TERM':'xterm-256color'})
         self.output = bytearray()
         # Unrelated fixtures decline setup even if Git discovery finishes after the first frame.
         self._startup_frame_pending = not keep_project_prompt
         self._auto_dismiss_project_prompt = not keep_project_prompt
         self._dismissing_project_prompt = False
-        # Fixtures select their starting pane through the UI. Startup tests use None.
         if start_tab:
-            self.expect('╭ Workspace')
-            if start_tab == 'Search':
-                self.send(b'\x02')
-            elif start_tab == 'Folders':
-                self.send(b'\x1b1')
+            target = MODE_ALIASES.get(start_tab, start_tab)
+            self.wait(self.workspace_visible)
+            self.wait(lambda: 'Opening workspace…' not in self.text())
+            if target == 'Sessions' and self.mode_focused('Projects'):
+                self.confirm_workspace()
             else:
-                raise ValueError(start_tab)
-            self.expect_focus(start_tab)
+                self.workspace_tab(target)
+
     def resize(self, rows, cols):
         changed = getattr(self, 'dimensions', None) != (rows, cols)
         self.dimensions = (rows, cols)
@@ -114,7 +118,11 @@ class Terminal:
     def text(self):
         # Reconstruct cursor-addressed updates; stripping ANSI loses unchanged
         # characters when Ratatui redraws only differences.
+        if getattr(self, '_rendered_bytes', -1) == len(self.output):
+            return self._screen
         cells = {}; row = col = 0
+        cyan_cells = set()
+        cyan = False
         pattern = r'\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|[^\x1b]'
         for token in re.findall(pattern, self.output.decode(errors='replace')):
             if token.startswith('\x1b]'):
@@ -122,15 +130,30 @@ class Terminal:
             if token.startswith('\x1b['):
                 final = token[-1]
                 numbers = [int(n) if n else 0 for n in token[2:-1].lstrip('?').split(';') if n.isdigit() or not n]
-                if final in 'Hf':
+                if final == 'm':
+                    codes = iter(numbers or [0])
+                    for code in codes:
+                        if code in (38, 48):
+                            kind = next(codes, None)
+                            color = next(codes, None)
+                            if kind == 2:
+                                next(codes, None)
+                                next(codes, None)
+                            if code == 48:
+                                cyan = kind == 5 and color == 6
+                        elif code in (0, 49) or 40 <= code <= 47 or 100 <= code <= 107:
+                            cyan = code == 46
+                elif final in 'Hf':
                     row = max(0, (numbers[0] if numbers else 1)-1)
                     col = max(0, (numbers[1] if len(numbers)>1 else 1)-1)
                 elif final == 'J' and numbers and numbers[0] in (2,3):
                     cells.clear()
+                    cyan_cells.clear()
                 elif final == 'K':
                     for key in list(cells):
                         if key[0] == row and key[1] >= col:
                             del cells[key]
+                            cyan_cells.discard(key)
                 elif final in 'ABCD':
                     amount = (numbers[0] if numbers else 1) or 1
                     if final == 'A': row = max(0,row-amount)
@@ -141,13 +164,33 @@ class Terminal:
             elif token == '\n': row += 1
             elif token == '\b': col = max(0,col-1)
             elif token.isprintable():
+                if cyan:
+                    cyan_cells.add((row, col))
+                else:
+                    cyan_cells.discard((row, col))
                 cells[row,col] = token
                 col += 1
         self.cells = cells
         rows = {}
         for (r,c), value in cells.items():
             rows.setdefault(r,{})[c] = value
-        return re.sub(r'\s+', ' ', ' '.join(''.join(values.get(c,' ') for c in range(max(values)+1)) for r,values in sorted(rows.items())))
+        self.screen_rows = {r: ''.join(values.get(c, ' ') for c in range(max(values) + 1))
+                            for r, values in rows.items()}
+        self.cyan_cells = cyan_cells
+        self._rendered_bytes = len(self.output)
+        self._screen = re.sub(r'\s+', ' ', ' '.join(self.screen_rows[r] for r in sorted(rows)))
+        return self._screen
+
+    def workspace_header(self):
+        self.text()
+        for row, line in self.screen_rows.items():
+            if self.tab_column(line, 'Projects') is not None and '╭' in line:
+                return row, line
+        return None
+
+    def workspace_visible(self):
+        return self.workspace_header() is not None
+
     def line(self, row, start=0, end=240):
         self.text()
         return ''.join(self.cells.get((row, col), ' ') for col in range(start, end))
@@ -156,7 +199,7 @@ class Terminal:
             self.text()
             for row in range(self.dimensions[0]):
                 line = ''.join(self.cells.get((row, col), ' ') for col in range(self.dimensions[1]))
-                if '> ● ' in line and title in line:
+                if re.search(r'^\s*[│┃]\s*> .*●', line) and title in line:
                     return True
             return False
         self.wait(selected, timeout=timeout)
@@ -185,14 +228,13 @@ class Terminal:
                 # until the prompt actually disappears.
                 if self._dismissing_project_prompt or (
                         (self._startup_frame_pending or self._auto_dismiss_project_prompt)
-                        and data.endswith((b'\x1b[?25l', b'\x1b[?25h'))):
+                        and re.search(rb'\x1b\[\?25[lh]', data)):
                     screen = self.text()
-                    if self._startup_frame_pending and '╭ Workspace' in screen:
+                    if self._startup_frame_pending and self.workspace_visible():
                         self._startup_frame_pending = False
                     visible = 'Create agent project?' in screen
-                    if visible and self._auto_dismiss_project_prompt:
+                    if visible and self._auto_dismiss_project_prompt and not self._dismissing_project_prompt:
                         self._startup_frame_pending = False
-                        self._auto_dismiss_project_prompt = False
                         self._dismissing_project_prompt = True
                         self.send(b'\x1b')
                     elif self._dismissing_project_prompt and not visible:
@@ -201,9 +243,6 @@ class Terminal:
                 raise RuntimeError(f'terminal process exited unexpectedly: {self.child.returncode}')
     def expect(self, text):
         self.wait(lambda: text in self.text())
-    def drawer_focused(self):
-        text = self.text()
-        return "┏Folders" in text or "┏Git Worktrees" in text or "┏Git━" in text
     def activity_items(self):
         self.text()
         rows, cols = self.dimensions
@@ -229,37 +268,57 @@ class Terminal:
         offset = next(i for i, row in enumerate(sessions()) if title in row)
         self.send(b'\x1b[B' * offset)
         self.wait(lambda: any('> ' in row and title in row for row in self.activity_items()))
+    def confirm_workspace(self):
+        self.expect_focus('Projects')
+        self.send(b'\r')
+        self.expect_focus('Sessions')
+
     def workspace_tab(self, tab):
-        self.expect('╭ Workspace')
-        if tab == 'Folders':
-            # Clicking the folder disclosure twice collapses it back to Search.
-            self.send(b'\x1b1')
-            self.expect_focus('Folders')
-            return
-        pane = 'Git Worktrees' if tab == 'Git' else tab
+        self.wait(self.workspace_visible)
+        tab = MODE_ALIASES.get(tab, tab)
         retry_at = 0
+
         def select():
             nonlocal retry_at
-            screen = self.text()
-            if '┏' + pane in screen:
+            if self.mode_focused(tab):
                 return True
-            # Git discovery may enable its fixed tab after the first frame.
-            if time.monotonic() >= retry_at:
-                for row in range(self.dimensions[0]):
-                    line = ''.join(self.cells.get((row, col), ' ') for col in range(self.dimensions[1]))
-                    if 'Search' in line and 'Git' in line:
-                        col = line.index(tab) + 1
-                        self.send(f'\x1b[<0;{col};{row + 1}M\x1b[<0;{col};{row + 1}m'.encode())
-                        retry_at = time.monotonic() + .3
-                        break
+            header = self.workspace_header()
+            if header and time.monotonic() >= retry_at:
+                row, line = header
+                col = self.tab_column(line, tab)
+                if col is not None:
+                    self.send(f'\x1b[<0;{col + 1};{row + 1}M\x1b[<0;{col + 1};{row + 1}m'.encode())
+                    retry_at = time.monotonic() + .3
             return False
         self.wait(select)
 
+    @staticmethod
+    def tab_column(line, tab):
+        labels = {'Projects': ('Projects', 'Proj', 'P'), 'Sessions': ('Sessions', 'Sess', 'S'),
+                  'Git': ('Git', 'G')}
+        for label in labels[tab]:
+            match = re.search(r'(?<=[╭─])\[ *(?:\d · )?' + label + r' *\]', line)
+            if match:
+                return match.start()
+        return None
+
+    def mode_focused(self, pane):
+        tab = MODE_ALIASES.get(pane, pane)
+        if tab in ('Git Worktrees', 'Commit information'):
+            return self.mode_focused('Git') and '› ' + tab in self.text()
+        header = self.workspace_header()
+        if not header:
+            return False
+        row, line = header
+        col = self.tab_column(line, tab)
+        return (row, col) in self.cyan_cells
+
     def expect_focus(self, pane):
-        # Later cursor positioning can follow the frame that drew the focused border.
-        self.expect('┏' + pane)
+        self.wait(lambda: self.mode_focused(pane))
+
     def expect_action(self, label, present=True):
         self.send(b'?')
+        self.expect('Actions & shortcuts')
         self.expect('Search:')
         self.send(label.encode())
         self.expect(label if present else 'No matching actions')
@@ -269,21 +328,26 @@ class Terminal:
         self.wait(lambda: 'Actions & shortcuts' not in self.text())
     def action(self, label):
         self.send(b'?')
+        self.expect('Actions & shortcuts')
         self.expect('Search:')
         self.send(label.encode())
         self.wait(lambda: self.text().count(label) >= 2)
         self.send(b'\r')
+        self.wait(lambda: 'Actions & shortcuts' not in self.text() or self.child.poll() is not None)
+
+    def expect_creation_dialog(self):
+        self.wait(lambda: 'choose worktree' in self.text() or '╭ New session ' in self.text())
 
     def create_session(self):
-        self.send(b'n')
-        self.expect('╭ New session ')
+        self.action('Create new session')
+        self.expect_creation_dialog()
         self.send(b'\r')
 
     def inspect(self, expected):
-        self.expect('╭ Workspace')
+        self.wait(self.workspace_visible)
         self.wait(lambda: all(marker not in self.text() for marker in ('Loading', 'refreshing', 'Fetching metadata')) and '? Actions' in self.text())
-        self.send(b'i')
-        self.expect('Session information')
+        self.action('Session information')
+        self.expect('╭ Session information')
         if expected.startswith('ID: '):
             self.send(b'\x1b[F')
             expected='Session ID '+expected[4:]

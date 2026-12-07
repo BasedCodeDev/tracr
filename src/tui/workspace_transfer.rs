@@ -43,6 +43,7 @@ struct Suspended {
 
 struct MenuState {
     dialogs: AreaDialogs,
+    workspace: workspace_modes::State,
     tab: usize,
     content: usize,
     keyboard: workspace_keyboard::State,
@@ -58,7 +59,6 @@ struct MenuState {
     project_filter: project_filter::Filter,
     git_sessions: crate::git_sessions::Presentation,
     history: crate::git_history::History,
-    zoomed: bool,
     details: Option<crate::commit_info::Dialog>,
     changes: Option<working_changes::Pane>,
     details_key: Option<(PathBuf, String)>,
@@ -76,6 +76,7 @@ impl MenuState {
         view.swap_area_dialogs(&mut dialogs);
         Self {
             dialogs,
+            workspace: std::mem::take(&mut view.workspace),
             tab: view.context(),
             content: view.content_tab(),
             keyboard: std::mem::take(&mut view.workspace_keyboard),
@@ -91,7 +92,6 @@ impl MenuState {
             project_filter: std::mem::take(&mut view.project_filter),
             git_sessions: std::mem::take(view.git_sessions.get_mut()),
             history: std::mem::take(&mut view.history),
-            zoomed: view.git_zoomed,
             details: view.git_details.take(),
             changes: view.working_changes.take(),
             details_key: view.git_details_key.take(),
@@ -104,6 +104,7 @@ impl MenuState {
         }
     }
     fn restore(mut self, browser: &mut Browser, view: &mut View) {
+        view.workspace = self.workspace;
         browser.deep_search = self.deep;
         browser.include_archived = self.archived;
         browser.folder = self.folder;
@@ -123,7 +124,6 @@ impl MenuState {
         view.transferred_workspace.git_row = self.pending_git;
         view.workspace_keyboard = self.keyboard;
         view.workspace_keyboard.alt_down = 0;
-        view.git_zoomed = self.zoomed;
         view.git_details = self.details;
         view.working_changes = self.changes;
         view.git_details_key = self.details_key;
@@ -180,14 +180,8 @@ pub(super) fn outgoing(
         search_control: Some(view.search_control),
         search_selected: view.search_selected.clone(),
         actions_focused: view.workspace_actions_focused(),
-        git_inspection: if view.git_zoomed {
-            Some((view.git_details_focused, view.git_details_tab))
-        } else {
-            view.workspace_keyboard
-                .saved_git_focus
-                .filter(|(zoom, _, _)| *zoom)
-                .map(|(_, focus, tab)| (focus, tab))
-        },
+        git_inspection: (view.git_focus || view.git_details_tab != 0)
+            .then_some((view.git_details_focused, view.git_details_tab)),
         tab: match view.context() {
             0 => WorkspaceTab::Folders,
             2 => WorkspaceTab::Git,
@@ -225,7 +219,8 @@ pub(super) fn receive(browser: &mut Browser, view: &mut View) -> bool {
     // An inactive menu can own a confirmation from an earlier visit. Put that
     // form aside too, so it cannot capture the incoming menu’s first keystroke.
     view.select_dialog_area(true);
-    let save_menu = was_open || view.workflow_modal().is_some();
+    view.workspace.cancel_resolution();
+    let save_menu = was_open || view.workflow_modal().is_some() || view.workspace.active.is_some();
     let suspended = Suspended {
         menu: save_menu.then(|| MenuState::save(browser, view)),
         was_open,
@@ -237,6 +232,11 @@ pub(super) fn receive(browser: &mut Browser, view: &mut View) -> bool {
     };
     view.transferred_workspace.suspended.push(suspended);
     view.transferred_workspace.preview_covered = cover_preview;
+    view.workspace.handed_off = state
+        .selected_folder
+        .as_ref()
+        .map(OsPath::path)
+        .or_else(|| browser.session_folder(&state.selected).map(Path::to_owned));
     view.focus_search_results();
     browser.deep_search = state.deep_search;
     browser.include_archived = state.include_archived;
@@ -304,13 +304,8 @@ pub(super) fn receive(browser: &mut Browser, view: &mut View) -> bool {
         *focus = state.actions_focused;
     }
     if let Some((focused, tab)) = state.git_inspection {
-        if view.context() == 2 {
-            view.git_zoomed = true;
-            view.git_details_focused = focused;
-            view.git_details_tab = tab;
-        } else {
-            view.workspace_keyboard.saved_git_focus = Some((true, focused, tab));
-        }
+        view.git_details_focused = view.git_focus && focused;
+        view.git_details_tab = tab;
     }
     true
 }
@@ -411,38 +406,20 @@ mod tests {
     }
 
     #[test]
-    fn activating_a_folder_with_one_session_transfers_the_folder_header() {
+    fn confirming_a_workspace_does_not_transfer_a_sole_session() {
         session_navigation::tests::paired_session(|browser, source, owner, _, _, _| {
             owner
                 .register_view(Some(test_adapter::ready_registration()))
                 .unwrap();
-            source.show_workspace_tab(2);
             source.show_workspace_tab(0);
-            handle_key(browser, source, KeyCode::Enter.into());
-            assert!(source.drawer_open);
-            assert_eq!(source.context(), 0);
-            let mut dest = View::default();
-            *dest.terminals.get_mut() = std::mem::take(owner);
-            let mut catalog = super::super::cleanup_tests::entry_fixture(1, 1);
-            dest.error_dialog = Some(crate::error_dialog::ErrorDialog::new(
-                "Destination",
-                "Pending confirmation",
-                String::new(),
-            ));
-            dest.terminals.get_mut().wake_display_poll();
-            dest.terminals.get_mut().poll();
-            assert!(receive(&mut catalog, &mut dest));
-            assert_eq!(dest.context(), 0);
-            assert!(dest.folder_navigation.selected_child.is_none());
-            assert_eq!(catalog.folder, browser.folder);
-            assert!(dest.workflow_modal().is_none());
-            handle_key(&mut catalog, &mut dest, KeyCode::Esc.into());
-            assert!(dest.drawer_open);
-            assert_eq!(dest.context(), 2);
-            handle_key(&mut catalog, &mut dest, KeyCode::Esc.into());
-            assert!(!dest.drawer_open);
-            assert!(matches!(dest.workflow_modal(), Some(Modal::Error(_))));
-            *owner = std::mem::take(dest.terminals.get_mut());
+            assert_eq!(
+                handle_key(browser, source, KeyCode::Enter.into()),
+                Action::Continue
+            );
+            assert!(source.workspace.pending.is_some());
+            owner.wake_display_poll();
+            owner.poll();
+            assert!(owner.pending_workspace_handoff().is_none());
         });
     }
 

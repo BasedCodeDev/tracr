@@ -12,7 +12,7 @@ impl Filter {
         !self.query.is_empty()
     }
 
-    fn index(&self, rows: &[ProjectResult]) -> Option<usize> {
+    pub(super) fn index(&self, rows: &[ProjectResult]) -> Option<usize> {
         match &self.selected {
             Some(root) => rows.iter().position(|project| &project.root == root),
             None => (!rows.is_empty()).then_some(0),
@@ -76,11 +76,6 @@ pub(super) fn input(browser: &mut Browser, view: &mut View, event: &Event) -> bo
                     view.project_filter.selected = None;
                 }
             }
-            KeyCode::Esc => {
-                if key.kind == KeyEventKind::Press {
-                    view.project_filter = Filter::default();
-                }
-            }
             KeyCode::Enter => {
                 if key.kind == KeyEventKind::Press {
                     activate(browser, view);
@@ -126,25 +121,23 @@ pub(super) fn activate(browser: &mut Browser, view: &mut View) {
     view.project_filter = Filter::default();
     view.folder_navigation.selected_child = None;
     view.folder_navigation.return_from_sessions = None;
-    view.search_selected = None;
-    view.selected_session_terminal = None;
     view.mouse_folder_top = None;
     view.mouse_scroll.remove(mouse::Surface::Folders);
     view.folder_rows_snapshot = None;
+    let root = root.clone();
     browser.open_folder(root.clone());
+    view.request_workspace(root);
 }
 
 pub(super) fn draw(
     frame: &mut Frame<'_>,
     area: Rect,
-    browser: &Browser,
+    rows: &[ProjectResult],
     view: &View,
     hits: &mut mouse::HitMap,
 ) {
     let filter = &view.project_filter;
-    let rows = browser.project_results(&filter.query);
-    let block =
-        workspace_block(true).title(format!("Folders · Filter: {}", safe_text(&filter.query)));
+    let block = Block::default().title(format!("Filter: {}", safe_text(&filter.query)));
     let body = block.inner(area);
     frame.render_widget(block, area);
     let height = usize::from(body.height);
@@ -153,7 +146,7 @@ pub(super) fn draw(
         frame.render_widget(Paragraph::new("No matching projects"), body);
         return;
     }
-    let selected = filter.index(&rows);
+    let selected = filter.index(rows);
     let max = rows.len().saturating_sub(height);
     let top = view
         .mouse_scroll
@@ -186,7 +179,7 @@ pub(super) fn draw(
         frame,
         mouse::ListViewport::new(
             content,
-            scrollbar::inside_border_track(area, body),
+            scrollbar::border_track(area, body),
             mouse::Surface::Projects,
         ),
         rows.len(),
@@ -243,7 +236,7 @@ mod tests {
         assert_eq!(browser.folder, folder);
         assert_eq!(browser.selected, selected);
         assert_eq!(view.mouse_folder_top, Some(1));
-        assert_eq!(view.context(), 0);
+        assert!(view.chooser_open() && !view.project_filter.active());
     }
 
     #[test]

@@ -15,6 +15,9 @@ with tempfile.TemporaryDirectory(prefix='tracr-folder-focus-') as directory:
     listed.mkdir()
     outside = home/'outside'
     outside.mkdir()
+    for folder in (listed, outside):
+        (folder / '.aiproj').mkdir()
+        (folder / '.aiproj/project').write_text('version = 1\n')
     fake = home/'fake'
     shutil.copyfile(Path(__file__).with_name('fake.py'), fake)
     fake.chmod(0o755)
@@ -26,19 +29,21 @@ with tempfile.TemporaryDirectory(prefix='tracr-folder-focus-') as directory:
     terminal = Terminal(args+[str(listed)], env)
     try:
         terminal.inspect('ID: first')
-        terminal.expect('Folder search')
+        terminal.expect_focus('Sessions')
         terminal.expect(str(listed))
         terminal.send(b'\r')
         terminal.expect('FAKE CODING SESSION')
         report = home / 'terminal-size.json'
         terminal.wait(report.exists)
         original = json.loads(report.read_text())
-        terminal.send(b'\x1b`')
-        terminal.expect('╭ Workspace')
+        terminal.send(b'\x1b2')
+        terminal.wait(terminal.workspace_visible)
         terminal.send(b'\x02')
-        terminal.expect('Folder search')
+        terminal.expect_focus('Sessions')
         assert json.loads(report.read_text()) == original
-        terminal.send(b'\x1b`x')
+        terminal.send(b'\x1b')
+        terminal.wait(lambda: not terminal.workspace_visible())
+        terminal.send(b'x')
         terminal.expect('Task exited')
         terminal.finish()
     finally:
@@ -47,7 +52,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-folder-focus-') as directory:
     for path in (outside, listed):
         terminal = Terminal(args + [str(path)], env)
         try:
-            terminal.expect('Folder search')
+            terminal.expect_focus('Sessions')
             terminal.expect(str(path))
             if path == outside:
                 terminal.expect('No matching sessions')
@@ -58,11 +63,12 @@ with tempfile.TemporaryDirectory(prefix='tracr-folder-focus-') as directory:
         finally:
             terminal.close()
     # Tree zoom is stored per launch folder, independently of the selected Search result.
-    terminal = Terminal(args + [str(outside)], env, start_tab='Folders')
+    terminal = Terminal(args + [str(outside)], env, start_tab='Projects')
     try:
-        terminal.expect_focus('Folders · Type to filter')
+        terminal.expect_focus('Projects')
+        terminal.expect('Type to filter')
         terminal.action('Zoom into selected folder')
-        terminal.expect_focus('Folders · ' + str(outside))
+        terminal.expect('Type to filter · ' + str(outside))
         terminal.finish()
     finally:
         terminal.close()
@@ -71,11 +77,14 @@ with tempfile.TemporaryDirectory(prefix='tracr-folder-focus-') as directory:
         for path, zoomed in [(listed, False), (outside, True), (listed, False)]:
             with chdir(path):
                 terminal = Terminal(args + ([str(path)] if explicit else []), env,
-                                    start_tab='Folders')
+                                    start_tab='Projects')
                 try:
-                    terminal.expect_focus('Folders · ' + (str(path) if zoomed else 'Type to filter'))
+                    terminal.expect_focus('Projects')
                     if zoomed:
-                        terminal.expect(str(path))
+                        terminal.expect('Type to filter · ' + str(path))
+                    else:
+                        terminal.expect('Type to filter')
+                        assert 'Type to filter · ' not in terminal.text()
                     terminal.finish()
                 finally:
                     terminal.close()

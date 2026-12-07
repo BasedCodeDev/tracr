@@ -37,7 +37,7 @@ fn checkout_root<'a>(browser: &'a Browser, row: &OpenSessionRow) -> Option<&'a P
 }
 
 /// The selected folder and terminal have their own monitors. Watch the other
-/// repositories represented in the open Activity or Folders view.
+/// repositories represented in the open Activity or Projects view.
 #[derive(Default)]
 pub(super) struct RepositoryWatches {
     revision: Option<(u64, bool, Option<crate::browser::FolderScope>)>,

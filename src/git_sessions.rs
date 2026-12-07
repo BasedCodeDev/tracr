@@ -342,6 +342,8 @@ pub struct Presentation {
     pub selected: usize,
     selectable: Vec<usize>,
     commit_positions: Vec<usize>,
+    merge_positions: Vec<usize>,
+    pending_merge: Option<Selection>,
     positions: BTreeMap<Selection, usize>,
     pub top: usize,
     selection: Option<Selection>,
@@ -578,6 +580,7 @@ impl Presentation {
         let old_anchor = self.anchor_oid.clone();
         let repository_changed = self.repository != repository;
         if repository_changed || history.following {
+            self.pending_merge = None;
             self.pending_checkout_head = None;
             self.selection = history_oid.clone().map(Selection::Commit);
         } else if let Some(Selection::WorkingChanges(checkout)) = &self.selection {
@@ -660,6 +663,9 @@ impl Presentation {
                     _ => None,
                 })
                 .collect();
+            self.merge_positions = self.commit_positions.iter().copied().filter(|&position| {
+                matches!(self.rows[position], Row::Graph(i) if history.rows[i].parents.len() > 1)
+            }).collect();
             self.geometry = geometry;
             self.reference_layout = reference_layout;
             self.repository = repository;
@@ -828,7 +834,53 @@ impl Presentation {
             .max((bottom + 1).saturating_sub(height.max(1)));
         self.top..(self.top + height).min(self.rows.len())
     }
+    /// Jump in display order, including when the cursor starts on an annotation.
+    pub(crate) fn jump_to_merge(&mut self, older: bool, history: &mut History) {
+        self.pending_merge = None;
+        let cursor = self.cursor();
+        let target = if older {
+            self.merge_positions
+                .get(self.merge_positions.partition_point(|&i| i <= cursor))
+        } else {
+            self.merge_positions[..self.merge_positions.partition_point(|&i| i < cursor)]
+                .last()
+                .or_else(|| {
+                    let above = self.commit_positions.partition_point(|&i| i < cursor);
+                    let &position = self.commit_positions[..above].last()?;
+                    let Row::Graph(index) = self.rows[position] else {
+                        return None;
+                    };
+                    let oid = history.previous_open_branch(index)?;
+                    self.positions.get(&Selection::Commit(oid.to_owned()))
+                })
+        };
+        if let Some(&target) = target {
+            self.reference_offset = 0;
+            self.select_position(target, history);
+        } else if older
+            && !history.exhausted
+            && history.error.is_none()
+            && let Some(anchor) = self.graph_anchor()
+        {
+            history.select_row(anchor);
+            self.pending_merge = self.selection.clone();
+            history.scroll_to_boundary(true);
+        }
+    }
+
+    pub(crate) fn continue_merge_jump(&mut self, history: &mut History, in_history: bool) {
+        if self.pending_merge.is_none() {
+            return;
+        }
+        if !in_history || self.pending_merge != self.selection || history.error.is_some() {
+            self.pending_merge = None;
+        } else if !history.loading() {
+            self.jump_to_merge(true, history);
+        }
+    }
+
     pub fn navigate(&mut self, movement: Movement, history: &mut History) {
+        self.pending_merge = None;
         let selectable = &self.selectable;
         if selectable.is_empty() {
             return;
@@ -887,6 +939,7 @@ impl Presentation {
         true
     }
     fn select_position(&mut self, target: usize, history: &mut History) {
+        self.pending_merge = None;
         self.selected = target;
         self.selection = self.key(&self.rows[target], history);
         self.pending_checkout_head = None;
@@ -900,6 +953,7 @@ impl Presentation {
         self.anchor_oid = self.history_oid.clone();
     }
     pub fn follow(&mut self) {
+        self.pending_merge = None;
         self.selection = None;
         self.history_oid = None;
         self.pending_checkout_head = None;
@@ -1295,10 +1349,8 @@ pub(crate) mod tests {
             &mut view,
             KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
         );
-        assert_eq!(browser.selected, Some(extra));
-        assert_eq!(view.focus, 1);
-        assert!(!view.git_focus);
-        assert!(view.drawer_open && view.workspace_sessions);
+        assert_eq!(view.relink_selection, Some(extra));
+        assert!(view.drawer_open && view.git_focus);
     }
 
     #[tokio::test]

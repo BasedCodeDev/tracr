@@ -1,123 +1,192 @@
-"""Exercise live folder-scoped queries, root search and result actions in Workspace."""
+"""Verify workspace choice, project boundaries, and scoped Sessions search."""
 import json
 import os
+from pathlib import Path
+import subprocess
 import sys
 import tempfile
-from pathlib import Path
 
 from pty_support import Terminal
 
 
+def git(path, *args):
+    subprocess.run(['git', '-C', path, *args], check=True, stdout=subprocess.DEVNULL)
+
+
+def repository(path, title):
+    path.mkdir()
+    git(path, 'init', '-q')
+    git(path, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+        'commit', '--allow-empty', '-qm', title)
+
+
+def session(number, path, title):
+    return dict(key=dict(provider='codex', source_id='fixture', native_id=str(number)),
+                cwd=str(path), title=title, created_at=number, updated_at=number,
+                archived=False)
+
+
+def wait_screen(terminal, pane, present=(), absent=()):
+    def matches():
+        screen = terminal.text()
+        return (terminal.mode_focused(pane) and all(item in screen for item in present)
+                and all(item not in screen for item in absent))
+    terminal.wait(matches)
+
+
+def check_hints(terminal, tabs):
+    row, before = terminal.workspace_header()
+    positions = [terminal.tab_column(before, tab) for tab in tabs]
+    assert None not in positions and '1 · Projects' not in before
+    terminal.send(b'\x1b[57443;3u')  # Kitty left Alt press.
+    terminal.wait(lambda: '1 · Projects' in terminal.line(row))
+    after = terminal.line(row)
+    for number in range(1, 4):
+        hint = f'{number} · '
+        if number <= len(tabs):
+            assert hint + tabs[number - 1] in after, after
+            assert terminal.tab_column(after, tabs[number - 1]) == positions[number - 1]
+        else:
+            assert hint not in after, after
+    terminal.send(b'\x1b[57443;3:3u')  # Release.
+    terminal.wait(lambda: terminal.workspace_header() == (row, before))
+
+
+def check_header_path(terminal, last_tab, path):
+    _, line = terminal.workspace_header()
+    start = line.index(']', terminal.tab_column(line, last_tab)) + 2
+    field = line[start:line.rindex('╮')]
+    path = str(path)
+    expected = path if len(path) <= len(field) else '…' + path[len(path) - len(field) + 1:]
+    assert field.endswith(expected), line
+    return expected
+
+
+def expect_recovery(terminal, pane):
+    terminal.action('Recover unlinked or unknown sessions')
+    terminal.expect('╭ Session recovery')
+    terminal.expect('Recovery candidate session')
+    terminal.send(b'\x1b')
+    terminal.wait(lambda: '╭ Session recovery' not in terminal.text())
+    terminal.expect_focus(pane)
+
+
 binary = str(Path(sys.argv[1]).resolve())
-with tempfile.TemporaryDirectory(prefix="tracr-workspace-search-") as directory:
+with tempfile.TemporaryDirectory(prefix='tracr-workspace-') as directory:
     root = Path(directory)
-    first, other = root / "one", root / "qJn"
-    first.mkdir()
-    other.mkdir()
-    def session(i, folder, title):
-        return {"key": {"provider": "codex", "source_id": "fixture", "native_id": str(i)},
-                "cwd": str(folder), "title": title, "created_at": i, "updated_at": i, "archived": False}
-    catalog = root / "catalog.json"
-    catalog.write_text(json.dumps({"sessions": [
-        session(1, first, "Alpha local"), session(2, first, "Second local"), session(3, other, "Alpha elsewhere")]}))
-    t = Terminal([binary, "browse", "--fixture", str(catalog), str(first)],
-                 env={**os.environ, 'GIT_CEILING_DIRECTORIES': str(root)}, start_tab='Folders')
+    repo, linked = root / 'orchard', root / 'orchard-worktree'
+    repository(repo, 'Orchard base change')
+    git(repo, 'worktree', 'add', '-qb', 'topic', linked)
+    nested = repo / 'embedded'
+    repository(nested, 'Embedded repository change')
+    plain = root / 'qJn'
+    plain.mkdir()
+    missing = root / 'missing-location'
+    catalog = root / 'catalog.json'
+    catalog.write_text(json.dumps({'sessions': [
+        session(1, repo, 'Orchard main session'),
+        session(2, linked, 'Orchard topic session'),
+        session(3, nested, 'Embedded repository session'),
+        session(4, plain, 'Plain workspace session'),
+        session(5, missing, 'Recovery candidate session'),
+    ]}))
+    env = {**os.environ, 'GIT_CEILING_DIRECTORIES': str(root)}
+    config = root / 'config.toml'
+    config.write_text('')
+    command = [binary, '--config', str(config), '--fixture', str(catalog)]
+    t = Terminal(command, env, start_tab=None, size=(38, 180))
     try:
-        t.expect_focus("Folders")
-        def alt_hints():
-            t.text()
-            rows, cols = t.dimensions
-            lines = ["".join(t.cells.get((y, x), " ") for x in range(cols)) for y in range(rows)]
-            for y, line in enumerate(lines):
-                x = line.find("Search")
-                if x >= 0 and line[x + 7:x + 13].strip() == "Git":
-                    return lines[y - 1][x:x + 6].strip(), lines[y - 1][x + 7:x + 13].strip()
-            return None
+        wait_screen(t, 'Projects', (), ('Create agent project?',))
+        t.send(b'\x1b~')
+        t.expect('╭ Activity panel')
+        t.send(b'\x1b')
+        wait_screen(t, 'Projects', (), ('╭ Activity panel',))
+        t.send(b'\x1b[27u')
+        check_hints(t, ['Projects'])
+        for unavailable in (b'\x1b[50;6u', b'\x1b[51;6u'):
+            t.send(unavailable)
+            wait_screen(t, 'Projects', ('Open a workspace first',), ('Create agent project?',))
+        footer = next(line for line in t.screen_rows.values() if '? Actions' in line and '╰' in line)
+        assert 'Open a workspace first' in footer, footer
+        expect_recovery(t, 'Projects')
 
-        t.send(b"\x1b3")
-        t.expect_focus("Folders")
-        t.send(b"\x1b[57443;3:1u")
-        t.wait(lambda: alt_hints() == ("2", ""))
-        t.send(b"\x1b[57443;1:3u")
-        t.wait(lambda: alt_hints() != ("2", ""))
-        t.send(b"\x1b[57443;3:1u")
-        t.wait(lambda: alt_hints() == ("2", ""))
-        t.send(b"\x1b[O")
-        t.wait(lambda: alt_hints() != ("2", ""))
-        t.send(b"\x1b[I")
-
-        def results(folder, present, absent=()):
-            def matches():
-                screen = t.text()
-                return ("Folder search · New session in " + str(folder) + " " in screen
-                        and all(title in screen for title in present)
-                        and all(title not in screen for title in absent))
-            t.wait(matches)
-
-        # A session in a sibling workspace remains discoverable even when the tree
-        # is zoomed. The letter shortcuts all belong to the query in Folders.
-        t.action("Zoom into selected folder")
-        t.expect_focus("Folders · " + str(first))
-        t.send(b"Qjn")
-        t.expect("Folders · Filter: Qjn")
-        t.expect("> " + other.name)
-        t.expect("/" + other.name)
-        t.send(b"x")
-        t.expect("No matching projects")
-        t.send(b"\r")
-        t.expect("No matching projects")
-        t.send(b"\x7f")
-        t.wait(lambda: other.name in t.text() and "No matching projects" not in t.text())
-        t.send(b"\x1b")
-        t.wait(lambda: "Folders · Filter:" not in t.text())
-        t.expect_focus("Folders · " + str(first))
-        results(first, ["Alpha local", "Second local"], ["Alpha elsewhere"])
-
-        t.send(b"q")
-        t.expect("Folders · Filter: q")
-        t.send(b"jn")
-        t.expect("Folders · Filter: qjn")
-        t.expect("> " + other.name)
-        t.send(b"\r")
-        t.expect_focus("Folders · Type to filter")
-        results(other, ["Alpha elsewhere"], ["Alpha local", "Second local"])
-        t.send(b"\x1b[A")
-
-        # Search is already visible beneath the focused tree on a fresh launch.
-        results(first, ["Alpha local", "Second local"], ["Alpha elsewhere"])
-        t.send(b"\x1b[B")
-        results(other, ["Alpha elsewhere"], ["Alpha local", "Second local"])
-        t.send(b"\x1b2/Alpha")
-        results(other, ["Alpha elsewhere"], ["Alpha local", "Second local"])
-        t.send(b"\x1b1\x1b[A")
-        results(first, ["Alpha local"], ["Alpha elsewhere", "Second local"])
-
-        # Both virtual groups precede the physical root. Move directly between
-        # projects, then back to the root while preserving the same query.
-        for key, group in [(b"\x1b[H", "Unlinked folders"), (b"\x1b[B", "Unknown folders")]:
-            t.send(key)
-            t.expect("> " + group)
-        t.send(b"\x1b[B")
-        results("/", ["Alpha local", "Alpha elsewhere"], ["Second local"])
-        t.send(b"\x1b2")
-        results("/", ["Alpha local", "Alpha elsewhere"], ["Second local"])
-        t.send(b"`")
-        t.expect("Alpha`")
-        t.expect("No matching sessions")
-        t.send(b"\x15Alpha\x02\x1b[H")
-        t.expect("Alpha elsewhere")
-        t.send(b"i")
-        t.expect("Session information")
-        t.send(b"\x1b1")
-        t.expect("Session information")
-        t.send(b"\x1b[F")
-        t.expect("Session ID 3")
-        t.send(b"`")
-        t.wait(lambda: "Session information" not in t.text())
-        t.send(b"?")
-        t.expect("Actions")
-        t.send(b"?")
-        t.finish()
+        # Filtering matches the root directory name case-insensitively.
+        t.send(b'Qjn')
+        wait_screen(t, 'Projects', ('Filter: Qjn', '> qJn'))
+        assert t.workspace_header()[1].rstrip().endswith(str(plain) + '╮')
+        t.send(b'x\r')
+        t.expect('No matching projects')
+        t.send(b'\x7f')
+        t.wait(lambda: '> qJn' in t.text() and 'No matching projects' not in t.text())
+        t.confirm_workspace()
+        wait_screen(t, 'Sessions', ('Plain workspace session',), ('Orchard main session',))
+        check_hints(t, ['Projects', 'Sessions'])
+        t.send(b'\x1b3')
+        t.expect_focus('Sessions')
+        expect_recovery(t, 'Sessions')
     finally:
         t.close()
-print("Workspace directory selection, root search and result actions passed")
+
+    t = Terminal([*command, str(linked)], env, start_tab=None, size=(38, 180))
+    try:
+        wait_screen(t, 'Sessions', ('Orchard main session', 'Orchard topic session'),
+                    ('Embedded repository session', 'Plain workspace session'))
+        t.expect('New worktree')
+        def actions_position():
+            return next((y, line.index('? Actions')) for y, line in t.screen_rows.items()
+                        if '╰' in line and '? Actions' in line)
+        actions = actions_position()
+        check_hints(t, ['Projects', 'Sessions', 'Git'])
+        check_header_path(t, 'Git', repo)
+        t.resize(38, 58)
+        t.expect_focus('Sessions')
+        assert check_header_path(t, 'Git', repo).startswith('…')
+        t.resize(38, 180)
+        t.send(b'\x04')
+        t.expect('[ ] Deep search')
+        t.send(b'\t ')
+        t.expect('[x] Deep search')
+        t.send(b'\r\x1b[Z')
+        t.expect('[ ] Deep search')
+        t.send(b'\x1b[Btopic')
+        wait_screen(t, 'Sessions', ('Orchard topic session',), ('Orchard main session', 'Embedded repository session'))
+        t.send(b'\x1b1')
+        t.expect_focus('Projects')
+        t.send(b'qjn')
+        t.expect('Filter: qjn')
+        assert actions_position() == actions
+        t.send(b'\x1b')
+        wait_screen(t, 'Projects', (), ('Filter: qjn',))
+        t.send(b'\x1b2')
+        wait_screen(t, 'Sessions', ('Orchard topic session',), ('Orchard main session', 'Plain workspace session'))
+        t.send(b'\x15')
+
+        t.send(b'\x1b[96;6u')
+        t.expect('╭ Activity panel')
+        t.send(b'\x1b[51;6u')
+        wait_screen(t, 'Git Worktrees', ('Orchard base change',), ('╭ Activity panel',))
+        assert actions_position() == actions
+        t.workspace_tab('Sessions')
+        t.expect('Orchard main session')
+        t.send(b'\x1b~')
+        t.expect('╭ Activity panel')
+        t.send(b'\x1b2')
+        wait_screen(t, 'Sessions', (), ('╭ Activity panel',))
+    finally:
+        t.close()
+
+    t = Terminal([*command, str(nested)], env, start_tab=None, size=(38, 180))
+    try:
+        wait_screen(t, 'Sessions', ('Embedded repository session',), ('Orchard main session', 'Orchard topic session'))
+        t.workspace_tab('Git')
+        t.expect('Embedded repository change')
+    finally:
+        t.close()
+
+    t = Terminal([*command, str(missing)], env, start_tab=None, size=(38, 180))
+    try:
+        wait_screen(t, 'Projects', ('Folder not found', 'missing-location'))
+    finally:
+        t.close()
+
+print('Workspace launch, project scope, Sessions search, mode shortcuts and recovery passed')

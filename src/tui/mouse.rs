@@ -23,6 +23,7 @@ pub(super) enum Target {
     Git(PathBuf, crate::git_sessions::Selection),
     Divider(Rect),
     GitPane,
+    GitDetails,
     FolderPane,
     Drawer,
     WorkspaceTab(usize),
@@ -31,6 +32,7 @@ pub(super) enum Target {
     Worktree(PathBuf),
     ProjectTranscript(PathBuf),
     OpenSession(SessionKey),
+    RecoverySession(SessionKey),
     Source(usize),
     Tab(usize),
     CommitHash(String),
@@ -74,6 +76,7 @@ pub(super) enum Surface {
     Search,
     Source,
     OpenSessions,
+    SessionRecovery,
     Worktrees,
     ProjectTranscripts,
     Paths,
@@ -279,7 +282,7 @@ impl DetailsSplit {
     }
 
     fn set(&mut self, area: Rect, event: MouseEvent) {
-        let at = event.column.saturating_sub(area.x).saturating_add(1);
+        let at = event.column.saturating_sub(area.x);
         self.0 = Some((Self::clamp(at, area.width), area.width.max(1)));
     }
 }
@@ -357,10 +360,12 @@ impl Router {
                     | Surface::Worktrees
                     | Surface::ProjectTranscripts
                     | Surface::OpenSessions
+                    | Surface::SessionRecovery
                     | Surface::Paths
                     | Surface::Source
             ) && !hits.regions.iter().any(|(_, id, _)| id == surface)
                 && !matches!(surface, Surface::OpenSessions if view.open_sessions.is_some())
+                && !matches!(surface, Surface::SessionRecovery if view.session_recovery.is_some())
                 && !matches!(surface, Surface::Search if view.editing)
                 && !matches!(surface, Surface::Worktrees if view.worktree_picker.is_some())
                 && !matches!(surface, Surface::ProjectTranscripts if view.transcript_dialogs.picker.is_some())
@@ -429,6 +434,13 @@ impl Router {
                     if m.track.contains((event.column, event.row).into()) =>
                 {
                     self.clear_click();
+                    match surface {
+                        Surface::Details | Surface::WorkingChanges => {
+                            view.git_details_focused = true
+                        }
+                        Surface::Git => view.git_details_focused = false,
+                        _ => {}
+                    }
                     let thumb = m.thumb();
                     if thumb.contains(&event.row) {
                         self.thumb = Some((surface, m.track, event.row - thumb.start));
@@ -457,7 +469,7 @@ impl Router {
                 Some(Target::Dialog(super::DialogOwner::Search, ..) | Target::Search(_))
             )
         {
-            view.show_workspace_tab(1);
+            view.select_workspace_mode(browser, 1);
             // The content moves when the tree collapses. Avoid activating a different row on release.
             self.clear_click();
             return Some(Action::Continue);
@@ -467,7 +479,7 @@ impl Router {
                 match event.kind {
                     Kind::Up(MouseButton::Left) => {
                         if let Target::CommitHash(oid) = &armed {
-                            if view.git_zoomed
+                            if view.git_details_visible
                                 && !view.modal_open()
                                 && let Some(info) = view.git_details.as_mut()
                                 && info.displayed_oid() == oid
@@ -545,7 +557,7 @@ impl Router {
                 Some(Action::Continue)
             }
             Some(Target::WorkspaceTab(tab)) if event.kind == Kind::Down(MouseButton::Left) => {
-                view.show_workspace_tab(tab);
+                view.select_workspace_mode(browser, tab);
                 if tab == 0
                     && let Some(focus) = view.actions_focus_mut()
                 {
@@ -559,15 +571,17 @@ impl Router {
             Some(Target::PreviewCommand(edit)) if event.kind == Kind::Down(MouseButton::Left) => {
                 Some(super::preview_shortcut(browser, view, edit))
             }
-            Some(Target::GitCommand(command))
-                if event.kind == Kind::Down(MouseButton::Left) && view.git_zoomed =>
-            {
+            Some(Target::GitDetails) if event.kind == Kind::Down(MouseButton::Left) => {
+                view.git_details_focused = true;
+                Some(Action::Continue)
+            }
+            Some(Target::GitCommand(command)) if event.kind == Kind::Down(MouseButton::Left) => {
                 Some(execute_command(command, browser, view))
             }
             Some(Target::WorkingChange(root, file))
                 if event.kind == Kind::Down(MouseButton::Left) =>
             {
-                if view.git_zoomed
+                if view.git_details_visible
                     && !view.modal_open()
                     && super::selected_working_changes(browser, view).as_ref() == Some(&root)
                     && let Some(pane) = view.working_changes.as_mut()
@@ -632,12 +646,10 @@ impl Router {
                 Some(Action::Continue)
             }
             Some(Target::Actions) if event.kind == Kind::Down(MouseButton::Left) => {
-                if view.drawer_open {
-                    if view.context() == 1 {
-                        view.search_control = 8;
-                    } else if let Some(focus) = view.actions_focus_mut() {
-                        *focus = true;
-                    }
+                if view.drawer_open
+                    && let Some(focus) = view.actions_focus_mut()
+                {
+                    *focus = true;
                 }
                 super::open_help(browser, view);
                 Some(Action::Continue)
@@ -757,11 +769,19 @@ fn dialog_control(target: &Target, browser: &mut Browser, view: &mut View) -> Op
         Help => view.help_control = if button { i + 1 } else { 0 },
         Search => {
             if view.drawer_open && view.context() == 1 && button {
-                view.search_control = i + 6;
+                view.search_control = match control {
+                    Button(_, "New session") => 6,
+                    Button(_, "New worktree") => 7,
+                    _ => return None,
+                };
             } else if matches!(control, DeepSearch) {
                 browser.deep_search = !browser.deep_search;
                 view.search_selected = None;
-                view.search_control = 3;
+                view.search_control = if view.workspace_search_visible() {
+                    0
+                } else {
+                    3
+                };
             } else {
                 view.search_control = if button { i + 1 } else { 0 };
             }
@@ -873,6 +893,7 @@ impl Target {
                     | Self::Worktree(_)
                     | Self::ProjectTranscript(_)
                     | Self::OpenSession(_)
+                    | Self::RecoverySession(_)
                     | Self::Source(_)
                     | Self::Path(..)
             )
@@ -915,13 +936,16 @@ fn select_target(target: &Target, browser: &mut Browser, view: &mut View) -> boo
             return false;
         }
         if drawer {
-            view.show_workspace_tab(if matches!(target, Target::Git(..) | Target::GitPane) {
-                2
-            } else {
-                0
-            });
+            view.select_workspace_mode(
+                browser,
+                if matches!(target, Target::Git(..) | Target::GitPane) {
+                    2
+                } else {
+                    0
+                },
+            );
         } else if view.drawer_open && !view.workspace_sessions {
-            view.show_workspace_tab(1);
+            view.select_workspace_mode(browser, 1);
         }
         if let Some(focus) = view.actions_focus_mut() {
             *focus = false;
@@ -958,10 +982,18 @@ fn select_target(target: &Target, browser: &mut Browser, view: &mut View) -> boo
             view.selected_session_terminal = None;
         }
         Target::TerminalRow(id)
-            if super::session_terminal_rows(browser, view, &browser.visible())
-                .iter()
-                .any(|t| t.id == *id) =>
+            if if view.workspace_search_visible() {
+                super::workspace_terminals(browser, view, &super::search_rows(browser, view))
+            } else {
+                super::session_terminal_rows(browser, view, &browser.visible())
+            }
+            .iter()
+            .any(|t| t.id == *id) =>
         {
+            if view.workspace_search_visible() {
+                view.search_control = 4;
+                view.search_selected = None;
+            }
             view.session_create_folder = None;
             view.selected_session_terminal = Some(*id)
         }
@@ -980,7 +1012,10 @@ fn select_target(target: &Target, browser: &mut Browser, view: &mut View) -> boo
         | Target::FolderTerminals(_)
         | Target::Child(..)
         | Target::Disclosure(_) => {
-            if view.project_filter.active() {
+            if view.project_filter.active()
+                || (view.chooser_open()
+                    && matches!(target, Target::FolderTerminals(_) | Target::Child(..)))
+            {
                 return false;
             }
             view.folder_rows_snapshot = None;
@@ -1018,6 +1053,12 @@ fn select_target(target: &Target, browser: &mut Browser, view: &mut View) -> boo
                 return false;
             };
             p.selected = Some(key.clone());
+        }
+        Target::RecoverySession(key) => {
+            let Some(picker) = view.session_recovery.as_mut() else {
+                return false;
+            };
+            return picker.select(browser, key);
         }
         Target::Worktree(path) => {
             let Some(p) = view.worktree_picker.as_mut() else {
@@ -1150,8 +1191,9 @@ mod tests {
     fn directory_selector_and_content_tabs_have_independent_click_targets() {
         let mut browser = entry_fixture(2, 1);
         super::super::select_git_fixture(&mut browser, "/synthetic/repo");
-        for width in [60, 180] {
+        for width in [30, 60, 180] {
             let mut view = View::default();
+            super::super::seed_workspace(&browser, &mut view);
             view.show_workspace_tab(2);
             let mut display = Terminal::new(TestBackend::new(width, 32)).unwrap();
             let mut router = Router::default();
@@ -1167,7 +1209,34 @@ mod tests {
             let search = target(&collapsed, 1);
             let git = target(&collapsed, 2);
             assert_eq!((search.x, search.y), (selector.right() + 1, selector.y));
-            assert_eq!((search.width, git.width, git.x - search.right()), (6, 6, 1));
+            let shell = super::super::workspace_shell_rect(display.backend().buffer().area);
+            assert_eq!((selector.x, selector.y), (shell.x + 2, shell.y));
+            assert!(git.right() < shell.right() && search.right() < git.x);
+            let before = display.backend().buffer().clone();
+            view.workspace_keyboard.alt_down = 1;
+            let hinted = render(&mut display, &browser, &view);
+            for (index, field) in [selector, search, git].into_iter().enumerate() {
+                assert_eq!(target(&hinted, index), field);
+                assert_eq!(
+                    hinted.hit(event(Kind::Moved, field.right() - 1, field.y)),
+                    Some(&Target::WorkspaceTab(index))
+                );
+                let cells = display.backend().buffer();
+                let text: String = (field.x..field.right())
+                    .map(|x| cells[(x, field.y)].symbol())
+                    .collect();
+                assert!(text.contains(&format!("{} · ", index + 1)));
+                assert_eq!(
+                    cells[(field.x, field.y)].bg == ratatui::style::Color::Cyan,
+                    index == 2
+                );
+            }
+            for y in shell.y + 1..shell.bottom() {
+                for x in shell.x..shell.right() {
+                    assert_eq!(before[(x, y)], display.backend().buffer()[(x, y)]);
+                }
+            }
+            view.workspace_keyboard.alt_down = 0;
             router.publish(collapsed, &mut view);
             router.dispatch(
                 event(Kind::Down(MouseButton::Left), selector.x, selector.y),
@@ -1177,7 +1246,7 @@ mod tests {
             assert_eq!((view.context(), view.content_tab()), (0, 2));
             let expanded = render(&mut display, &browser, &view);
             let search = target(&expanded, 1);
-            assert!(search.y > selector.y + 1);
+            assert_eq!(search.y, selector.y);
             router.publish(expanded, &mut view);
             router.dispatch(
                 event(Kind::Down(MouseButton::Left), search.x, search.y),
@@ -1190,7 +1259,7 @@ mod tests {
 
     #[test]
     fn wheel_track_and_thumb_share_the_drawn_list_without_selecting_another_row() {
-        let mut browser = entry_fixture(30, 1);
+        let mut browser = entry_fixture(100, 1);
         let mut view = View::default();
         view.show_workspace_tab(1);
         let selected = browser.selected.clone();
@@ -1313,13 +1382,14 @@ mod tests {
             history,
             ..Default::default()
         };
+        super::super::seed_workspace(&browser, &mut view);
         view.toggle_drawer();
         let mut router = Router::default();
         let mut wide = Terminal::new(TestBackend::new(160, 40)).unwrap();
         let mut compact = Terminal::new(TestBackend::new(85, 25)).unwrap();
         let left = MouseButton::Left;
         view.drawer_git = true;
-        view.git_zoomed = true;
+        view.git_details_visible = true;
         view.normalize_focus();
         router.publish(render(&mut wide, &browser, &view), &mut view);
         let (edge, owner) = router
@@ -1331,6 +1401,14 @@ mod tests {
                 _ => None,
             })
             .unwrap();
+        for (column, details) in [(edge.x + 2, true), (owner.x + 2, false)] {
+            router.dispatch(
+                event(Kind::Down(left), column, owner.y),
+                &mut browser,
+                &mut view,
+            );
+            assert_eq!(view.git_details_focused, details);
+        }
         let press = event(
             Kind::Down(left),
             edge.x + edge.width / 2,
@@ -1753,32 +1831,17 @@ mod tests {
         let mut display = Terminal::new(TestBackend::new(100, 30)).unwrap();
         let mut router = Router::default();
         router.publish(render(&mut display, &browser, &view), &mut view);
-        let row = router
-            .hits
-            .targets
-            .iter()
-            .find(|(_, t)| *t == Target::FolderTerminals(folder.into()))
-            .unwrap()
-            .0;
-        let down = event(Kind::Down(MouseButton::Left), row.x + 1, row.y);
-        assert_eq!(
-            router.dispatch(down, &mut browser, &mut view),
-            Some(Action::Continue)
-        );
-        assert!(super::super::panel_session_key(&browser, &view).is_err());
-        assert!(view.drawer_open);
-        router.dispatch(
-            event(Kind::Up(MouseButton::Left), down.column, down.row),
-            &mut browser,
-            &mut view,
-        );
-        router.dispatch(down, &mut browser, &mut view);
-        assert!(view.drawer_open && view.context() == 1);
-        assert_eq!(
-            view.selected_session_terminal(&browser),
-            Some(first_terminal)
-        );
+        assert!(!router.hits.targets.iter().any(|(_, target)| matches!(
+            target, Target::FolderTerminals(path) if path == Path::new(folder)
+        )));
+        assert!(view.chooser_open());
         assert!(view.terminals.borrow().active.is_some());
+        assert!(
+            view.terminals
+                .borrow()
+                .open_terminals()
+                .any(|terminal| terminal.id == first_terminal)
+        );
         view.terminals.get_mut().shutdown().await;
     }
 
@@ -1926,21 +1989,13 @@ mod tests {
         super::super::open_help(&browser, &mut view);
         view.help_query = "Create new session".into();
         pointer.publish(render(&mut display, &browser, &view), &mut view);
-        let rect = pointer
-            .hits
-            .targets
-            .iter()
-            .find(|(_, t)| *t == Target::Menu(Command::Create))
-            .unwrap()
-            .0;
-        assert!(matches!(
-            pointer.dispatch(
-                event(Kind::Down(MouseButton::Left), rect.x, rect.y),
-                &mut browser,
-                &mut view
-            ),
-            Some(Action::Continue)
-        ));
+        assert!(
+            !pointer
+                .hits
+                .targets
+                .iter()
+                .any(|(_, target)| *target == Target::Menu(Command::Create))
+        );
         assert!(view.help);
     }
 

@@ -15,7 +15,7 @@ with tempfile.TemporaryDirectory(prefix="tracr-bindings-") as directory:
     project = root / "project"
     project.mkdir()
     config = root / "config.toml"
-    config.write_text("# my settings\n")
+    config.write_text('# my settings\n[keybindings]\n"drawer.toggle" = ["Alt+0"]\n')
     fake = root / "fake"
     shutil.copyfile(Path(__file__).with_name("fake.py"), fake)
     fake.chmod(0o755)
@@ -42,7 +42,7 @@ with tempfile.TemporaryDirectory(prefix="tracr-bindings-") as directory:
         terminal.expect("Press the new alternate key")
         terminal.send(b"\x00")
         terminal.expect("Saved Toggle Workspace menu")
-        assert tomllib.loads(config.read_text())["keybindings"]["drawer.toggle"] == ["Alt+`", "Ctrl+Space"]
+        assert tomllib.loads(config.read_text())["keybindings"]["drawer.toggle"] == ["Alt+0", "Ctrl+Space"]
         terminal.send(b"\r\r")
         terminal.expect("Press the new primary key")
         terminal.send(b"\x1b[21~")  # F10
@@ -57,9 +57,12 @@ with tempfile.TemporaryDirectory(prefix="tracr-bindings-") as directory:
         terminal.send(b"\x1b~")
         terminal.expect("Activity panel (")
         terminal.send(b"goO\x1bg\x1b[96;4u")
+        terminal.expect("Activity panel (")
+        terminal.send(b"\x1b")
         terminal.wait(lambda: "Activity panel (" not in terminal.text())
 
-        terminal.workspace_tab("Search")
+        terminal.send(b"\x1b2")
+        terminal.expect_focus("Sessions")
         terminal.create_session()
         terminal.expect("COMPOSER")
         inputs = root / "terminal-input.bin"
@@ -72,18 +75,20 @@ with tempfile.TemporaryDirectory(prefix="tracr-bindings-") as directory:
         terminal.wait(lambda: "Activity panel (" not in terminal.text())
         terminal.send(b"\x1b~")
         terminal.expect("Activity panel (")
-        terminal.send(b"\x1b~")
+        terminal.send(b"\x1b`")
+        terminal.expect("Activity panel (")
+        terminal.send(b"\x1b")
         terminal.wait(lambda: "Activity panel (" not in terminal.text())
         terminal.send(b"a")
         terminal.wait(lambda: inputs.read_bytes().endswith(b"a"))
         assert inputs.read_bytes() == before + b"a"
 
         terminal.send(b"\x00")
-        terminal.expect('╭ Workspace')
+        terminal.wait(terminal.workspace_visible)
         terminal.send(b"\x1b[21~")
         terminal.expect("COMPOSER")
-        terminal.send(b"\x1b`a")
-        terminal.wait(lambda: inputs.read_bytes().endswith(b"\x1b`a"))
+        terminal.send(b"\x1b`")
+        terminal.expect("Activity panel (")
     finally:
         terminal.close()
 
@@ -98,6 +103,8 @@ with tempfile.TemporaryDirectory(prefix="tracr-bindings-") as directory:
         terminal.send(b"\x07")
         terminal.expect("Activity panel (")
         terminal.send(b"\x07")
+        terminal.expect("Activity panel (")
+        terminal.send(b"\x1b")
         terminal.wait(lambda: "Activity panel (" not in terminal.text())
     finally:
         terminal.close()

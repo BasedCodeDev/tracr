@@ -54,24 +54,24 @@ def agent_family(condition):
             members[side if condition in ('partial', 'disconnected') else third]['attached'] = True
             members['01a20206-cc1c-7902-b7de-ddddd1234567'] = dict(members[third], title='Third child', created_at=103)
         home = fixture(root, project, 'Agent parent', session_id=parent, members=members)
-        settings(home, loaded=False, release_delay=1 if condition in ('idle', 'disconnected', 'workspace-shortcut') else 0)
+        settings(home, loaded=False, release_delay=1 if condition in ('idle', 'disconnected', 'workspace-to-activity') else 0)
         t = terminal(root, project, [home])
         try:
             workspace = condition.startswith('workspace-')
             if workspace:
-                t.expect('> Agent parent Unloaded')
+                t.expect('Agent parent')
             else:
                 t.send(activity)
                 t.expect(f'Activity panel ({len(members)})')
                 t.select_open_session('Agent parent')
             before = chats(home)
             assert len(before) == 1 + len(members)
-            if condition == 'workspace-menu':
+            if workspace:
                 t.action('Stop session')
             else:
-                t.send(b'x' if workspace else delete)
+                t.send(delete)
             if condition == 'idle' or workspace:
-                if condition == 'workspace-shortcut':
+                if condition == 'workspace-to-activity':
                     expect_stop_row(t, home.name, 'Stopping First child')
                     t.send(activity)
                     expect_stop_row(t, 'First child', 'Releasing', activity=True)
@@ -137,7 +137,7 @@ def launch(t, title):
     t.send(activity)
     t.select_open_session(title)
     t.send(b'\r')
-    t.wait(lambda: 'Activity panel (' not in t.text() and '╭ Workspace' not in t.text())
+    t.wait(lambda: 'Activity panel (' not in t.text() and not t.workspace_visible())
     t.expect('DISPOSABLE IDLE CODEX TERMINAL')
 
 
@@ -252,7 +252,7 @@ def profile_release(case):
             t.expect('Profile check')
             before = chats(home)
             assert b':workspace' in before['fixture.jsonl']
-            t.send(b'x')
+            t.action('Stop session')
             outcome = ('Saved permission profile changed' if changed else
                        'Still loaded' if retained else 'Stopped')
             expect_stop_row(t, home.name, outcome)
@@ -267,7 +267,7 @@ def profile_release(case):
 
 
 profile_cases = ('profile-preserved', 'profile-changed', 'profile-retained')
-agent_cases = ('idle', 'running', 'waiting', 'command', 'partial', 'disconnected', 'became-busy', 'identity-changed', 'workspace-menu', 'workspace-shortcut')
+agent_cases = ('idle', 'running', 'waiting', 'command', 'partial', 'disconnected', 'became-busy', 'identity-changed', 'workspace-menu', 'workspace-to-activity')
 terminal_cases = ('overlay', 'separate', 'two', 'three', 'work', 'membership', 'joining')
 for scenario in sys.argv[2:] or (*agent_cases, *terminal_cases, *profile_cases):
     if scenario in agent_cases:

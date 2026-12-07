@@ -130,7 +130,7 @@ def expect_stop_row(t, title, step, *, activity=False):
         if activity:
             rows = t.activity_items()
         else:
-            if '╭ Workspace' not in t.text():
+            if not t.workspace_visible():
                 return False
             height, width = t.dimensions
             rows = [''.join(t.cells.get((y, x), ' ') for x in range(width))

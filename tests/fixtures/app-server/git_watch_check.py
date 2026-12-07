@@ -39,12 +39,17 @@ os.execv(os.environ['WATCH_GIT'], [os.environ['WATCH_GIT'], *sys.argv[1:]])
 ''')
     wrapper.chmod(0o755)
     env.update(PATH=str(bindir)+os.pathsep+env['PATH'], WATCH_CALLS=str(calls), WATCH_GIT=real_git)
-    t = Terminal([binary, 'browse', '--fixture', str(fixture), str(project)], env)
+    # Do not include the source checkout in this fixture's repository discovery.
+    os.chdir(root)
+    t = Terminal([binary, '--fixture', str(fixture), str(project)], env)
     def settle(seconds=1):
         end = time.monotonic()+seconds
         t.wait(lambda: time.monotonic() >= end, timeout=seconds+5)
-    # Status checks are independent of graph/metadata discovery reads.
-    def read_calls(): return [line for line in calls.read_text().splitlines() if ' status ' not in ' '+line+' ']
+    # The enclosing source checkout can receive unrelated notifications from
+    # other tests. Count only Git reads for repositories owned by this fixture.
+    def read_calls():
+        return [line for line in calls.read_text().splitlines()
+                if str(root) + os.sep in line and ' status ' not in ' '+line+' ']
     try:
         t.expect('Search')
         t.workspace_tab('Git')
@@ -57,9 +62,9 @@ os.execv(os.environ['WATCH_GIT'], [os.environ['WATCH_GIT'], *sys.argv[1:]])
         git('pack-refs', '--all'); settle()
         assert '[watch-branch]' in t.text()
         # Manual navigation must survive an external commit.
-        t.send(b'\x1b[B'); t.expect_action('Commit information')
+        t.send(b'\x1b[B'); t.expect_action('Focus commit details')
         selected_oid = git('rev-parse', '--short=7', 'HEAD~1')
-        commit('Watch manual preserved'); t.expect('Watch manual preserved'); t.expect_action('Commit information')
+        commit('Watch manual preserved'); t.expect('Watch manual preserved'); t.expect_action('Focus commit details')
         t.expect_selected_commit(git('show', '-s', '--format=%s', selected_oid))
         t.send(b'f'); t.expect('[HEAD]')
         git('checkout', '--detach', '-q'); settle(); t.expect('[HEAD]')
@@ -84,10 +89,12 @@ os.execv(os.environ['WATCH_GIT'], [os.environ['WATCH_GIT'], *sys.argv[1:]])
         git('-C', str(other), 'branch', 'inactive-change'); settle(2)
         assert len(read_calls()) == mark, read_calls()[mark:]
         assert len(t.output) == before, 'Unexpected unchanged-screen output'
-        t.workspace_tab('Folders')
-        t.send(b'\x1b[A')
-        t.expect('Other initial')
-        t.expect_focus('Folders')
+        t.workspace_tab('Projects')
+        t.send(b'other')
+        t.expect('Filter: other')
+        t.expect(f'{root.name}/other')
+        assert 'Other initial' not in t.text()
+        t.confirm_workspace()
         t.workspace_tab('Git')
         t.expect('Other initial')
         settle()
@@ -96,8 +103,8 @@ os.execv(os.environ['WATCH_GIT'], [os.environ['WATCH_GIT'], *sys.argv[1:]])
         assert len(read_calls()) == mark, read_calls()[mark:]
         assert len(t.output) == before, 'Old repository still wakes UI'
         git('-C', str(other), 'tag', 'active-other-tag'); t.expect('tag: active-other-tag')
-        # Keep "other" selected while the project checkout changes under Folders.
-        t.workspace_tab('Folders')
+        # Keep "other" selected while the project checkout changes under Projects.
+        t.workspace_tab('Projects')
         t.expect('⑃ project')
         git('switch', '-qc', 'topic')
         t.expect('⑂ project')

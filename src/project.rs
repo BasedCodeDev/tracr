@@ -43,56 +43,62 @@ impl Checkout {
     }
 
     pub fn initialized(&self) -> Result<bool, String> {
-        let dir = self.project_dir();
-        if !is_project_dir(&dir)? {
-            return Ok(false);
-        }
-        let path = dir.join(MARKER);
-        match fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.is_file() => {}
-            Ok(_) => return Err(format!("{} is not a regular file", path.display())),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(path_error(&path, error)),
-        }
-        let text = fs::read_to_string(&path).map_err(|error| path_error(&path, error))?;
-        let marker: Marker = toml::from_str(&text)
-            .map_err(|error| format!("Invalid project marker {}: {error}", path.display()))?;
-        if marker.version != VERSION {
-            return Err(format!(
-                "Unsupported project version {} in {}",
-                marker.version,
-                path.display()
-            ));
-        }
-        Ok(true)
+        initialized(&self.root)
     }
 
     pub fn create(&self) -> Result<(), String> {
-        let dir = self.project_dir();
-        match fs::create_dir(&dir) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(path_error(&dir, error)),
+        create(&self.root)
+    }
+}
+
+pub(crate) fn initialized(root: &Path) -> Result<bool, String> {
+    let dir = root.join(PROJECT_DIR);
+    if !is_project_dir(&dir)? {
+        return Ok(false);
+    }
+    let path = dir.join(MARKER);
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => return Err(format!("{} is not a regular file", path.display())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(path_error(&path, error)),
+    }
+    let text = fs::read_to_string(&path).map_err(|error| path_error(&path, error))?;
+    let marker: Marker = toml::from_str(&text)
+        .map_err(|error| format!("Invalid project marker {}: {error}", path.display()))?;
+    if marker.version != VERSION {
+        return Err(format!(
+            "Unsupported project version {} in {}",
+            marker.version,
+            path.display()
+        ));
+    }
+    Ok(true)
+}
+
+pub(crate) fn create(root: &Path) -> Result<(), String> {
+    let dir = root.join(PROJECT_DIR);
+    match fs::create_dir(&dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(path_error(&dir, error)),
+    }
+    if !is_project_dir(&dir)? {
+        return Err(format!(
+            "Project directory is unavailable: {}",
+            dir.display()
+        ));
+    }
+    let mut marker =
+        tempfile::NamedTempFile::new_in(&dir).map_err(|error| path_error(&dir, error))?;
+    writeln!(marker, "version = {VERSION}").map_err(|error| path_error(&dir, error))?;
+    let path = dir.join(MARKER);
+    match marker.persist_noclobber(&path) {
+        Ok(_) => Ok(()),
+        Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists && initialized(root)? => {
+            Ok(())
         }
-        if !is_project_dir(&dir)? {
-            return Err(format!(
-                "Project directory is unavailable: {}",
-                dir.display()
-            ));
-        }
-        let mut marker =
-            tempfile::NamedTempFile::new_in(&dir).map_err(|error| path_error(&dir, error))?;
-        writeln!(marker, "version = {VERSION}").map_err(|error| path_error(&dir, error))?;
-        let path = dir.join(MARKER);
-        match marker.persist_noclobber(&path) {
-            Ok(_) => Ok(()),
-            Err(error)
-                if error.error.kind() == io::ErrorKind::AlreadyExists && self.initialized()? =>
-            {
-                Ok(())
-            }
-            Err(error) => Err(path_error(&path, error.error)),
-        }
+        Err(error) => Err(path_error(&path, error.error)),
     }
 }
 

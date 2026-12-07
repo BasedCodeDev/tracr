@@ -147,7 +147,7 @@ pub(super) fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
     }
     let section = match view.context() {
         _ if view.open_sessions.is_some() => "Activity panel",
-        0 => "Folders",
+        0 => "Projects",
         1 => "Search",
         _ => "Git",
     };
@@ -624,7 +624,7 @@ pub(super) mod tests {
                 ),
             ] {
                 view.terminal_background = background;
-                for surface in ["Folders", "Sessions", "Activity", "Information"] {
+                for surface in ["Projects", "Sessions", "Activity", "Information"] {
                     let start = Instant::now();
                     let mut adjacent = None;
                     // Open the panel after the run ended, then keep it open for multiple cycles.
@@ -740,10 +740,10 @@ pub(super) mod tests {
                     ratatui::Terminal::new(ratatui::backend::TestBackend::new(88, 24)).unwrap();
                 let session = browser.saved_session(&key).unwrap();
                 let mut hits = super::super::mouse::HitMap::default();
-                for surface in ["Folders", "Sessions", "Search", "Activity"] {
+                for surface in ["Projects", "Sessions", "Search", "Activity"] {
                     display
                         .draw(|frame| match surface {
-                            "Folders" => {
+                            "Projects" => {
                                 super::super::draw_pane(frame, frame.area(), 0, browser, view)
                             }
                             "Sessions" => {
@@ -775,7 +775,7 @@ pub(super) mod tests {
                         .unwrap_or_else(|| panic!("missing session on {surface}"));
                     let line: String = cells.iter().map(|c| c.symbol()).collect();
                     let title = line.find(&session.title).unwrap();
-                    let info = if matches!(surface, "Folders" | "Activity") {
+                    let info = if matches!(surface, "Projects" | "Activity") {
                         let before_status = line[..title].strip_suffix(" · ").unwrap();
                         before_status.rfind(' ').unwrap() + 1
                     } else {
@@ -902,6 +902,21 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn sessions_hide_archived_conversations_with_open_terminals() {
+        paired_session(|browser, view, _, _, _, key| {
+            view.show_workspace_tab(1);
+            browser.mark_session_archived(&key);
+            let rows = super::super::search_rows(browser, view);
+            assert!(!rows.iter().any(|s| s.key == key));
+            assert!(super::super::workspace_terminals(browser, view, &rows).is_empty());
+            browser.include_archived = true;
+            let rows = super::super::search_rows(browser, view);
+            assert!(rows.iter().any(|s| s.key == key));
+            assert!(super::super::workspace_terminals(browser, view, &rows).is_empty());
+        });
+    }
+
+    #[test]
     fn raw_terminal_row_indicator_follows_its_exact_terminal() {
         paired_session(|browser, view, owner, command, session_id, _| {
             let title = "Unattached terminal";
@@ -936,6 +951,7 @@ pub(super) mod tests {
                 view.terminals.get_mut().poll();
                 for surface in ["Sessions", "Search"] {
                     view.show_workspace_tab(usize::from(surface == "Search"));
+                    view.search_control = 4;
                     let mut display =
                         ratatui::Terminal::new(ratatui::backend::TestBackend::new(88, 24)).unwrap();
                     display
@@ -967,6 +983,11 @@ pub(super) mod tests {
                         .unwrap_or_else(|| panic!("missing raw terminal in {surface}"));
                     let line: String = cells.iter().map(|c| c.symbol()).collect();
                     let prefix = line.split_once(title).unwrap().0;
+                    let prefix = if surface == "Search" {
+                        prefix.strip_suffix("open · ").unwrap()
+                    } else {
+                        prefix
+                    };
                     let marked = glyph != " ";
                     let selection = if selected { "> " } else { "  " };
                     assert!(
@@ -1284,14 +1305,16 @@ pub(super) mod tests {
             assert_eq!(first.destination(id).unwrap(), DestinationLookup::Here);
 
             view.terminals.borrow_mut().background();
-            view.toggle_drawer();
+            super::super::seed_workspace(browser, view);
+            view.show_workspace_tab(1);
+            view.search_control = 4;
             assert_eq!(
                 super::super::handle_mapped_key(browser, view, enter),
                 Action::Continue
             );
             assert!(
                 view.session_jump_failure.is_some(),
-                "sole-session folder entry uses shared navigation"
+                "Sessions uses shared navigation"
             );
             assert!(view.drawer_open);
             handle_jump_failure(browser, view, KeyCode::Tab.into());

@@ -92,7 +92,7 @@ os.execv(git, [git, *args])
 
     client_env = {**env, 'HOME': str(root), 'PATH': f'{wrapper.parent}{os.pathsep}{env["PATH"]}',
                   'TRACR_CHANGES_FIXTURE': str(root), 'TRACR_CHANGES_REAL_GIT': git_binary}
-    terminal = Terminal([binary, 'browse', '--fixture', str(fixture), str(main)], client_env)
+    terminal = Terminal([binary, '--fixture', str(fixture), str(main)], client_env)
 
     def screen_lines():
         terminal.text()
@@ -135,20 +135,16 @@ os.execv(git, [git, *args])
                     raise
 
     def header(*, dialog=False, focused=False, lines=None):
-        corners = [('╭', '╮')] if dialog else [('┏', '┓')]
-        if not dialog and not focused:
-            corners.append(('┌', '┐'))
         if lines is None:
             lines = screen_lines()
-        for left, right in corners:
-            suffix = ' Working changes ' + right
-            position = locate(suffix, lines)
-            if position is None:
-                continue
+        left, right = ('╭', '╮') if dialog else ('│', '│')
+        suffix = ' Working changes ' + right
+        position = locate(suffix, lines)
+        if position:
             row, end = position
             line = lines[row]
             start = line.rfind(left, 0, end)
-            if start >= 0:
+            if start >= 0 and (not focused or line.startswith('› ', start + 1)):
                 return row, start, line[start:end + len(suffix)]
         return None
 
@@ -157,7 +153,7 @@ os.execv(git, [git, *args])
             position = header(dialog=dialog)
             if not position:
                 return False
-            title = position[2][1:].split(' Working changes ')[0].rstrip('─━').strip()
+            title = position[2][1:].removeprefix('› ').split(' Working changes ')[0].rstrip('─━').strip()
             path = '~/' + checkout.relative_to(root).as_posix()
             if elided:
                 prefix, separator, suffix = title.partition('…')
@@ -279,7 +275,7 @@ os.execv(git, [git, *args])
             terminal.wait(lambda: 'two/same.txt' in content())
             (main / 'project-only.txt').write_text('project-only-content\n' * 24)
             if not dialog:
-                terminal.send(b'\x1b')
+                terminal.send(b'\x7f')
         finally:
             terminal.resize(40, original)
             git(main, 'mv', long_name, 'new.txt')
@@ -289,7 +285,7 @@ os.execv(git, [git, *args])
         terminal.wait(lambda: not header(dialog=True))
 
     try:
-        terminal.resize(40, 119)
+        terminal.resize(40, 220)
         terminal.workspace_tab('Git')
         for checkout in (main, linked, peer):
             terminal.expect(label(checkout))
@@ -305,15 +301,18 @@ os.execv(git, [git, *args])
         assert 'linked *]' in terminal.line(linked_row - 1), terminal.text()
         # The detached heading includes a full path and can occupy several rows.
         heading_col = terminal.line(linked_row + 1).index('[Detached HEAD]')
-        heading = ''.join(terminal.line(row)[heading_col:].rstrip(' │┃')
+        heading = ''.join(terminal.line(row)[heading_col:].split('│', 1)[0].rstrip()
                           for row in range(linked_row + 1, peer_row))
         assert heading.endswith('/peer'), heading
         assert all('○' in terminal.line(row) for row in (locate(label(main))[0], linked_row, peer_row))
 
+        terminal.resize(40, 70)
         select_node(main)
         open_dialog()
+        terminal.resize(40, 119)
         expect_dialog('mixed.txt Staged, Unstaged +0 −0')
         check_tree(66, True)
+        terminal.resize(40, 70)
         close_dialog()
 
         terminal.workspace_tab('Git')
@@ -357,9 +356,8 @@ os.execv(git, [git, *args])
 
         # Switch away from a checkout with an outstanding status read while
         # keeping the browsed folder on main.
-        terminal.resize(40, 220)
         (root / 'delay-status').touch()
-        terminal.send(b'z')
+        terminal.resize(40, 220)
         terminal.wait(lambda: (root / 'status-delayed').exists())
         terminal.expect('Loading working changes')
         select_node(peer)
@@ -372,14 +370,14 @@ os.execv(git, [git, *args])
         assert 'mixed.txt' not in details_text()
         # A held Return reports a repeat before the next deliberate press.
         terminal.send(b'\x1b[13;1:2u')
-        terminal.send(b'\x1b')
+        terminal.send(b'\x7f')
         terminal.expect_focus('Git Worktrees')
         expect_selected_node(peer)
         terminal.send(b'\r')
         terminal.wait(lambda: header(focused=True))
         terminal.send(b'\r')
         expect_details('+peer-only-content')
-        terminal.send(b'\x1b')
+        terminal.send(b'\x7f')
         expect_details('> peer-only.txt Untracked +1 −0')
 
         select_node(main)
@@ -417,4 +415,4 @@ os.execv(git, [git, *args])
         terminal.finish()
     finally:
         terminal.close()
-print('live working changes, checkout isolation, file-list dialog, and zoomed diffs: passed')
+print('live working changes, checkout isolation, file-list dialog, and split-pane diffs: passed')

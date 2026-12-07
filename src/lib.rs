@@ -48,6 +48,7 @@ pub mod git_sessions;
 pub mod git_watch;
 pub mod project;
 mod project_transcripts;
+pub mod workspace;
 
 pub mod git_layout;
 
