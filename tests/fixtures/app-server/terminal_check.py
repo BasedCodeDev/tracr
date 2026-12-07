@@ -26,7 +26,8 @@ for action in ('q', 'ctrl-c', 'sigterm', 'reload'):
     ready = b'Open Workspace'
     if action == 'q':
         args.append(control.name)
-        ready = '┏Sessions'.encode()
+        # Ratatui redraws the border and title separately after startup.
+        ready = b'Enter opens'
     child = subprocess.Popen(args,
                              stdin=slave, stdout=slave, stderr=slave,
                              preexec_fn=child_setup, env={**os.environ, 'TERM':'xterm-256color', 'XDG_RUNTIME_DIR': terminal_runtime(), **({'TRACR_DEV_CONTROL': control.name} if action == 'reload' else {})})
@@ -35,7 +36,7 @@ for action in ('q', 'ctrl-c', 'sigterm', 'reload'):
         deadline = time.monotonic() + 10
         while ready not in output:
             if child.poll() is not None or time.monotonic() > deadline:
-                raise AssertionError(f'TUI did not start: {output!r}')
+                raise AssertionError(f'TUI did not start ({action}); tail: {output[-1500:]!r}')
             if select.select([master], [], [], 0.1)[0]:
                 output += os.read(master, 65536)
         if action == 'reload':
