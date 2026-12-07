@@ -358,14 +358,13 @@ handles its own input.
   Home / End select the first / last item.
 - A hollow **Working changes** node appears directly below each dirty checkout’s
   heading in the commit’s section.
-  Select a node and press `Enter` or `i` to open the **Path**, **State**, and **Changes** table.
+  Select a node to show its **Path**, **State**, and **Changes** table in the details pane. On a narrow terminal, press `Enter` or `i` to open the table in a dialog.
   **Tracked** and **Untracked** start expanded, with file counts and recursive change totals on directory rows.
   **Ignored** starts collapsed. Open a directory to list its ignored files by name and path. Reopen it or press Refresh (`r`) to update its listing. Refresh also detects edits to tracked files inside ignored directories. Ignored files show a dash for changes and do not contribute to the graph count.
   Click a section or directory, or select it and press Return to toggle it. Right expands it and Left collapses it. Each heading keeps its fold state during refresh.
   Green additions and red removals compare each file to HEAD. Staging labels are color-coded.
-  Use Up and Down to select a file and see its full checkout-relative path below the tree. Renames show both paths there. In zoomed Git, select the
-  node to show the same overview on the right.
-  Press `Enter`, `i`, or `Tab` to focus that pane, then press `Enter` on a changed file or click it
+  Use Up and Down to select a file and see its full checkout-relative path below the tree. Renames show both paths there.
+  In the split view, press `Enter`, `i`, or `Tab` to focus the pane, then press `Enter` on a changed file or click it
   to see its diff. Use `←` or `→` to switch between a file’s patches. `Backspace` returns from the diff to the file list. When a selected
   checkout becomes clean, the node disappears and selection moves to its HEAD.
 - Git Worktrees anchors the default branch's first-parent history in the leftmost
@@ -382,27 +381,20 @@ handles its own input.
   root follows HEAD automatically.
   The top-right `↑` border marker indicates rows above the preview; the
   bottom-right `↓` indicates rows below it or more history available to load.
-- With Git focused, `z` opens Git history on the left and a compact commit
-  information panel on the right when a commit is selected. Commit details follow the selection,
-  including the related commit for branch labels and session rows, and keeps your
-  chosen Overview, Files or Details tab as you browse. Each new commit
-  starts at the top of that tab. While a new commit loads, the previous details
-  remain visible until the replacement is ready.
-  Tab or Shift+Tab switches focus between history and details. Press `i` to focus
-  details and use its tabs, scrolling and copy shortcuts. Enter in the details
-  pane or a click on `⧉` beside the hash copies the full hash. Escape, Backspace
-  or `i` returns focus to history without leaving zoom. `z` restores the normal
-  layout from either panel, as shown at the bottom-right of Commit Info.
-  Alt+arrows navigate within the split. Dialogs close before panel focus changes.
-  Outside zoom, `i` opens the commit-information modal.
-- In Git history (WorkTrees), `i` opens information for the highlighted commit:
-  full hash, parents, refs, author and committer dates, full message, and file
-  change statistics. Overview, Files, and Details tabs separate the message,
-  changed paths, and full metadata. Switch tabs with Left/Right or `1`/`2`/`3`;
-  use Up/Down, `j`/`k`, or Page Up/Down to scroll. Use the `⧉` button beside
-  the hash to copy the full hash and the `⧉` button in the footer to copy all
-  details. Click either button or focus it with Tab and press Enter. The `y`
-  and `c` shortcuts copy the hash and details respectively. Escape or `i` closes.
+- Git opens with history focused. When both panes fit, the selected commit appears
+  on the right. Branch and session rows show their related commit. The pane keeps
+  the chosen tab as you browse, and each new commit starts at the top of that tab.
+  Tab or Shift+Tab switches focus between panes. You can also click a pane or drag
+  the divider to resize it. Enter in the commit pane copies the full hash.
+- When only history fits, press `i` on a commit to inspect it in a dialog.
+  Escape returns to the same row. Widening the terminal restores the split
+  with history focused.
+- The commit pane and dialog start on **1 Files**, which lists the changed
+  paths and change statistics. **2 Info** shows the commit message, and
+  **3 Details** shows the full metadata. Select a tab by number, with Left/Right,
+  or by clicking it. Up/Down, `j`/`k`, and Page Up/Down scroll the content.
+  Use the `⧉` beside the hash to copy the full hash or the footer copy control
+  to copy all details. The `y` and `c` shortcuts copy the hash and details respectively.
 - Open sessions appear beneath their worktree's HEAD commit, including
   sessions in the main project folder and subfolders. Rows show the title and
   status, with worktree labels when several worktrees share a commit. Waiting
@@ -616,7 +608,7 @@ the full tree. Clearing focus is remembered too.
 Click a row in Sessions or Git to select it. Double-click it to run its Enter
 action, or right-click it for Actions. In Projects, double-click a folder
 to open its workspace and click ▸ or ▾ to expand or collapse it. Double-click a
-picker row to activate it. Click a commit tab to switch between Overview, Files,
+picker row to activate it. Click a commit tab to switch between Files, Info,
 and Details.
 
 Click **[Workspace]** to open the menu. The coding terminal reserves one bottom row for Workspace and preview controls.
@@ -627,7 +619,7 @@ pointer with the wheel. Click the scrollbar above or below its thumb to move one
 page, or drag the thumb to a position. Scrolling preserves the selected row and
 keyboard focus.
 
-In expanded Git history, drag the divider to resize the graph and commit details. The terminal keeps its size underneath.
+The coding terminal keeps its size underneath the Git view.
 
 Up to 2,000 lines are kept per terminal. New output
 keeps your reading position; typing or pasting returns to the live screen. An

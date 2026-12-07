@@ -2293,7 +2293,7 @@ async fn focused_folder_ui_shows_scope_and_blocks_navigation_above_root() {
     };
     assert!(text(&terminal).contains("Type to filter · /focused/project"));
     assert!(text(&terminal).contains("> project"));
-    assert!(!text(&terminal).contains("z Exit zoom"));
+    assert!(!text(&terminal).contains("Commit information"));
     let mut narrow = Terminal::new(TestBackend::new(36, 14)).unwrap();
     narrow.draw(|frame| draw(frame, &browser, &view)).unwrap();
     assert!(text(&narrow).contains("> project"));

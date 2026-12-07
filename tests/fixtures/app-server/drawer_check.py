@@ -49,12 +49,13 @@ with tempfile.TemporaryDirectory(prefix='tracr-drawer-') as directory:
         t.expect_focus('Projects')
         t.send(b'\x1b3')
         t.expect('Workspace fixture commit')
-        t.send(b'z')
         t.expect('Commit information')
         t.resize(21, 55)
-        t.send(b'\t')
-        t.expect('Commit information')
-        t.send(b'z')
+        t.expect_focus('Git Worktrees')
+        t.send(b'i')
+        t.expect('╭ Commit information')
+        t.send(b'\x1b')
+        t.wait(lambda: '╭ Commit information' not in t.text())
         t.expect_focus('Git Worktrees')
         # Discovery briefly invalidates create actions while refreshing the checkout.
         for _ in range(20):

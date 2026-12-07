@@ -285,7 +285,7 @@ os.execv(git, [git, *args])
         terminal.wait(lambda: not header(dialog=True))
 
     try:
-        terminal.resize(40, 119)
+        terminal.resize(40, 220)
         terminal.workspace_tab('Git')
         for checkout in (main, linked, peer):
             terminal.expect(label(checkout))
@@ -301,15 +301,18 @@ os.execv(git, [git, *args])
         assert 'linked *]' in terminal.line(linked_row - 1), terminal.text()
         # The detached heading includes a full path and can occupy several rows.
         heading_col = terminal.line(linked_row + 1).index('[Detached HEAD]')
-        heading = ''.join(terminal.line(row)[heading_col:].rstrip(' │┃')
+        heading = ''.join(terminal.line(row)[heading_col:].split('│', 1)[0].rstrip()
                           for row in range(linked_row + 1, peer_row))
         assert heading.endswith('/peer'), heading
         assert all('○' in terminal.line(row) for row in (locate(label(main))[0], linked_row, peer_row))
 
+        terminal.resize(40, 70)
         select_node(main)
         open_dialog()
+        terminal.resize(40, 119)
         expect_dialog('mixed.txt Staged, Unstaged +0 −0')
         check_tree(66, True)
+        terminal.resize(40, 70)
         close_dialog()
 
         terminal.workspace_tab('Git')
@@ -353,9 +356,8 @@ os.execv(git, [git, *args])
 
         # Switch away from a checkout with an outstanding status read while
         # keeping the browsed folder on main.
-        terminal.resize(40, 220)
         (root / 'delay-status').touch()
-        terminal.send(b'z')
+        terminal.resize(40, 220)
         terminal.wait(lambda: (root / 'status-delayed').exists())
         terminal.expect('Loading working changes')
         select_node(peer)
@@ -413,4 +415,4 @@ os.execv(git, [git, *args])
         terminal.finish()
     finally:
         terminal.close()
-print('live working changes, checkout isolation, file-list dialog, and zoomed diffs: passed')
+print('live working changes, checkout isolation, file-list dialog, and split-pane diffs: passed')

@@ -43,3 +43,11 @@ Sessions opens with the search field focused and Deep search to its right. An em
 Typing in the field or results filters the list. Down from the field selects the first result, and Up from the first result returns to the field. Enter opens the selected session in its own checkout. Tab cycles through search, Deep search, results, New session, and New worktree. Enter or Space on the toggle changes Deep search. Clicking it returns focus to search.
 
 The bottom-right New session button opens the existing checkout chooser. New worktree starts from the opened checkout’s HEAD when worktree creation is available. Pressing **?** opens Actions from either the search field or results, including the command to show archived sessions.
+
+## Git
+
+Git opens with history focused. When the workspace can fit both panes, the right pane shows the selected commit, the commit associated with a branch or session row, or the selected checkout’s working changes. Tab switches focus, clicking a pane focuses it, and dragging the divider adjusts the space each pane receives.
+
+When the panes no longer fit, history takes the full width and regains focus. Pressing `i` on a commit opens its information in a dialog. Escape returns to the selected history row. Widening the workspace restores the details pane for that selection with history focused.
+
+Commit inspection starts on **1 Files** in both layouts. **2 Info** shows the message and **3 Details** shows commit metadata. Numbers, Left and Right, and clicks switch tabs. The pane keeps the selected tab while browsing commits.
