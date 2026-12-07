@@ -947,6 +947,14 @@ impl Bindings {
         view: &View,
         key: KeyEvent,
     ) -> Option<KeyEvent> {
+        if let KeyCode::Char(c) = key.code
+            && !c.is_control()
+            && (key.modifiers - KeyModifiers::SHIFT).is_empty()
+            && (matches!(view.search_control, 0 | 4) || c == '?')
+            && view.workspace_search_input()
+        {
+            return Some(key);
+        }
         if self.overrides.is_empty() {
             return Some(view.default_workspace_key(key));
         }

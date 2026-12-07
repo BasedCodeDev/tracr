@@ -1384,6 +1384,28 @@ impl View {
         self.drawer_open && self.context() == 1
     }
 
+    fn workspace_search_input(&self) -> bool {
+        self.workspace_search_visible()
+            && self.editing
+            && !self.modal_open()
+            && self.checkout_modal().is_none()
+    }
+
+    fn paste_workspace_search(&mut self, text: &str) -> bool {
+        if !self.workspace_search_input() || !matches!(self.search_control, 0 | 4) {
+            return false;
+        }
+        let original_len = self.search_query.len();
+        self.search_query
+            .extend(text.chars().filter(|c| !c.is_control()));
+        if self.search_query.len() != original_len {
+            self.search_control = 0;
+            self.search_selected = None;
+            self.selected_session_terminal = None;
+        }
+        true
+    }
+
     fn cycle_workspace_tab(&mut self, browser: &mut Browser, forward: bool) {
         let tabs: &[usize] = if self.can_open_git() {
             &[0, 1, 2]
@@ -11879,6 +11901,7 @@ pub async fn run_with_browser_settings(
                         Err(error) => { view.message = Some(error.to_string()); continue; }
                     }
                     if let Event::Paste(text)=&incoming {
+                        if view.paste_workspace_search(text) { continue; }
                         if let Some(destination) = &mut view.creation_destination {
                             destination.picker.paste(&mut destination.input, text);
                         }
@@ -17639,6 +17662,59 @@ mod cleanup_tests {
             press(&mut browser, &mut view, KeyCode::Tab);
             assert_eq!(view.search_control, control);
         }
+    }
+
+    #[test]
+    fn sessions_search_reserves_text_and_actions_with_custom_shortcuts() {
+        let mut browser = entry_fixture(2, 1);
+        let mut view = View::default();
+        seed_workspace(&browser, &mut view);
+        view.select_workspace_mode(&mut browser, 1);
+        view.bindings = bindings::Bindings::from_config(
+            "config.toml".into(),
+            r#"[keybindings]
+"workspace.open" = ["g", "Alt+g"]
+"actions.open" = ["Alt+h"]
+"#,
+        )
+        .unwrap();
+        press(&mut browser, &mut view, KeyCode::Down);
+        assert_eq!(view.search_control, 4);
+        for _ in 0..2 {
+            press(&mut browser, &mut view, KeyCode::Char('g'));
+            assert_eq!(view.search_control, 0);
+        }
+        assert_eq!(view.search_query, "gg");
+        press(&mut browser, &mut view, KeyCode::Char('?'));
+        assert!(view.help);
+        press(&mut browser, &mut view, KeyCode::Esc);
+        handle_key(
+            &mut browser,
+            &mut view,
+            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::ALT),
+        );
+        assert!(view.chooser_open());
+    }
+
+    #[test]
+    fn sessions_search_pastes_literal_text_from_field_and_results() {
+        let mut browser = entry_fixture(2, 1);
+        let mut view = View::default();
+        seed_workspace(&browser, &mut view);
+        view.select_workspace_mode(&mut browser, 1);
+        press(&mut browser, &mut view, KeyCode::Down);
+        assert_eq!(view.search_control, 4);
+        assert!(view.paste_workspace_search("how?\r\n"));
+        assert_eq!(view.search_control, 0);
+        assert!(view.search_selected.is_none());
+        assert!(view.paste_workspace_search(" déjà vu?"));
+        press(&mut browser, &mut view, KeyCode::Char('?'));
+        assert!(view.help);
+        assert!(!view.paste_workspace_search("under dialog"));
+        press(&mut browser, &mut view, KeyCode::Esc);
+        press(&mut browser, &mut view, KeyCode::Tab);
+        assert!(!view.paste_workspace_search("on toggle"));
+        assert_eq!(view.search_query, "how? déjà vu?");
     }
 
     #[tokio::test]
