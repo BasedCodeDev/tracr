@@ -27,6 +27,8 @@ Tab labels are centered in equal-width square brackets. The active tab has a cya
 
 The top-right edge shows the highlighted folder path in Projects and the open workspace root in Sessions and Git. On narrow terminals, tabs take priority and the path shortens from the left. Content fills the area inside the border. The Projects filter shows its current query, and Git keeps its history/details divider and focus indicators. Actions occupies a consistent position on the bottom edge, which also carries status messages when needed.
 
+Projects, Sessions, Git, and Activity mark the exact session controlled by this view with ▣, even when the agent is idle. If its row is visible on entry, a soft background sweep moves left to right once and settles into a quiet tint. Scrolling or filtering the row into view applies the tint immediately. Keyboard selection takes priority and keeps ▣ visible. Sessions controlled by another view retain ↪.
+
 Alt plus backtick opens Activity. Alt+1, Alt+2, and Alt+3 open Projects, Sessions, and Git directly from the coding terminal or another mode. Repeating a mode shortcut keeps that mode open. Foreground dialogs handle Escape first. Escape returns to Projects when there is no active session terminal or no workspace is open. With both a workspace and an active terminal, Escape hides modes and returns input to the terminal. Shifted shortcuts remain available as compatibility bindings. Requesting Sessions or Git before a workspace opens shows Projects with brief, nonmodal guidance.
 
 ## Opening a workspace

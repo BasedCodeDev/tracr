@@ -6716,7 +6716,8 @@ fn draw_search_body(
         scrollbar::border_track(results_area, body)
     };
     frame.render_widget(result_block, results_area);
-    let highlight = if workspace && view.search_control != 4 {
+    let selection_hidden = workspace && view.search_control != 4;
+    let highlight = if selection_hidden {
         Style::default()
     } else {
         selection_style(
@@ -6783,7 +6784,7 @@ fn draw_search_body(
             lines.top(state.offset()),
         );
     }
-    if let Some(i) = open_item.filter(|&i| index != Some(i)) {
+    if let Some(i) = open_item.filter(|&i| selection_hidden || index != Some(i)) {
         let top = hits
             .offsets
             .get(surface)

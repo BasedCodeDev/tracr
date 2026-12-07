@@ -294,7 +294,7 @@ mod tests {
                 );
                 assert!(view.open_highlight.deadline.get().is_some(), "tab {tab}");
             }
-            view.open_sessions.as_mut().unwrap().selected = Some(local);
+            view.open_sessions.as_mut().unwrap().selected = Some(local.clone());
             display
                 .draw(|frame| crate::tui::draw(frame, &browser, view))
                 .unwrap();
@@ -343,6 +343,33 @@ mod tests {
                     .any(|c| c.symbol() == "▣" && c.bg != Color::Reset)
             );
             assert!(view.open_highlight.deadline.get().is_none());
+
+            // The result index survives a focus change between the field and the list.
+            view.show_workspace_tab(0);
+            display
+                .draw(|frame| crate::tui::draw(frame, &browser, view))
+                .unwrap();
+            view.show_workspace_tab(1);
+            view.search_selected = Some(local);
+            let selected_bg = crate::tui::selection_style(true, view.terminal_background)
+                .bg
+                .unwrap();
+            for (control, sweeping) in [(0, true), (4, false), (0, false)] {
+                view.search_control = control;
+                display
+                    .draw(|frame| crate::tui::draw(frame, &browser, view))
+                    .unwrap();
+                let marker = display
+                    .backend()
+                    .buffer()
+                    .content
+                    .iter()
+                    .find(|c| c.symbol() == "▣")
+                    .unwrap();
+                assert_ne!(marker.bg, Color::Reset);
+                assert_eq!(marker.bg == selected_bg, control == 4);
+                assert_eq!(view.open_highlight.deadline.get().is_some(), sweeping);
+            }
         });
     }
 }
