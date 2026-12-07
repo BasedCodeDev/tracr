@@ -95,6 +95,7 @@ class Terminal:
         if start_tab:
             target = MODE_ALIASES.get(start_tab, start_tab)
             self.expect('╭ Workspace')
+            self.wait(lambda: 'Opening workspace…' not in self.text())
             if target == 'Sessions' and '┏Open Workspace' in self.text():
                 self.confirm_workspace()
             else:

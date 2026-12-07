@@ -2324,8 +2324,8 @@ fn browser_footer(area: Rect, browser: &Browser, view: &View) -> (String, u16) {
         "Preparing resume… Esc cancels".into()
     } else {
         view.stop_status()
-            .or(view.message.as_deref())
             .or_else(|| view.workspace.resolving().then_some("Opening workspace…"))
+            .or(view.message.as_deref())
             .map(safe_text)
             .unwrap_or_else(|| issues.join(" | "))
     };
