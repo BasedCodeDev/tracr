@@ -5144,7 +5144,12 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
             entries.extend([
                 (GitUp, "Git", "↑ / k", "Previous commit/session"),
                 (GitDown, "Git", "↓ / j", "Next commit/session"),
-                (GitPreviousMerge, "Git", "Ctrl+Up", "Previous merge commit"),
+                (
+                    GitPreviousMerge,
+                    "Git",
+                    "Ctrl+Up",
+                    "Previous merge or unmerged branch",
+                ),
                 (GitNextMerge, "Git", "Ctrl+Down", "Next merge commit"),
                 (GitLeft, "Git", "← / h", "Scroll left"),
                 (GitRight, "Git", "l", "Scroll right"),

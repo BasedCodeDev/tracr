@@ -842,7 +842,17 @@ impl Presentation {
             self.merge_positions
                 .get(self.merge_positions.partition_point(|&i| i <= cursor))
         } else {
-            self.merge_positions[..self.merge_positions.partition_point(|&i| i < cursor)].last()
+            self.merge_positions[..self.merge_positions.partition_point(|&i| i < cursor)]
+                .last()
+                .or_else(|| {
+                    let above = self.commit_positions.partition_point(|&i| i < cursor);
+                    let &position = self.commit_positions[..above].last()?;
+                    let Row::Graph(index) = self.rows[position] else {
+                        return None;
+                    };
+                    let oid = history.previous_open_branch(index)?;
+                    self.positions.get(&Selection::Commit(oid.to_owned()))
+                })
         };
         if let Some(&target) = target {
             self.reference_offset = 0;

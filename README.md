@@ -375,7 +375,8 @@ handles its own input.
   remains. Commit order and checkout HEAD following are unchanged.
 - In Git history, Page Up / Page Down move by a page of commit and session rows.
   Ctrl+Up and Ctrl+Down jump to the nearest merge commit above or below the cursor.
-  Ctrl+Down loads older history as needed. If there is no merge in that direction, the cursor stays in place.
+  Above the last merge, Ctrl+Up continues to the nearest unmerged local branch tip.
+  Ctrl+Down loads older history as needed. The cursor stays in place when there is no target.
   Home / End select the first / last loaded item. Approaching the end loads more
   history. Left or `h` scrolls left; `l` scrolls right. Manual movement stops HEAD
   following; `f` resumes it. Selecting another worktree or its checkout

@@ -556,6 +556,41 @@ impl History {
         Line::from(spans)
     }
 
+    /// Find the nearest local branch tip at or above this graph row. History is
+    /// topologically ordered, so a loaded ancestor's descendants precede it.
+    pub(crate) fn previous_open_branch(&self, last: usize) -> Option<&str> {
+        let main = self.mainline.as_ref()?;
+        let default_branch = main
+            .reference
+            .strip_prefix("refs/heads/")
+            .map(crate::browser::safe_text);
+        let mut merged = std::collections::HashSet::new();
+        let mut nearest = None;
+        for row in self.rows.get(..=last)? {
+            let Some(oid) = row.oid.as_deref().filter(|_| row.stash.is_none()) else {
+                continue;
+            };
+            let first_parent = main.ancestry.contains(oid);
+            let side_history = merged.remove(oid);
+            if first_parent || side_history {
+                merged.extend(row.parents.iter().map(String::as_str));
+            }
+            // As with checkout classification, a branch on the first-parent
+            // line can be freshly created or fast-forwarded and counts as open.
+            if (first_parent || !side_history)
+                && self.references.get(oid).is_some_and(|labels| {
+                    labels.iter().any(|label| {
+                        label.kind == crate::git::RefKind::Local
+                            && Some(label.name.as_str()) != default_branch.as_deref()
+                    })
+                })
+            {
+                nearest = Some(oid);
+            }
+        }
+        nearest
+    }
+
     pub(crate) fn reference_labels(&self, oid: &str) -> Vec<&crate::git::RefLabel> {
         let mut labels: Vec<_> = self.references.get(oid).into_iter().flatten().collect();
         labels.sort_by_key(|label| label.branch_display_order());
@@ -1530,6 +1565,70 @@ mod tests {
             h.rows[h.selected].stash.as_ref().unwrap().selectors,
             ["stash@{0}"]
         );
+    }
+
+    #[test]
+    fn upward_merge_jump_continues_through_open_local_branch_tips() {
+        use crate::{
+            browser::Browser,
+            git::{RefKind, RefLabel},
+            git_sessions::Presentation,
+        };
+        let oid = |i: usize| format!("{i:040x}");
+        let mut records = rows(10);
+        // 0 and 1 are open tips. The default tip (2) merged 3, whose ancestor
+        // (4) still has a branch name. Row 6 is a fresh branch on mainline.
+        for (i, parents) in [
+            (0, vec![7]),
+            (1, vec![7]),
+            (2, vec![6, 3]),
+            (3, vec![4]),
+            (4, vec![7]),
+            (5, vec![7]),
+            (6, vec![7]),
+            (7, vec![8, 9]),
+        ] {
+            records[i].parents = parents.into_iter().map(oid).collect();
+        }
+        let mut history = History::default();
+        history.replace(records, 128);
+        history.mainline = Some(Arc::new(crate::git::Mainline {
+            reference: "refs/heads/main".into(),
+            tip: oid(2),
+            ancestry: [2, 6, 7, 8].map(oid).into_iter().collect(),
+        }));
+        history.set_references(
+            [
+                (0, RefKind::Local, "one"),
+                (1, RefKind::Local, "two"),
+                (2, RefKind::Local, "main"),
+                (4, RefKind::Local, "landed"),
+                (5, RefKind::Remote, "origin/remote-only"),
+                (6, RefKind::Local, "fresh"),
+            ]
+            .into_iter()
+            .map(|(i, kind, name)| {
+                (
+                    oid(i),
+                    vec![RefLabel {
+                        kind,
+                        name: name.into(),
+                    }],
+                )
+            })
+            .collect(),
+        );
+        assert_eq!(history.previous_open_branch(5), Some(oid(1).as_str()));
+        assert_eq!(history.previous_open_branch(6), Some(oid(6).as_str()));
+        history.selected = 7;
+        let mut graph = Presentation::default();
+        graph.sync(&Browser::new(vec![]), &history);
+        for expected in [2, 1, 0, 0] {
+            graph.jump_to_merge(false, &mut history);
+            assert_eq!(history.selected, expected);
+        }
+        graph.jump_to_merge(true, &mut history);
+        assert_eq!(history.selected, 2);
     }
 
     #[tokio::test]

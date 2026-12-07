@@ -347,7 +347,7 @@ fn catalog() -> Vec<Binding> {
         "Git",
         GIT,
         "git.previous-merge",
-        "Previous merge commit",
+        "Previous merge or unmerged branch",
         "Ctrl+Up",
     );
     add(
