@@ -26,6 +26,19 @@ pub struct ProjectSetup {
 }
 
 impl Workspace {
+    #[cfg(test)]
+    pub(crate) fn for_test(root: PathBuf, common_dir: Option<PathBuf>) -> Self {
+        let kind = common_dir.map_or(Kind::Folder, |common_dir| Kind::Git {
+            common_dir,
+            bare: false,
+        });
+        Self {
+            selected_path: root.clone(),
+            root,
+            kind,
+        }
+    }
+
     /// A missing directory leaves the caller in the workspace chooser.
     pub async fn resolve(path: &Path) -> Result<Option<Self>, String> {
         let unavailable = |message| format!("{}: {message}", path.display());

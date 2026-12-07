@@ -461,7 +461,7 @@ impl Router {
                 Some(Target::Dialog(super::DialogOwner::Search, ..) | Target::Search(_))
             )
         {
-            view.show_workspace_tab(1);
+            view.select_workspace_mode(browser, 1);
             // The content moves when the tree collapses. Avoid activating a different row on release.
             self.clear_click();
             return Some(Action::Continue);
@@ -549,7 +549,7 @@ impl Router {
                 Some(Action::Continue)
             }
             Some(Target::WorkspaceTab(tab)) if event.kind == Kind::Down(MouseButton::Left) => {
-                view.show_workspace_tab(tab);
+                view.select_workspace_mode(browser, tab);
                 if tab == 0
                     && let Some(focus) = view.actions_focus_mut()
                 {
@@ -920,13 +920,16 @@ fn select_target(target: &Target, browser: &mut Browser, view: &mut View) -> boo
             return false;
         }
         if drawer {
-            view.show_workspace_tab(if matches!(target, Target::Git(..) | Target::GitPane) {
-                2
-            } else {
-                0
-            });
+            view.select_workspace_mode(
+                browser,
+                if matches!(target, Target::Git(..) | Target::GitPane) {
+                    2
+                } else {
+                    0
+                },
+            );
         } else if view.drawer_open && !view.workspace_sessions {
-            view.show_workspace_tab(1);
+            view.select_workspace_mode(browser, 1);
         }
         if let Some(focus) = view.actions_focus_mut() {
             *focus = false;
@@ -985,7 +988,10 @@ fn select_target(target: &Target, browser: &mut Browser, view: &mut View) -> boo
         | Target::FolderTerminals(_)
         | Target::Child(..)
         | Target::Disclosure(_) => {
-            if view.project_filter.active() {
+            if view.project_filter.active()
+                || (view.chooser_open()
+                    && matches!(target, Target::FolderTerminals(_) | Target::Child(..)))
+            {
                 return false;
             }
             view.folder_rows_snapshot = None;
@@ -1163,6 +1169,7 @@ mod tests {
         super::super::select_git_fixture(&mut browser, "/synthetic/repo");
         for width in [60, 180] {
             let mut view = View::default();
+            super::super::seed_workspace(&browser, &mut view);
             view.show_workspace_tab(2);
             let mut display = Terminal::new(TestBackend::new(width, 32)).unwrap();
             let mut router = Router::default();
@@ -1178,7 +1185,10 @@ mod tests {
             let search = target(&collapsed, 1);
             let git = target(&collapsed, 2);
             assert_eq!((search.x, search.y), (selector.right() + 1, selector.y));
-            assert_eq!((search.width, git.width, git.x - search.right()), (6, 6, 1));
+            assert_eq!(
+                (search.width, git.width, git.x - search.right()),
+                (10, 5, 1)
+            );
             router.publish(collapsed, &mut view);
             router.dispatch(
                 event(Kind::Down(MouseButton::Left), selector.x, selector.y),
@@ -1188,7 +1198,7 @@ mod tests {
             assert_eq!((view.context(), view.content_tab()), (0, 2));
             let expanded = render(&mut display, &browser, &view);
             let search = target(&expanded, 1);
-            assert!(search.y > selector.y + 1);
+            assert_eq!(search.y, selector.y);
             router.publish(expanded, &mut view);
             router.dispatch(
                 event(Kind::Down(MouseButton::Left), search.x, search.y),
@@ -1764,32 +1774,17 @@ mod tests {
         let mut display = Terminal::new(TestBackend::new(100, 30)).unwrap();
         let mut router = Router::default();
         router.publish(render(&mut display, &browser, &view), &mut view);
-        let row = router
-            .hits
-            .targets
-            .iter()
-            .find(|(_, t)| *t == Target::FolderTerminals(folder.into()))
-            .unwrap()
-            .0;
-        let down = event(Kind::Down(MouseButton::Left), row.x + 1, row.y);
-        assert_eq!(
-            router.dispatch(down, &mut browser, &mut view),
-            Some(Action::Continue)
-        );
-        assert!(super::super::panel_session_key(&browser, &view).is_err());
-        assert!(view.drawer_open);
-        router.dispatch(
-            event(Kind::Up(MouseButton::Left), down.column, down.row),
-            &mut browser,
-            &mut view,
-        );
-        router.dispatch(down, &mut browser, &mut view);
-        assert!(view.drawer_open && view.context() == 1);
-        assert_eq!(
-            view.selected_session_terminal(&browser),
-            Some(first_terminal)
-        );
+        assert!(!router.hits.targets.iter().any(|(_, target)| matches!(
+            target, Target::FolderTerminals(path) if path == Path::new(folder)
+        )));
+        assert!(view.chooser_open());
         assert!(view.terminals.borrow().active.is_some());
+        assert!(
+            view.terminals
+                .borrow()
+                .open_terminals()
+                .any(|terminal| terminal.id == first_terminal)
+        );
         view.terminals.get_mut().shutdown().await;
     }
 
@@ -1937,21 +1932,13 @@ mod tests {
         super::super::open_help(&browser, &mut view);
         view.help_query = "Create new session".into();
         pointer.publish(render(&mut display, &browser, &view), &mut view);
-        let rect = pointer
-            .hits
-            .targets
-            .iter()
-            .find(|(_, t)| *t == Target::Menu(Command::Create))
-            .unwrap()
-            .0;
-        assert!(matches!(
-            pointer.dispatch(
-                event(Kind::Down(MouseButton::Left), rect.x, rect.y),
-                &mut browser,
-                &mut view
-            ),
-            Some(Action::Continue)
-        ));
+        assert!(
+            !pointer
+                .hits
+                .targets
+                .iter()
+                .any(|(_, target)| *target == Target::Menu(Command::Create))
+        );
         assert!(view.help);
     }
 

@@ -1295,10 +1295,8 @@ pub(crate) mod tests {
             &mut view,
             KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
         );
-        assert_eq!(browser.selected, Some(extra));
-        assert_eq!(view.focus, 1);
-        assert!(!view.git_focus);
-        assert!(view.drawer_open && view.workspace_sessions);
+        assert_eq!(view.relink_selection, Some(extra));
+        assert!(view.drawer_open && view.git_focus);
     }
 
     #[tokio::test]

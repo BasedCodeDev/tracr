@@ -126,12 +126,12 @@ pub(super) fn activate(browser: &mut Browser, view: &mut View) {
     view.project_filter = Filter::default();
     view.folder_navigation.selected_child = None;
     view.folder_navigation.return_from_sessions = None;
-    view.search_selected = None;
-    view.selected_session_terminal = None;
     view.mouse_folder_top = None;
     view.mouse_scroll.remove(mouse::Surface::Folders);
     view.folder_rows_snapshot = None;
+    let root = root.clone();
     browser.open_folder(root.clone());
+    view.request_workspace(root);
 }
 
 pub(super) fn draw(
@@ -143,8 +143,10 @@ pub(super) fn draw(
 ) {
     let filter = &view.project_filter;
     let rows = browser.project_results(&filter.query);
-    let block =
-        workspace_block(true).title(format!("Folders · Filter: {}", safe_text(&filter.query)));
+    let block = workspace_block(true).title(format!(
+        "Open Workspace · Filter: {}",
+        safe_text(&filter.query)
+    ));
     let body = block.inner(area);
     frame.render_widget(block, area);
     let height = usize::from(body.height);

@@ -40,6 +40,7 @@ mod session_navigation;
 mod session_recovery;
 pub(crate) mod working_changes;
 mod workspace_keyboard;
+mod workspace_modes;
 mod workspace_transfer;
 
 pub struct CreationDestination {
@@ -690,6 +691,8 @@ pub struct View {
     #[doc(hidden)]
     pub resume_selection: Option<crate::domain::SessionKey>,
     #[doc(hidden)]
+    pub relink_selection: Option<crate::domain::SessionKey>,
+    #[doc(hidden)]
     pub terminal_updates_degraded: bool,
     #[doc(hidden)]
     pub activity_animation: ActivityAnimation,
@@ -719,6 +722,8 @@ pub struct View {
     pub editing: bool,
     pub search_query: String,
     pub workspace_startup_folder: Option<PathBuf>,
+    #[doc(hidden)]
+    pub workspace: workspace_modes::State,
     pub pending_worktree_target: Option<(PathBuf, Option<String>)>,
     pub search_selected: Option<crate::domain::SessionKey>,
     pub search_repositories: std::cell::RefCell<BTreeSet<PathBuf>>,
@@ -812,6 +817,7 @@ impl Default for View {
             terminals: Default::default(),
             session_jump_failure: None,
             resume_selection: None,
+            relink_selection: None,
             terminal_updates_degraded: false,
             activity_animation: Default::default(),
             terminal_background: None,
@@ -837,6 +843,7 @@ impl Default for View {
             editing: Default::default(),
             search_query: Default::default(),
             workspace_startup_folder: None,
+            workspace: Default::default(),
             pending_worktree_target: None,
             search_selected: Default::default(),
             search_repositories: Default::default(),
@@ -1050,22 +1057,33 @@ impl View {
     }
 
     fn folder_selection(&self, browser: &Browser, rows: &[FolderPaneRow]) -> Option<usize> {
-        self.folder_child_index(browser, rows).or_else(|| {
-            rows.iter().position(
-                |row| matches!(row, FolderPaneRow::Folder(row) if row.filter == browser.folder),
-            )
-        })
+        (!self.chooser_open())
+            .then(|| self.folder_child_index(browser, rows))
+            .flatten()
+            .or_else(|| {
+                rows.iter().position(
+                    |row| matches!(row, FolderPaneRow::Folder(row) if row.filter == browser.folder),
+                )
+            })
     }
 
     fn folder_child(&self, browser: &Browser) -> Option<&FolderChild> {
+        if self.chooser_open() {
+            return None;
+        }
         let selected = self.folder_navigation.selected_child.as_ref()?;
         self.folder_child_index(browser, &self.folder_rows(browser))?;
         Some(selected)
     }
 
     fn select_folder_row(&mut self, browser: &mut Browser, row: &FolderPaneRow) {
-        self.selected_session_terminal = None;
-        self.search_selected = None;
+        if self.chooser_open() && !matches!(row, FolderPaneRow::Folder(_)) {
+            return;
+        }
+        if !self.chooser_open() {
+            self.selected_session_terminal = None;
+            self.search_selected = None;
+        }
         if let FolderPaneRow::Conversation { key, group, .. } = row {
             self.folder_navigation.selected_child = Some(FolderChild::Conversation(key.clone()));
             if &browser.folder != group {
@@ -1351,21 +1369,23 @@ impl View {
     }
 
     fn workspace_search_visible(&self) -> bool {
-        self.drawer_open && self.content_tab() == 1
+        self.drawer_open && self.context() == 1
     }
 
-    fn cycle_workspace_tab(&mut self, browser: &Browser, forward: bool) {
-        let tabs: &[usize] = if selected_git_repository(browser).is_some() {
+    fn cycle_workspace_tab(&mut self, browser: &mut Browser, forward: bool) {
+        let tabs: &[usize] = if self.can_open_git() {
             &[0, 1, 2]
-        } else {
+        } else if self.workspace.active.is_some() {
             &[0, 1]
+        } else {
+            &[0]
         };
         let index = tabs
             .iter()
             .position(|tab| *tab == self.context())
             .unwrap_or(0);
         let offset = if forward { 1 } else { tabs.len() - 1 };
-        self.show_workspace_tab(tabs[(index + offset) % tabs.len()]);
+        self.select_workspace_mode(browser, tabs[(index + offset) % tabs.len()]);
     }
 
     fn toggle_drawer(&mut self) {
@@ -1657,6 +1677,13 @@ fn selected_git_context(browser: &Browser) -> Option<&crate::git_discovery::Outc
     let FolderFilter::Path(path) = &browser.folder else {
         return None;
     };
+    git_context_at(browser, path)
+}
+
+fn git_context_at<'a>(
+    browser: &'a Browser,
+    path: &Path,
+) -> Option<&'a crate::git_discovery::Outcome> {
     browser
         .ownership
         .get(path)
@@ -1772,28 +1799,9 @@ fn panel_layout(
     if !view.drawer_open {
         return result;
     }
-    let mut area = area;
     if view.context() == 0 {
-        let rows = if view.project_filter.active() {
-            browser
-                .project_results(&view.project_filter.query)
-                .len()
-                .max(1)
-        } else {
-            view.folder_rows(browser).len()
-        }
-        .saturating_add(2);
-        // The frame needs three lines to show even one selectable directory.
-        let height = (area.height / 2)
-            .max(3)
-            .min(area.height.saturating_sub(1))
-            .min(u16::try_from(rows).unwrap_or(u16::MAX));
-        result.folders = Some(Rect { height, ..area });
-        area.y += height;
-        area.height -= height;
-        let strip = (1 + u16::from(view.show_tab_hints())).min(area.height);
-        area.y += strip;
-        area.height -= strip;
+        result.folders = Some(area);
+        return result;
     }
     if view.git_zoomed && view.drawer_git && present && !git_preview_blocked(browser, view) {
         let min_width = crate::commit_info::PANEL_MIN_WIDTH
@@ -2769,9 +2777,9 @@ pub(crate) fn workspace_content(area: Rect) -> Rect {
         .inner(shell);
     Rect::new(
         inner.x,
-        inner.y.saturating_add(1),
+        inner.y.saturating_add(2),
         inner.width,
-        inner.height.saturating_sub(1),
+        inner.height.saturating_sub(2),
     )
 }
 
@@ -2787,41 +2795,67 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
         return;
     }
     let hint_inset = view.tab_hint_inset(shell);
-    let selector_y = inner.y + hint_inset;
-    let expanded_tree = view.context() == 0;
-    let (selector_width, tabs_x, tab_width) = if expanded_tree {
-        (inner.width, inner.x, 6)
-    } else {
-        // Leave room for the disclosure arrow and a gap on either side of Search.
-        let width = (inner.width.saturating_sub(3) / 2).min(6);
-        let x = inner.right().saturating_sub(2 * width + 1);
-        (x.saturating_sub(inner.x + 1).max(1), x, width)
-    };
-    let selector = Rect::new(inner.x, selector_y, selector_width, 1);
-    let path = workspace_folder(browser, view)
-        .map(|path| path_suffix(&path, usize::from(selector.width.saturating_sub(2))))
-        .unwrap_or_else(|| "Select a folder".into());
-    let arrow = if expanded_tree { "▾" } else { "▸" };
-    frame.render_widget(
-        Paragraph::new(format!("{arrow} {path}")).style(Style::default().fg(Color::Cyan)),
-        selector,
-    );
-    hits.add(
-        selector,
-        mouse::Target::WorkspaceTab(if expanded_tree { view.content_tab() } else { 0 }),
-    );
-    let show_hints = view.show_tab_hints();
-    if show_hints {
+    let tab_y = (inner.y + hint_inset).min(inner.bottom());
+    let available = [true, view.workspace.active.is_some(), view.can_open_git()];
+    let mut x = inner.x;
+    for (tab, label) in ["Open Workspace", "Sessions", "Git"]
+        .into_iter()
+        .enumerate()
+    {
+        if !available[tab] {
+            continue;
+        }
+        let width = inner.right().saturating_sub(x).min(label.len() as u16 + 2);
+        if width == 0 || tab_y >= inner.bottom() {
+            break;
+        }
+        let field = Rect::new(x, tab_y, width, 1);
+        let style = if tab == view.context() {
+            Style::default().fg(Color::Black).bg(Color::Cyan)
+        } else {
+            Style::default().fg(Color::Cyan)
+        };
+        frame.render_widget(Paragraph::new(label).centered().style(style), field);
+        hits.add(field, mouse::Target::WorkspaceTab(tab));
+        if view.show_tab_hints() {
+            frame.render_widget(
+                Paragraph::new((tab + 1).to_string())
+                    .centered()
+                    .style(Style::default().fg(Color::Cyan)),
+                Rect {
+                    y: tab_y.saturating_sub(1),
+                    ..field
+                },
+            );
+        }
+        x = field.right().saturating_add(1);
+    }
+
+    if tab_y + 1 < inner.bottom() {
+        let path = if view.chooser_open() {
+            match &browser.folder {
+                FolderFilter::Path(path) => Some(path.as_path()),
+                _ => None,
+            }
+        } else {
+            view.workspace
+                .active
+                .as_ref()
+                .map(|workspace| workspace.root.as_path())
+        };
+        let path = path
+            .map(|path| path_suffix(path, usize::from(inner.width)))
+            .unwrap_or_else(|| "Select a folder".into());
         frame.render_widget(
-            Paragraph::new("1").style(Style::default().fg(Color::Cyan)),
-            Rect::new(inner.x, selector_y.saturating_sub(1), 1, 1),
+            Paragraph::new(path).style(Style::default().fg(Color::Cyan)),
+            Rect::new(inner.x, tab_y + 1, inner.width, 1),
         );
     }
     let area = Rect::new(
         inner.x,
-        selector_y + 1,
+        (tab_y + 2).min(inner.bottom()),
         inner.width,
-        inner.height.saturating_sub(1 + hint_inset),
+        inner.bottom().saturating_sub(tab_y + 2),
     );
     let (message, footer_height) = browser_footer(area, browser, view);
     let layout = Layout::default()
@@ -2835,41 +2869,6 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
         browser,
         selected_git_repository(browser).is_some(),
     );
-    let tab_y = panels
-        .folders
-        .map_or(selector_y, |tree| tree.bottom() + u16::from(show_hints));
-    for (tab, label) in [(1, "Search"), (2, "Git")] {
-        let enabled = tab == 1 || selected_git_repository(browser).is_some();
-        let offset = (tab as u16 - 1) * (tab_width + 1);
-        let field = Rect::new(
-            tabs_x + offset,
-            tab_y,
-            inner.width.saturating_sub(offset).min(tab_width),
-            1,
-        );
-        if show_hints && enabled {
-            frame.render_widget(
-                Paragraph::new((tab + 1).to_string())
-                    .centered()
-                    .style(Style::default().fg(Color::Cyan)),
-                Rect {
-                    y: tab_y - 1,
-                    ..field
-                },
-            );
-        }
-        let style = if !enabled {
-            Style::default().fg(Color::DarkGray)
-        } else if tab == view.content_tab() {
-            Style::default().fg(Color::Black).bg(Color::Cyan)
-        } else {
-            Style::default().fg(Color::Cyan)
-        };
-        frame.render_widget(Paragraph::new(label).centered().style(style), field);
-        if enabled {
-            hits.add(field, mouse::Target::WorkspaceTab(tab));
-        }
-    }
     if let Some(area) = panels.details {
         let padding = if panels.git.is_some() {
             GIT_DETAILS_PADDING
@@ -2916,8 +2915,12 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
     if let Some(git_area) = git_area {
         if selected_git_repository(browser).is_none() {
             frame.render_widget(
-                Paragraph::new("No Git repository for this directory.")
-                    .block(pane_block("Git Worktrees", view.git_focus)),
+                Paragraph::new(if view.can_open_git() {
+                    "Loading Git history…"
+                } else {
+                    "No Git repository for this directory."
+                })
+                .block(pane_block("Git Worktrees", view.git_focus)),
                 git_area,
             );
         } else if expanded && git_preview_pending(browser, view) {
@@ -4851,7 +4854,7 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
     let (folder_enter, folder_enter_label) = match folder_child {
         Some(FolderChild::Conversation(_)) => (OpenFolderSession, "Open session"),
         Some(FolderChild::OpenTerminals(_)) => (OpenFolderSession, "Open terminals…"),
-        None => (EnterFolder, "Open location / session"),
+        None => (EnterFolder, "Open workspace"),
     };
     let mut entries = vec![
         (Help, "General", "?", "Help / actions"),
@@ -4875,9 +4878,9 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
             PreviousPane,
             "Navigation",
             "← / Esc / Backspace",
-            "Select Folders",
+            "Open Workspace",
         ),
-        (folder_enter, "Folders", "Enter", folder_enter_label),
+        (folder_enter, "Open Workspace", "Enter", folder_enter_label),
         (
             PreviousItem,
             "Navigation",
@@ -4899,32 +4902,26 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
     if view.context() == 0 {
         entries.push((
             FolderToggle,
-            "Folders",
+            "Open Workspace",
             "b",
             if view.folders_hidden {
-                "Expand Folders pane"
+                "Expand folder tree"
             } else {
-                "Collapse Folders pane"
+                "Collapse folder tree"
             },
         ));
-        entries.extend([
-            (Create, "Folders", "n", "Create new session"),
-            (
-                FolderLeft,
-                "Folders",
-                "← / h",
-                if folder_child.is_some() {
-                    "Select owning folder"
-                } else {
-                    "Collapse folder / select parent"
-                },
-            ),
-        ]);
+        entries.extend([(
+            FolderLeft,
+            "Open Workspace",
+            "← / h",
+            if folder_child.is_some() {
+                "Select owning folder"
+            } else {
+                "Collapse folder / select parent"
+            },
+        )]);
         if folder_child.is_none() {
-            entries.extend([
-                (FolderRight, "Folders", "l", "Expand folder"),
-                (MoveFolder, "Folders", "m", "Move folder"),
-            ]);
+            entries.extend([(FolderRight, "Open Workspace", "l", "Expand folder")]);
         }
     } else {
         let create_on_enter = view.session_create_selected(browser)
@@ -4932,59 +4929,57 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
                 && empty_enter_creates(browser)
                 && view.selected_session_terminal(browser).is_none());
         if !create_on_enter {
-            entries.push((Resume, "Search", "Enter", "Open session"));
+            entries.push((Resume, "Sessions", "Enter", "Open session"));
         }
         let create_shortcut = if create_on_enter { "Enter / n" } else { "n" };
-        entries.push((Create, "Search", create_shortcut, "Create new session"));
+        entries.push((Create, "Sessions", create_shortcut, "Create new session"));
+        if view.context() == 1
+            && view
+                .workspace
+                .active
+                .as_ref()
+                .and_then(crate::workspace::Workspace::setup_target)
+                .is_some_and(|setup| setup.initialized() == Ok(false))
+        {
+            entries.push((CreateProject, "Sessions", "", "Create project"));
+        }
         entries.extend([
-            (Info, "Search", "i", "Session information"),
-            (Relink, "Search", "m", "Move session"),
-            (ForkSession, "Search", "F", "Fork into worktree"),
-            (ArchiveSession, "Search", "Shift+A", "Archive session"),
-            (DeleteSession, "Search", "Shift+Del", "Delete session…"),
-            stop_session("Search"),
+            (Info, "Sessions", "i", "Session information"),
+            (Relink, "Sessions", "m", "Move session"),
+            (ForkSession, "Sessions", "F", "Fork into worktree"),
+            (ArchiveSession, "Sessions", "Shift+A", "Archive session"),
+            (DeleteSession, "Sessions", "Shift+Del", "Delete session…"),
+            stop_session("Sessions"),
         ]);
     }
-    if view.context() == 0 {
-        if folder_child.is_some() {
-            entries.extend([
-                (Info, "Folders", "i", "Session information"),
-                (ForkSession, "Folders", "F", "Fork into worktree"),
-                stop_session("Folders"),
-            ]);
-        } else {
-            if selected_checkout(browser).is_some() {
-                entries.push((WorktreeInfo, "Folders", "i", "Worktree information"));
-            }
-            if matches!(browser.folder, FolderFilter::Path(_)) {
-                entries.push((
-                    ReleaseFolderSessions,
-                    "Folders",
-                    "Shift+U",
-                    "Stop sessions…",
-                ));
-            }
+    if view.context() == 1 {
+        if selected_checkout(browser).is_some() {
+            entries.push((WorktreeInfo, "Sessions", "", "Worktree information"));
         }
-        if matches!(
-            selected_git_context(browser),
-            Some(crate::git_discovery::Outcome::Repository { root: Some(_), .. })
-        ) {
-            entries.push((CreateProject, "Folders", "", "Create project"));
+        entries.push((MoveFolder, "Sessions", "", "Move folder"));
+        if matches!(browser.folder, FolderFilter::Path(_)) {
+            entries.push((ReleaseFolderSessions, "Sessions", "", "Stop sessions…"));
         }
-        entries.push((CreateWorktree, "Folders", "w", "Create worktree"));
-        if folder_child.is_none()
-            && let Some(selected) = crate::worktree_discard_ui::selected(browser)
-            && view
-                .discard_recovery_root
-                .as_deref()
-                .is_none_or(|root| root == selected)
-            && crate::worktree_discard_ui::unavailable(browser).is_none()
-        {
-            entries.push((DiscardWorktree, "Folders", "Del", "Discard worktree…"));
+        if view.can_open_git() {
+            entries.push((CreateWorktree, "Sessions", "", "Create worktree"));
+            if let Some(selected) = crate::worktree_discard_ui::selected(browser)
+                && view
+                    .discard_recovery_root
+                    .as_deref()
+                    .is_none_or(|root| root == selected)
+                && crate::worktree_discard_ui::unavailable(browser).is_none()
+            {
+                entries.push((DiscardWorktree, "Sessions", "", "Discard worktree…"));
+            }
         }
     }
     if view.discard_recovery_root.is_some() && view.context() != 2 {
-        entries.push((RecoverDiscard, "Folders", "D", "Review unfinished discard"));
+        entries.push((
+            RecoverDiscard,
+            "Open Workspace",
+            "D",
+            "Review unfinished discard",
+        ));
     }
     if view.context() == 2 {
         entries
@@ -5004,6 +4999,7 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
             Some(crate::git_discovery::Outcome::Repository { root: Some(_), .. })
         ) {
             entries.push((OpenProjectTranscripts, "Git", "", "Shared transcripts"));
+            entries.push((CreateProject, "Git", "", "Create project in this checkout"));
             if !creation_sources(browser).is_empty() {
                 entries.push((NewProjectSession, "Git", "", "New project session"));
             }
@@ -5161,36 +5157,32 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
     if view.drawer_open && view.terminals.borrow().active.is_some() {
         entries.insert(
             0,
-            (BackgroundTerminal, "Terminals", "Ctrl+B", "Open Search tab"),
+            (BackgroundTerminal, "Terminals", "Ctrl+B", "Open Sessions"),
         );
     }
     if view.drawer_open && view.context() == 0 {
         entries.extend([
             (
                 PreviousSessionFolder,
-                "Folders",
+                "Open Workspace",
                 "Ctrl+Up",
                 "Previous folder with open sessions",
             ),
             (
                 NextSessionFolder,
-                "Folders",
+                "Open Workspace",
                 "Ctrl+Down",
                 "Next folder with open sessions",
             ),
         ]);
         entries.push((
             ExpandFolderOrFocusSessions,
-            "Folders",
+            "Open Workspace",
             "→",
-            if folder_child.is_some() {
-                "Focus Search"
-            } else {
-                "Expand folder / focus Search"
-            },
+            "Expand folder",
         ));
     } else if view.drawer_open && view.context() == 2 && !view.git_zoomed {
-        entries.push((BackgroundTerminal, "Navigation", "→", "Open Search tab"));
+        entries.push((BackgroundTerminal, "Navigation", "→", "Open Sessions"));
     }
     if !view.drawer_open && view.terminals.borrow().active.is_some() {
         entries.retain(|entry| !matches!(entry.0, CyclePane | CyclePaneBack));
@@ -5249,7 +5241,7 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
             index,
             (
                 FolderFocus,
-                "Folders",
+                "Open Workspace",
                 "z",
                 if browser.focus_root.is_some() {
                     "Zoom out of folder"
@@ -5261,8 +5253,8 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
     }
     if let Some((_, group)) = selected_subagent_group(browser, view) {
         let section = match view.context() {
-            0 => "Folders",
-            1 => "Search",
+            0 => "Open Workspace",
+            1 => "Sessions",
             _ => "Git",
         };
         entries.push((
@@ -5287,8 +5279,8 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
         "Recover unlinked or unknown sessions",
     ));
     let tab_section = match view.context() {
-        0 => "Folders",
-        1 => "Search",
+        0 => "Open Workspace",
+        1 => "Sessions",
         _ => "Git",
     };
     let mut entries: Vec<_> = entries
@@ -5484,6 +5476,18 @@ fn worktree_unavailable(browser: &Browser, view: &View) -> Option<String> {
 }
 
 fn unavailable(command: Command, browser: &Browser, view: &View) -> Option<String> {
+    if view.chooser_open()
+        && matches!(
+            command,
+            Command::MoveFolder
+                | Command::CreateWorktree
+                | Command::CreateProject
+                | Command::DiscardWorktree
+                | Command::ReleaseFolderSessions
+        )
+    {
+        return Some("Open a workspace first.".into());
+    }
     if let Command::ActivityKey(key) = command {
         if key.code == KeyCode::Esc {
             return None;
@@ -5551,9 +5555,8 @@ fn unavailable(command: Command, browser: &Browser, view: &View) -> Option<Strin
         {
             Some("Select the intended session or folder first.".into())
         }
-        Command::ReleaseSession | Command::ReleaseFolderSessions => {
-            release_targets(browser, view).err()
-        }
+        Command::ReleaseFolderSessions => folder_release_targets(browser, view).err(),
+        Command::ReleaseSession => release_targets(browser, view).err(),
         Command::MoveFolder | Command::DiscardWorktree
             if view.context() == 0 && view.folder_child(browser).is_some() =>
         {
@@ -5561,6 +5564,9 @@ fn unavailable(command: Command, browser: &Browser, view: &View) -> Option<Strin
         }
         Command::MoveFolder => crate::folder_move_ui::unavailable(browser),
         Command::Create => {
+            if view.chooser_open() {
+                return Some("Open a workspace to create a session.".into());
+            }
             if browser.loading() && !(view.drawer_open && view.workspace_sessions) {
                 Some("Wait for discovery to finish.".into())
             } else if creation_sources(browser).is_empty() {
@@ -5962,6 +5968,9 @@ fn draw_search(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mut
 
 fn displayed_folder(browser: &Browser, view: &View, displayed: Option<u64>) -> Option<PathBuf> {
     if view.drawer_visible() {
+        if let Some(workspace) = &view.workspace.active {
+            return Some(workspace.selected_path.clone());
+        }
         return match &browser.folder {
             FolderFilter::Path(path) => Some(path.clone()),
             _ => None,
@@ -5979,6 +5988,9 @@ fn displayed_folder(browser: &Browser, view: &View, displayed: Option<u64>) -> O
 }
 
 fn workspace_folder(browser: &Browser, view: &View) -> Option<PathBuf> {
+    if let Some(workspace) = &view.workspace.active {
+        return Some(workspace.selected_path.clone());
+    }
     match &browser.folder {
         FolderFilter::Path(path) => Some(path.clone()),
         FolderFilter::All => view
@@ -5991,12 +6003,43 @@ fn workspace_folder(browser: &Browser, view: &View) -> Option<PathBuf> {
 }
 
 fn workspace_search_scope<'a>(
+    view: &'a View,
     folder: &'a FolderFilter,
     path: Option<&'a Path>,
 ) -> crate::search::Scope<'a> {
+    if let Some(workspace) = &view.workspace.active {
+        return crate::search::Scope::Workspace(workspace);
+    }
     match folder {
         FolderFilter::Unknown | FolderFilter::Unlinked => crate::search::Scope::Group(folder),
         _ => crate::search::Scope::Folder(path),
+    }
+}
+
+fn workspace_folder_navigation(
+    rows: &[FolderPaneRow],
+    current: Option<usize>,
+    delta: isize,
+    folders_only: bool,
+) -> Option<&FolderPaneRow> {
+    let last = rows.len().checked_sub(1)?;
+    let target = current.map_or_else(
+        || if delta == isize::MAX { last } else { 0 },
+        |index| index.saturating_add_signed(delta).min(last),
+    );
+    let selectable =
+        |row: &&FolderPaneRow| !folders_only || matches!(row, FolderPaneRow::Folder(_));
+    if delta < 0 {
+        rows[..=target]
+            .iter()
+            .rev()
+            .find(selectable)
+            .or_else(|| rows[target..].iter().find(selectable))
+    } else {
+        rows[target..]
+            .iter()
+            .find(selectable)
+            .or_else(|| rows[..target].iter().rev().find(selectable))
     }
 }
 
@@ -6013,12 +6056,16 @@ fn workspace_terminals(
     manager
         .open_terminals()
         .filter(|terminal| {
-            folder
-                .as_deref()
-                .is_some_and(|root| browser.path_in_subtree(&terminal.folder, root))
-                && manager
-                    .conversation_key(terminal)
-                    .is_none_or(|key| !results.iter().any(|s| &s.key == key))
+            view.workspace.active.as_ref().map_or_else(
+                || {
+                    folder
+                        .as_deref()
+                        .is_some_and(|root| browser.path_in_subtree(&terminal.folder, root))
+                },
+                |workspace| browser.workspace_contains_path(workspace, &terminal.folder),
+            ) && manager
+                .conversation_key(terminal)
+                .is_none_or(|key| !results.iter().any(|s| &s.key == key))
         })
         .map(|terminal| SessionTerminalRow {
             id: terminal.id,
@@ -6054,7 +6101,11 @@ fn search_rows(browser: &Browser, view: &View) -> Vec<crate::domain::SessionSumm
     if view.workspace_search_visible() {
         browser.search_results_in(
             &view.search_query,
-            workspace_search_scope(&browser.folder, workspace_folder(browser, view).as_deref()),
+            workspace_search_scope(
+                view,
+                &browser.folder,
+                workspace_folder(browser, view).as_deref(),
+            ),
         )
     } else {
         browser.search_results(&view.search_query)
@@ -6068,7 +6119,7 @@ fn draw_workspace_sessions(
     view: &View,
     hits: &mut mouse::HitMap,
 ) {
-    let block = workspace_block(view.context() == 1).title("Search");
+    let block = workspace_block(view.context() == 1).title("Sessions");
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if view.context() == 1 {
@@ -6129,7 +6180,7 @@ fn draw_search_body(
 ) {
     let folder = workspace_folder(browser, view);
     let scope = if workspace {
-        workspace_search_scope(&browser.folder, folder.as_deref())
+        workspace_search_scope(view, &browser.folder, folder.as_deref())
     } else {
         crate::search::Scope::BrowserFocus
     };
@@ -6155,7 +6206,7 @@ fn draw_search_body(
                 || "Select a folder".into(),
                 |target| {
                     format!(
-                        "Folder search · New session in {}",
+                        "New session in {}",
                         safe_text(&target.display().to_string())
                     )
                 },
@@ -6676,10 +6727,10 @@ fn folder_conversation_line(
 
 fn folder_title(browser: &Browser, width: u16) -> String {
     use unicode_width::UnicodeWidthStr;
-    let prefix = "Folders · ";
+    let prefix = "Open Workspace · ";
     let available = usize::from(width).saturating_sub(prefix.width());
     let Some(root) = browser.focus_root.as_ref().filter(|_| available > 0) else {
-        return "Folders".into();
+        return "Open Workspace".into();
     };
     format!("{prefix}{}", path_suffix(root, available))
 }
@@ -6758,6 +6809,27 @@ fn draw_session_frame(
         );
     }
     inner
+}
+
+#[cfg(test)]
+fn seed_workspace(browser: &Browser, view: &mut View) {
+    let root = match &browser.folder {
+        FolderFilter::Path(path) => path.clone(),
+        _ => PathBuf::from("/tmp"),
+    };
+    view.workspace.active = Some(crate::workspace::Workspace::for_test(
+        root,
+        selected_git_repository(browser).cloned(),
+    ));
+}
+
+#[cfg(test)]
+fn selected_workspace_view(browser: &Browser, tab: usize) -> View {
+    let mut view = View::default();
+    seed_workspace(browser, &mut view);
+    view.show_workspace_tab(tab);
+    view.search_control = 4;
+    view
 }
 
 #[cfg(test)]
@@ -6878,7 +6950,9 @@ fn draw_pane_targets(
                 .enumerate()
             {
                 let target = mouse::folder_target(row);
-                hits.row(list_area, y, 1, target.clone());
+                if matches!(row, FolderPaneRow::Folder(_)) || !view.chooser_open() {
+                    hits.row(list_area, y, 1, target.clone());
+                }
                 if let FolderPaneRow::Folder(folder) = row
                     && folder.has_children
                     && list_area.width >= 2
@@ -6894,7 +6968,9 @@ fn draw_pane_targets(
                 {
                     let cell = Rect::new(list_area.x + 1, list_area.y + y as u16, 1, 1);
                     frame.render_widget(Paragraph::new(family.disclosure()), cell);
-                    hits.add(cell, mouse::Target::Subagents(Box::new(target)));
+                    if !view.chooser_open() {
+                        hits.add(cell, mouse::Target::Subagents(Box::new(target)));
+                    }
                 }
             }
             if view.activity_animation.enabled() && width > 0 {
@@ -7717,6 +7793,7 @@ pub enum Action {
     ArchiveSession,
     OpenSessionDelete,
     OpenSessionRelease,
+    OpenFolderSessionsRelease,
     ApplySessionRelease,
     ReviewReleaseFollowUp,
     BackToReleaseResults,
@@ -7961,27 +8038,6 @@ fn release_targets(
         return Ok(vec![stop_target(browser, row.session.clone())?.1]);
     }
     let key = panel_session_key(browser, view)?;
-    if view.context() == 0 && key.is_none() {
-        let FolderFilter::Path(root) = &browser.folder else {
-            return Err("Select a concrete folder first.".into());
-        };
-        let targets: Vec<_> = browser
-            .open_sessions()
-            .into_iter()
-            .filter(|(session, _)| {
-                session
-                    .cwd
-                    .as_ref()
-                    .is_some_and(|cwd| browser.path_in_subtree(cwd, root))
-            })
-            .filter_map(|(session, _)| codex_target(browser, session))
-            .collect();
-        return if targets.is_empty() {
-            Err("This folder has no open Codex sessions.".into())
-        } else {
-            Ok(targets)
-        };
-    }
     let session = browser
         .activity_sessions()
         .0
@@ -8001,6 +8057,36 @@ fn release_targets(
         })?;
     let (_, target) = stop_target(browser, session)?;
     Ok(vec![target])
+}
+
+fn folder_release_targets(
+    browser: &Browser,
+    view: &View,
+) -> Result<Vec<crate::worktree_discard::SessionTarget>, String> {
+    if coordination_state_dir(browser).is_none() {
+        return Err("Persistent state is required to coordinate stopping sessions.".into());
+    }
+    let root = workspace_folder(browser, view).ok_or("Select a concrete folder first.")?;
+    let targets: Vec<_> = browser
+        .open_sessions()
+        .into_iter()
+        .filter(|(session, _)| {
+            session.cwd.as_ref().is_some_and(|cwd| {
+                browser.path_in_subtree(cwd, &root)
+                    && view
+                        .workspace
+                        .active
+                        .as_ref()
+                        .is_none_or(|workspace| browser.workspace_contains_path(workspace, cwd))
+            })
+        })
+        .filter_map(|(session, _)| codex_target(browser, session))
+        .collect();
+    if targets.is_empty() {
+        Err("This folder has no open Codex sessions.".into())
+    } else {
+        Ok(targets)
+    }
 }
 
 fn session_delete_target(
@@ -8149,32 +8235,7 @@ fn open_conversation(
         view.worktree_picker = None;
         view.folder_navigation.selected_child = None;
         view.folder_navigation.return_from_sessions = None;
-        browser.query.clear();
-        if let Some(cwd) = session.cwd.filter(|path| path.is_absolute()) {
-            if view.git_focus
-                && let Some(main) = view
-                    .history
-                    .repository()
-                    .as_ref()
-                    .and_then(|id| browser.repositories.get(id))
-                    .and_then(|repo| repo.worktrees.first())
-            {
-                browser
-                    .expanded
-                    .extend(main.path.ancestors().map(PathBuf::from));
-            }
-            open_session_folder(browser, &cwd);
-        } else {
-            browser.select_folder(FolderFilter::Unknown);
-        }
-        if view.drawer_open {
-            view.show_workspace_tab(1);
-            view.search_selected = Some(key.clone());
-        } else {
-            show_terminal(view);
-        }
-        browser.selected = Some(key);
-        view.selected_session_terminal = None;
+        view.relink_selection = Some(key);
         Action::OpenRelink
     } else {
         view.resume_selection = Some(key);
@@ -8449,34 +8510,40 @@ fn create_session(browser: &mut Browser, view: &mut View) -> Action {
 }
 
 fn startup_project_prompt(
-    checkout: crate::project::Checkout,
+    setup: crate::workspace::ProjectSetup,
     state_path: Option<&Path>,
 ) -> Result<Option<crate::error_dialog::ErrorDialog>, String> {
-    if checkout.initialized()? {
+    if setup.initialized()? {
         return Ok(None);
     }
     let preference_error = match state_path {
-        Some(state) => match crate::state::project_prompt_dismissed(state, &checkout.common_dir) {
-            Ok(true) => return Ok(None),
-            Ok(false) => None,
-            Err(error) => Some(format!("Could not read the prompt preference: {error}")),
-        },
+        Some(state) => {
+            match crate::state::project_prompt_dismissed(state, setup.dismissal_identity()) {
+                Ok(true) => return Ok(None),
+                Ok(false) => None,
+                Err(error) => Some(format!("Could not read the prompt preference: {error}")),
+            }
+        }
         None => None,
     };
     let mut dialog = crate::error_dialog::ErrorDialog::information(
         "Create agent project?",
-        startup_project_body(&checkout, preference_error.as_deref()),
+        startup_project_body(&setup, preference_error.as_deref()),
     );
     dialog.button_focus = 0;
-    dialog.project_startup = Some(checkout);
+    dialog.project_startup = Some(setup);
     Ok(Some(dialog))
 }
 
-fn startup_project_body(checkout: &crate::project::Checkout, warning: Option<&str>) -> String {
-    let mut body = format!(
-        "Create an agent project in {}? Tracr will save new conversation turns as transcript files.\n\nYou can create an agent project later from Folders → ? (Actions) → Create project. Don’t ask again applies to this repository and its linked worktrees.",
-        safe_text(&checkout.root.display().to_string()),
-    );
+fn startup_project_body(setup: &crate::workspace::ProjectSetup, warning: Option<&str>) -> String {
+    let path = safe_text(&setup.root().display().to_string());
+    let mut body = if setup.dismissal_identity() == setup.root() {
+        format!("Create an agent project in {path}?\n\nDon’t ask again applies to this folder.")
+    } else {
+        format!(
+            "Create an agent project in {path}? Tracr will save new conversation turns as transcript files.\n\nDon’t ask again applies to this repository and its linked worktrees."
+        )
+    };
     if let Some(warning) = warning {
         body.push_str("\n\n");
         body.push_str(&safe_text(warning));
@@ -8488,24 +8555,41 @@ fn dismiss_startup_project(browser: &Browser, view: &mut View) {
     let Some(dialog) = view.error_dialog.as_mut() else {
         return;
     };
-    let Some(checkout) = dialog.project_startup.as_ref() else {
+    let Some(setup) = dialog.project_startup.as_ref() else {
         return;
     };
     let result = browser
         .state_path
         .as_deref()
         .ok_or_else(|| std::io::Error::other("Local Tracr state is unavailable"))
-        .and_then(|state| crate::state::dismiss_project_prompt(state, &checkout.common_dir));
+        .and_then(|state| crate::state::dismiss_project_prompt(state, setup.dismissal_identity()));
     match result {
         Ok(()) => view.error_dialog = None,
         Err(error) => dialog.set_body(startup_project_body(
-            checkout,
+            setup,
             Some(&format!("Could not save the prompt preference: {error}")),
         )),
     }
 }
 
-async fn confirm_startup_project(view: &mut View) {
+async fn apply_project_setup(
+    setup: &crate::workspace::ProjectSetup,
+    browser: &mut Browser,
+    view: &mut View,
+) -> Result<(), String> {
+    setup.create().await?;
+    browser.invalidate_workspace_membership();
+    if let Some(workspace) = &view.workspace.active
+        && let Some(updated) =
+            crate::workspace::Workspace::resolve(&workspace.selected_path).await?
+    {
+        view.workspace.active = Some(updated);
+    }
+    view.message = Some("Agent project initialized.".into());
+    Ok(())
+}
+
+async fn confirm_startup_project(browser: &mut Browser, view: &mut View) {
     let Some(expected) = view
         .error_dialog
         .as_mut()
@@ -8514,18 +8598,10 @@ async fn confirm_startup_project(view: &mut View) {
         return;
     };
     view.error_dialog = None;
-    let result = async {
-        let checkout = crate::project::Checkout::resolve(&expected.root)
-            .await?
-            .filter(|checkout| checkout == &expected)
-            .ok_or("The project location changed. Choose the folder again.")?;
-        create_project(&checkout, view)
-    }
-    .await;
-    if let Err(error) = result {
+    if let Err(error) = apply_project_setup(&expected, browser, view).await {
         view.error_dialog = Some(crate::error_dialog::ErrorDialog::new(
             "Could not create project",
-            "Choose Create project from Folders to try again.",
+            "Choose Create project from Sessions actions to try again.",
             error,
         ));
     }
@@ -8538,6 +8614,19 @@ fn create_project(checkout: &crate::project::Checkout, view: &mut View) -> Resul
 }
 
 async fn handle_project_action(action: Action, browser: &mut Browser, view: &mut View) {
+    if action == Action::CreateProject
+        && view.context() == 1
+        && let Some(target) = view
+            .workspace
+            .active
+            .as_ref()
+            .and_then(crate::workspace::Workspace::setup_target)
+    {
+        if let Err(error) = apply_project_setup(&target, browser, view).await {
+            view.message = Some(error);
+        }
+        return;
+    }
     let Some(crate::git_discovery::Outcome::Repository {
         repository: expected,
         root: Some(root),
@@ -9703,14 +9792,14 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
             } else if view.context() == 0 {
                 return execute_command(Command::ExpandFolderOrFocusSessions, browser, view);
             } else {
-                view.show_workspace_tab(1);
+                view.select_workspace_mode(browser, 1);
             }
         }
         return Action::Continue;
     }
     if view.drawer_open && key.code == KeyCode::Esc {
         if view.context() == 0 {
-            view.show_workspace_tab(view.content_tab());
+            view.cancel_workspace_chooser(browser);
         } else {
             view.toggle_drawer();
         }
@@ -9951,7 +10040,11 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
             }
             return Action::Continue;
         }
-        Command::BackgroundTerminal => view.focus_search_results(),
+        Command::BackgroundTerminal => {
+            if view.select_workspace_mode(browser, 1) {
+                view.search_control = 4;
+            }
+        }
         Command::GitSelectWorktree => {
             if view.git_hidden
                 || view.git_size_limited
@@ -10010,7 +10103,7 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
             }
         }
         Command::DiscardWorktree => {
-            if crate::worktree_discard_ui::selected(browser).is_some() {
+            if !view.chooser_open() && crate::worktree_discard_ui::selected(browser).is_some() {
                 return Action::OpenDiscard;
             }
         }
@@ -10023,14 +10116,19 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
                 view.stop_error(browser, reason);
                 return Action::Continue;
             }
-            return Action::OpenSessionRelease;
+            return if command == Command::ReleaseFolderSessions {
+                Action::OpenFolderSessionsRelease
+            } else {
+                Action::OpenSessionRelease
+            };
         }
         Command::RecoverDiscard => return Action::RecoverDiscard,
-        Command::CreateProject => return Action::CreateProject,
+        Command::CreateProject if !view.chooser_open() => return Action::CreateProject,
+        Command::CreateProject => {}
         Command::NewProjectSession => return Action::NewProjectSession,
         Command::OpenProjectTranscripts => return Action::OpenProjectTranscripts,
         Command::CreateWorktree => {
-            if worktree_unavailable(browser, view).is_some() {
+            if unavailable(command, browser, view).is_some() {
                 return Action::Continue;
             }
             if let FolderFilter::Path(path) = &browser.folder {
@@ -10176,6 +10274,9 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
             view.mouse_scroll.remove(mouse::Surface::SessionRecovery);
         }
         Command::OpenFolderSession => {
+            if view.chooser_open() {
+                return Action::Continue;
+            }
             match view.folder_child(browser).cloned() {
                 Some(FolderChild::Conversation(key)) => {
                     return open_conversation(browser, view, key);
@@ -10197,14 +10298,17 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
         Command::Quit => return Action::Quit,
         Command::Relink => return Action::OpenRelink,
         Command::ForkSession => return Action::OpenFork,
-        Command::MoveFolder => return Action::OpenFolderMove,
+        Command::MoveFolder if !view.chooser_open() => return Action::OpenFolderMove,
+        Command::MoveFolder => {}
         Command::Recover => {
             if view.recovery_available {
                 return Action::RecoverRelink;
             }
         }
         Command::Search => {
-            view.show_workspace_tab(1);
+            if !view.select_workspace_mode(browser, 1) {
+                return Action::Continue;
+            }
             view.search_page.get_mut().clear();
             view.editing = true;
             view.search_control = 0;
@@ -10242,6 +10346,11 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
                 view.cycle_workspace_tab(browser, forward);
             }
         }
+        Command::EnterFolder if view.chooser_open() => {
+            if let FolderFilter::Path(path) = &browser.folder {
+                view.request_workspace(path.clone());
+            }
+        }
         Command::EnterFolder => return enter_folder(browser, view),
         Command::PreviousPane => {
             view.message = None;
@@ -10267,11 +10376,9 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
                 0 => {
                     let rows = view.folder_rows(browser);
                     let current = view.folder_selection(browser, &rows);
-                    let index = current
-                        .unwrap_or(0)
-                        .saturating_add_signed(delta)
-                        .min(rows.len().saturating_sub(1));
-                    if let Some(row) = rows.get(index) {
+                    if let Some(row) =
+                        workspace_folder_navigation(&rows, current, delta, view.chooser_open())
+                    {
                         view.select_folder_row(browser, row);
                     }
                 }
@@ -10286,7 +10393,10 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
             match view.focus {
                 0 => {
                     let rows = view.folder_rows(browser);
-                    if let Some(row) = if first { rows.first() } else { rows.last() } {
+                    let delta = if first { isize::MIN } else { isize::MAX };
+                    if let Some(row) =
+                        workspace_folder_navigation(&rows, None, delta, view.chooser_open())
+                    {
                         view.select_folder_row(browser, row);
                     }
                 }
@@ -10300,8 +10410,8 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
         Command::ExpandFolderOrFocusSessions => {
             if let Some(child) = view.folder_child(browser).cloned() {
                 focus_child_in_sessions(browser, view, child);
-            } else if !browser.expand_selected_folder_with_children() {
-                view.show_workspace_tab(1);
+            } else {
+                browser.expand_selected_folder_with_children();
             }
             return Action::Continue;
         }
@@ -10328,8 +10438,10 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
                     .rev()
                     .find(|row| row.depth < depth && matches!(row.filter, FolderFilter::Path(_)))
                 {
-                    view.search_selected = None;
-                    view.selected_session_terminal = None;
+                    if !view.chooser_open() {
+                        view.search_selected = None;
+                        view.selected_session_terminal = None;
+                    }
                     browser.select_folder(parent.filter.clone());
                 }
             }
@@ -10479,6 +10591,15 @@ pub async fn run_with_browser_settings(
     browser.invalidate_git();
     discovery.refresh(&mut browser);
     browser.enable_view_cache();
+    let explicit_workspace = browser.requested_workspace.take();
+    let mut last_folder = if explicit_workspace.is_some() {
+        browser
+            .state_path
+            .as_deref()
+            .and_then(|path| crate::state::load(path).ok().flatten())
+    } else {
+        browser.initial_folder.clone()
+    };
     let mut view = View {
         workspace_startup_folder: match &browser.folder {
             FolderFilter::Path(path) => Some(path.clone()),
@@ -10487,6 +10608,7 @@ pub async fn run_with_browser_settings(
         ..View::default()
     };
     view.show_workspace_tab(0);
+    view.workspace.pending = explicit_workspace;
     view.message = browser.state_warning.take();
     if let Some(settings) = settings {
         view.bindings = settings.bindings;
@@ -10500,10 +10622,6 @@ pub async fn run_with_browser_settings(
             .map_err(|e| format!("{}: {e}", path.display()))?;
         view.checkout_preview.set_config(config);
     }
-    let mut project_startup_folder = browser
-        .launch_folder
-        .clone()
-        .filter(|_| !creation_sources(&browser).is_empty());
     let host_protocol = Some(usize::from(crate::terminal_host::VERSION));
     let terminal_host_trace = trace.clone();
     let client = crate::terminal_host::Client::connect(|stage| trace.mark(stage, host_protocol));
@@ -10583,7 +10701,6 @@ pub async fn run_with_browser_settings(
         }
     }
     let mut relocated: Option<crate::relocation::Preview> = None;
-    let mut last_folder = browser.initial_folder.clone();
     let mut git_discovery = crate::git_discovery::Controller::default();
     let mut status_monitor = crate::worktree_status::Monitor::default();
     let mut git_watch = crate::git_watch::Monitor::default();
@@ -10605,6 +10722,10 @@ pub async fn run_with_browser_settings(
     let outcome: Result<(), Box<dyn std::error::Error>> = async {
         loop {
             workspace_transfer::restore_if_closed(&mut browser, &mut view);
+            if let Some(path) = view.workspace.pending.take() {
+                workspace_modes::open(path, &mut browser, &mut view).await;
+                idle.wake();
+            }
             // A snapshot must never survive discovery, scope, or tree changes.
             view.folder_rows_snapshot = None;
             if view.activity_animation.set_palette(input_reader.activity_palette()) { idle.wake(); }
@@ -10645,6 +10766,9 @@ pub async fn run_with_browser_settings(
                 session_navigation::apply_swap(&mut browser, &mut view, *swap);
             }
             let received = view.single_stop.is_none() && workspace_transfer::receive(&mut browser, &mut view);
+            if received {
+                workspace_modes::receive_context(&mut view).await;
+            }
             if received && view.task_area() == pending.len() {
                 pending.push(None);
                 relink_task.push(None);
@@ -10746,42 +10870,6 @@ pub async fn run_with_browser_settings(
             }
             view.select_dialog_area(view.drawer_open);
             if input_monitor.poll(&mut browser, view.open_sessions.is_some()).await { idle.wake(); }
-            // The setup prompt belongs to the initial Folders view. If the user
-            // starts navigating before discovery finishes, do not interrupt a
-            // later return to the menu with the delayed startup prompt.
-            if !view.drawer_open || view.context() != 0 || view.terminals.borrow().active.is_some() {
-                project_startup_folder = None;
-            }
-            if view.workflow_modal().is_none() && view.dialog_owner().is_none()
-                && let Some(outcome) = project_startup_folder.as_ref()
-                    .and_then(|folder| browser.ownership.get(folder))
-                    .and_then(|ownership| ownership.outcome.as_ref())
-            {
-                project_startup_folder = None;
-                use crate::git_discovery::Outcome;
-                let prompt = match outcome {
-                    Outcome::Repository { repository, root: Some(root) } => startup_project_prompt(
-                        crate::project::Checkout {
-                            root: root.clone(),
-                            common_dir: repository.common_dir.clone(),
-                        },
-                        browser.state_path.as_deref(),
-                    ),
-                    Outcome::Unavailable(error) => Err(error.clone()),
-                    _ => Ok(None),
-                };
-                match prompt {
-                    Ok(Some(dialog)) => {
-                        view.error_dialog = Some(dialog);
-                        idle.wake();
-                    }
-                    Err(error) if view.message.is_none() => {
-                        view.message = Some(format!("Project setup: {error}"));
-                        idle.wake();
-                    }
-                    _ => (),
-                }
-            }
             let mut session_metadata_changed = false;
             for _ in 0..100 {
                 match discovery.rx.try_recv() {
@@ -10859,7 +10947,7 @@ pub async fn run_with_browser_settings(
             let search_active = (view.editing || view.workspace_search_visible()) && browser.deep_search && !view.search_query.trim().is_empty();
             let search_folder = workspace_folder(&browser, &view);
             let search_group = browser.folder.clone();
-            let scope = if view.workspace_search_visible() { workspace_search_scope(&search_group, search_folder.as_deref()) } else { crate::search::Scope::BrowserFocus };
+            let scope = if view.workspace_search_visible() { workspace_search_scope(&view, &search_group, search_folder.as_deref()) } else { crate::search::Scope::BrowserFocus };
             if content_search.tick_scoped(&mut browser, search_active, scope) {
                 if view.editing && view.search_selected.is_none() {
                     view.search_selected = search_rows(&browser, &view).first().map(|s| s.key.clone());
@@ -10953,9 +11041,11 @@ pub async fn run_with_browser_settings(
                 let mut candidates = Vec::new();
                 candidates.extend(terminal_folder.iter().cloned());
                 if let FolderFilter::Path(path) = &browser.folder { candidates.push(path.clone()); }
-                candidates.extend(project_startup_folder.iter().cloned());
                 candidates.extend(browser.folder_tree().iter().filter_map(|r| match &r.filter { FolderFilter::Path(p) => Some(p.clone()), _ => None }));
                 candidates.extend(browser.terminal_folders().cloned());
+                if let Some(workspace) = &view.workspace.active {
+                    candidates.push(workspace.selected_path.clone());
+                }
                 candidates.extend(browser.catalog().iter().filter_map(|s| s.cwd.clone()));
                 candidates.extend(browser.unsaved_live_sessions().filter_map(|s| s.cwd.clone()));
                 candidates.extend(browser.repositories.values().flat_map(|r| r.worktrees.iter().map(|w| w.path.clone())));
@@ -10971,14 +11061,13 @@ pub async fn run_with_browser_settings(
                 track_startup_wait(&trace, &mut git_discovery_wait, "git_discovery_wait", git_discovery.pending());
             }
             let git_preview = trace.span("ui_git_preview_poll");
-            let context = selected_git_context(&browser);
-            let pending_context = match &browser.folder {
-                FolderFilter::Path(path) => browser.ownership.get(path).is_none_or(|record| record.outcome.is_none() && record.previous.is_none()),
-                _ => false,
-            };
-            let target = selected_git_repository(&browser).cloned();
+            let selected_folder = view.workspace.active.as_ref().map(|workspace| workspace.selected_path.clone());
+            let context = selected_folder.as_deref().and_then(|path| git_context_at(&browser, path));
+            let pending_context = selected_folder.as_deref().is_some_and(|path| {
+                browser.ownership.get(path).is_none_or(|record| record.outcome.is_none() && record.previous.is_none())
+            });
+            let target = view.workspace.active.as_ref().and_then(crate::workspace::Workspace::common_dir).map(Path::to_owned);
             let checkout = match context { Some(crate::git_discovery::Outcome::Repository { root, .. }) => root.clone(), _ => None };
-            let selected_folder = match &browser.folder { FolderFilter::Path(path) => Some(path.clone()), _ => None };
             let root_selected = selected_folder != history_folder && checkout.is_some() && selected_folder == checkout;
             if !pending_context {
                 if selected_folder != history_folder || view.folder_navigation.pending() {
@@ -11283,8 +11372,8 @@ pub async fn run_with_browser_settings(
                 }
                 refresh_recovery(relocation_state.as_deref(), &mut view);
             }
-            if let FolderFilter::Path(path) = &browser.folder {
-                last_folder = Some(path.clone());
+            if let Some(workspace) = &view.workspace.active {
+                last_folder = Some(workspace.selected_path.clone());
             }
             if !browser.loading() {
                 if let Some((path,selected))=folder_relocated.take(){
@@ -11542,7 +11631,7 @@ pub async fn run_with_browser_settings(
                         continue;
                     }
                     if !forward_released_key && let Event::Key(key) = &incoming
-                        && view.workspace_mode_key(&browser, *key)
+                        && view.workspace_mode_key(&mut browser, *key)
                     {
                         continue;
                     }
@@ -11577,7 +11666,8 @@ pub async fn run_with_browser_settings(
                     }
                     if view.terminal_focused() && matches!(&incoming, Event::Key(key) if key.code == KeyCode::Char('b') && key.modifiers == KeyModifiers::CONTROL) {
                         if matches!(&incoming, Event::Key(key) if key.kind == KeyEventKind::Press) {
-                            view.focus_search_results();
+                            view.select_workspace_mode(&mut browser, 1);
+                            view.search_control = 4;
                         }
                         continue;
                     }
@@ -11640,10 +11730,12 @@ pub async fn run_with_browser_settings(
                 };
                     let task_area = view.task_area();
                     match action {
-                        Action::OpenSessionRelease => {
-                            let result = release_targets(&browser, &view).and_then(|targets| {
+                        Action::OpenSessionRelease | Action::OpenFolderSessionsRelease => {
+                            let folder = action == Action::OpenFolderSessionsRelease;
+                            let targets = if folder { folder_release_targets(&browser, &view) } else { release_targets(&browser, &view) };
+                            let result = targets.and_then(|targets| {
                                 let state = coordination_state_dir(&browser).ok_or("Persistent state is required to stop a session.")?.to_owned();
-                                if view.open_sessions.is_none() && view.context() == 0 && view.folder_child(&browser).is_none() {
+                                if folder {
                                     view.session_release = Some(crate::session_release_ui::Modal::new(state, targets, true));
                                 } else {
                                     let target = targets.into_iter().next().ok_or("Select an open session first.")?;
@@ -11855,6 +11947,9 @@ pub async fn run_with_browser_settings(
                                 view.session_recovery.as_ref()
                                     .ok_or_else(|| "Session recovery is no longer open.".to_owned())
                                     .and_then(|picker| picker.relink_session(&browser))
+                            } else if let Some(key) = view.relink_selection.take() {
+                                browser.saved_session(&key).ok_or_else(|| "The conversation is no longer available.".into())
+                                    .and_then(|session| relink_blocker(&browser, &session).map_or(Ok(session), Err))
                             } else {
                                 relink_session(&browser, &view)
                             };
@@ -11993,7 +12088,7 @@ pub async fn run_with_browser_settings(
                             // Cancellation may interrupt an RPC frame. Reconnect rather than reuse it.
                             browser.invalidate_git(); discovery.refresh(&mut browser);
                         }
-                        Action::ConfirmStartupProject => confirm_startup_project(&mut view).await,
+                        Action::ConfirmStartupProject => confirm_startup_project(&mut browser, &mut view).await,
                         Action::DismissStartupProject => dismiss_startup_project(&browser, &mut view),
                         Action::CreateProject | Action::NewProjectSession => {
                             handle_project_action(action, &mut browser, &mut view).await;
@@ -12072,8 +12167,10 @@ pub async fn run_with_browser_settings(
                                     Ok(()) => {
                                         if view.new_session_dialog && browser.folder != FolderFilter::Path(path.clone()) {
                                             open_session_folder(&mut browser, &path);
-                                            last_folder = Some(path.clone());
-                                            save_folder(&mut browser, Some(&path), &mut view);
+                                            if view.workspace.active.is_none() {
+                                                last_folder = Some(path.clone());
+                                                save_folder(&mut browser, Some(&path), &mut view);
+                                            }
                                         }
                                         view.new_session_dialog = false;
                                         view.source_picker = None;
@@ -12979,6 +13076,7 @@ mod cleanup_tests {
             dialog_area: true,
             ..View::default()
         };
+        seed_workspace(&browser, &mut view);
         let folder = browser.folder.clone();
         assert_eq!(selected_commit(&browser, &view).unwrap().1, "head");
         press(&mut browser, &mut view, KeyCode::Down);
@@ -13849,8 +13947,6 @@ mod cleanup_tests {
             key(KeyCode::Char('x')),
             KeyEvent::new(KeyCode::Char('u'), KeyModifiers::SHIFT),
         ];
-        let mut folders = folder_view();
-        press(&mut browser, &mut folders, KeyCode::Down);
         let mut git = View {
             history,
             git_focus: true,
@@ -13862,17 +13958,12 @@ mod cleanup_tests {
             focus: 1,
             ..View::default()
         };
-        for (view, is_history) in [
-            (&mut folders, false),
-            (&mut git, false),
-            (&mut sessions, true),
-        ] {
+        for (view, is_history) in [(&mut git, false), (&mut sessions, true)] {
             browser.selected = Some(if is_history {
                 selected.clone()
             } else {
                 other.clone()
             });
-            let folders = view.context() == 0;
             for shortcut in &stop {
                 assert_eq!(
                     handle_key(&mut browser, view, *shortcut),
@@ -13884,11 +13975,7 @@ mod cleanup_tests {
                 );
             }
             assert_eq!(
-                if folders {
-                    choose_action(&mut browser, view, Command::Info)
-                } else {
-                    handle_key(&mut browser, view, key(KeyCode::Char('i')))
-                },
+                handle_key(&mut browser, view, key(KeyCode::Char('i'))),
                 Action::Continue
             );
             assert_eq!(view.info.as_ref().unwrap().session.key, selected);
@@ -13905,16 +13992,14 @@ mod cleanup_tests {
                 }
             );
             let entries = menu_entries(&browser, view);
+            assert!(
+                entries
+                    .iter()
+                    .any(|e| e.command == Command::Info && e.shortcut == "i")
+            );
             assert!(entries.iter().any(
-                |e| e.command == Command::Info && e.shortcut == if folders { "" } else { "i" }
+                |e| e.command == Command::ReleaseSession && e.shortcut == STOP_SESSION_SHORTCUT
             ));
-            assert!(entries.iter().any(|e| e.command == Command::ReleaseSession
-                && e.shortcut
-                    == if folders {
-                        "Del"
-                    } else {
-                        STOP_SESSION_SHORTCUT
-                    }));
             assert_eq!(
                 entries
                     .iter()
@@ -14060,14 +14145,9 @@ mod cleanup_tests {
                     title, status: row_status, depth, ..
                 } if title == &annotations[0].session.title
                     && *row_status == status && *depth == rows[linked].depth() + 1));
-                view.select_folder_row(&mut browser, &rows[linked + 1]);
-                assert_eq!(view.folder_selection(&browser, &rows), Some(linked + 1));
-                if !saved {
-                    assert_eq!(enter(&mut browser, &mut view), Action::Continue);
-                    assert!(view.folder_child(&browser).is_none());
-                    assert_eq!(browser.folder, FolderFilter::Path("/worktree".into()));
-                    assert_eq!(view.context(), 0);
-                }
+                view.select_folder_row(&mut browser, &rows[linked]);
+                assert_eq!(view.folder_selection(&browser, &rows), Some(linked));
+                assert!(view.folder_child(&browser).is_none());
             }
             assert_eq!(
                 browser.all().iter().any(|s| s.key == conversation.key),
@@ -14100,8 +14180,7 @@ mod cleanup_tests {
         let parent = FolderFilter::Path("/repo".into());
         let linked = FolderFilter::Path("/worktree".into());
         browser.select_folder(parent.clone());
-        press(&mut browser, &mut view, KeyCode::Down);
-        assert!(view.folder_child(&browser).is_some());
+        assert!(view.folder_child(&browser).is_none());
         let jump = |browser: &mut Browser, view: &mut View, code| {
             handle_key(browser, view, KeyEvent::new(code, KeyModifiers::CONTROL));
         };
@@ -14137,167 +14216,39 @@ mod cleanup_tests {
     }
 
     #[tokio::test]
-    async fn folder_navigation_visits_main_worktree_conversations_and_targets_exact_session() {
-        use crate::browser::Update;
+    async fn folder_navigation_skips_conversation_rows_in_both_directions() {
         use crate::git_sessions::tests::{add_session, fixture};
-
         let (mut browser, _) = fixture().await;
-        browser.specs[0] = crate::browser::SourceSpec::Codex {
-            binary: "codex".into(),
-            source: crate::config::SourceConfig {
-                id: crate::domain::SourceId("test".into()),
-                home: "/codex".into(),
-            },
-        };
-        browser.state_path = Some("/state".into());
         browser.open_folder("/repo".into());
         browser.toggle_folder_focus();
-        let keys: Vec<_> = ["a", "b", "c", "d", "e"]
-            .into_iter()
-            .map(|name| {
-                add_session(
-                    &mut browser,
-                    name,
-                    "/repo/src",
-                    "/repo",
-                    "/repo/.git",
-                    RuntimeStatus::Idle,
-                    1,
-                )
-            })
-            .collect();
-        let mut view = folder_view();
-        let linked = FolderFilter::Path("/worktree".into());
-        let parent = FolderFilter::Path("/repo".into());
-        browser.select_folder(linked.clone());
-        for key in keys.iter().rev() {
-            handle_key(
+        for name in ["a", "b", "c"] {
+            add_session(
                 &mut browser,
-                &mut view,
-                KeyEvent::new_with_kind(KeyCode::Up, KeyModifiers::NONE, KeyEventKind::Repeat),
-            );
-            assert_eq!(browser.folder, parent);
-            assert_eq!(
-                view.folder_child(&browser),
-                Some(&FolderChild::Conversation(key.clone()))
+                name,
+                "/repo/src",
+                "/repo",
+                "/repo/.git",
+                RuntimeStatus::Idle,
+                1,
             );
         }
+        let mut view = folder_view();
+        assert!(
+            view.folder_rows(&browser)
+                .iter()
+                .any(|row| matches!(row, FolderPaneRow::Conversation { .. }))
+        );
+        browser.select_folder(FolderFilter::Path("/worktree".into()));
         press(&mut browser, &mut view, KeyCode::Up);
-        assert_eq!(browser.folder, parent);
+        assert_eq!(browser.folder, FolderFilter::Path("/repo".into()));
         assert!(view.folder_child(&browser).is_none());
         press(&mut browser, &mut view, KeyCode::Down);
-        press(&mut browser, &mut view, KeyCode::Down);
-        let selected = &keys[1];
-        let expanded = browser.expanded.clone();
-        press(&mut browser, &mut view, KeyCode::Left);
-        assert_eq!(browser.folder, parent);
-        assert_eq!(browser.expanded, expanded);
+        assert_eq!(browser.folder, FolderFilter::Path("/worktree".into()));
         assert!(view.folder_child(&browser).is_none());
-        press(&mut browser, &mut view, KeyCode::Down);
-        press(&mut browser, &mut view, KeyCode::Down);
-        view.toggle_drawer();
-        view.toggle_drawer();
-
-        let mut statuses = browser.sources[0].live.clone();
-        statuses.insert(selected.clone(), RuntimeStatus::Running);
-        let update = |browser: &mut Browser, statuses| {
-            browser.apply(Update::Live {
-                poll_started: std::time::Instant::now(),
-                folders: Default::default(),
-                generation: browser.generation,
-                source: 0,
-                titles: [(selected.clone(), "Renamed session".into())].into(),
-                statuses,
-                sessions: Default::default(),
-                unsaved: Default::default(),
-                error: None,
-            });
-        };
-        let previous = view.folder_selection(&browser, &view.folder_rows(&browser));
-        statuses.insert(keys[0].clone(), RuntimeStatus::Unloaded);
-        update(&mut browser, statuses.clone());
-        assert_eq!(
-            view.folder_child(&browser),
-            Some(&FolderChild::Conversation(selected.clone()))
-        );
-        assert!(view.folder_selection(&browser, &view.folder_rows(&browser)) < previous);
-        statuses.insert(keys[0].clone(), RuntimeStatus::Idle);
-        update(&mut browser, statuses.clone());
-        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 4)).unwrap();
-        terminal
-            .draw(|frame| draw_pane(frame, frame.area(), 0, &browser, &view))
-            .unwrap();
-        let highlight = terminal
-            .backend()
-            .buffer()
-            .content
-            .chunks_exact(80)
-            .find(|row| row[1].symbol() == ">")
-            .unwrap();
-        assert!(
-            highlight
-                .iter()
-                .map(|cell| cell.symbol())
-                .collect::<String>()
-                .contains("Renamed session")
-        );
-
-        assert_eq!(
-            release_targets(&browser, &view).unwrap()[0].session.key,
-            *selected
-        );
-        assert_eq!(
-            execute_command(Command::MoveFolder, &mut browser, &mut view),
-            Action::Continue
-        );
-        assert_eq!(
-            execute_command(Command::DiscardWorktree, &mut browser, &mut view),
-            Action::Continue
-        );
-        assert!(
-            menu_entries(&browser, &view)
-                .iter()
-                .any(|entry| entry.command == Command::OpenFolderSession)
-        );
-        press(&mut browser, &mut view, KeyCode::Right);
-        assert_eq!(view.context(), 1);
-        assert_eq!(browser.selected.as_ref(), Some(selected));
-        assert_eq!(browser.folder, FolderFilter::Path("/repo/src".into()));
-        assert!(view.terminals.borrow().active.is_none());
-        handle_key(
-            &mut browser,
-            &mut view,
-            KeyEvent::new(KeyCode::Left, KeyModifiers::ALT),
-        );
-        assert_eq!(view.context(), 0);
-        assert_eq!(browser.folder, parent);
-        assert!(view.folder_child(&browser).is_none());
-        press(&mut browser, &mut view, KeyCode::Down);
-        assert_eq!(enter(&mut browser, &mut view), Action::OpenRelink);
-        assert_eq!(browser.selected.as_ref(), Some(selected));
-
-        view.show_workspace_tab(0);
-        browser.select_folder(parent.clone());
-        press(&mut browser, &mut view, KeyCode::Down);
-        assert_eq!(
-            view.folder_child(&browser),
-            Some(&FolderChild::Conversation(selected.clone()))
-        );
-        statuses.insert(selected.clone(), RuntimeStatus::Unloaded);
-        update(&mut browser, statuses);
-        let rows = view.folder_rows(&browser);
-        assert!(matches!(
-            &rows[view.folder_selection(&browser, &rows).unwrap()],
-            FolderPaneRow::Folder(row) if row.filter == parent
-        ));
-        assert_eq!(
-            execute_command(Command::ReleaseSession, &mut browser, &mut view),
-            Action::Continue
-        );
     }
 
     #[test]
-    fn folder_terminal_release_targets_the_highlighted_session() {
+    fn sessions_terminal_release_targets_the_highlighted_session() {
         use crate::{browser::Update, domain::RuntimeStatus};
 
         let temp = tempfile::tempdir().unwrap();
@@ -14335,7 +14286,7 @@ mod cleanup_tests {
         });
         browser.open_folder(temp.path().into());
         browser.toggle_folder_focus();
-        let mut view = folder_view();
+        let mut view = selected_workspace_view(&browser, 1);
         for session in &sessions {
             view.terminals
                 .borrow_mut()
@@ -14353,6 +14304,7 @@ mod cleanup_tests {
         }
         view.sync_terminal_folders(&mut browser);
         press(&mut browser, &mut view, KeyCode::End);
+        view.search_selected = Some(sessions[1].key.clone());
         browser.selected = Some(sessions[0].key.clone());
         assert_eq!(
             release_targets(&browser, &view).unwrap()[0].session.key,
@@ -14362,17 +14314,16 @@ mod cleanup_tests {
         open_help(&browser, &mut view);
         view.help_query = "stop session".into();
         let entries = filtered_menu_entries(&browser, &view);
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].label, "Stop session");
-        view.help_selected = 0;
+        view.help_selected = entries
+            .iter()
+            .position(|entry| entry.label == "Stop session")
+            .unwrap();
         assert_eq!(enter(&mut browser, &mut view), Action::OpenSessionRelease);
         assert_eq!(
             handle_key(&mut browser, &mut view, KeyEvent::from(KeyCode::Delete)),
             Action::OpenSessionRelease,
         );
-        press(&mut browser, &mut view, KeyCode::Left);
-        assert_eq!(view.folder_child(&browser), None);
-        assert_eq!(release_targets(&browser, &view).unwrap().len(), 2);
+        assert_eq!(folder_release_targets(&browser, &view).unwrap().len(), 2);
         assert!(
             menu_entries(&browser, &view)
                 .iter()
@@ -14540,7 +14491,7 @@ mod cleanup_tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect::<String>();
-        assert!(screen.contains("Folder search · New session in /tmp"));
+        assert!(screen.contains("New session in /tmp"));
         assert!(screen.contains("Session 0"));
 
         assert_eq!(
@@ -14984,34 +14935,34 @@ mod cleanup_tests {
     }
 
     #[test]
-    fn folder_new_session_action_ignores_session_count() {
+    fn sessions_new_session_action_ignores_session_count() {
         for count in 0..=2 {
             let mut browser = entry_fixture(count, 1);
-            let mut view = folder_view();
+            let mut view = selected_workspace_view(&browser, 1);
             let entry = menu_entries(&browser, &view)
                 .into_iter()
                 .find(|entry| entry.command == Command::Create)
                 .unwrap();
-            assert!(entry.shortcut.is_empty());
+            assert!(entry.shortcut.contains('n'));
             assert_eq!(entry.label, "Create new session");
             assert_eq!(
                 choose_action(&mut browser, &mut view, Command::Create),
                 Action::Continue
             );
-            assert_eq!(view.context(), 0);
+            assert_eq!(view.context(), 1);
             assert!(view.drawer_open);
             assert!(view.dialog_area);
             assert_eq!(view.source_control, 2);
             assert!(view.new_session_dialog);
             assert_eq!(enter(&mut browser, &mut view), Action::CreateNew(0));
-            assert_eq!(view.context(), 0);
+            assert_eq!(view.context(), 1);
         }
     }
 
     #[test]
-    fn folder_new_session_selects_source_and_cancels() {
+    fn sessions_new_session_selects_source_and_cancels() {
         let mut browser = entry_fixture(2, 2);
-        let mut view = folder_view();
+        let mut view = selected_workspace_view(&browser, 1);
         choose_action(&mut browser, &mut view, Command::Create);
         assert_eq!(view.source_picker, Some(0));
         assert!(view.drawer_open);
@@ -15031,7 +14982,7 @@ mod cleanup_tests {
         );
         assert!(view.source_picker.is_none());
         assert!(view.drawer_open);
-        assert_eq!(view.context(), 0);
+        assert_eq!(view.context(), 1);
     }
 
     #[test]
@@ -15041,7 +14992,7 @@ mod cleanup_tests {
         std::fs::create_dir(&child).unwrap();
         let mut browser = entry_fixture(1, 1);
         browser.open_folder(root.path().to_owned());
-        let mut view = folder_view();
+        let mut view = selected_workspace_view(&browser, 1);
         choose_action(&mut browser, &mut view, Command::Create);
         assert_eq!(view.creation_folder.as_deref(), Some(root.path()));
         press(&mut browser, &mut view, KeyCode::Tab);
@@ -15089,7 +15040,7 @@ mod cleanup_tests {
             assert!(
                 menu_entries(&browser, &view)
                     .iter()
-                    .any(|entry| entry.command == Command::Create)
+                    .all(|entry| entry.command != Command::Create)
             );
             assert_eq!(
                 execute_command(Command::Create, &mut browser, &mut view),
@@ -15103,12 +15054,12 @@ mod cleanup_tests {
     }
 
     #[test]
-    fn folder_entry_preserves_scope_until_a_session_opens() {
+    fn git_worktree_location_entry_preserves_scope_until_a_session_opens() {
         for count in 0..=2 {
             let mut browser = entry_fixture(count, 1);
             browser.query = "does not match".into();
             let mut view = folder_view();
-            let action = enter(&mut browser, &mut view);
+            let action = enter_folder(&mut browser, &mut view);
             assert_eq!(
                 action,
                 match count {
@@ -15133,7 +15084,7 @@ mod cleanup_tests {
     }
 
     #[test]
-    fn folder_entry_waits_for_complete_inventory() {
+    fn git_worktree_location_entry_waits_for_complete_inventory() {
         for count in 0..=1 {
             for mode in 0..3 {
                 let mut browser = entry_fixture(count, 1);
@@ -15143,7 +15094,7 @@ mod cleanup_tests {
                     _ => browser.sources[0].warnings.push("incomplete".into()),
                 }
                 let mut view = folder_view();
-                assert_eq!(enter(&mut browser, &mut view), Action::Continue);
+                assert_eq!(enter_folder(&mut browser, &mut view), Action::Continue);
                 assert_eq!(view.focus, 1);
                 assert!(view.drawer_open && view.context() == 1);
                 assert!(view.source_picker.is_none());
@@ -15164,14 +15115,14 @@ mod cleanup_tests {
     }
 
     #[test]
-    fn folder_entry_focuses_sessions_for_open_terminals_without_history() {
+    fn git_worktree_location_entry_focuses_sessions_for_open_terminals_without_history() {
         let temp = tempfile::tempdir().unwrap();
         let mut browser = entry_fixture(0, 1);
         browser.open_folder(temp.path().to_owned());
         let mut view = folder_view();
         let first = launch_folder_terminal(&view, temp.path(), "First terminal");
         let second = launch_folder_terminal(&view, temp.path(), "Second terminal");
-        assert_eq!(enter(&mut browser, &mut view), Action::Continue);
+        assert_eq!(enter_folder(&mut browser, &mut view), Action::Continue);
         assert!(view.drawer_open && view.context() == 1);
         assert_eq!(view.focus, 1);
         assert!(view.terminals.borrow().active.is_some());
@@ -15239,18 +15190,20 @@ mod cleanup_tests {
     }
 
     #[test]
-    fn folder_entry_preserves_creation_intent_through_source_picker() {
+    fn git_worktree_location_entry_preserves_creation_intent_through_source_picker() {
         let mut browser = entry_fixture(0, 2);
         let mut view = folder_view();
-        assert_eq!(enter(&mut browser, &mut view), Action::Continue);
+        assert_eq!(enter_folder(&mut browser, &mut view), Action::Continue);
         assert_eq!(view.source_picker, Some(0));
         press(&mut browser, &mut view, KeyCode::Down);
         assert_eq!(enter(&mut browser, &mut view), Action::CreateNew(1));
 
         view.focus = 0;
-        enter(&mut browser, &mut view);
+        enter_folder(&mut browser, &mut view);
         press(&mut browser, &mut view, KeyCode::Esc);
         assert!(view.source_picker.is_none());
+        seed_workspace(&browser, &mut view);
+        view.show_workspace_tab(1);
         assert_eq!(
             execute_command(Command::Create, &mut browser, &mut view),
             Action::Continue
@@ -15264,7 +15217,7 @@ mod cleanup_tests {
     }
 
     #[test]
-    fn folder_entry_respects_archives_aggregate_rows_and_repeat() {
+    fn git_worktree_location_entry_respects_archives_aggregate_rows_and_repeat() {
         let mut browser = entry_fixture(1, 1);
         let mut session = browser.all().remove(0);
         session.archived = true;
@@ -15281,13 +15234,13 @@ mod cleanup_tests {
             error: None,
         });
         let mut view = folder_view();
-        assert_eq!(enter(&mut browser, &mut view), Action::CreateNew(0));
+        assert_eq!(enter_folder(&mut browser, &mut view), Action::CreateNew(0));
         browser.include_archived = true;
         view = folder_view();
-        assert_eq!(enter(&mut browser, &mut view), Action::CreateNew(0));
+        assert_eq!(enter_folder(&mut browser, &mut view), Action::CreateNew(0));
         browser.folder = FolderFilter::All;
         view = folder_view();
-        assert_eq!(enter(&mut browser, &mut view), Action::Continue);
+        assert_eq!(enter_folder(&mut browser, &mut view), Action::Continue);
         browser.open_folder("/tmp".into());
         view = folder_view();
         assert_eq!(
@@ -15302,11 +15255,13 @@ mod cleanup_tests {
     }
 
     async fn fixture_project_prompt(browser: &Browser) -> Option<crate::error_dialog::ErrorDialog> {
-        let checkout = crate::project::Checkout::resolve(browser.launch_folder.as_deref().unwrap())
+        let setup = crate::workspace::Workspace::resolve(browser.launch_folder.as_deref().unwrap())
             .await
             .unwrap()
+            .unwrap()
+            .setup_target()
             .unwrap();
-        startup_project_prompt(checkout, browser.state_path.as_deref()).unwrap()
+        startup_project_prompt(setup, browser.state_path.as_deref()).unwrap()
     }
 
     #[tokio::test]
@@ -15338,13 +15293,13 @@ mod cleanup_tests {
             handle_area_key(&mut browser, &mut view, key(KeyCode::Enter)),
             Action::ConfirmStartupProject
         );
-        confirm_startup_project(&mut view).await;
+        confirm_startup_project(&mut browser, &mut view).await;
         assert!(marker.is_file());
         assert!(fixture_project_prompt(&browser).await.is_none());
     }
 
     #[tokio::test]
-    async fn folder_project_menu_creates_marker_and_launches_in_selected_worktree() {
+    async fn workspace_project_menu_creates_marker_and_launches_in_selected_worktree() {
         use crate::git_discovery::{Outcome, Ownership};
         use crate::project::tests::git_fixture;
 
@@ -15387,16 +15342,19 @@ mod cleanup_tests {
                 previous: None,
             },
         );
-        let mut view = folder_view();
+        let mut view = selected_workspace_view(&browser, 1);
+        view.workspace.active = crate::workspace::Workspace::resolve(&folder.join("nested"))
+            .await
+            .unwrap();
         assert!(
             menu_entries(&browser, &view)
                 .iter()
                 .any(|entry| entry.command == Command::CreateProject)
         );
-        view.git_focus = true;
+        view.show_workspace_tab(2);
         let entries = menu_entries(&browser, &view);
         assert!(
-            !entries
+            entries
                 .iter()
                 .any(|entry| entry.command == Command::CreateProject)
         );
@@ -15405,7 +15363,7 @@ mod cleanup_tests {
                 .iter()
                 .any(|entry| entry.command == Command::NewProjectSession)
         );
-        view.git_focus = false;
+        view.show_workspace_tab(1);
 
         browser.launch_folder = Some(folder.join("nested"));
         let state = temp.path().join("state/browser-state.json");
@@ -15418,7 +15376,7 @@ mod cleanup_tests {
                 .as_ref()
                 .unwrap()
                 .report()
-                .contains("from Folders")
+                .contains("linked worktrees")
         );
         let startup_key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         handle_area_key(&mut browser, &mut view, startup_key(KeyCode::BackTab));
@@ -15846,18 +15804,8 @@ mod cleanup_tests {
             ),
             Action::OpenRelink
         ));
-        assert_eq!(view.context(), 1);
-        assert!(view.drawer_open && view.workspace_sessions);
-        assert_eq!(browser.folder, FolderFilter::Path("/worktree/src".into()));
-        assert_eq!(browser.selected, Some(key));
-        assert!(browser.query.is_empty());
-        assert!(browser.expanded.contains(std::path::Path::new("/repo")));
-        assert!(
-            browser
-                .folder_rows()
-                .iter()
-                .any(|r| r.filter == browser.folder)
-        );
+        assert_eq!(view.context(), 2);
+        assert_eq!(view.relink_selection.as_ref(), Some(&key));
     }
 
     #[tokio::test]
@@ -16847,38 +16795,22 @@ mod cleanup_tests {
     }
 
     #[tokio::test]
-    async fn right_focuses_sessions_from_aggregate_folder_or_git() {
+    async fn right_keeps_the_chooser_and_can_leave_git_for_sessions() {
         let (mut browser, mut view) = navigation_fixture(&["selected-oid"]).await;
         browser.select_folder(FolderFilter::Unlinked);
-        let key = KeyEvent::new(KeyCode::Right, KeyModifiers::NONE);
-        for git in [false, true] {
-            if !view.drawer_open {
-                view.toggle_drawer();
-            }
-            view.drawer_git = git;
-            view.normalize_focus();
-            let folder = browser.folder.clone();
-            let selected = browser.selected.clone();
-            let expanded = browser.expanded.clone();
-            view.editing = true;
-            handle_key(&mut browser, &mut view, key);
-            assert!(view.drawer_open);
-            view.editing = false;
-            for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
-                handle_key(&mut browser, &mut view, KeyEvent { kind, ..key });
-                assert!(view.drawer_open);
-            }
-            handle_key(&mut browser, &mut view, key);
-            assert!(view.drawer_open && view.context() == 1);
-            assert!(!view.terminal_focused());
-            assert_eq!(browser.folder, folder);
-            assert_eq!(browser.selected, selected);
-            assert_eq!(browser.expanded, expanded);
-        }
+        view.show_workspace_tab(0);
+        press(&mut browser, &mut view, KeyCode::Right);
+        assert!(view.chooser_open());
+        assert_eq!(browser.folder, FolderFilter::Unlinked);
+        browser.open_folder("/repo".into());
+        seed_workspace(&browser, &mut view);
+        view.show_workspace_tab(2);
+        press(&mut browser, &mut view, KeyCode::Right);
+        assert_eq!(view.context(), 1);
     }
 
     #[test]
-    fn right_expands_before_focusing_sessions() {
+    fn right_expands_folders_without_opening_sessions() {
         for width in [160, 80] {
             let mut browser = entry_fixture(2, 1);
             let folder = FolderFilter::Path("/tmp".into());
@@ -16915,7 +16847,7 @@ mod cleanup_tests {
             press(&mut browser, &mut view, KeyCode::Up);
             assert_still_on_folder(&browser);
             press(&mut browser, &mut view, KeyCode::Right);
-            assert_eq!(view.context(), 1);
+            assert_eq!(view.context(), 0);
             assert!(view.drawer_visible());
             assert_still_on_folder(&browser);
         }
@@ -17035,8 +16967,8 @@ mod cleanup_tests {
         assert_eq!(browser.folder, FolderFilter::Path("/project".into()));
         let expanded = browser.expanded.clone();
         handle_key(&mut browser, &mut view, key(KeyCode::Enter));
-        assert_eq!(view.focus, 1);
-        assert!(view.drawer_open && view.context() == 1);
+        assert!(view.chooser_open());
+        assert_eq!(view.workspace.pending.take(), Some("/project".into()));
         assert_eq!(browser.expanded, expanded);
         assert_eq!(
             handle_key(
@@ -17046,28 +16978,8 @@ mod cleanup_tests {
             ),
             Action::Continue
         );
-        assert_eq!(
-            handle_key(&mut browser, &mut view, key(KeyCode::Char('m'))),
-            Action::OpenRelink
-        );
-        assert_eq!(
-            handle_key(&mut browser, &mut view, key(KeyCode::Char('r'))),
-            Action::Refresh
-        );
-        for code in [KeyCode::Right, KeyCode::Char('h'), KeyCode::Char('l')] {
-            assert_eq!(
-                handle_key(&mut browser, &mut view, key(code)),
-                Action::Continue
-            );
-            assert_eq!(view.focus, 1);
-        }
-        for code in [KeyCode::Esc, KeyCode::Backspace] {
-            view.focus = 1;
-            handle_key(&mut browser, &mut view, key(code));
-            assert_eq!(view.focus, 1);
-            assert_eq!(browser.folder, FolderFilter::Path("/project".into()));
-            assert_eq!(browser.expanded, expanded);
-        }
+        assert!(view.workspace.pending.is_none());
+        assert_eq!(browser.folder, FolderFilter::Path("/project".into()));
     }
 
     #[test]
@@ -17089,7 +17001,11 @@ mod cleanup_tests {
             },
             root: Some(path.clone()),
         };
-        let mut view = folder_view();
+        let mut view = selected_workspace_view(&browser, 1);
+        view.workspace.active = Some(crate::workspace::Workspace::for_test(
+            path.clone(),
+            Some(path.join(".git")),
+        ));
         for (outcome, stale, available) in [
             (None, false, false),
             (Some(Outcome::NotRepository), false, false),
@@ -17114,11 +17030,7 @@ mod cleanup_tests {
             );
             if !available {
                 view.message = Some("unchanged".into());
-                handle_key(
-                    &mut browser,
-                    &mut view,
-                    KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE),
-                );
+                execute_command(Command::CreateWorktree, &mut browser, &mut view);
                 assert!(view.worktree_create.is_none());
                 assert_eq!(view.message.as_deref(), Some("unchanged"));
             }
@@ -17276,6 +17188,7 @@ mod cleanup_tests {
     async fn drawer_background_preserves_focus_and_respects_dialogs() {
         let mut browser = Browser::new(vec![]);
         let mut view = folder_view();
+        seed_workspace(&browser, &mut view);
         view.terminals.borrow_mut().active = Some(1);
         let key = KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL);
         handle_key(&mut browser, &mut view, key);
@@ -17389,6 +17302,7 @@ mod cleanup_tests {
         let mut browser = Browser::new(vec![]);
         select_git_fixture(&mut browser, "/synthetic/repo");
         let mut view = folder_view();
+        seed_workspace(&browser, &mut view);
         view.history
             .tick(Some("/synthetic/repo".into()), 0, false, 1)
             .await;
@@ -17412,6 +17326,7 @@ mod cleanup_tests {
     fn workspace_controls_cycle_and_restore_without_changing_tabs() {
         let mut browser = Browser::new(vec![]);
         let mut view = View::default();
+        seed_workspace(&browser, &mut view);
         view.show_workspace_tab(0);
         press(&mut browser, &mut view, KeyCode::Tab);
         assert_eq!(view.context(), 0);
@@ -17436,7 +17351,7 @@ mod cleanup_tests {
         assert!(!view.workspace_actions_focused());
         press(&mut browser, &mut view, KeyCode::BackTab);
         assert!(view.workspace_actions_focused());
-        view.show_workspace_tab(1); // same entry point as a tab click
+        view.select_workspace_mode(&mut browser, 1); // same entry point as a tab click
         assert_eq!(view.search_query, "x");
         assert_eq!(view.search_control, 0);
         execute_command(Command::BackgroundTerminal, &mut browser, &mut view);
@@ -17452,6 +17367,7 @@ mod cleanup_tests {
             .tick(Some("/synthetic/repo".into()), 0, false, 1)
             .await;
         select_git_fixture(&mut browser, "/synthetic/repo");
+        seed_workspace(&browser, &mut view);
         view.show_workspace_tab(2);
         view.git_zoomed = true;
         view.git_details_focused = true;
@@ -17481,35 +17397,16 @@ mod cleanup_tests {
                     .collect();
                 let tab_line = screen
                     .iter()
-                    .position(|line| line.contains("Search") && line.contains("Git"))
-                    .unwrap();
-                assert!(screen[tab_line].contains('▸'));
-                let labels: Vec<_> = screen[tab_line].chars().collect();
-                let start = labels
-                    .windows(6)
-                    .position(|w| w.iter().copied().eq("Search".chars()))
+                    .position(|line| {
+                        line.contains("Open Workspace")
+                            && line.contains("Sessions")
+                            && line.contains("Git")
+                    })
                     .unwrap();
                 assert_eq!(
-                    labels[start + 8..start + 13]
-                        .iter()
-                        .collect::<String>()
-                        .trim(),
-                    "Git"
-                );
-                assert_eq!(
-                    screen[tab_line - 1]
-                        .chars()
-                        .skip(start)
-                        .take(6)
-                        .any(|c| c == '2'),
-                    visible
-                );
-                assert_eq!(
-                    screen[tab_line - 1]
-                        .chars()
-                        .skip(start + 7)
-                        .take(6)
-                        .any(|c| c == '3'),
+                    screen[tab_line - 1].contains('1')
+                        && screen[tab_line - 1].contains('2')
+                        && screen[tab_line - 1].contains('3'),
                     visible
                 );
             }
@@ -17528,7 +17425,9 @@ mod cleanup_tests {
             native_id: "second-result".into(),
         };
         handle_key(&mut browser, &mut view, direct('3'));
-        assert!(view.terminal_focused());
+        assert!(view.chooser_open());
+        view.toggle_drawer();
+        seed_workspace(&browser, &mut view);
         for kind in [KeyEventKind::Release, KeyEventKind::Repeat] {
             handle_key(
                 &mut browser,
@@ -17563,7 +17462,7 @@ mod cleanup_tests {
         assert!(view.drawer_open && view.help);
         assert_eq!(view.context(), 1);
         for c in ['1', '2', '3'] {
-            assert!(!view.workspace_mode_key(&browser, direct(c)));
+            assert!(!view.workspace_mode_key(&mut browser, direct(c)));
         }
     }
 
@@ -17581,6 +17480,7 @@ mod cleanup_tests {
                 for (tab, digit) in keys.into_iter().enumerate() {
                     let mut view = View::default();
                     view.terminals.get_mut().active = Some(7);
+                    seed_workspace(&browser, &mut view);
                     if let Some(origin) = origin {
                         view.show_workspace_tab(origin);
                     }
@@ -17666,6 +17566,7 @@ mod cleanup_tests {
         let mut browser = Browser::new(vec![]);
         select_git_fixture(&mut browser, "/synthetic/repo");
         let mut view = View::default();
+        seed_workspace(&browser, &mut view);
         view.history
             .tick(Some("/synthetic/repo".into()), 0, false, 1)
             .await;
@@ -17824,6 +17725,7 @@ mod cleanup_tests {
             search_query: "main draft".into(),
             ..View::default()
         };
+        seed_workspace(&browser, &mut view);
         view.terminals.get_mut().active = Some(7);
         view.open_sessions = Some(OpenSessionPicker::default());
         view.toggle_drawer();
@@ -17853,7 +17755,6 @@ mod cleanup_tests {
         assert!(view.error_dialog.is_none());
         press(&mut browser, &mut view, KeyCode::Esc);
         assert!(view.drawer_open);
-        assert!(!view.editing);
         press(&mut browser, &mut view, KeyCode::Esc);
         assert_eq!(view.context(), 1);
         assert!(view.drawer_open);
@@ -17935,8 +17836,8 @@ mod cleanup_tests {
             let open = panel_layout(body, height, &view, &browser, true);
             let tree = open.folders.unwrap();
             assert_eq!(tree.width, body.width);
-            assert!(tree.height <= body.height / 2);
-            assert_eq!(open.sessions.unwrap().y, tree.bottom() + 1);
+            assert_eq!(tree.height, body.height);
+            assert!(open.sessions.is_none() && open.git.is_none());
             view.show_workspace_tab(1);
             let collapsed = panel_layout(body, height, &view, &browser, true);
             assert!(collapsed.folders.is_none());
@@ -17945,35 +17846,27 @@ mod cleanup_tests {
     }
 
     #[test]
-    fn shared_drawer_fits_folder_rows_up_to_the_previous_split() {
+    fn workspace_chooser_uses_the_entire_mode_content_area() {
         let browser = Browser::new(vec![]);
         let view = folder_view();
         let body = workspace_content(Rect::new(0, 0, 144, 40));
         let panels = panel_layout(body, 40, &view, &browser, true);
-        assert_eq!(
-            usize::from(panels.folders.unwrap().height),
-            view.folder_rows(&browser).len() + 2
-        );
-        assert!(panels.sessions.is_some() && panels.git.is_none());
+        assert_eq!(panels.folders, Some(body));
+        assert!(panels.sessions.is_none() && panels.git.is_none());
     }
 
-    #[test]
-    fn drawer_selection_focuses_sessions() {
+    #[tokio::test]
+    async fn confirming_workspace_opens_sessions_without_launching_a_session() {
         for count in 0..=2 {
             let mut browser = entry_fixture(count, 1);
-            let mut view = View::default();
-            view.toggle_drawer();
-            let action = enter(&mut browser, &mut view);
-            assert_eq!(
-                action,
-                match count {
-                    0 => Action::CreateNew(0),
-                    1 => Action::ResumeSelected,
-                    _ => Action::Continue,
-                }
-            );
-            assert!(view.drawer_open);
-            assert_eq!(view.context(), if count == 2 { 1 } else { 0 });
+            let mut view = folder_view();
+            assert_eq!(enter(&mut browser, &mut view), Action::Continue);
+            assert!(view.workspace.active.is_none());
+            let path = view.workspace.pending.take().expect("selected workspace");
+            workspace_modes::open(path, &mut browser, &mut view).await;
+            assert!(view.drawer_open && view.context() == 1);
+            assert!(view.resume_selection.is_none());
+            assert!(view.creation_folder.is_none());
         }
     }
 
@@ -18128,16 +18021,10 @@ mod cleanup_tests {
         let view = folder_view();
         let body = workspace_content(Rect::new(0, 0, 160, 24));
         let layout = |browser: &Browser| panel_layout(body, 24, &view, browser, false).folders;
-        assert_eq!(
-            layout(&browser).unwrap().height,
-            (view.folder_rows(&browser).len() as u16 + 2).min(body.height / 2)
-        );
+        assert_eq!(layout(&browser).unwrap().height, body.height);
         browser.expanded.clear();
         browser.folder = FolderFilter::Unlinked;
-        assert_eq!(
-            layout(&browser).unwrap().height,
-            (view.folder_rows(&browser).len() as u16 + 2).min(body.height / 2)
-        );
+        assert_eq!(layout(&browser).unwrap().height, body.height);
     }
 
     #[test]
@@ -18701,7 +18588,7 @@ mod action_discovery_tests {
     #[test]
     fn current_tab_actions_lead_shared_sections_and_select_first_available() {
         let browser = Browser::new(vec![]);
-        for (context, section) in [(0, "Folders"), (1, "Search"), (2, "Git")] {
+        for (context, section) in [(0, "Open Workspace"), (1, "Sessions"), (2, "Git")] {
             let mut view = View {
                 drawer_open: context != 1,
                 drawer_git: context == 2,
@@ -18855,15 +18742,15 @@ mod action_discovery_tests {
                 .draw(|frame| draw_help(frame, &browser, &view, &mut mouse::HitMap::default()))
                 .unwrap();
             let text = lines(&terminal).join("\n");
-            assert!(text.contains("Search") && text.contains("Global"));
+            assert!(text.contains("Sessions") && text.contains("Global"));
             assert!(
                 text.lines()
                     .any(|line| line.contains(" ───") && !line.contains("Actions & shortcuts"))
             );
             assert!(!text.contains("General"));
             for (query, heading, absent) in [
-                ("Global", "Global", "Search"),
-                ("information", "Search", "Global"),
+                ("Global", "Global", "Sessions"),
+                ("information", "Sessions", "Global"),
             ] {
                 view.help_query = query.into();
                 assert_eq!(filtered_menu_entries(&browser, &view).len(), 1);
@@ -18920,11 +18807,11 @@ mod action_discovery_tests {
             .unwrap();
         assert!(reopened[zoom].shortcut.is_empty());
         assert_eq!(reopened[zoom].label, "Zoom out of folder");
-        let create = reopened
-            .iter()
-            .position(|entry| entry.command == Command::Create)
-            .unwrap();
-        assert!(zoom < create);
+        assert!(
+            reopened
+                .iter()
+                .all(|entry| entry.command != Command::Create)
+        );
     }
 
     #[test]

@@ -43,6 +43,7 @@ struct Suspended {
 
 struct MenuState {
     dialogs: AreaDialogs,
+    workspace: workspace_modes::State,
     tab: usize,
     content: usize,
     keyboard: workspace_keyboard::State,
@@ -76,6 +77,7 @@ impl MenuState {
         view.swap_area_dialogs(&mut dialogs);
         Self {
             dialogs,
+            workspace: std::mem::take(&mut view.workspace),
             tab: view.context(),
             content: view.content_tab(),
             keyboard: std::mem::take(&mut view.workspace_keyboard),
@@ -104,6 +106,7 @@ impl MenuState {
         }
     }
     fn restore(mut self, browser: &mut Browser, view: &mut View) {
+        view.workspace = self.workspace;
         browser.deep_search = self.deep;
         browser.include_archived = self.archived;
         browser.folder = self.folder;
@@ -225,7 +228,7 @@ pub(super) fn receive(browser: &mut Browser, view: &mut View) -> bool {
     // An inactive menu can own a confirmation from an earlier visit. Put that
     // form aside too, so it cannot capture the incoming menu’s first keystroke.
     view.select_dialog_area(true);
-    let save_menu = was_open || view.workflow_modal().is_some();
+    let save_menu = was_open || view.workflow_modal().is_some() || view.workspace.active.is_some();
     let suspended = Suspended {
         menu: save_menu.then(|| MenuState::save(browser, view)),
         was_open,
@@ -237,6 +240,11 @@ pub(super) fn receive(browser: &mut Browser, view: &mut View) -> bool {
     };
     view.transferred_workspace.suspended.push(suspended);
     view.transferred_workspace.preview_covered = cover_preview;
+    view.workspace.handed_off = state
+        .selected_folder
+        .as_ref()
+        .map(OsPath::path)
+        .or_else(|| browser.session_folder(&state.selected).map(Path::to_owned));
     view.focus_search_results();
     browser.deep_search = state.deep_search;
     browser.include_archived = state.include_archived;
@@ -411,38 +419,20 @@ mod tests {
     }
 
     #[test]
-    fn activating_a_folder_with_one_session_transfers_the_folder_header() {
+    fn confirming_a_workspace_does_not_transfer_a_sole_session() {
         session_navigation::tests::paired_session(|browser, source, owner, _, _, _| {
             owner
                 .register_view(Some(test_adapter::ready_registration()))
                 .unwrap();
-            source.show_workspace_tab(2);
             source.show_workspace_tab(0);
-            handle_key(browser, source, KeyCode::Enter.into());
-            assert!(source.drawer_open);
-            assert_eq!(source.context(), 0);
-            let mut dest = View::default();
-            *dest.terminals.get_mut() = std::mem::take(owner);
-            let mut catalog = super::super::cleanup_tests::entry_fixture(1, 1);
-            dest.error_dialog = Some(crate::error_dialog::ErrorDialog::new(
-                "Destination",
-                "Pending confirmation",
-                String::new(),
-            ));
-            dest.terminals.get_mut().wake_display_poll();
-            dest.terminals.get_mut().poll();
-            assert!(receive(&mut catalog, &mut dest));
-            assert_eq!(dest.context(), 0);
-            assert!(dest.folder_navigation.selected_child.is_none());
-            assert_eq!(catalog.folder, browser.folder);
-            assert!(dest.workflow_modal().is_none());
-            handle_key(&mut catalog, &mut dest, KeyCode::Esc.into());
-            assert!(dest.drawer_open);
-            assert_eq!(dest.context(), 2);
-            handle_key(&mut catalog, &mut dest, KeyCode::Esc.into());
-            assert!(!dest.drawer_open);
-            assert!(matches!(dest.workflow_modal(), Some(Modal::Error(_))));
-            *owner = std::mem::take(dest.terminals.get_mut());
+            assert_eq!(
+                handle_key(browser, source, KeyCode::Enter.into()),
+                Action::Continue
+            );
+            assert!(source.workspace.pending.is_some());
+            owner.wake_display_poll();
+            owner.poll();
+            assert!(owner.pending_workspace_handoff().is_none());
         });
     }
 

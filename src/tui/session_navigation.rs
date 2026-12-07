@@ -1284,14 +1284,16 @@ pub(super) mod tests {
             assert_eq!(first.destination(id).unwrap(), DestinationLookup::Here);
 
             view.terminals.borrow_mut().background();
-            view.toggle_drawer();
+            super::super::seed_workspace(browser, view);
+            view.show_workspace_tab(1);
+            view.search_control = 4;
             assert_eq!(
                 super::super::handle_mapped_key(browser, view, enter),
                 Action::Continue
             );
             assert!(
                 view.session_jump_failure.is_some(),
-                "sole-session folder entry uses shared navigation"
+                "Sessions uses shared navigation"
             );
             assert!(view.drawer_open);
             handle_jump_failure(browser, view, KeyCode::Tab.into());

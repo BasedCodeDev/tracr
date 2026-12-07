@@ -133,7 +133,7 @@ impl View {
         false
     }
 
-    pub(super) fn workspace_mode_key(&mut self, browser: &Browser, key: KeyEvent) -> bool {
+    pub(super) fn workspace_mode_key(&mut self, browser: &mut Browser, key: KeyEvent) -> bool {
         let activity = matches!(self.workflow_modal(), Some(Modal::OpenSessions(_)));
         let Some(tab) = numbered_shortcut(key, self.drawer_open || activity) else {
             return false;
@@ -145,20 +145,21 @@ impl View {
         if !accepts_shortcut {
             return false;
         }
-        if key.kind == KeyEventKind::Press
-            && (tab != 2 || selected_git_repository(browser).is_some())
-        {
+        if key.kind == KeyEventKind::Press {
             if activity {
                 self.open_sessions = None;
             }
             if !self.drawer_open {
-                self.toggle_drawer();
-                // Reopening Workspace may restore a dialog that still owns input.
-                if !self.workspace_has_input() {
+                // Let a suspended workspace dialog keep ownership when reopening.
+                self.select_dialog_area(true);
+                let has_dialog = self.modal_open() || self.checkout_modal().is_some();
+                self.select_dialog_area(false);
+                if has_dialog {
+                    self.toggle_drawer();
                     return true;
                 }
             }
-            self.show_workspace_tab(tab);
+            self.select_workspace_mode(browser, tab);
             if tab == 0 {
                 self.workspace_keyboard.folder_actions = false;
             }

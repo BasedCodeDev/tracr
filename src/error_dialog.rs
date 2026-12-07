@@ -23,7 +23,7 @@ pub struct ErrorDialog {
     information: bool,
     follow_up: Option<&'static str>,
     pub(crate) retry_worktree_session: Option<(std::path::PathBuf, usize)>,
-    pub(crate) project_startup: Option<crate::project::Checkout>,
+    pub(crate) project_startup: Option<crate::workspace::ProjectSetup>,
     pub(crate) shared_transcript: Option<crate::project_transcripts::Record>,
     content: Option<crate::info_content::Information>,
     pub scroll: u16,
