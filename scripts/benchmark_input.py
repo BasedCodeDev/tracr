@@ -210,7 +210,7 @@ def browser(args, directory, env):
     command = [args.binary, str(folder), '--fixture', str(fixture)]
     window = BenchmarkWindow(command, env, args.size)
     try:
-        window.workspace_tab('Folders')
+        window.workspace_tab('Projects')
         window.send(b'\x1b[C')
         window.expect_focus('Search')
         window.expect(f'Bench session {args.folders:05d}')
@@ -343,7 +343,7 @@ def embedded(args, directory, env):
     ]
     window = BenchmarkWindow(command, env, args.size)
     try:
-        window.workspace_tab('Folders')
+        window.workspace_tab('Projects')
         window.expect('Task first')
         window.send(b'\x1b[C')
         window.expect_focus('Search')
@@ -487,7 +487,7 @@ def real_composer(args, directory):
         window = BenchmarkWindow(command, env, size)
         try:
             if mode == 'embedded':
-                window.workspace_tab('Folders')
+                window.workspace_tab('Projects')
                 window.expect('Create new session')
                 window.send(b'\x1b[C')
                 window.expect_focus('Search')

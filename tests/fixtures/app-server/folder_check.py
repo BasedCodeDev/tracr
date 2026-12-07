@@ -51,7 +51,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-folder-') as tmp:
         screen.output = output
         try:
             deadline = time.monotonic() + 20
-            markers = ('┏Sessions', 'DIRECTMATCH') if path == '.' else ('┏Open Workspace', 'Folder not found')
+            markers = ('┏Sessions', 'DIRECTMATCH') if path == '.' else ('┏Projects', 'Folder not found')
             while any(marker not in screen.text() for marker in markers):
                 assert child.poll() is None, screen.text()[-1500:]
                 assert time.monotonic() < deadline, screen.text()[-1500:]

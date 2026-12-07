@@ -53,10 +53,10 @@ with tempfile.TemporaryDirectory(prefix='tracr-inline-') as directory:
         terminal.expect_focus('Search')
         assert terminal.line(0, 0, 19) == 'FAKE CODING SESSION'
         terminal.wait(lambda: size()['columns'] == 100 and size()['rows'] == 29)
-        terminal.workspace_tab('Folders')
+        terminal.workspace_tab('Projects')
         terminal.send(b'\x1b')
         terminal.expect_focus('Sessions')
-        assert '┏Open Workspace' not in terminal.text()
+        assert '┏Projects' not in terminal.text()
         terminal.send(b'\x1b')
         terminal.wait(lambda: '╭ Workspace' not in terminal.text())
         terminal.send(f'\x1b[<0;{col};30M\x1b[<0;{col};30m'.encode())

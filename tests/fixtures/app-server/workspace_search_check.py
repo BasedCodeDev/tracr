@@ -67,15 +67,15 @@ with tempfile.TemporaryDirectory(prefix='tracr-workspace-') as directory:
     command = [binary, '--config', str(config), '--fixture', str(catalog)]
     t = Terminal(command, env, start_tab=None, size=(38, 180))
     try:
-        wait_screen(t, ('┏Open Workspace',), ('┏Git Worktrees', '┏Sessions', 'Create agent project?'))
+        wait_screen(t, ('┏Projects',), ('┏Git Worktrees', '┏Sessions', 'Create agent project?'))
         for unavailable in (b'\x1b[50;6u', b'\x1b[51;6u'):
             t.send(unavailable)
-            wait_screen(t, ('┏Open Workspace', 'Open a workspace first'), ('┏Sessions', 'Create agent project?'))
-        expect_recovery(t, 'Open Workspace')
+            wait_screen(t, ('┏Projects', 'Open a workspace first'), ('┏Sessions', 'Create agent project?'))
+        expect_recovery(t, 'Projects')
 
         # Filtering matches the root directory name case-insensitively.
         t.send(b'Qjn')
-        wait_screen(t, ('Open Workspace · Filter: Qjn', '> qJn'), ('┏Sessions',))
+        wait_screen(t, ('Projects · Filter: Qjn', '> qJn'), ('┏Sessions',))
         t.send(b'x\r')
         t.expect('No matching projects')
         t.send(b'\x7f')
@@ -96,11 +96,11 @@ with tempfile.TemporaryDirectory(prefix='tracr-workspace-') as directory:
         t.send(b'/topic')
         wait_screen(t, ('Orchard topic session',), ('Orchard main session', 'Embedded repository session'))
         t.send(b'\x02\x1b1')
-        t.expect_focus('Open Workspace')
+        t.expect_focus('Projects')
         t.send(b'qjn')
-        t.expect('Open Workspace · Filter: qjn')
+        t.expect('Projects · Filter: qjn')
         t.send(b'\x1b')
-        t.wait(lambda: 'Open Workspace · Filter:' not in t.text())
+        t.wait(lambda: 'Projects · Filter:' not in t.text())
         t.send(b'\x1b')
         wait_screen(t, ('┏Sessions', 'Orchard topic session'), ('Orchard main session', 'Plain workspace session'))
         t.send(b'/\x15\x02')
@@ -128,7 +128,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-workspace-') as directory:
 
     t = Terminal([*command, str(missing)], env, start_tab=None, size=(38, 180))
     try:
-        wait_screen(t, ('┏Open Workspace', 'Folder not found', 'missing-location'), ('┏Sessions',))
+        wait_screen(t, ('┏Projects', 'Folder not found', 'missing-location'), ('┏Sessions',))
     finally:
         t.close()
 

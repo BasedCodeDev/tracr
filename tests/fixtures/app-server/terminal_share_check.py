@@ -75,10 +75,10 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
                                    'PATH': str(root) + os.pathsep + os.environ['PATH'],
                                    'WAYLAND_DISPLAY': 'test-clipboard',
                                    'TRACR_FIXTURE_CLIPBOARD': str(clipboard)},
-                         start_tab='Folders')
+                         start_tab='Projects')
         windows.append(first)
         second = Terminal(other_command, {**os.environ, 'TRACR_FIXTURE_LAUNCH_TOKEN': 'second'},
-                          start_tab='Folders')
+                          start_tab='Projects')
         windows.append(second)
         for window in windows:
             window.wait(window.drawer_focused)
@@ -180,8 +180,8 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         assert not exited(new_pid) and not exited(independent_pid)
 
         reopened = Terminal(command)
-        # Open Workspace retains session indicators at the common parent.
-        observer = Terminal([*command[:-1], str(root)], start_tab='Folders')
+        # Projects retains session indicators at the common parent.
+        observer = Terminal([*command[:-1], str(root)], start_tab='Projects')
         windows.extend([reopened, observer])
         picker(reopened)
         reopened.expect('Activity panel (2)')
@@ -192,7 +192,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         reopened.send(b't')
         reopened.wait(lambda: inputs.read_bytes().endswith(b'ust'))
 
-        observer.expect_focus('Open Workspace')
+        observer.expect_focus('Projects')
         observer.expect('Open · Untitled · listed')
         picker(observer)
         observer.expect('Activity panel (2)')
@@ -205,7 +205,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         assert len(list(root.rglob('launch-*.json'))) == 2
 
         observer.send(b'\x1b`')
-        observer.expect_focus('Folders')
+        observer.expect_focus('Projects')
         observer.expect('Open · Untitled · listed')
         picker(observer)
         exit_selected(observer, new_pid, 'Untitled · listed')
@@ -238,7 +238,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         save_titles()
         (root / 'created.json').unlink(missing_ok=True)
         owner = Terminal(command)
-        witness = Terminal([*other_command[:-1], str(root)], start_tab='Folders')
+        witness = Terminal([*other_command[:-1], str(root)], start_tab='Projects')
         windows.extend([owner, witness])
         owner.inspect('ID: first')
         owner.create_session()
@@ -317,7 +317,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         empty = root / 'empty'
         empty.mkdir()
         race_command = [*command[:-1], str(empty)]
-        race = [Terminal(race_command, start_tab='Folders') for _ in range(2)]
+        race = [Terminal(race_command, start_tab='Projects') for _ in range(2)]
         windows.extend(race)
         for window in race:
             window.confirm_workspace()

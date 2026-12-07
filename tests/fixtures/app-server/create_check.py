@@ -47,9 +47,9 @@ with tempfile.TemporaryDirectory(prefix='tracr-create-') as directory:
     for home in homes:
         args += ['--codex-home', str(home)]
     env = {**os.environ, 'XDG_STATE_HOME': str(state), 'GIT_CEILING_DIRECTORIES': str(root)}
-    t = Terminal(args+[str(project)], env, start_tab='Folders')
+    t = Terminal(args+[str(project)], env, start_tab='Projects')
     try:
-        t.expect_focus('Folders')
+        t.expect_focus('Projects')
         t.send(b'\x02')
         t.expect('New session in ' + str(project))
         t.send(b'n')
@@ -71,7 +71,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-create-') as directory:
         saved = state/'tracr/browser-state.json'
         assert json.loads(saved.read_text())['folder'] == str(project)
         t.send(b'x')
-        t.expect_focus('Folders')
+        t.expect_focus('Projects')
         t.send(b'\x02')
         t.expect('New session in ' + str(project))
         t.send(b'n')
@@ -93,7 +93,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-create-') as directory:
         assert launch['args'][:3] == ['--cd', str(project), '--approve-for-me']
         assert launch['cwd'] == str(project)
         t.send(b'x')
-        t.expect_focus('Folders')
+        t.expect_focus('Projects')
         t.send(b'\x02')
         t.expect('New session in ' + str(project))
         (homes[1]/'launch.json').unlink()
@@ -107,7 +107,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-create-') as directory:
         assert 'resume' in json.loads((homes[1]/'launch.json').read_text())['args']
         t.expect('FAKE CODING SESSION')
         t.send(b'x')
-        t.expect_focus('Folders')
+        t.expect_focus('Projects')
         t.send(b'\x02')
         t.expect('New session in ' + str(project))
         def choose_destination():
@@ -145,14 +145,14 @@ with tempfile.TemporaryDirectory(prefix='tracr-create-') as directory:
         # Choosing a one-off launch destination leaves the selected workspace open.
         assert json.loads(saved.read_text())['folder'] == str(project)
         t.send(b'x')
-        t.expect_focus('Folders')
+        t.expect_focus('Projects')
         t.finish()
     finally:
         t.close()
     for extra in ([], [str(root/'missing')]):
         t = Terminal(single+extra, env, start_tab=None)
         try:
-            t.expect_focus('Open Workspace')
+            t.expect_focus('Projects')
             if extra:
                 t.expect('Folder not found')
                 assert not t.mode_focused('Sessions')
@@ -169,9 +169,9 @@ with tempfile.TemporaryDirectory(prefix='tracr-create-') as directory:
             saved.unlink()
         else:
             saved.write_text(content)
-        t = Terminal(args, env, start_tab='Folders')
+        t = Terminal(args, env, start_tab='Projects')
         try:
-            t.expect_focus('Folders')
+            t.expect_focus('Projects')
             if content:
                 t.expect('Invalid browser state')
             t.confirm_workspace()

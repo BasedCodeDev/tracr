@@ -89,7 +89,7 @@ os.execv(os.environ['WATCH_GIT'], [os.environ['WATCH_GIT'], *sys.argv[1:]])
         git('-C', str(other), 'branch', 'inactive-change'); settle(2)
         assert len(read_calls()) == mark, read_calls()[mark:]
         assert len(t.output) == before, 'Unexpected unchanged-screen output'
-        t.workspace_tab('Open Workspace')
+        t.workspace_tab('Projects')
         t.send(b'other')
         t.expect('Filter: other')
         t.expect(f'{root.name}/other')
@@ -103,8 +103,8 @@ os.execv(os.environ['WATCH_GIT'], [os.environ['WATCH_GIT'], *sys.argv[1:]])
         assert len(read_calls()) == mark, read_calls()[mark:]
         assert len(t.output) == before, 'Old repository still wakes UI'
         git('-C', str(other), 'tag', 'active-other-tag'); t.expect('tag: active-other-tag')
-        # Keep "other" selected while the project checkout changes under Folders.
-        t.workspace_tab('Folders')
+        # Keep "other" selected while the project checkout changes under Projects.
+        t.workspace_tab('Projects')
         t.expect('⑃ project')
         git('switch', '-qc', 'topic')
         t.expect('⑂ project')

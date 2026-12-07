@@ -188,7 +188,7 @@ while True:
         terminal.send(b'\x1b')
         terminal.wait(lambda: 'Create agent project?' not in terminal.text())
         terminal.expect_focus('Sessions')
-        terminal.workspace_tab('Open Workspace')
+        terminal.workspace_tab('Projects')
         terminal.expect('Task first')
         assert not (home / 'launch.json').exists()
         command_path.unlink()

@@ -141,7 +141,7 @@ fn catalog() -> Vec<Binding> {
     for (id, label, keys) in [
         (
             "workspace.open",
-            "Open Workspace mode",
+            "Projects mode",
             "Ctrl+Shift+1|Alt+1|Alt+Shift+1",
         ),
         (
@@ -258,65 +258,65 @@ fn catalog() -> Vec<Binding> {
         "w",
     );
     add(
-        "Folders",
+        "Projects",
         FOLDER,
         "worktree.info",
         "Worktree information",
         "i",
     );
     add(
-        "Folders",
+        "Projects",
         FOLDER,
         "worktree.discard",
         "Discard worktree…",
         "Delete",
     );
     add(
-        "Folders",
+        "Projects",
         FOLDER,
         "folder.stop",
         "Stop sessions…",
         "Shift+u",
     );
-    add("Folders", FOLDERS, "folder.move", "Move folder", "m");
+    add("Projects", FOLDERS, "folder.move", "Move folder", "m");
     add(
-        "Folders",
+        "Projects",
         FOLDERS,
         "folder.focus",
         "Zoom into or out of selected folder",
         "z",
     );
     add(
-        "Folders",
+        "Projects",
         FOLDERS,
         "folder.left",
         "Collapse folder / select parent",
         "Left|h",
     );
-    add("Folders", FOLDER, "folder.expand", "Expand folder", "l");
+    add("Projects", FOLDER, "folder.expand", "Expand folder", "l");
     add(
-        "Folders",
+        "Projects",
         FOLDERS,
         "folder.right",
         "Expand folder / focus Sessions",
         "Right",
     );
     add(
-        "Folders",
+        "Projects",
         FOLDERS,
         "folder.enter",
-        "Open location / session",
+        "Open workspace",
         "Enter",
     );
     add(
-        "Folders",
+        "Projects",
         FOLDERS,
         "folder.collapse",
-        "Collapse or expand Folders pane",
+        "Collapse or expand Projects pane",
         "b",
     );
     add(
-        "Folders",
+        "Projects",
         FOLDERS | SESS,
         "discard.recover",
         "Review unfinished discard",
@@ -472,14 +472,14 @@ fn catalog() -> Vec<Binding> {
         );
     }
     add(
-        "Folders",
+        "Projects",
         FOLDERS,
         "folders.previous-session-folder",
         "Previous folder with open sessions",
         "Ctrl+Up",
     );
     add(
-        "Folders",
+        "Projects",
         FOLDERS,
         "folders.next-session-folder",
         "Next folder with open sessions",
@@ -1126,7 +1126,7 @@ pub struct Editor {
 impl Editor {
     pub(super) fn open(view: &View) -> Self {
         let preferred_group = match view.context() {
-            0 => "Folders",
+            0 => "Projects",
             1 => "Sessions",
             _ => "Git",
         };

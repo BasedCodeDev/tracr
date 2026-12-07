@@ -56,9 +56,9 @@ with tempfile.TemporaryDirectory(prefix='tracr-pointer-') as directory:
     config = home / 'config.toml'
     config.write_text('')
     t = Terminal([binary, '--config', str(config), '--codex-home', str(home),
-                  '--codex-bin', str(fake), str(project)], env, start_tab='Open Workspace')
+                  '--codex-bin', str(fake), str(project)], env, start_tab='Projects')
     try:
-        t.expect_focus('Open Workspace')
+        t.expect_focus('Projects')
         t.workspace_tab('Git')
         click(t, 'Mouse fixture commit', button=2)
         click(t, 'Commit information')

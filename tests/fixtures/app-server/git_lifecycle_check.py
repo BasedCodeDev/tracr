@@ -101,10 +101,10 @@ os.execv(os.environ['GIT_TEST_REAL'], [os.environ['GIT_TEST_REAL'], *args])
             terminal.expect('╭ Workspace')
             if operation in ('directory', 'inventory') and action != 'handoff':
                 # The chooser remains responsive while the initial workspace resolves.
-                terminal.expect_focus('Open Workspace')
+                terminal.expect_focus('Projects')
                 terminal.wait(lambda: bool(list(home.glob('pending-*'))))
                 terminal.send(b'\x1b2')
-                terminal.expect_focus('Open Workspace')
+                terminal.expect_focus('Projects')
                 assert 'Create agent project?' not in terminal.text()
                 assert '┏Sessions' not in terminal.text() and '┏Git Worktrees' not in terminal.text()
                 if action == 'sigterm':
@@ -165,13 +165,13 @@ os.execv(os.environ['GIT_TEST_REAL'], [os.environ['GIT_TEST_REAL'], *args])
                 terminal.send(b'f')
                 terminal.expect('[HEAD]')
                 terminal.expect_selected_commit('History 099')
-                terminal.workspace_tab('Folders')
+                terminal.workspace_tab('Projects')
                 terminal.send(b'\x1b[A')
                 terminal.confirm_workspace()
                 terminal.workspace_tab('Git')
                 terminal.expect('[HEAD] History 299')
                 terminal.expect(f'[⑃ {main_branch}]')
-                terminal.workspace_tab('Folders')
+                terminal.workspace_tab('Projects')
                 terminal.send(b'\x1b[21~\x1b[B')  # Expand the project and select its linked worktree.
                 terminal.confirm_workspace()
                 terminal.workspace_tab('Git')
@@ -239,7 +239,7 @@ os.execv(os.environ['GIT_TEST_REAL'], [os.environ['GIT_TEST_REAL'], *args])
                 # Inline sessions keep discovery and filesystem monitoring alive.
                 terminal.expect('FAKE CODING SESSION')
                 terminal.send(b'\x1b`')
-                terminal.workspace_tab('Open Workspace')
+                terminal.workspace_tab('Projects')
                 assert os.tcgetpgrp(terminal.master) == terminal.child.pid
                 if action == 'walkthrough':
                     # The former checkout remains on disk but leaves the Git workspace.
@@ -249,7 +249,7 @@ os.execv(os.environ['GIT_TEST_REAL'], [os.environ['GIT_TEST_REAL'], *args])
                 terminal.expect('Task exited: Success')
                 if action == 'walkthrough':
                     terminal.send(b'\x1b`')
-                    terminal.workspace_tab('Open Workspace')
+                    terminal.workspace_tab('Projects')
                     terminal.wait(lambda: all(f'─ {mark} feature' not in terminal.text()
                                               for mark in '◇⑂⑃'))
                 else:

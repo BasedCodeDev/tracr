@@ -72,7 +72,7 @@ def stop_terminal_host():
             os.close(fd)
 
 
-MODE_ALIASES = {'Folders': 'Open Workspace', 'Search': 'Sessions'}
+MODE_ALIASES = {'Search': 'Sessions'}
 
 
 class Terminal:
@@ -96,7 +96,7 @@ class Terminal:
             target = MODE_ALIASES.get(start_tab, start_tab)
             self.expect('╭ Workspace')
             self.wait(lambda: 'Opening workspace…' not in self.text())
-            if target == 'Sessions' and '┏Open Workspace' in self.text():
+            if target == 'Sessions' and '┏Projects' in self.text():
                 self.confirm_workspace()
             else:
                 self.workspace_tab(target)
@@ -204,7 +204,7 @@ class Terminal:
         self.wait(lambda: text in self.text())
     def drawer_focused(self):
         text = self.text()
-        return "┏Open Workspace" in text or "┏Sessions" in text or "┏Git Worktrees" in text
+        return "┏Projects" in text or "┏Sessions" in text or "┏Git Worktrees" in text
     def activity_items(self):
         self.text()
         rows, cols = self.dimensions
@@ -231,7 +231,7 @@ class Terminal:
         self.send(b'\x1b[B' * offset)
         self.wait(lambda: any('> ' in row and title in row for row in self.activity_items()))
     def confirm_workspace(self):
-        self.expect_focus('Open Workspace')
+        self.expect_focus('Projects')
         self.send(b'\r')
         self.expect_focus('Sessions')
 
@@ -241,7 +241,7 @@ class Terminal:
         pane = 'Git Worktrees' if tab == 'Git' else tab
         if self.mode_focused(pane):
             return
-        if tab == 'Open Workspace':
+        if tab == 'Projects':
             retry_at = 0
 
             def chooser_is_open():
@@ -266,7 +266,7 @@ class Terminal:
             self.text()
             for row in range(self.dimensions[0]):
                 line = ''.join(self.cells.get((row, col), ' ') for col in range(self.dimensions[1]))
-                if 'Open Workspace' in line and 'Sessions' in line:
+                if 'Projects' in line and 'Sessions' in line:
                     if tab == 'Git' and 'Git' not in line:
                         return False
                     col = line.index(tab) + 1

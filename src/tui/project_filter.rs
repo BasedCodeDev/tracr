@@ -143,10 +143,8 @@ pub(super) fn draw(
 ) {
     let filter = &view.project_filter;
     let rows = browser.project_results(&filter.query);
-    let block = workspace_block(true).title(format!(
-        "Open Workspace · Filter: {}",
-        safe_text(&filter.query)
-    ));
+    let block =
+        workspace_block(true).title(format!("Projects · Filter: {}", safe_text(&filter.query)));
     let body = block.inner(area);
     frame.render_widget(block, area);
     let height = usize::from(body.height);

@@ -39,13 +39,13 @@ with tempfile.TemporaryDirectory(prefix='tracr-drawer-') as directory:
         t.wait(lambda: '╭ Activity panel' not in t.text())
         t.expect_focus('Sessions')
         t.send(b'\x1b[49;6u')
-        t.expect_focus('Open Workspace')
+        t.expect_focus('Projects')
         assert '┏Sessions' not in t.text()
         t.send(b'\x1b')
         t.expect_focus('Sessions')
         t.workspace_tab('Git')
         t.send(b'\x1b1')
-        t.expect_focus('Open Workspace')
+        t.expect_focus('Projects')
         t.send(b'\x1b3')
         t.expect('Workspace fixture commit')
         t.send(b'z')
@@ -82,7 +82,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-drawer-') as directory:
         t.send(toggle + toggle + b'v')
         t.wait(lambda: inputs.exists() and inputs.read_bytes() == b'v')
         # Direct entry must consume each shortcut before it can reach the child.
-        for chord, pane in [(b'\x1b!', 'Folders'), (b'\x1b[50;4u', 'Search'),
+        for chord, pane in [(b'\x1b!', 'Projects'), (b'\x1b[50;4u', 'Search'),
                             (b'\x1b[51:163;4u', 'Git Worktrees')]:
             t.send(chord)
             try:
@@ -122,7 +122,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-drawer-') as directory:
             t.expect('╭ Activity panel')
             t.send(b'\x1b')
             t.wait(lambda: '╭ Activity panel' not in t.text())
-            t.expect_focus('Open Workspace')
+            t.expect_focus('Projects')
             t.send(b'`')
             t.expect_focus('Sessions')
             t.send(b'`')

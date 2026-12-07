@@ -10,7 +10,7 @@ fake=str(Path(__file__).with_name('relink_fake.py').resolve())
 
 
 def open_recovery(terminal):
-    terminal.expect_focus('Open Workspace')
+    terminal.expect_focus('Projects')
     terminal.action('Recover unlinked or unknown sessions')
     terminal.expect('Session recovery')
     terminal.expect('Unlinked ·')
@@ -36,7 +36,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-relink-ui-') as tmp:
     command=[binary,'--codex-home',str(home),'--codex-bin',fake,str(old)]
     t=Terminal(command,env,start_tab=None)
     try:
-        t.expect_focus('Open Workspace')
+        t.expect_focus('Projects')
         t.expect('Folder not found')
         t.expect_action('Inspect/recover relocation', False)
         t.send(b'u?');t.expect('Actions & shortcuts')
@@ -68,7 +68,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-relink-ui-') as tmp:
         t.wait(lambda:'Unlinked ·' not in t.text())
         t.send(b'\x1b')
         t.wait(lambda:'Session recovery' not in t.text())
-        t.expect_focus('Open Workspace')
+        t.expect_focus('Projects')
         assert json.loads((home/'native.json').read_text())['cwd']==str(new)
         t.finish()
     finally:t.close()
@@ -102,7 +102,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-relink-ui-') as tmp:
     finally:t.close()
     t=Terminal(command[:-1],env,start_tab=None)
     try:
-        t.expect_focus('Open Workspace')
+        t.expect_focus('Projects')
         t.expect('unfinished relocation')
         t.action('Inspect/recover relocation')
         # The action label also appears in the menu and the underlying status line.
@@ -200,7 +200,7 @@ for uncertain in (False, True):
         # A rejected attempt is terminal, not unfinished recovery on restart.
         t=Terminal(command[:-1] if uncertain else command,env,start_tab=None)
         try:
-            t.expect_focus('Open Workspace')
+            t.expect_focus('Projects')
             if uncertain:
                 t.expect('unfinished relocation')
                 t.expect_action('Inspect/recover relocation')

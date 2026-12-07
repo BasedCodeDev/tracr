@@ -175,7 +175,7 @@ def run(binary, root, count, seconds):
         second, _ = open_window()
         settle()
         snapshot('two')
-        first.workspace_tab('Folders')
+        first.workspace_tab('Projects')
         first.send(b'other')
         first.expect('> other')
         first.send(b'\r')

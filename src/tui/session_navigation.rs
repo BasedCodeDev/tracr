@@ -147,7 +147,7 @@ pub(super) fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
     }
     let section = match view.context() {
         _ if view.open_sessions.is_some() => "Activity panel",
-        0 => "Folders",
+        0 => "Projects",
         1 => "Search",
         _ => "Git",
     };
@@ -624,7 +624,7 @@ pub(super) mod tests {
                 ),
             ] {
                 view.terminal_background = background;
-                for surface in ["Folders", "Sessions", "Activity", "Information"] {
+                for surface in ["Projects", "Sessions", "Activity", "Information"] {
                     let start = Instant::now();
                     let mut adjacent = None;
                     // Open the panel after the run ended, then keep it open for multiple cycles.
@@ -740,10 +740,10 @@ pub(super) mod tests {
                     ratatui::Terminal::new(ratatui::backend::TestBackend::new(88, 24)).unwrap();
                 let session = browser.saved_session(&key).unwrap();
                 let mut hits = super::super::mouse::HitMap::default();
-                for surface in ["Folders", "Sessions", "Search", "Activity"] {
+                for surface in ["Projects", "Sessions", "Search", "Activity"] {
                     display
                         .draw(|frame| match surface {
-                            "Folders" => {
+                            "Projects" => {
                                 super::super::draw_pane(frame, frame.area(), 0, browser, view)
                             }
                             "Sessions" => {
@@ -775,7 +775,7 @@ pub(super) mod tests {
                         .unwrap_or_else(|| panic!("missing session on {surface}"));
                     let line: String = cells.iter().map(|c| c.symbol()).collect();
                     let title = line.find(&session.title).unwrap();
-                    let info = if matches!(surface, "Folders" | "Activity") {
+                    let info = if matches!(surface, "Projects" | "Activity") {
                         let before_status = line[..title].strip_suffix(" · ").unwrap();
                         before_status.rfind(' ').unwrap() + 1
                     } else {

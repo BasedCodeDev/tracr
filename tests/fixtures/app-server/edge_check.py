@@ -48,7 +48,7 @@ for scenario in ['changed', 'cancel', 'missing', 'direct', 'launch']:
                 assert json.loads((home/'launch.json').read_text())['cwd'] == str(home/'changed')
                 return_mark=len(terminal.output)
                 terminal.send(b'x')
-                terminal.wait(lambda: len(terminal.output) > return_mark and terminal.mode_focused('Open Workspace'))
+                terminal.wait(lambda: len(terminal.output) > return_mark and terminal.mode_focused('Projects'))
                 terminal.expect('Task exited: Success')
             elif scenario == 'cancel':
                 terminal.expect('Preparing resume')

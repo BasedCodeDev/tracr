@@ -229,7 +229,7 @@ The interface requires a terminal on stdin and stdout. Use `tracr list` in pipel
 
 Pass a directory directly, such as `tracr .` or `tracr ~/Work/Seb.SysAdmin`,
 to open its workspace in **Sessions**. Run `tracr` without a path to start in
-**Open Workspace**. Tracr highlights the last visited location or the current
+**Projects**. Tracr highlights the last visited location or the current
 directory on the first launch. Press **Enter** to open that workspace.
 
 A Git workspace is one local repository, including its main checkout and all
@@ -255,7 +255,7 @@ The last concrete folder is saved in `$XDG_STATE_HOME/tracr/browser-state.json`
 preference. Fixture browsing and `tracr list` never read or update it.
 
 Relative paths use the caller’s current directory. A missing directory shows
-Open Workspace with a brief message. Existing files are rejected. Use
+Projects with a brief message. Existing files are rejected. Use
 `tracr ./list` for a folder named `list` and `tracr -- -folder` for a path
 beginning with a dash. Archives remain hidden until you toggle them.
 The `list` command does not accept a folder argument.
@@ -264,11 +264,11 @@ The dev script builds inside the repository and launches from your caller direct
 so relative fixture and configuration arguments also resolve there.
 
 
-Open Workspace, Activity, and Sessions use `⑂` for an open branch and `⑃` for a merged
+Projects, Activity, and Sessions use `⑂` for an open branch and `⑃` for a merged
 branch. In Sessions, Codex conversations show the checkout branch before the
 working path, for example `⑂ topic · /project/src`. The open-branch icon pulses purple, like the `↪` indicator for a
 session controlled by another view. A dim red `⑃` marks the default branch. When branch status is
-unavailable, Sessions shows any known branch name. When status is unavailable in Open Workspace, linked checkouts
+unavailable, Sessions shows any known branch name. When status is unavailable in Projects, linked checkouts
 use `◇` and the primary checkout shows its folder name alone. Git history shows the same branch-status icons inside checked-out local branch labels.
 A linked checkout with unknown status keeps its `◇` marker.
 An amber `*` after a checkout or branch name means it has staged,
@@ -303,7 +303,7 @@ the checkout preview for the background session’s checkout. Closing the
 preview returns to the same mode and row. **Shift+F5** edits the launcher
 command.
 
-### Find a project in Open Workspace
+### Choose a project
 
 Type part of a project name or its local root folder name. The first character
 replaces the tree with matching names and local paths. Matching ignores case.
@@ -329,20 +329,20 @@ previous mode. With the filter clear, **?** opens Actions.
 | Shortcut | Alternate bindings | Destination |
 |---|---|---|
 | Ctrl+Shift+backtick | Alt+Shift+backtick | Activity |
-| Ctrl+Shift+1 | Alt+1 / Alt+Shift+1 | Open Workspace |
+| Ctrl+Shift+1 | Alt+1 / Alt+Shift+1 | Projects |
 | Ctrl+Shift+2 | Alt+2 / Alt+Shift+2 | Sessions |
 | Ctrl+Shift+3 | Alt+3 / Alt+Shift+3 | Git |
 
-The navigation row offers Open Workspace, Sessions, and Git when available.
+The top border shows the available Projects, Sessions, and Git tabs.
 Sessions lists the current workspace’s conversations. Git shows the current
 repository across its worktrees. Before a workspace opens, the Sessions and
-Git shortcuts take you to Open Workspace. A plain folder workspace has Sessions
+Git shortcuts take you to Projects. A plain folder workspace has Sessions
 available, and Git becomes available when you open a repository.
 
 Both shortcut families switch modes directly from Activity. Use Alt+1, Alt+2,
 or Alt+3 from Workspace or Activity. The shifted Alt bindings also work
 from the coding terminal. Terminals that
-report Alt press and release show numbers above the available destinations
+report Alt press and release show bracketed numbers beside the available tabs
 while Alt is held. Tab and Shift+Tab move between controls. An open dialog
 handles its own input.
 
@@ -470,7 +470,7 @@ supported.
 
 
 Live activity appears beside session titles. **Running** is green and
-**Approval** or **Input** is orange. Open Workspace, Git, and the **Activity panel**
+**Approval** or **Input** is orange. Projects, Git, and the **Activity panel**
 show the same status for each open session.
 
 Tracr checks each configured Codex home for live activity every two seconds.
@@ -598,10 +598,9 @@ Enter opens the selected session from the list or the **Activity panel**.
 
 **Alt+F**, **Tab / Shift+Tab**, **Alt+arrow keys**, and **Alt+Enter** reach Codex
 when coding owns input. Tracr dialogs retain their own Tab navigation.
-In Open Workspace, choose **Zoom into selected folder** from Actions to use it as the tree root, hiding ancestors
+In Projects, choose **Zoom into selected folder** from Actions to use it as the tree root, hiding ancestors
 and unrelated branches. Its descendants and displayed worktrees remain navigable,
-including worktrees outside that directory. The Open Workspace title shows the focused
-path. Choose **Zoom out of folder** from Actions to clear focus and keep the
+including worktrees outside that directory. The top-right edge shows the highlighted folder’s path. Choose **Zoom out of folder** from Actions to clear focus and keep the
 current selection. Navigation outside the context through another panel clears
 focus with a notice.
 
@@ -611,7 +610,7 @@ on that folder; a new plain-launch context restores the last visited folder with
 the full tree. Clearing focus is remembered too.
 
 Click a row in Sessions or Git to select it. Double-click it to run its Enter
-action, or right-click it for Actions. In Open Workspace, double-click a folder
+action, or right-click it for Actions. In Projects, double-click a folder
 to open its workspace and click ▸ or ▾ to expand or collapse it. Double-click a
 picker row to activate it. Click a commit tab to switch between Overview, Files,
 and Details.
@@ -663,10 +662,10 @@ Use the arrow keys or **j/k** to select a running session and **Enter** to open 
 Press **Ctrl+Shift+backtick** again, **Esc**, or a plain **backtick** to return to the
 terminal or Workspace tab where you started.
 
-Open Workspace shows open sessions grouped by location. Git shows them below
+Projects shows open sessions grouped by location. Git shows them below
 each displayed worktree’s HEAD. A new session joins these lists as soon as Tracr verifies its identity.
 
-Open Workspace, Sessions, and Git Worktrees group Codex subagents under their parent
+Projects, Sessions, and Git Worktrees group Codex subagents under their parent
 conversation in the same checkout. Groups start expanded. Click the disclosure
 or use **Expand subagents** and **Collapse subagents** in Actions to set the
 group state for this Tracr run.

@@ -50,7 +50,7 @@ def history_visible(text, expected_messages):
 
 
 def ready(text, tid, cwd):
-    return ('Search' in text and 'Folders' in text
+    return ('Sessions' in text and 'Projects' in text
             and 'Fetching metadata' not in text and 'Loading' not in text and 'refreshing' not in text
             and '? Actions' in text)
 
@@ -111,7 +111,7 @@ def exit_session(terminal):
     terminal.send(b'/exit')
     terminal.expect('› /exit')
     terminal.send(b'\r')
-    terminal.expect('Folders')
+    terminal.expect('Projects')
 
 
 def stop_selected_session(terminal):
@@ -303,7 +303,7 @@ def run_new_case(binary, codex, home):
         terminal.expect('No open sessions')
         terminal.send(b'\x1b')
         terminal.wait(lambda: 'Activity panel (' not in terminal.text())
-        terminal.expect('Folders')
+        terminal.expect('Projects')
         terminal.finish()
         result['status'] = 'passed'
     except (AssertionError, RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:

@@ -95,9 +95,9 @@ for action in ('normal', 'nonzero', 'ctrl-c', 'sigterm', 'kill-timeout', 'reload
                     wait(lambda: 'Session exited' not in screen.text())
                 wait(lambda: os.tcgetpgrp(master) == child.pid)
                 # Wait for refreshed browser before quitting.
-                wait(lambda: len(output) > return_mark and '┏Open Workspace' in screen.text())
+                wait(lambda: len(output) > return_mark and '┏Projects' in screen.text())
                 if action == 'normal':
-                    # The exit returns to Open Workspace, and Sessions remains available.
+                    # The exit returns to Projects, and Sessions remains available.
                     os.write(master, b'\x1b2')
                     wait(lambda: '┏Sessions' in screen.text())
                 os.write(master, b'\x02q' if action == 'normal' else b'\x03')
@@ -117,7 +117,7 @@ for action in ('normal', 'nonzero', 'ctrl-c', 'sigterm', 'kill-timeout', 'reload
                     reopened.expect('FAKE CODING SESSION')
                     reopened.send(b'x')
                     reopened.wait(lambda: not Path(f"/proc/{launch['pid']}").exists())
-                    reopened.expect_focus('Open Workspace')
+                    reopened.expect_focus('Projects')
                     reopened.send(b'\x1b~')
                     reopened.expect('No open sessions')
                     reopened.send(b'\x1b~')

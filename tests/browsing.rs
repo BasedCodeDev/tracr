@@ -2033,10 +2033,7 @@ async fn folder_names_use_the_available_width() {
         terminal.backend_mut().resize(width, height);
         terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
         let lines = screen_lines(&terminal);
-        let heading = lines
-            .iter()
-            .find(|row| row.contains("┏Open Workspace"))
-            .unwrap();
+        let heading = lines.iter().find(|row| row.contains("┏Projects")).unwrap();
         let right = heading.chars().position(|c| c == '┓').unwrap();
         let (y, selected) = lines
             .iter()
@@ -2308,7 +2305,7 @@ async fn focused_folder_ui_shows_scope_and_blocks_navigation_above_root() {
             .map(|c| c.symbol())
             .collect::<String>()
     };
-    assert!(text(&terminal).contains("Open Workspace · /focused/project"));
+    assert!(text(&terminal).contains("Projects · /focused/project"));
     assert!(text(&terminal).contains("> project"));
     assert!(!text(&terminal).contains("z Exit zoom"));
     let mut narrow = Terminal::new(TestBackend::new(36, 14)).unwrap();
@@ -2344,7 +2341,7 @@ async fn focused_folder_ui_shows_scope_and_blocks_navigation_above_root() {
     choose_zoom(&mut browser, &mut view, "Zoom out of folder");
     assert!(browser.focus_root.is_none());
     terminal.draw(|frame| draw(frame, &browser, &view)).unwrap();
-    assert!(text(&terminal).contains("Open Workspace · Type to filter"));
+    assert!(text(&terminal).contains("Projects · Type to filter"));
 }
 
 #[tokio::test]

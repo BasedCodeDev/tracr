@@ -313,7 +313,7 @@ mod tests {
         assert!(!view.select_workspace_mode(&mut browser, 1));
         assert!(view.error_dialog.is_none());
         let startup = screen(&browser, &view);
-        assert!(startup.contains("Open Workspace"));
+        assert!(startup.contains("Projects"));
         assert!(!startup.contains("Sessions"));
         assert!(!startup.contains("Git Worktrees"));
 

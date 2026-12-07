@@ -72,7 +72,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-git-sessions-') as tmp:
         t.send(b'z')
         t.expect_action('Restore Git panel')
         assert '┏Git Worktrees' in t.text()
-        assert '┏Folders' not in t.text() and '┌Folders' not in t.text()
+        assert '┏Projects' not in t.text() and '┌Projects' not in t.text()
         t.expect('Commit information')
         t.expect('Session anchor')
         t.send(b'\x1b[F')
@@ -116,7 +116,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-git-sessions-') as tmp:
         for rows, cols in [(50, 180), (30, 90), (40, 119)]:
             t.resize(rows, cols)
             t.expect_action('Restore Git panel')
-            assert '┏Folders' not in t.text() and '┌Folders' not in t.text()
+            assert '┏Projects' not in t.text() and '┌Projects' not in t.text()
         t.send(b'\x1b[D')  # Left remains graph scrolling.
         t.expect_action('Restore Git panel')
         t.send(b'z')

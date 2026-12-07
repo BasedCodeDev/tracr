@@ -270,7 +270,7 @@ pub struct FolderNavigation {
     deadline: Option<std::time::Instant>,
     key: Option<KeyCode>,
     selected_child: Option<FolderChild>,
-    // The Sessions folder may be deeper than the displayed parent in Folders.
+    // The Sessions folder may be deeper than the displayed parent in Projects.
     return_from_sessions: Option<(PathBuf, PathBuf)>,
 }
 impl FolderNavigation {
@@ -2816,10 +2816,7 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
     let tab_y = (inner.y + hint_inset).min(inner.bottom());
     let available = [true, view.workspace.active.is_some(), view.can_open_git()];
     let mut x = inner.x;
-    for (tab, label) in ["Open Workspace", "Sessions", "Git"]
-        .into_iter()
-        .enumerate()
-    {
+    for (tab, label) in ["Projects", "Sessions", "Git"].into_iter().enumerate() {
         if !available[tab] {
             continue;
         }
@@ -4896,9 +4893,9 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
             PreviousPane,
             "Navigation",
             "← / Esc / Backspace",
-            "Open Workspace",
+            "Projects",
         ),
-        (folder_enter, "Open Workspace", "Enter", folder_enter_label),
+        (folder_enter, "Projects", "Enter", folder_enter_label),
         (
             PreviousItem,
             "Navigation",
@@ -4920,7 +4917,7 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
     if view.context() == 0 {
         entries.push((
             FolderToggle,
-            "Open Workspace",
+            "Projects",
             "b",
             if view.folders_hidden {
                 "Expand folder tree"
@@ -4930,7 +4927,7 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
         ));
         entries.extend([(
             FolderLeft,
-            "Open Workspace",
+            "Projects",
             "← / h",
             if folder_child.is_some() {
                 "Select owning folder"
@@ -4939,7 +4936,7 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
             },
         )]);
         if folder_child.is_none() {
-            entries.extend([(FolderRight, "Open Workspace", "l", "Expand folder")]);
+            entries.extend([(FolderRight, "Projects", "l", "Expand folder")]);
         }
     } else {
         let create_on_enter = view.session_create_selected(browser)
@@ -4992,12 +4989,7 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
         }
     }
     if view.discard_recovery_root.is_some() && view.context() != 2 {
-        entries.push((
-            RecoverDiscard,
-            "Open Workspace",
-            "D",
-            "Review unfinished discard",
-        ));
+        entries.push((RecoverDiscard, "Projects", "D", "Review unfinished discard"));
     }
     if view.context() == 2 {
         entries
@@ -5182,20 +5174,20 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
         entries.extend([
             (
                 PreviousSessionFolder,
-                "Open Workspace",
+                "Projects",
                 "Ctrl+Up",
                 "Previous folder with open sessions",
             ),
             (
                 NextSessionFolder,
-                "Open Workspace",
+                "Projects",
                 "Ctrl+Down",
                 "Next folder with open sessions",
             ),
         ]);
         entries.push((
             ExpandFolderOrFocusSessions,
-            "Open Workspace",
+            "Projects",
             "→",
             "Expand folder",
         ));
@@ -5259,7 +5251,7 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
             index,
             (
                 FolderFocus,
-                "Open Workspace",
+                "Projects",
                 "z",
                 if browser.focus_root.is_some() {
                     "Zoom out of folder"
@@ -5271,7 +5263,7 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
     }
     if let Some((_, group)) = selected_subagent_group(browser, view) {
         let section = match view.context() {
-            0 => "Open Workspace",
+            0 => "Projects",
             1 => "Sessions",
             _ => "Git",
         };
@@ -5297,7 +5289,7 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
         "Recover unlinked or unknown sessions",
     ));
     let tab_section = match view.context() {
-        0 => "Open Workspace",
+        0 => "Projects",
         1 => "Sessions",
         _ => "Git",
     };
@@ -6743,10 +6735,10 @@ fn folder_conversation_line(
 
 fn folder_title(browser: &Browser, width: u16) -> String {
     use unicode_width::UnicodeWidthStr;
-    let prefix = "Open Workspace · ";
+    let prefix = "Projects · ";
     let available = usize::from(width).saturating_sub(prefix.width());
     let Some(root) = browser.focus_root.as_ref().filter(|_| available > 0) else {
-        return "Open Workspace".into();
+        return "Projects".into();
     };
     format!("{prefix}{}", path_suffix(root, available))
 }
@@ -17510,7 +17502,7 @@ mod cleanup_tests {
                 let tab_line = screen
                     .iter()
                     .position(|line| {
-                        line.contains("Open Workspace")
+                        line.contains("Projects")
                             && line.contains("Sessions")
                             && line.contains("Git")
                     })
@@ -18700,7 +18692,7 @@ mod action_discovery_tests {
     #[test]
     fn current_tab_actions_lead_shared_sections_and_select_first_available() {
         let browser = Browser::new(vec![]);
-        for (context, section) in [(0, "Open Workspace"), (1, "Sessions"), (2, "Git")] {
+        for (context, section) in [(0, "Projects"), (1, "Sessions"), (2, "Git")] {
             let mut view = View {
                 drawer_open: context != 1,
                 drawer_git: context == 2,

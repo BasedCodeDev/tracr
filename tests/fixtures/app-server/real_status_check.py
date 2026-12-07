@@ -216,7 +216,7 @@ def main():
                           '--codex-bin', codex, str(launch_project)]
         terminal = Terminal(launch_command, env)
         terminal.expect('Create new session')
-        terminal.workspace_tab('Folders')
+        terminal.workspace_tab('Projects')
         terminal.action('Create new session')
         terminal.expect('╭ New session ')
         terminal.send(b'\r')
@@ -269,7 +269,7 @@ def main():
         expect_row(observer, 'Synthetic Tracr launch status test.', 'Running')
         observer.send(b'\x1b')
         observer.wait(lambda: 'Activity panel (' not in observer.text())
-        observer.workspace_tab('Folders')
+        observer.workspace_tab('Projects')
         expect_row(observer, 'Synthetic Tracr launch status test.', None)
         expect_row(observer, 'Synthetic Tracr launch status test.', 'Running')
 

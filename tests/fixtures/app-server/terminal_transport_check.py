@@ -154,7 +154,7 @@ class Fixture:
                    '--codex-bin', str(self.fake), str(self.project)]
         terminal = Terminal(command, {**env, 'TRACR_STARTUP_TRACE_DIR': str(trace),
                                       'GIT_CEILING_DIRECTORIES': str(self.root)},
-                            start_tab='Folders')
+                            start_tab='Projects')
         terminal.trace = trace
         self.windows.append(terminal)
         return terminal

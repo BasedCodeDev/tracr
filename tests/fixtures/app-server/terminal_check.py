@@ -23,7 +23,7 @@ for action in ('q', 'ctrl-c', 'sigterm', 'reload'):
         os.setsid()
         fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
     args = [binary, '--fixture', fixture]
-    ready = b'Open Workspace'
+    ready = b'Projects'
     if action == 'q':
         args.append(control.name)
         # Ratatui redraws the border and title separately after startup.

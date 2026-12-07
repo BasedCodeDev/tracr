@@ -18,7 +18,7 @@ class AcceptanceTests(unittest.TestCase):
             def send(self, data):
                 self.sent.append(data)
                 if data == b'\r' and self.state == '› /exit':
-                    self.state = 'Folders'
+                    self.state = 'Projects'
                 else:
                     self.state = {b'\x02': 'Open here', b'\x1b~': 'Activity panel (1)',
                                   b'\r': 'Coding session', b'/exit': '› /exit'}[data]
@@ -139,7 +139,7 @@ class AcceptanceTests(unittest.TestCase):
                 live.verify_inventory({'complete':True, 'sessions':[{**row, **mutation}]}, 'abc', '/tmp/project')
 
     def test_readiness_and_stale_output(self):
-        good = 'Folders Search ? Actions ID: abc Folder: /project Resume: Enter'
+        good = 'Projects Sessions ? Actions ID: abc Folder: /project Resume: Enter'
         self.assertTrue(live.ready(good, 'abc', '/project'))
         self.assertFalse(live.ready(good+' Fetching metadata', 'abc', '/project'))
         terminal = live.Terminal.__new__(live.Terminal)
@@ -180,7 +180,7 @@ class SimulatedFlowTests(unittest.TestCase):
             executable = Path(temp)/'codex'
             executable.write_bytes(b'fake executable fingerprint')
             cwd = str(home/'old')
-            browser = f'Folders · {cwd} Search ? Actions ID: abc Folder: {cwd} Resume: Enter > old (1)'
+            browser = f'Projects · {cwd} Sessions ? Actions ID: abc Folder: {cwd} Resume: Enter > old (1)'
             class FakeTerminal:
                 def __init__(self, *args):
                     self.output = bytearray(browser.encode())

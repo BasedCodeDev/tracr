@@ -19,7 +19,7 @@ from pty_support import Terminal, fixture_daemon
 
 
 def expect_selected_worktree(terminal, label):
-    terminal.workspace_tab('Open Workspace')
+    terminal.workspace_tab('Projects')
     pattern = re.compile(r'┃>[▾▸│ ]*[├└]─ ⑂ ' + re.escape(label) + r'(?= )')
     terminal.wait(lambda: pattern.search(terminal.text()))
     terminal.workspace_tab('Sessions')
@@ -627,7 +627,7 @@ def check_fake(root, binary):
         blank_id = '01a00000-0000-7000-8000-000000000099'
         blank = dict(state['chats'][parent[0]], id=blank_id, name=None, preview='', path=None)
         shared({blank_id: idle}, unsaved={blank_id: blank})
-        t.workspace_tab('Open Workspace')
+        t.workspace_tab('Projects')
         t.expect('Idle · Unsaved Codex conversation')
         t.workspace_tab('Sessions')
         open_discard(t)
