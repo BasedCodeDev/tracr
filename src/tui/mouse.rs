@@ -1249,7 +1249,7 @@ mod tests {
 
     #[test]
     fn wheel_track_and_thumb_share_the_drawn_list_without_selecting_another_row() {
-        let mut browser = entry_fixture(30, 1);
+        let mut browser = entry_fixture(100, 1);
         let mut view = View::default();
         view.show_workspace_tab(1);
         let selected = browser.selected.clone();

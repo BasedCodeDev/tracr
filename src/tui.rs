@@ -506,6 +506,7 @@ impl FolderChild {
 }
 
 struct SessionTerminalRow {
+    folder: PathBuf,
     key: Option<crate::domain::SessionKey>,
     id: u64,
     title: String,
@@ -593,6 +594,7 @@ fn session_terminal_rows(
                     .any(|session| terminals.conversation_key(terminal) == Some(&session.key))
         })
         .map(|terminal| SessionTerminalRow {
+            folder: terminal.folder.clone(),
             id: terminal.id,
             key: terminals.conversation_key(terminal).cloned(),
             title: terminals.display_title(terminal, browser),
@@ -2249,6 +2251,7 @@ fn is_unlinked(browser: &Browser, session: &crate::domain::SessionSummary) -> bo
 fn session_folder_notices(
     browser: &Browser,
     session: &crate::domain::SessionSummary,
+    changed_label: &'static str,
 ) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     if browser
@@ -2257,18 +2260,20 @@ fn session_folder_notices(
         .is_some_and(|detail| matches!(detail, Ok(Some(detail)) if detail.cwd != session.cwd))
     {
         spans.push(Span::styled(
-            "Folder changed · i Info · ",
+            changed_label,
             Style::default().fg(Color::Rgb(255, 165, 0)),
         ));
     }
     if is_unlinked(browser, session) {
+        if !spans.is_empty() {
+            spans.push(Span::raw(" · "));
+        }
         spans.push(Span::styled(
             "Unlinked",
             Style::default()
                 .fg(Color::Rgb(255, 165, 0))
                 .add_modifier(Modifier::BOLD),
         ));
-        spans.push(Span::raw(" · "));
     }
     spans
 }
@@ -2278,7 +2283,10 @@ fn session_metadata(
     session: &crate::domain::SessionSummary,
     now: i64,
 ) -> Line<'static> {
-    let mut spans = session_folder_notices(browser, session);
+    let mut spans = session_folder_notices(browser, session, "Folder changed · i Info");
+    if !spans.is_empty() {
+        spans.push(Span::raw(" · "));
+    }
     spans.push(Span::styled(
         format!(
             "{} · {}",
@@ -3841,25 +3849,45 @@ fn open_session_line(
         || "—".into(),
         |time| compact_elapsed(now.saturating_sub(time)),
     );
+    session_columns(line, width, Some(age), || {
+        if row.inherits_worktree {
+            Line::default()
+        } else {
+            open_session_labels(Some(view), browser, row.session.cwd.as_deref()).0
+        }
+    })
+}
+
+fn session_title_column_width(width: usize) -> usize {
+    let metadata = OPEN_SESSION_AGE_WIDTH + OPEN_SESSION_GAP;
+    if open_session_worktree_end(width).is_some() {
+        width.saturating_sub(metadata + OPEN_SESSION_WORKTREE_WIDTH + OPEN_SESSION_GAP)
+    } else {
+        width.saturating_sub(metadata)
+    }
+}
+
+fn session_columns(
+    line: Line<'static>,
+    width: usize,
+    age: Option<String>,
+    branch: impl FnOnce() -> Line<'static>,
+) -> Line<'static> {
+    let Some(age) = age else {
+        return clip_folder_line(line, width, Style::default());
+    };
     let age = ellipsize(age, OPEN_SESSION_AGE_WIDTH.min(width));
     if width <= OPEN_SESSION_AGE_WIDTH + OPEN_SESSION_GAP {
         return Line::from(format!("{age:>width$}"));
     }
     let show_branch = open_session_worktree_end(width).is_some();
-    let mut title_width = width - OPEN_SESSION_AGE_WIDTH - OPEN_SESSION_GAP;
-    if show_branch {
-        title_width -= OPEN_SESSION_WORKTREE_WIDTH + OPEN_SESSION_GAP;
-    }
+    let title_width = session_title_column_width(width);
     let mut line = clip_folder_line(line, title_width, Style::default());
     line.spans.push(Span::raw(
         " ".repeat(title_width - line.width() + OPEN_SESSION_GAP),
     ));
     if show_branch {
-        let branch = if row.inherits_worktree {
-            Line::default()
-        } else {
-            open_session_labels(Some(view), browser, row.session.cwd.as_deref()).0
-        };
+        let branch = branch();
         line.spans.push(Span::raw(
             " ".repeat(OPEN_SESSION_WORKTREE_WIDTH - branch.width()),
         ));
@@ -6071,11 +6099,14 @@ fn workspace_terminals(
                         .is_some_and(|root| browser.path_in_subtree(&terminal.folder, root))
                 },
                 |workspace| browser.workspace_contains_path(workspace, &terminal.folder),
-            ) && manager
-                .conversation_key(terminal)
-                .is_none_or(|key| !results.iter().any(|s| &s.key == key))
+            ) && manager.conversation_key(terminal).is_none_or(|key| {
+                !results.iter().any(|s| &s.key == key)
+                    && (browser.include_archived
+                        || !browser.saved_session(key).is_some_and(|s| s.archived))
+            })
         })
         .map(|terminal| SessionTerminalRow {
+            folder: terminal.folder.clone(),
             id: terminal.id,
             key: manager.conversation_key(terminal).cloned(),
             title: manager.display_title(terminal, browser),
@@ -6134,62 +6165,103 @@ fn draw_workspace_sessions(
     }
 }
 
-fn search_location(
-    browser: &Browser,
-    view: &View,
-    session: &crate::domain::SessionSummary,
-    workspace: bool,
-) -> Line<'static> {
-    let mut spans = if workspace {
-        session_folder_notices(browser, session)
-    } else {
-        Vec::new()
+fn sessions_worktree(browser: &Browser, view: &View, cwd: Option<&Path>) -> Line<'static> {
+    let Some(path) = cwd else {
+        return Line::default();
     };
-    if workspace
-        && session.key.provider.0 == "codex"
-        && let Some(cwd) = &session.cwd
-        && let Some(mut checkout) = session_checkout(browser, cwd)
-    {
+    let mut fallback = path;
+    if let Some(mut checkout) = session_checkout(browser, path) {
         checkout.current &= !matches!(
-            browser.folders.get(cwd),
+            browser.folders.get(path),
             Some(
                 crate::domain::FolderStatus::Unlinked
                     | crate::domain::FolderStatus::Inaccessible { .. }
             )
         );
-        let branch = checkout.branch(Some(view), usize::MAX);
+        let branch = checkout.branch(Some(view), OPEN_SESSION_WORKTREE_WIDTH);
         if !branch.spans.is_empty() {
-            spans.extend(branch.spans);
-            spans.push(Span::raw(" · "));
+            return branch;
+        }
+        if let Some(tree) = checkout.tree {
+            fallback = &tree.path;
         }
     }
-    spans.push(Span::raw(session.cwd.as_ref().map_or_else(
-        || "Unknown folder".into(),
-        |path| safe_text(&path.display().to_string()),
-    )));
-    Line::from(spans)
+    Line::from(ellipsize(
+        safe_text(
+            &fallback
+                .file_name()
+                .unwrap_or(fallback.as_os_str())
+                .to_string_lossy(),
+        ),
+        OPEN_SESSION_WORKTREE_WIDTH,
+    ))
 }
 
-fn draw_search_body(
+fn sessions_search_controls(frame: &mut Frame<'_>, area: Rect, browser: &Browser, view: &View) {
+    let toggle_label = if area.width >= 25 {
+        " Deep search"
+    } else if area.width >= 14 {
+        " Deep"
+    } else {
+        ""
+    };
+    let toggle = format!(
+        "[{}]{toggle_label}",
+        if browser.deep_search { 'x' } else { ' ' }
+    );
+    let [field, toggle_area] =
+        Layout::horizontal([Constraint::Min(1), Constraint::Length(toggle.len() as u16)])
+            .spacing(1)
+            .areas(area);
+    let focused = view.search_control == 0;
+    let label = if field.width >= 9 { "Search: " } else { "" };
+    let width = usize::from(field.width).saturating_sub(label.len());
+    let query = safe_text(&view.search_query);
+    let length = unicode_width::UnicodeWidthStr::width(query.as_str());
+    let offset = length.saturating_sub(width.saturating_sub(1));
+    let mut line = Line::from(Span::styled(
+        label,
+        Style::default().fg(if focused { Color::Cyan } else { Color::Gray }),
+    ));
+    line.spans
+        .extend(graph_viewport(vec![Span::raw(query)], offset, width).spans);
+    frame.render_widget(line, field);
+    crate::modal::control(
+        field,
+        crate::modal::Control::Field(0, view.search_query.len()),
+    );
+    if focused && !field.is_empty() {
+        frame.set_cursor_position((
+            field.x + label.len() as u16 + length.min(width.saturating_sub(1)) as u16,
+            field.y,
+        ));
+    }
+    let style = if view.search_control == 3 {
+        Style::default().fg(Color::Black).bg(Color::Cyan)
+    } else {
+        Style::default().fg(if browser.deep_search {
+            Color::Green
+        } else {
+            Color::Gray
+        })
+    };
+    frame.render_widget(Span::styled(toggle, style), toggle_area);
+    crate::modal::control(toggle_area, crate::modal::Control::DeepSearch);
+}
+
+fn search_dialog_controls(
     frame: &mut Frame<'_>,
     inner: Rect,
     browser: &Browser,
     view: &View,
-    hits: &mut mouse::HitMap,
-    workspace: bool,
-) {
-    let folder = workspace_folder(browser, view);
-    let scope = if workspace {
-        workspace_search_scope(view, &browser.folder, folder.as_deref())
-    } else {
-        crate::search::Scope::BrowserFocus
-    };
+    show_progress: bool,
+    can_open: bool,
+) -> (Rect, Rect) {
     let compact = inner.height < 18;
     let short = inner.height < 12;
-    let show_progress = browser.deep_search && !view.search_query.trim().is_empty();
     let mode_height = if compact { 1 } else { 2 };
     let sections = Layout::vertical([
-        Constraint::Length(u16::from(workspace || browser.focus_root.is_some())),
+        Constraint::Length(u16::from(browser.focus_root.is_some())),
         Constraint::Length(if short { 1 } else { 3 }),
         Constraint::Length(mode_height),
         Constraint::Min(1),
@@ -6198,22 +6270,7 @@ fn draw_search_body(
         Constraint::Length(1),
     ])
     .split(inner);
-    if workspace {
-        let label = match &browser.folder {
-            FolderFilter::Unknown => "Unknown folders".into(),
-            FolderFilter::Unlinked => "Unlinked folders".into(),
-            _ => folder.as_ref().map_or_else(
-                || "Select a folder".into(),
-                |target| {
-                    format!(
-                        "New session in {}",
-                        safe_text(&target.display().to_string())
-                    )
-                },
-            ),
-        };
-        frame.render_widget(Paragraph::new(label), sections[0]);
-    } else if let Some(root) = &browser.focus_root {
+    if let Some(root) = &browser.focus_root {
         let scope = safe_text(&format!("Within: {}", root.display()));
         let clipped =
             unicode_width::UnicodeWidthStr::width(scope.as_str()) > usize::from(sections[0].width);
@@ -6303,55 +6360,109 @@ fn draw_search_body(
         );
     }
     frame.render_widget(Paragraph::new(mode_lines), sections[2]);
+    modal_actions(
+        frame,
+        sections[5],
+        "Cancel",
+        "Open",
+        view.search_control,
+        can_open,
+        true,
+    );
+    frame.render_widget(
+        Paragraph::new("↑/↓ results · Enter or click opens · Esc cancels"),
+        sections[6],
+    );
+    (sections[3], sections[4])
+}
+
+fn draw_search_body(
+    frame: &mut Frame<'_>,
+    inner: Rect,
+    browser: &Browser,
+    view: &View,
+    hits: &mut mouse::HitMap,
+    workspace: bool,
+) {
+    let folder = workspace_folder(browser, view);
+    let scope = if workspace {
+        workspace_search_scope(view, &browser.folder, folder.as_deref())
+    } else {
+        crate::search::Scope::BrowserFocus
+    };
+    let compact = inner.height < 18;
+    let show_progress = browser.deep_search && !view.search_query.trim().is_empty();
+    let results = browser.search_results_in(&view.search_query, scope);
+    let terminals = workspace_terminals(browser, view, &results);
+    let (results_area, progress_area) = if workspace {
+        let stacked = inner.width < 34 && inner.height >= 4;
+        let [controls, results, progress, footer] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(u16::from(show_progress)),
+            Constraint::Length(if stacked { 2 } else { 1 }),
+        ])
+        .areas(inner);
+        sessions_search_controls(frame, controls, browser, view);
+        let buttons = [
+            crate::modal::Button {
+                action: (),
+                label: "New session",
+                enabled: folder.is_some() && !creation_sources(browser).is_empty(),
+                primary: true,
+            },
+            crate::modal::Button {
+                action: (),
+                label: "New worktree",
+                enabled: worktree_unavailable(browser, view).is_none(),
+                primary: true,
+            },
+        ];
+        let selected = view.search_control.checked_sub(6);
+        if stacked {
+            for (i, button) in buttons.iter().enumerate() {
+                let focused = selected == Some(i);
+                let label = if button.width(focused) <= usize::from(footer.width) {
+                    button.label
+                } else {
+                    ["New", "Tree"][i]
+                };
+                let span = button.labeled_span(focused, label);
+                let width = footer.width.min(span.width() as u16);
+                let area = Rect::new(footer.right() - width, footer.y + i as u16, width, 1)
+                    .intersection(footer);
+                frame.render_widget(span, area);
+                if button.enabled {
+                    crate::modal::control(area, crate::modal::Control::Button(i, button.label));
+                }
+            }
+        } else {
+            let labels: &[&str] = if footer.width >= 34 {
+                &[]
+            } else {
+                &["New", "Tree"]
+            };
+            crate::modal::buttons_with_labels(frame, footer, &buttons, selected, labels);
+        }
+        (results, progress)
+    } else {
+        search_dialog_controls(
+            frame,
+            inner,
+            browser,
+            view,
+            show_progress,
+            !results.is_empty(),
+        )
+    };
     if show_progress {
         frame.render_widget(
             Paragraph::new(crate::search::progress_in(browser, scope)),
-            sections[4],
-        );
-    }
-    let results = browser.search_results_in(&view.search_query, scope);
-    let terminals = workspace_terminals(browser, view, &results);
-    if workspace {
-        let button = |action, label, enabled| crate::modal::Button {
-            action,
-            label,
-            enabled,
-            primary: false,
-        };
-        crate::modal::buttons(
-            frame,
-            sections[5],
-            &[
-                button(1, "Archives", true),
-                button(
-                    2,
-                    "New session",
-                    folder.is_some() && !creation_sources(browser).is_empty(),
-                ),
-            ],
-            view.search_control.checked_sub(6),
-        );
-        frame.render_widget(
-            Paragraph::new("Enter opens · / search · Ctrl+D deep · n new"),
-            sections[6],
-        );
-    } else {
-        modal_actions(
-            frame,
-            sections[5],
-            "Cancel",
-            "Open",
-            view.search_control,
-            !results.is_empty(),
-            true,
-        );
-        frame.render_widget(
-            Paragraph::new("↑/↓ results · Enter or click opens · Esc cancels"),
-            sections[6],
+            progress_area,
         );
     }
     const AGE_WIDTH: u16 = 4;
-    let bordered = !workspace && sections[3].height >= 4;
+    let bordered = !workspace && results_area.height >= 4;
     let result_block = if bordered {
         block("Results", false)
     } else {
@@ -6373,19 +6484,19 @@ fn draw_search_body(
                 },
             )
             .block(result_block),
-            sections[3],
+            results_area,
         );
         return;
     }
     let index = search_index(view, &results, &terminals);
-    let body = result_block.inner(sections[3]);
-    let show_age = body.width >= AGE_WIDTH + 5;
-    let result_block = if show_age && (bordered || body.height > 1) {
+    let body = result_block.inner(results_area);
+    let show_age = body.width >= if workspace { 28 } else { AGE_WIDTH + 5 };
+    let result_block = if !workspace && show_age && (bordered || body.height > 1) {
         result_block.title_top(Line::from(" Age ").right_aligned())
     } else {
         result_block
     };
-    let body = result_block.inner(sections[3]);
+    let body = result_block.inner(results_area);
     let result_height = usize::from(body.height);
     if workspace && !results.is_empty() && body.width > 0 && result_height > 0 {
         view.session_rows_drawn.set(true);
@@ -6406,6 +6517,47 @@ fn draw_search_body(
                 .map(|seconds| std::time::Instant::now() + Duration::from_secs(seconds)),
         );
     }
+    let row_width = usize::from(body.width.saturating_sub(2));
+    let workspace_line = |s: &crate::domain::SessionSummary| {
+        let status = browser.display_status(&s.key, browser.runtime_status(&s.key));
+        let location = view.terminals.borrow().session_location(&s.key);
+        let mut status_span = git_session_status_span(view, status);
+        if status.runtime == crate::domain::RuntimeStatus::Unknown
+            && !status.finished
+            && location == SessionLocation::Unmarked
+        {
+            status_span.content = "Unknown".into();
+        }
+        let [marker, gap] = session_indicator(view, location);
+        let label = format!(
+            "{}{}",
+            if s.archived { "[archived] " } else { "" },
+            safe_text(&s.title)
+        );
+        let [status, title] = conversation_spans(status_span, &label, 0);
+        let mut line = Line::from(vec![marker, gap, status, title]);
+        let notice = Line::from(session_folder_notices(browser, s, "Folder changed"));
+        if notice.width() > 0 {
+            let available = if show_age {
+                session_title_column_width(row_width)
+            } else {
+                row_width
+            };
+            line = clip_folder_line(
+                line,
+                available.saturating_sub(notice.width() + 1),
+                Style::default(),
+            );
+            line.spans.push(Span::raw(" "));
+            line.spans.extend(notice.spans);
+        }
+        session_columns(
+            line,
+            row_width,
+            show_age.then(|| compact_age(s.updated_at, now)),
+            || sessions_worktree(browser, view, s.cwd.as_deref()),
+        )
+    };
     let mut items: Vec<_> = results
         .iter()
         .map(|s| {
@@ -6418,6 +6570,15 @@ fn draw_search_body(
                     usize::from(body.width.saturating_sub(2)),
                 );
                 lines.truncate(result_height.max(1));
+                return ListItem::new(lines);
+            }
+            if workspace {
+                let mut lines = vec![workspace_line(s)];
+                if result_height > 1
+                    && let Some(excerpt) = crate::search::excerpt(browser, s, &view.search_query)
+                {
+                    lines.push(Line::from(excerpt));
+                }
                 return ListItem::new(lines);
             }
             let mut title = session_title(
@@ -6438,7 +6599,13 @@ fn draw_search_body(
                     width = width - title.width() + 1 + usize::from(AGE_WIDTH),
                 )));
             }
-            let mut lines = vec![title, search_location(browser, view, s, workspace)];
+            let mut lines = vec![
+                title,
+                Line::from(s.cwd.as_ref().map_or_else(
+                    || "Unknown folder".into(),
+                    |path| safe_text(&path.display().to_string()),
+                )),
+            ];
             if let Some(excerpt) = crate::search::excerpt(browser, s, &view.search_query) {
                 lines.push(Line::from(excerpt));
             }
@@ -6458,22 +6625,18 @@ fn draw_search_body(
                 usize::from(body.width.saturating_sub(2)),
             ));
         }
-        let available = usize::from(title_width).saturating_sub(2 + t.status.width());
-        let title = Span::raw(ellipsize(t.title.clone(), available.saturating_sub(1)));
-        let padding = Span::raw(" ".repeat(available.saturating_sub(title.width())));
-        ListItem::new(Line::from(vec![
-            marker,
-            gap,
-            title,
-            padding,
-            t.status.clone(),
-        ]))
+        let [status, title] = conversation_spans(t.status.clone(), &t.title, 0);
+        ListItem::new(session_columns(
+            Line::from(vec![marker, gap, status, title]),
+            row_width,
+            show_age.then(|| "—".into()),
+            || sessions_worktree(browser, view, Some(&t.folder)),
+        ))
     }));
     let target = |i: usize| {
         if let Some(session) = results.get(i) {
             if workspace {
-                if result_height > 1
-                    && session.key.provider.0 == "codex"
+                if open_session_worktree_end(row_width).is_some()
                     && let Some(cwd) = &session.cwd
                     && let Some(checkout) = session_checkout(browser, cwd)
                 {
@@ -6502,28 +6665,30 @@ fn draw_search_body(
         .borrow_mut()
         .set_items(result_height, &items);
     let track = if bordered {
-        scrollbar::inside_border_track(sections[3], body)
+        scrollbar::inside_border_track(results_area, body)
     } else {
-        scrollbar::border_track(sections[3], body)
+        scrollbar::border_track(results_area, body)
     };
-    frame.render_widget(result_block, sections[3]);
+    frame.render_widget(result_block, results_area);
+    let highlight = if workspace && view.search_control != 4 {
+        Style::default()
+    } else {
+        selection_style(
+            matches!(view.search_control, 0 | 4),
+            view.terminal_background,
+        )
+    };
     if !hits.manual_list(
         frame,
         mouse::ListViewport::new(body, track, surface),
         &items,
         index,
-        selection_style(
-            matches!(view.search_control, 0 | 4),
-            view.terminal_background,
-        ),
+        highlight,
         |i| Some(target(i)),
     ) {
         frame.render_stateful_widget(
             List::new(items)
-                .highlight_style(selection_style(
-                    matches!(view.search_control, 0 | 4),
-                    view.terminal_background,
-                ))
+                .highlight_style(highlight)
                 .highlight_symbol("> "),
             body,
             &mut state,
@@ -6541,13 +6706,17 @@ fn draw_search_body(
             };
             let status = browser.runtime_status(&session.key);
             if view.activity_animation.supports(status) {
-                let title = session_title(
-                    view,
-                    session,
-                    browser.display_status(&session.key, status),
-                    title_width,
-                    show_age,
-                );
+                let title = if workspace {
+                    workspace_line(session)
+                } else {
+                    session_title(
+                        view,
+                        session,
+                        browser.display_status(&session.key, status),
+                        title_width,
+                        show_age,
+                    )
+                };
                 view.activity_animation.mark(
                     &title,
                     Rect::new(body.x + 2, body.y + y as u16, title_width, 1),
@@ -12798,7 +12967,7 @@ mod cleanup_tests {
     }
 
     #[tokio::test]
-    async fn search_location_uses_checkout_branch_and_preserves_folder_notices() {
+    async fn sessions_worktree_uses_checkout_branch_and_suppresses_stale_glyphs() {
         use crate::git::BranchStatus;
         use crate::git_sessions::tests::{add_session, fixture};
         let (mut browser, _) = fixture().await;
@@ -12829,13 +12998,10 @@ mod cleanup_tests {
             ),
         ] {
             let tree = &mut browser.repositories.get_mut(id).unwrap().worktrees[1];
-            tree.branch = Some("refs/heads/a/long/branch/for/the/search/panel".into());
+            tree.branch = Some("refs/heads/feature".into());
             tree.branch_status = Some(status);
-            let line = search_location(&browser, &view, &session, true);
-            assert_eq!(
-                line.to_string(),
-                format!("{glyph} a/long/branch/for/the/search/panel · /worktree/src")
-            );
+            let line = sessions_worktree(&browser, &view, session.cwd.as_deref());
+            assert_eq!(line.to_string(), format!("{glyph} feature"));
             assert_eq!(line.spans[0].style, style);
             assert!(
                 line.spans[1..]
@@ -12847,37 +13013,31 @@ mod cleanup_tests {
             .folders
             .insert(cwd.into(), crate::domain::FolderStatus::Unlinked);
         assert_eq!(
-            search_location(&browser, &view, &session, true).to_string(),
-            "Unlinked · a/long/branch/for/the/search/panel · /worktree/src"
+            sessions_worktree(&browser, &view, session.cwd.as_deref()).to_string(),
+            "feature"
         );
         browser.folders.remove(cwd);
         browser
             .repository_errors
             .insert(id.into(), "unavailable".into());
         assert_eq!(
-            search_location(&browser, &view, &session, true).to_string(),
-            "a/long/branch/for/the/search/panel · /worktree/src"
+            sessions_worktree(&browser, &view, session.cwd.as_deref()).to_string(),
+            "feature"
         );
-        session.key.provider.0 = "other".into();
-        assert_eq!(
-            search_location(&browser, &view, &session, true).to_string(),
-            "/worktree/src"
-        );
-        session.key.provider.0 = "codex".into();
         browser.repositories.get_mut(id).unwrap().worktrees[1].branch = None;
         assert_eq!(
-            search_location(&browser, &view, &session, true).to_string(),
-            "/worktree/src"
+            sessions_worktree(&browser, &view, session.cwd.as_deref()).to_string(),
+            "worktree"
         );
         session.cwd = Some("/plain".into());
         assert_eq!(
-            search_location(&browser, &view, &session, true).to_string(),
-            "/plain"
+            sessions_worktree(&browser, &view, session.cwd.as_deref()).to_string(),
+            "plain"
         );
         session.cwd = None;
         assert_eq!(
-            search_location(&browser, &view, &session, true).to_string(),
-            "Unknown folder"
+            sessions_worktree(&browser, &view, session.cwd.as_deref()).to_string(),
+            ""
         );
     }
 
@@ -12895,34 +13055,50 @@ mod cleanup_tests {
             1,
         );
         browser.open_folder("/worktree".into());
-        let view = View::default();
-        let mut display = Terminal::new(ratatui::backend::TestBackend::new(80, 6)).unwrap();
-        display
-            .draw(|frame| {
-                draw_search_body(
-                    frame,
-                    frame.area(),
-                    &browser,
-                    &view,
-                    &mut Default::default(),
-                    true,
-                )
-            })
-            .unwrap();
-        let screen: String = display
-            .backend()
-            .buffer()
-            .content
-            .iter()
-            .map(|cell| cell.symbol())
-            .collect();
-        assert_eq!(view.search_page.borrow().height, 1);
-        assert!(
-            screen.contains("Compact result") && screen.contains("Idle"),
-            "{screen}"
-        );
-        assert!(!screen.contains("feature · ") && !screen.contains("/worktree/src"));
-        assert!(view.search_repositories.borrow().is_empty());
+        let view = View {
+            search_control: 0,
+            ..Default::default()
+        };
+        for width in [80_u16, 38, 24] {
+            let mut display = Terminal::new(ratatui::backend::TestBackend::new(width, 6)).unwrap();
+            display
+                .draw(|frame| {
+                    draw_workspace_sessions(
+                        frame,
+                        frame.area(),
+                        &browser,
+                        &view,
+                        &mut Default::default(),
+                    )
+                })
+                .unwrap();
+            let rows: Vec<String> = display
+                .backend()
+                .buffer()
+                .content
+                .chunks(width.into())
+                .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+                .collect();
+            assert!(
+                rows[0].starts_with("Search: ") && rows[0].contains("[ ] Deep"),
+                "{rows:?}"
+            );
+            assert!(rows[1].contains("Idle · Compact"), "{rows:?}");
+            assert_eq!(rows[1].contains("feature"), width == 80, "{rows:?}");
+            assert_eq!(!view.search_repositories.borrow().is_empty(), width == 80);
+            view.search_repositories.borrow_mut().clear();
+            assert_eq!(
+                view.search_page.borrow().height,
+                if width < 34 { 3 } else { 4 }
+            );
+            if width >= 38 {
+                assert!(
+                    rows[5]
+                        .trim_end()
+                        .ends_with("[ New session ]  [ New worktree ]")
+                );
+            }
+        }
     }
 
     #[test]
@@ -14589,7 +14765,7 @@ mod cleanup_tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect::<String>();
-        assert!(screen.contains("New session"));
+        assert!(screen.contains("[ New session ]"));
         assert!(screen.contains("Session 0"));
 
         view.search_control = 6;

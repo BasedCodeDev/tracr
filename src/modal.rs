@@ -187,7 +187,7 @@ impl<A> Button<A> {
         self.labeled_span(selected, self.label)
     }
 
-    fn labeled_span(&self, selected: bool, label: &str) -> Span<'static> {
+    pub(crate) fn labeled_span(&self, selected: bool, label: &str) -> Span<'static> {
         let focused = selected && self.enabled;
         let style = if !self.enabled {
             Style::default().fg(Color::DarkGray)

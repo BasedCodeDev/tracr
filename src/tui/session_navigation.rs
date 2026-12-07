@@ -902,6 +902,21 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn sessions_hide_archived_conversations_with_open_terminals() {
+        paired_session(|browser, view, _, _, _, key| {
+            view.show_workspace_tab(1);
+            browser.mark_session_archived(&key);
+            let rows = super::super::search_rows(browser, view);
+            assert!(!rows.iter().any(|s| s.key == key));
+            assert!(super::super::workspace_terminals(browser, view, &rows).is_empty());
+            browser.include_archived = true;
+            let rows = super::super::search_rows(browser, view);
+            assert!(rows.iter().any(|s| s.key == key));
+            assert!(super::super::workspace_terminals(browser, view, &rows).is_empty());
+        });
+    }
+
+    #[test]
     fn raw_terminal_row_indicator_follows_its_exact_terminal() {
         paired_session(|browser, view, owner, command, session_id, _| {
             let title = "Unattached terminal";
@@ -967,6 +982,11 @@ pub(super) mod tests {
                         .unwrap_or_else(|| panic!("missing raw terminal in {surface}"));
                     let line: String = cells.iter().map(|c| c.symbol()).collect();
                     let prefix = line.split_once(title).unwrap().0;
+                    let prefix = if surface == "Search" {
+                        prefix.strip_suffix("open · ").unwrap()
+                    } else {
+                        prefix
+                    };
                     let marked = glyph != " ";
                     let selection = if selected { "> " } else { "  " };
                     assert!(
