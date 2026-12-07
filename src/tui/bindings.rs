@@ -1809,6 +1809,9 @@ mod tests {
             assert!(view.open_sessions.is_none());
         }
 
+        assert!(view.chooser_open());
+        view.select_workspace_mode(&mut browser, 1);
+        handle_key(&mut browser, &mut view, KeyCode::Tab.into());
         view.bindings = Bindings::from_config(
             "config.toml".into(),
             "[keybindings]\n\"sessions.refresh\" = [\"Alt+~\"]\n\"sessions.open\" = [\"g\"]",

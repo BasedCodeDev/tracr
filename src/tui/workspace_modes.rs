@@ -127,7 +127,10 @@ impl View {
         self.message = None;
         self.restore_workspace_location(browser);
         self.project_filter = Default::default();
-        if self.drawer_open && self.workspace.active.is_some() {
+        if self.drawer_open
+            && self.workspace.active.is_some()
+            && self.terminals.borrow().active.is_some()
+        {
             self.toggle_drawer();
         }
     }
@@ -335,7 +338,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn chooser_confirmation_enables_scoped_modes_and_escape_hides_the_chooser() {
+    async fn chooser_confirmation_enables_scoped_modes_and_escape_returns_to_the_terminal_or_projects()
+     {
         let root = tempfile::tempdir().unwrap();
         let checkout = root.path().join("workspace-context");
         std::fs::create_dir(&checkout).unwrap();
@@ -370,6 +374,23 @@ mod tests {
         browser.open_folder(candidate);
         assert_eq!(view.workspace.active.as_ref().unwrap().root, checkout);
         assert!(!screen(&browser, &view).contains("Git Worktrees"));
+        handle_key(&mut browser, &mut view, KeyCode::Esc.into());
+        assert!(view.chooser_open());
+        for tab in [1, 2] {
+            assert!(view.select_workspace_mode(&mut browser, tab));
+            handle_key(&mut browser, &mut view, KeyCode::Esc.into());
+            assert!(view.chooser_open());
+        }
+        view.select_workspace_mode(&mut browser, 1);
+        handle_key(
+            &mut browser,
+            &mut view,
+            KeyEvent::new(KeyCode::Char('`'), KeyModifiers::ALT),
+        );
+        assert!(view.open_sessions.is_some());
+        handle_key(&mut browser, &mut view, KeyCode::Esc.into());
+        assert!(view.open_sessions.is_none() && view.chooser_open());
+        view.terminals.get_mut().active = Some(7);
         handle_key(&mut browser, &mut view, KeyCode::Esc.into());
         assert!(!view.drawer_open);
         assert_eq!(browser.folder, FolderFilter::Path(checkout));

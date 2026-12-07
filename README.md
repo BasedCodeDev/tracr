@@ -321,7 +321,7 @@ Use Up and Down to highlight a folder or project and Enter to open the
 workspace in Sessions. Session rows remain visible in the directory tree for
 context, and navigation skips them. Use Right to expand a folder with children
 and Left to collapse it or move to its parent. Backspace edits the filter.
-Escape cancels an unconfirmed selection. Projects stays visible until a workspace has been opened. With the filter clear, **?** opens Actions.
+Escape cancels an unconfirmed selection. Projects stays visible when there is no active session terminal or no open workspace. With the filter clear, **?** opens Actions.
 
 ### Workspace shortcuts
 
@@ -339,10 +339,9 @@ Git shortcuts take you to Projects. A plain folder workspace has Sessions
 available, and Git becomes available when you open a repository.
 
 Use the Alt shortcuts from any mode or the coding terminal. Pressing the
-current mode’s shortcut again keeps it open. Before a workspace opens, **Esc**
-returns to Projects. With a workspace open, **Esc** hides modes and returns
-focus to the underlying terminal when present. Terminals that
-report Alt press and release show bracketed numbers beside the available tabs
+current mode’s shortcut again keeps it open. **Esc** returns to Projects when there is no active session terminal or no open workspace.
+With both present, **Esc** returns focus to the terminal. Terminals that
+report Alt press and release show a shortcut number before each available tab label
 while Alt is held. Tab and Shift+Tab move between controls. An open dialog
 handles its own input.
 
@@ -655,7 +654,7 @@ The Project and Worktree labels stay fixed while project names and their session
 worktrees share the main checkout’s folder name. Each session shows its branch when
 applicable and the age of its own last input at the far right. An em dash means the age is unknown.
 Use the arrow keys or **j/k** to select a running session and **Enter** to open it.
-Press **Esc** to hide Activity and the workspace tabs.
+Press **Esc** to leave Activity. If there is no session terminal to return to, Projects opens.
 
 Projects shows open sessions grouped by location. Git shows them below
 each displayed worktree’s HEAD. A new session joins these lists as soon as Tracr verifies its identity.

@@ -9227,7 +9227,9 @@ fn handle_workspace_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -
         && key.modifiers.is_empty()
         && view.checkout_modal().is_none()
         && matches!(view.workflow_modal(), None | Some(Modal::OpenSessions(_)))
-        && (view.drawer_open || view.open_sessions.is_some())
+        && (view.drawer_open
+            || view.open_sessions.is_some()
+            || view.terminals.borrow().active.is_none())
     {
         if key.kind == KeyEventKind::Press {
             view.open_sessions = None;
@@ -9235,7 +9237,7 @@ fn handle_workspace_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -
                 view.toggle_drawer();
             } else if view.chooser_open() {
                 view.cancel_workspace_chooser(browser);
-            } else if view.workspace.active.is_none() {
+            } else if view.workspace.active.is_none() || view.terminals.borrow().active.is_none() {
                 view.select_workspace_mode(browser, 0);
             } else if view.drawer_open {
                 view.toggle_drawer();
@@ -17797,7 +17799,7 @@ mod cleanup_tests {
         press(&mut browser, &mut view, KeyCode::Tab);
         assert!(view.git_details_focused);
         press(&mut browser, &mut view, KeyCode::Esc);
-        assert!(!view.drawer_open);
+        assert!(view.chooser_open());
         handle_key(&mut browser, &mut view, alt('3'));
         assert!(view.drawer_open && view.git_focus && !view.git_details_focused);
 
