@@ -120,7 +120,7 @@ Install Rust using your preferred method, including the toolchain pinned in
 
 ```sh
 cargo build --locked
-cargo run --locked -- browse --fixture tests/fixtures/sessions/catalog.json
+cargo run --locked -- --fixture tests/fixtures/sessions/catalog.json
 cargo run --locked -- list --fixture tests/fixtures/sessions/catalog.json --include-archived --json
 cargo run --locked -- list --json
 cargo run --locked
@@ -223,14 +223,13 @@ or reservation; activity can change immediately after it is read.
 
 ## Terminal browsing
 
-`tracr` and `tracr browse` launch the terminal interface. Use
-`tracr browse --fixture tests/fixtures/sessions/catalog.json` for synthetic data.
-A terminal is required on stdin and stdout; use `tracr list` in pipelines.
+`tracr` launches the terminal interface. Use
+`tracr --fixture tests/fixtures/sessions/catalog.json` for synthetic data.
+The interface requires a terminal on stdin and stdout. Use `tracr list` in pipelines.
 
-Use `tracr .`, `tracr ~/Work/Seb.SysAdmin`, or `tracr browse PATH` to open
-the Workspace menu with that directory selected for folder-scoped actions. Without a path,
-Tracr restores the last visited folder. The first launch starts in the current
-directory.
+Pass a directory directly, such as `tracr .` or `tracr ~/Work/Seb.SysAdmin`.
+Without a path, Tracr restores the last visited location in the folder tree.
+The first launch starts in the current directory.
 
 In Folders, choose **Create new session** from Actions. In the Search results
 list, press **n** to start a session. Both work even when the folder already

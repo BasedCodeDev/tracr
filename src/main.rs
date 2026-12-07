@@ -14,9 +14,15 @@ use tracr::{
     subcommand_precedence_over_arg = true
 )]
 struct Cli {
-    /// Open sessions recorded directly in this folder.
+    /// Open the workspace for this folder.
     #[arg(value_name = "PATH", value_parser = clap::builder::OsStringValueParser::new().try_map(parse_folder))]
     path: Option<PathBuf>,
+    /// Open a synthetic session catalog.
+    #[arg(long, conflicts_with = "codex_home")]
+    fixture: Option<PathBuf>,
+    /// Include archived sessions when opening the terminal interface.
+    #[arg(long)]
+    include_archived: bool,
     #[arg(long, global = true)]
     config: Option<PathBuf>,
     #[arg(long, global = true)]
@@ -61,15 +67,6 @@ enum Command {
     Preview {
         #[command(subcommand)]
         command: PreviewCommand,
-    },
-    /// Browse sessions in the terminal.
-    Browse {
-        #[arg(value_name = "PATH", value_parser = clap::builder::OsStringValueParser::new().try_map(parse_folder))]
-        path: Option<PathBuf>,
-        #[arg(long, conflicts_with = "codex_home")]
-        fixture: Option<PathBuf>,
-        #[arg(long)]
-        include_archived: bool,
     },
     /// List session metadata without opening the terminal interface.
     List {
@@ -131,7 +128,7 @@ async fn run(cli: Cli, launched: std::time::Instant) -> Result<u8, Box<dyn std::
         stdout.write_all(b"\n")?;
         return Ok(0);
     }
-    let trace = if matches!(cli.command, None | Some(Command::Browse { .. }))
+    let trace = if cli.command.is_none()
         && let Some(directory) = std::env::var_os("TRACR_STARTUP_TRACE_DIR")
         && !directory.is_empty()
     {
@@ -147,17 +144,13 @@ async fn run(cli: Cli, launched: std::time::Instant) -> Result<u8, Box<dyn std::
     };
     trace.mark("launch", None);
     let env = Environment::capture()?;
-    let command = cli.command.unwrap_or(Command::Browse {
-        path: cli.path,
-        fixture: None,
-        include_archived: false,
-    });
-    if let Command::Preview {
+    let command = cli.command;
+    if let Some(Command::Preview {
         command: PreviewCommand::Set {
             worktree,
             arguments,
         },
-    } = command
+    }) = command
     {
         let path = worktree.as_deref().unwrap_or(&env.cwd);
         let config = env.config_path(cli.config.as_deref())?;
@@ -168,7 +161,7 @@ async fn run(cli: Cli, launched: std::time::Instant) -> Result<u8, Box<dyn std::
         );
         return Ok(0);
     }
-    let (config, browser_settings) = if matches!(command, Command::Browse { .. })
+    let (config, browser_settings) = if command.is_none()
         && cli.config.is_none()
         && std::io::stdin().is_terminal()
         && std::io::stdout().is_terminal()
@@ -181,13 +174,13 @@ async fn run(cli: Cli, launched: std::time::Instant) -> Result<u8, Box<dyn std::
             None,
         )
     };
-    if let Command::MoveSession {
+    if let Some(Command::MoveSession {
         session_id,
         destination,
         live,
         from,
         dry_run,
-    } = &command
+    }) = &command
     {
         let binary = if cli.codex_bin.components().count() > 1 {
             config::absolute_path(&cli.codex_bin, &env.cwd)?
@@ -210,7 +203,7 @@ async fn run(cli: Cli, launched: std::time::Instant) -> Result<u8, Box<dyn std::
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(if report.success() { 0 } else { 1 });
     }
-    if let Command::Worktrees { path, text } = &command {
+    if let Some(Command::Worktrees { path, text }) = &command {
         let path = config::absolute_path(path.as_deref().unwrap_or(&env.cwd), &env.cwd)?;
         let binary = if cli.codex_bin.components().count() > 1 {
             config::absolute_path(&cli.codex_bin, &env.cwd)?
@@ -222,22 +215,13 @@ async fn run(cli: Cli, launched: std::time::Instant) -> Result<u8, Box<dyn std::
         return Ok(if report.complete { 0 } else { 1 });
     }
     let (fixture, include_archived) = match &command {
-        Command::ViewFolder { .. }
-        | Command::Worktrees { .. }
-        | Command::MoveSession { .. }
-        | Command::Preview { .. } => {
-            unreachable!()
-        }
-        Command::Browse {
+        Some(Command::List {
             fixture,
             include_archived,
             ..
-        }
-        | Command::List {
-            fixture,
-            include_archived,
-            ..
-        } => (fixture, *include_archived),
+        }) => (fixture, *include_archived),
+        None => (&cli.fixture, cli.include_archived),
+        _ => unreachable!(),
     };
     let binary = if cli.codex_bin.components().count() > 1 {
         config::absolute_path(&cli.codex_bin, &env.cwd)?
@@ -258,9 +242,14 @@ async fn run(cli: Cli, launched: std::time::Instant) -> Result<u8, Box<dyn std::
     };
     let mut browser = Browser::new(specs);
     browser.include_archived = include_archived;
-    if let Command::Browse { path, fixture, .. } = &command {
+    if command.is_none() {
         let state_path = config.state_dir.join("browser-state.json");
-        let remembered = if fixture.is_none() && path.is_none() {
+        browser.requested_workspace = cli
+            .path
+            .as_deref()
+            .map(|path| config::absolute_path(path, &env.cwd))
+            .transpose()?;
+        let remembered = if fixture.is_none() && browser.requested_workspace.is_none() {
             match tracr::state::load(&state_path) {
                 Ok(folder) => folder,
                 Err(error) => {
@@ -271,14 +260,11 @@ async fn run(cli: Cli, launched: std::time::Instant) -> Result<u8, Box<dyn std::
         } else {
             None
         };
-        let folder = match path {
-            Some(path) => config::absolute_path(path, &env.cwd)?,
-            None => remembered.unwrap_or_else(|| env.cwd.clone()),
-        };
-        let launch_folder = match path {
-            Some(path) => config::absolute_path(path, &env.cwd)?,
-            None => env.cwd.clone(),
-        };
+        let launch_folder = browser
+            .requested_workspace
+            .clone()
+            .unwrap_or_else(|| env.cwd.clone());
+        let folder = remembered.unwrap_or_else(|| launch_folder.clone());
         let saved_focus = if fixture.is_none() {
             match tracr::state::load_focus(&state_path, &launch_folder) {
                 Ok(focus) => focus,
@@ -299,13 +285,7 @@ async fn run(cli: Cli, launched: std::time::Instant) -> Result<u8, Box<dyn std::
         }
     }
     match command {
-        Command::ViewFolder { .. }
-        | Command::Worktrees { .. }
-        | Command::MoveSession { .. }
-        | Command::Preview { .. } => {
-            unreachable!()
-        }
-        Command::Browse { .. } => {
+        None => {
             trace.mark("browser_configured", Some(browser.specs.len()));
             tracr::tui::run_with_browser_settings(
                 browser,
@@ -316,7 +296,7 @@ async fn run(cli: Cli, launched: std::time::Instant) -> Result<u8, Box<dyn std::
             .await?;
             Ok(tracr::dev_reload::exit_code())
         }
-        Command::List { json, .. } => {
+        Some(Command::List { json, .. }) => {
             let mut discovery = Discovery::new();
             discovery.refresh(&mut browser);
             while browser.loading() {
@@ -387,6 +367,7 @@ async fn run(cli: Cli, launched: std::time::Instant) -> Result<u8, Box<dyn std::
             }
             Ok(if complete { 0 } else { 1 })
         }
+        _ => unreachable!(),
     }
 }
 fn main() -> ExitCode {
@@ -416,20 +397,20 @@ async fn window_main() -> ExitCode {
     let cli = Cli::parse();
     // Validate after global arguments have propagated from the parent command.
     // Clap's subcommand conflict check alone misses --codex-home before `list`.
-    let fixture = matches!(
-        &cli.command,
+    let fixture = cli.fixture.is_some()
+        || matches!(
+            &cli.command,
+            Some(Command::List {
+                fixture: Some(_),
+                ..
+            })
+        );
+    let conflict = if cli.command.is_some()
+        && (cli.path.is_some() || cli.fixture.is_some() || cli.include_archived)
+    {
         Some(
-            Command::Browse {
-                fixture: Some(_),
-                ..
-            } | Command::List {
-                fixture: Some(_),
-                ..
-            }
+            "PATH, --fixture, and --include-archived before a subcommand apply only to the terminal interface",
         )
-    );
-    let conflict = if cli.path.is_some() && cli.command.is_some() {
-        Some("use either tracr PATH or tracr browse PATH, not a path before a subcommand")
     } else if fixture && !cli.codex_home.is_empty() {
         Some("--fixture cannot be combined with --codex-home")
     } else {
@@ -485,12 +466,18 @@ mod tests {
                 Cli::try_parse_from(["tracr", path]).unwrap().path,
                 Some(path.into())
             );
-            assert!(matches!(
-                Cli::try_parse_from(["tracr", "browse", path])
-                    .unwrap()
-                    .command,
-                Some(Command::Browse { path: Some(_), .. })
-            ));
+            let fixture = Cli::try_parse_from([
+                "tracr",
+                path,
+                "--fixture",
+                "catalog.json",
+                "--include-archived",
+            ])
+            .unwrap();
+            assert_eq!(fixture.path, Some(path.into()));
+            assert_eq!(fixture.fixture, Some("catalog.json".into()));
+            assert!(fixture.include_archived);
+            assert!(fixture.command.is_none());
         }
         assert!(matches!(
             Cli::try_parse_from(["tracr", "list"]).unwrap().command,
@@ -502,8 +489,11 @@ mod tests {
                 .path,
             Some("-folder".into())
         );
+        use clap::CommandFactory;
+        assert!(Cli::command().find_subcommand("browse").is_none());
         for args in [
             vec!["tracr", ""],
+            vec!["tracr", "browse", "."],
             vec!["tracr", "one", "two"],
             vec!["tracr", "list", "."],
             vec!["tracr", "Cargo.toml"],

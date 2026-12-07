@@ -39,7 +39,7 @@ os.execv(os.environ['WATCH_GIT'], [os.environ['WATCH_GIT'], *sys.argv[1:]])
 ''')
     wrapper.chmod(0o755)
     env.update(PATH=str(bindir)+os.pathsep+env['PATH'], WATCH_CALLS=str(calls), WATCH_GIT=real_git)
-    t = Terminal([binary, 'browse', '--fixture', str(fixture), str(project)], env)
+    t = Terminal([binary, '--fixture', str(fixture), str(project)], env)
     def settle(seconds=1):
         end = time.monotonic()+seconds
         t.wait(lambda: time.monotonic() >= end, timeout=seconds+5)

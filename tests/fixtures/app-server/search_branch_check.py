@@ -37,7 +37,7 @@ with tempfile.TemporaryDirectory(prefix="search-") as directory:
         "cwd": str(nested), "title": "Nested result", "created_at": 1, "updated_at": 1,
         "archived": False}]}))
     # The scoped parent is outside Git. Only its Search result belongs to the repo.
-    t = Terminal([binary, "browse", "--fixture", str(catalog), str(root)], env, size=(48, 420))
+    t = Terminal([binary, "--fixture", str(catalog), str(root)], env, size=(48, 420))
     try:
         t.expect("Nested result")
         t.expect("⑂ topic · " + str(nested))

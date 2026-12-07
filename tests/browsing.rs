@@ -259,7 +259,7 @@ async fn multi_source_discovery_preserves_other_homes_when_one_fails() {
 #[test]
 fn tui_rejects_non_terminal_before_launching_provider() {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_tracr"))
-        .args(["browse", "--fixture"])
+        .args(["--fixture"])
         .arg(catalog())
         .output()
         .unwrap();

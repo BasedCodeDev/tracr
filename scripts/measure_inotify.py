@@ -143,7 +143,7 @@ def run(binary, root, count, seconds):
         def open_window():
             calls = root / f'calls-{len(windows)}'
             calls.touch()
-            term = Terminal([str(binary), 'browse', '--fixture', str(catalog), str(repo)],
+            term = Terminal([str(binary), '--fixture', str(catalog), str(repo)],
                             {**env, 'MEASURE_CALLS': str(calls)})
             stack.callback(term.close)
             windows.append(term)

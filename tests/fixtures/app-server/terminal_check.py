@@ -22,7 +22,7 @@ for action in ('q', 'ctrl-c', 'sigterm', 'reload'):
     def child_setup():
         os.setsid()
         fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
-    child = subprocess.Popen([binary, 'browse', '--fixture', fixture],
+    child = subprocess.Popen([binary, '--fixture', fixture],
                              stdin=slave, stdout=slave, stderr=slave,
                              preexec_fn=child_setup, env={**os.environ, 'TERM':'xterm-256color', 'XDG_RUNTIME_DIR': terminal_runtime(), **({'TRACR_DEV_CONTROL': control.name} if action == 'reload' else {})})
     try:

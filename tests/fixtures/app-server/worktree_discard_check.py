@@ -1091,7 +1091,7 @@ def check_archive(root, binary):
         'title': 'Read-only conversation', 'cwd': str(folder), 'archived': False,
         'created_at': 1, 'updated_at': 1,
     }]})
-    t = Terminal([binary, 'browse', '--fixture', str(fixture), str(folder)], env)
+    t = Terminal([binary, '--fixture', str(fixture), str(folder)], env)
     try:
         t.expect('Read-only conversation')
         t.send(b'A')

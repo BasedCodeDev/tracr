@@ -92,7 +92,7 @@ os.execv(git, [git, *args])
 
     client_env = {**env, 'HOME': str(root), 'PATH': f'{wrapper.parent}{os.pathsep}{env["PATH"]}',
                   'TRACR_CHANGES_FIXTURE': str(root), 'TRACR_CHANGES_REAL_GIT': git_binary}
-    terminal = Terminal([binary, 'browse', '--fixture', str(fixture), str(main)], client_env)
+    terminal = Terminal([binary, '--fixture', str(fixture), str(main)], client_env)
 
     def screen_lines():
         terminal.text()

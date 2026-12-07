@@ -207,7 +207,7 @@ def browser(args, directory, env):
         return re.compile(rf'> [^│]*Bench session {index:05d}\b')
 
     discovery = DiscoveryLoad(directory, env, args.discovery)
-    command = [args.binary, 'browse', str(folder), '--fixture', str(fixture)]
+    command = [args.binary, str(folder), '--fixture', str(fixture)]
     window = BenchmarkWindow(command, env, args.size)
     try:
         window.workspace_tab('Folders')

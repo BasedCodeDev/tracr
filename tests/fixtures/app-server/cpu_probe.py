@@ -69,7 +69,7 @@ os.execv(os.environ['PROBE_GIT'], [os.environ['PROBE_GIT'], *sys.argv[1:]])
             command = [binary, '--codex-bin', str(Path(__file__).with_name('fake.py').resolve()),
                        '--codex-home', str(root), str(selected)]
         else:
-            command = [binary, 'browse', '--fixture', str(fixture), str(selected)]
+            command = [binary, '--fixture', str(fixture), str(selected)]
         term = Terminal(command, env)
         def pause(seconds):
             end = time.monotonic()+seconds

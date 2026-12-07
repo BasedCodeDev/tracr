@@ -88,7 +88,7 @@ if (root / 'fail').exists():
         self.assertEqual(initial, watch.snapshot(self.root))
 
     def test_failure_recovery_deferred_reload_and_quit(self):
-        self.start('browse', 'folder with spaces')
+        self.start('folder with spaces')
         self.wait(lambda: self.count('launches') == 1)
         (self.root / 'fail').touch()
         (self.root / 'src/main.rs').write_text('broken')
@@ -104,7 +104,7 @@ if (root / 'fail').exists():
         (self.root / 'busy').unlink()
         self.wait(lambda: self.count('launches') == 2)
         self.assertIn(str(self.caller), (self.root / 'launches').read_text())
-        self.assertIn("['browse', 'folder with spaces']", (self.root / 'launches').read_text())
+        self.assertIn("['folder with spaces']", (self.root / 'launches').read_text())
         (self.root / 'quit').touch()
         self.assertEqual(self.process.wait(timeout=5), 0)
 

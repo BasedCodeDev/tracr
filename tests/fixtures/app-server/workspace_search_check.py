@@ -20,7 +20,7 @@ with tempfile.TemporaryDirectory(prefix="tracr-workspace-search-") as directory:
     catalog = root / "catalog.json"
     catalog.write_text(json.dumps({"sessions": [
         session(1, first, "Alpha local"), session(2, first, "Second local"), session(3, other, "Alpha elsewhere")]}))
-    t = Terminal([binary, "browse", "--fixture", str(catalog), str(first)],
+    t = Terminal([binary, "--fixture", str(catalog), str(first)],
                  env={**os.environ, 'GIT_CEILING_DIRECTORIES': str(root)}, start_tab='Folders')
     try:
         t.expect_focus("Folders")

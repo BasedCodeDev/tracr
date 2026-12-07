@@ -227,21 +227,23 @@ fn cli_help_version_fixture_json_and_errors() {
         .unwrap();
     assert!(!live.status.success());
     assert!(String::from_utf8_lossy(&live.stderr).contains("incomplete inventory"));
-    for subcommand in ["list", "browse"] {
-        for arguments in [
-            vec!["--codex-home", "/source", subcommand, "--fixture"],
-            vec![subcommand, "--codex-home", "/source", "--fixture"],
-        ] {
-            let conflict = command(temp.path())
-                .args(arguments)
-                .arg(catalog())
-                .output()
-                .unwrap();
-            assert_eq!(conflict.status.code(), Some(2));
-            assert!(String::from_utf8_lossy(&conflict.stderr).contains("--codex-home"));
-        }
+    for arguments in [
+        &["--codex-home", "/source", "--fixture"][..],
+        &["--codex-home", "/source", "list", "--fixture"],
+        &["list", "--codex-home", "/source", "--fixture"],
+    ] {
         let conflict = command(temp.path())
-            .args([subcommand, "--fixture"])
+            .args(arguments)
+            .arg(catalog())
+            .output()
+            .unwrap();
+        assert_eq!(conflict.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&conflict.stderr).contains("--codex-home"));
+    }
+    for subcommand in [&[][..], &["list"][..]] {
+        let conflict = command(temp.path())
+            .args(subcommand)
+            .arg("--fixture")
             .arg(catalog())
             .args(["--codex-home", "/source"])
             .output()

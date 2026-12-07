@@ -21,7 +21,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-dirty-') as directory:
     session = json.loads(Path(__file__).parents[1].joinpath('sessions/catalog.json').read_text())['sessions'][0]
     session.update(cwd=str(project), archived=False)
     fixture.write_text(json.dumps({'sessions': [session]}))
-    terminal = Terminal([binary, 'browse', '--fixture', str(fixture), str(project)], env)
+    terminal = Terminal([binary, '--fixture', str(fixture), str(project)], env)
     try:
         terminal.workspace_tab('Git')
         terminal.expect('[⑃ main]')

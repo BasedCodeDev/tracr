@@ -430,6 +430,8 @@ pub struct Browser {
     remembered_sessions: BTreeMap<PathBuf, SessionKey>,
     pub state_path: Option<PathBuf>,
     pub launch_folder: Option<PathBuf>,
+    /// Explicit initial workspace path, before applying saved browser focus.
+    pub requested_workspace: Option<PathBuf>,
     pub state_warning: Option<String>,
     pub generation: u64,
     pub sources: Vec<SourceState>,
@@ -478,6 +480,7 @@ impl Browser {
             remembered_sessions: BTreeMap::new(),
             state_path: None,
             launch_folder: None,
+            requested_workspace: None,
             state_warning: None,
             generation: 0,
             sources: (0..specs.len()).map(|_| SourceState::default()).collect(),

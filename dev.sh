@@ -13,7 +13,7 @@ No arguments: build and browse your live Codex sessions, rebuilding on source ed
 Use --once to build and run without watching. Watch mode requires Python 3.
   ./dev.sh                    Browse your live Codex sessions
   ./dev.sh .                  Browse this folder and its subfolders
-  ./dev.sh browse --fixture tests/fixtures/sessions/catalog.json
+  ./dev.sh --fixture tests/fixtures/sessions/catalog.json
   ./dev.sh list --json        Print your live inventory as JSON
   ./dev.sh list --fixture tests/fixtures/sessions/catalog.json --json
 
@@ -35,10 +35,6 @@ done
 
 cd -- "$project_root"
 source "$project_root/scripts/toolchain.sh"
-
-if [[ $# -eq 0 ]]; then
-    set -- browse
-fi
 
 if [[ ! -f Cargo.lock ]]; then
     echo 'Generating Cargo.lock (first run requires crates.io access)…' >&2

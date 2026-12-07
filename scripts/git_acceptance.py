@@ -98,7 +98,7 @@ os.execv(os.environ['ACCEPT_GIT'], [os.environ['ACCEPT_GIT'], *sys.argv[1:]])
                             'ACCEPT_CALLS': str(calls), 'ACCEPT_PENDING': str(blocked),
                             'ACCEPT_BLOCK': '1' if case == 'cancel-expansion' else '0'}
                 start = time.monotonic()
-                term = Terminal([binary, 'browse', '--fixture', str(fixture), str(selected)], test_env)
+                term = Terminal([binary, '--fixture', str(fixture), str(selected)], test_env)
                 def pause(seconds):
                     end = time.monotonic()+seconds
                     term.wait(lambda: time.monotonic() >= end, timeout=seconds+5)
