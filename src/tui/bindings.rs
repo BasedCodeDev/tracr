@@ -26,13 +26,11 @@ const RELEASE: Scope = 1 << 18;
 const RECOVERY: Scope = 1 << 19;
 const MOVE_RECOVERY: Scope = 1 << 20;
 const WORKTREE_PICK: Scope = 1 << 21;
-const GIT_ZOOM: Scope = 1 << 22;
 const PATH_LIST: Scope = 1 << 24;
 const PATH_INPUT: Scope = 1 << 25;
 const PATH_PICKER: Scope = PATH_LIST | PATH_INPUT;
-const GIT_HISTORY: Scope = GIT | GIT_ZOOM;
 const FOLDERS: Scope = FOLDER | CHILD;
-const BROWSE: Scope = FOLDERS | SESS | GIT_HISTORY | DETAILS;
+const BROWSE: Scope = FOLDERS | SESS | GIT | DETAILS;
 const ALL: Scope = !0;
 const PICKER_KEY: &str = "Ctrl+Shift+`";
 #[cfg(test)]
@@ -90,12 +88,11 @@ fn scope(browser: &Browser, view: &View) -> Scope {
                 CODING & !SELECTED_TEXT
             }
         }
-        None if view.git_zoomed && view.git_details_focused => DETAILS,
+        None if view.git_details_focused => DETAILS,
         None => match view.context() {
             0 if view.folder_child(browser).is_some() => CHILD,
             0 => FOLDER,
             1 => SESS,
-            _ if view.git_zoomed => GIT_ZOOM,
             _ => GIT,
         },
     }
@@ -231,14 +228,14 @@ fn catalog() -> Vec<Binding> {
     );
     add(
         "Browsing",
-        CHILD | SESS | GIT_HISTORY | OPEN,
+        CHILD | SESS | GIT | OPEN,
         "session.stop",
         "Stop session",
         "Delete|x|Shift+u",
     );
     add(
         "Browsing",
-        FOLDERS | GIT_HISTORY,
+        FOLDERS | GIT,
         "worktree.create",
         "Create worktree",
         "w",
@@ -309,16 +306,10 @@ fn catalog() -> Vec<Binding> {
         "Shift+d",
     );
     add("Sessions", SESS, "session.resume", "Open session", "Enter");
+    add("Sessions", SESS | GIT, "session.move", "Move session", "m");
     add(
         "Sessions",
-        SESS | GIT_HISTORY,
-        "session.move",
-        "Move session",
-        "m",
-    );
-    add(
-        "Sessions",
-        CHILD | SESS | GIT_HISTORY,
+        CHILD | SESS | GIT,
         "session.fork-worktree",
         "Fork into worktree",
         "Shift+f",
@@ -340,38 +331,31 @@ fn catalog() -> Vec<Binding> {
     add("Sessions", SESS, "sessions.drawer", "Focus drawer", "Left");
     add(
         "Git",
-        GIT_HISTORY,
+        GIT,
         "git.info",
         "Show information for selection",
         "i",
     );
     add(
         "Git",
-        GIT_HISTORY,
+        GIT,
         "git.open",
         "Select worktree folder / open session",
         "Enter",
     );
+    add("Git", GIT, "git.follow", "Follow selected worktree", "f");
     add(
         "Git",
-        GIT_HISTORY,
-        "git.follow",
-        "Follow selected worktree",
-        "f",
-    );
-    add("Git", GIT_HISTORY, "git.local-zoom", "Toggle Git zoom", "z");
-    add(
-        "Git",
-        GIT_HISTORY,
+        GIT,
         "git.collapse",
         "Collapse or expand Git history",
         "b",
     );
-    add("Git", GIT_HISTORY, "git.left", "Scroll left", "Left|h");
-    add("Git", GIT_HISTORY, "git.right", "Scroll right", "l");
+    add("Git", GIT, "git.left", "Scroll left", "Left|h");
+    add("Git", GIT, "git.right", "Scroll right", "l");
     add(
         "Git",
-        GIT_HISTORY,
+        GIT,
         "git.details",
         "Focus session or commit details",
         "Right",
@@ -420,14 +404,14 @@ fn catalog() -> Vec<Binding> {
     );
     add(
         "Navigation",
-        FOLDERS | SESS | GIT_HISTORY | OPEN,
+        FOLDERS | SESS | GIT | OPEN,
         "list.up",
         "Previous item / scroll up",
         "Up|k",
     );
     add(
         "Navigation",
-        FOLDERS | SESS | GIT_HISTORY | OPEN,
+        FOLDERS | SESS | GIT | OPEN,
         "list.down",
         "Next item / scroll down",
         "Down|j",
@@ -554,13 +538,6 @@ fn catalog() -> Vec<Binding> {
         "details.down",
         "Scroll details down",
         "Down|j",
-    );
-    add(
-        "Git",
-        GIT_ZOOM,
-        "git.return",
-        "Restore Git panel",
-        "Backspace",
     );
     add(
         "Sessions",
@@ -840,7 +817,14 @@ impl Bindings {
                 .ok_or("Expected [keybindings] table")?
                 .iter()
             {
-                if matches!(id, "attention.next" | "attention.done" | "attention.queue") {
+                if matches!(
+                    id,
+                    "attention.next"
+                        | "attention.done"
+                        | "attention.queue"
+                        | "git.local-zoom"
+                        | "git.return"
+                ) {
                     continue;
                 }
                 if !ROWS.iter().any(|r| r.id == id) {
@@ -1088,7 +1072,6 @@ fn scope_for_menu(browser: &Browser, v: &View) -> Scope {
         0 => FOLDER,
         1 => SESS,
         _ if v.git_details_focused => DETAILS,
-        _ if v.git_zoomed => GIT_ZOOM,
         _ => GIT,
     }
 }
@@ -1654,7 +1637,7 @@ mod tests {
         ROWS.iter().position(|r| r.id == id).unwrap()
     }
     #[test]
-    fn retired_attention_bindings_do_not_invalidate_other_overrides() {
+    fn retired_bindings_do_not_invalidate_other_overrides() {
         let bindings = Bindings::from_config(
             PathBuf::from("tracr.toml"),
             r#"
@@ -1662,6 +1645,8 @@ mod tests {
 "attention.next" = ["F12"]
 "attention.done" = ["F7"]
 "attention.queue" = ["Shift+F5"]
+"git.local-zoom" = ["z"]
+"git.return" = ["Backspace"]
 "session.background" = ["F12"]
 "#,
         )

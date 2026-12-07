@@ -484,7 +484,7 @@ impl Dialog {
             draw_placeholder(
                 frame,
                 inner,
-                &hint("Enlarge terminal to view details.\nEsc history · y copy hash"),
+                &hint("Enlarge terminal to view details.\nTab history · y copy hash"),
             );
             return;
         }
@@ -711,13 +711,13 @@ impl Dialog {
         }
         let hints = if embedded {
             if hash_focused && width < 42 {
-                "Enter hash · c details · Esc"
+                "Enter hash · c details · Tab history"
             } else if width < 42 {
                 "1–3 tabs · c details · y hash"
             } else if hash_focused {
-                "Enter copy hash · c details · Esc history"
+                "Enter copy hash · c details · Tab history"
             } else {
-                "1–3 tabs · c details · y hash · Esc history"
+                "1–3 tabs · c details · y hash · Tab history"
             }
         } else if width < 45 {
             "Tab actions · c details · y hash"
@@ -965,7 +965,7 @@ mod tests {
                 let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
                 assert!(!text.contains("Tab actions"));
                 if area.width >= 45 && area.height >= 14 {
-                    assert!(text.contains("Esc history"));
+                    assert!(text.contains("Tab history"));
                     assert!(text.contains("1 Files") && text.contains("2 Info"));
                 }
             }

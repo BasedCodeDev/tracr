@@ -4,9 +4,8 @@ use crossterm::event::ModifierKeyCode;
 #[derive(Default)]
 pub struct State {
     pub(super) alt_down: u8,
-    pub(super) saved_git_focus: Option<(bool, bool, usize)>,
     folder_actions: bool,
-    git_actions: bool,
+    pub(super) git_actions: bool,
 }
 
 pub(super) fn normalize_mode_key(
@@ -167,7 +166,7 @@ impl View {
     pub(super) fn actions_focus_mut(&mut self) -> Option<&mut bool> {
         match self.context() {
             0 => Some(&mut self.workspace_keyboard.folder_actions),
-            2 if !self.git_zoomed => Some(&mut self.workspace_keyboard.git_actions),
+            2 if !self.git_details_visible => Some(&mut self.workspace_keyboard.git_actions),
             _ => None,
         }
     }
@@ -176,7 +175,7 @@ impl View {
         self.drawer_open
             && match self.context() {
                 0 => self.workspace_keyboard.folder_actions,
-                2 if !self.git_zoomed => self.workspace_keyboard.git_actions,
+                2 if !self.git_details_visible => self.workspace_keyboard.git_actions,
                 _ => false,
             }
     }

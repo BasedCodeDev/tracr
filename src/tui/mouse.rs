@@ -23,6 +23,7 @@ pub(super) enum Target {
     Git(PathBuf, crate::git_sessions::Selection),
     Divider(Rect),
     GitPane,
+    GitDetails,
     FolderPane,
     Drawer,
     WorkspaceTab(usize),
@@ -433,6 +434,13 @@ impl Router {
                     if m.track.contains((event.column, event.row).into()) =>
                 {
                     self.clear_click();
+                    match surface {
+                        Surface::Details | Surface::WorkingChanges => {
+                            view.git_details_focused = true
+                        }
+                        Surface::Git => view.git_details_focused = false,
+                        _ => {}
+                    }
                     let thumb = m.thumb();
                     if thumb.contains(&event.row) {
                         self.thumb = Some((surface, m.track, event.row - thumb.start));
@@ -471,7 +479,7 @@ impl Router {
                 match event.kind {
                     Kind::Up(MouseButton::Left) => {
                         if let Target::CommitHash(oid) = &armed {
-                            if view.git_zoomed
+                            if view.git_details_visible
                                 && !view.modal_open()
                                 && let Some(info) = view.git_details.as_mut()
                                 && info.displayed_oid() == oid
@@ -563,15 +571,17 @@ impl Router {
             Some(Target::PreviewCommand(edit)) if event.kind == Kind::Down(MouseButton::Left) => {
                 Some(super::preview_shortcut(browser, view, edit))
             }
-            Some(Target::GitCommand(command))
-                if event.kind == Kind::Down(MouseButton::Left) && view.git_zoomed =>
-            {
+            Some(Target::GitDetails) if event.kind == Kind::Down(MouseButton::Left) => {
+                view.git_details_focused = true;
+                Some(Action::Continue)
+            }
+            Some(Target::GitCommand(command)) if event.kind == Kind::Down(MouseButton::Left) => {
                 Some(execute_command(command, browser, view))
             }
             Some(Target::WorkingChange(root, file))
                 if event.kind == Kind::Down(MouseButton::Left) =>
             {
-                if view.git_zoomed
+                if view.git_details_visible
                     && !view.modal_open()
                     && super::selected_working_changes(browser, view).as_ref() == Some(&root)
                     && let Some(pane) = view.working_changes.as_mut()
@@ -1372,13 +1382,14 @@ mod tests {
             history,
             ..Default::default()
         };
+        super::super::seed_workspace(&browser, &mut view);
         view.toggle_drawer();
         let mut router = Router::default();
         let mut wide = Terminal::new(TestBackend::new(160, 40)).unwrap();
         let mut compact = Terminal::new(TestBackend::new(85, 25)).unwrap();
         let left = MouseButton::Left;
         view.drawer_git = true;
-        view.git_zoomed = true;
+        view.git_details_visible = true;
         view.normalize_focus();
         router.publish(render(&mut wide, &browser, &view), &mut view);
         let (edge, owner) = router
@@ -1390,6 +1401,14 @@ mod tests {
                 _ => None,
             })
             .unwrap();
+        for (column, details) in [(edge.x + 2, true), (owner.x + 2, false)] {
+            router.dispatch(
+                event(Kind::Down(left), column, owner.y),
+                &mut browser,
+                &mut view,
+            );
+            assert_eq!(view.git_details_focused, details);
+        }
         let press = event(
             Kind::Down(left),
             edge.x + edge.width / 2,

@@ -717,7 +717,7 @@ pub struct View {
     pub git_navigation_loading: bool,
     pub git_navigation_error: bool,
     pub git_hidden: bool,
-    pub git_zoomed: bool,
+    pub git_details_visible: bool,
     pub git_details: Option<crate::commit_info::Dialog>,
     pub working_changes: Option<working_changes::Pane>,
     pub git_details_key: Option<(std::path::PathBuf, String)>,
@@ -835,7 +835,7 @@ impl Default for View {
             git_navigation_loading: false,
             git_navigation_error: false,
             git_hidden: Default::default(),
-            git_zoomed: false,
+            git_details_visible: false,
             git_details: None,
             working_changes: None,
             git_details_key: None,
@@ -1307,34 +1307,26 @@ impl View {
         std::mem::swap(&mut self.error_dialog, &mut dialogs.error_dialog);
     }
 
+    fn apply_git_layout(&mut self, layout: &PanelLayout) {
+        self.git_details_visible = layout.details.is_some();
+        if self.git_details_visible {
+            self.workspace_keyboard.git_actions = false;
+        } else {
+            self.git_details_focused = false;
+        }
+    }
+
     fn normalize_focus(&mut self) {
-        let git_focus = self.drawer_open && self.drawer_git;
-        if !self.history.present() {
-            self.workspace_keyboard.saved_git_focus = None;
-            self.git_zoomed = false;
-        } else if self.git_focus && !git_focus {
-            self.workspace_keyboard.saved_git_focus = Some((
-                self.git_zoomed,
-                self.git_details_focused,
-                self.git_details_tab,
-            ));
-        } else if git_focus
-            && !self.git_focus
-            && let Some((zoom, focused, tab)) = self.workspace_keyboard.saved_git_focus.take()
-        {
-            self.git_zoomed = zoom;
-            self.git_details_focused = focused;
-            self.git_details_tab = tab;
-        }
-        self.git_focus = git_focus;
+        self.git_focus = self.drawer_open && self.drawer_git;
         if !self.git_focus {
-            self.git_zoomed = false;
-        }
-        if !self.git_zoomed {
+            self.workspace_keyboard.git_actions = false;
+            self.git_details_visible = false;
             self.git_details = None;
             self.working_changes = None;
             self.git_details_key = None;
             self.git_details_focused = false;
+        }
+        if !self.history.present() {
             self.git_details_tab = 0;
         }
         self.focus = if self.drawer_open && !self.workspace_sessions {
@@ -1699,10 +1691,7 @@ struct PanelLayout {
 
 impl PanelLayout {
     fn git_history_area(&self) -> Option<Rect> {
-        // Keep history live at the same size while full-screen details cover it.
-        self.git
-            .or(self.details)
-            .filter(|area| area.width >= 12 && area.height >= 4)
+        self.git.filter(|area| area.width >= 12 && area.height >= 4)
     }
 }
 
@@ -1840,7 +1829,7 @@ fn panel_layout(
         result.folders = Some(area);
         return result;
     }
-    if view.git_zoomed && view.drawer_git && present && !git_preview_blocked(browser, view) {
+    if view.drawer_git && present && !git_preview_blocked(browser, view) {
         let min_width = crate::commit_info::PANEL_MIN_WIDTH
             + GIT_DETAILS_PADDING.left
             + GIT_DETAILS_PADDING.right
@@ -1850,11 +1839,7 @@ fn panel_layout(
             + GIT_DETAILS_PADDING.bottom
             + 2;
         if area.width / 2 < min_width || area.height < min_height {
-            if view.git_details_focused {
-                result.details = Some(area);
-            } else {
-                result.git = Some(area);
-            }
+            result.git = Some(area);
             return result;
         }
         let details_width = (area.width / 3).clamp(min_width, 50);
@@ -2889,28 +2874,21 @@ fn draw_workspace_footer(
     let y = shell.bottom() - 1;
     let left = shell.x + 1;
     let mut right = view.actions_hit.get().x;
-    if view.git_zoomed && view.context() == 2 {
-        for (label, short, command) in [
-            (" z Exit zoom ", " z ", Command::GitZoom),
-            (" i Details ", " i ", Command::CommitInfo),
-        ] {
-            if command == Command::CommitInfo && view.git_details_focused {
-                continue;
-            }
-            let available = usize::from(right.saturating_sub(left));
-            let text = if label.len() <= available {
-                label
-            } else if short.len() <= available {
-                short
-            } else {
-                break;
-            };
-            let width = text.len() as u16;
+    if view.context() == 2 && !view.git_details_focused && !view.git_size_limited {
+        let hint = view.bindings.hint("git.info", "i");
+        let label = format!(" {hint} Details ");
+        let width = Line::from(label.as_str()).width() as u16;
+        if !hint.is_empty() && width <= right.saturating_sub(left) {
             right -= width;
             let rect = Rect::new(right, y, width, 1);
+            let command = if selected_git_session(browser, view).is_some() {
+                Command::Info
+            } else {
+                Command::CommitInfo
+            };
             hits.add(rect, mouse::Target::GitCommand(command));
             frame.render_widget(
-                Paragraph::new(text).style(Style::default().fg(Color::Cyan)),
+                Paragraph::new(label).style(Style::default().fg(Color::Cyan)),
                 rect,
             );
         }
@@ -2975,11 +2953,7 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
         selected_git_repository(browser).is_some(),
     );
     if let Some(area) = panels.details {
-        let padding = if panels.git.is_some() {
-            GIT_DETAILS_PADDING
-        } else {
-            Padding::horizontal(1)
-        };
+        hits.add(area, mouse::Target::GitDetails);
         let block = if let Some(pane) = &view.working_changes {
             let path = pane.header_path(area.width);
             let right_width =
@@ -2990,13 +2964,9 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
         } else {
             git_pane_header("Commit information", view.git_details_focused)
         }
-        .borders(if panels.git.is_some() {
-            Borders::LEFT
-        } else {
-            Borders::NONE
-        })
+        .borders(Borders::LEFT)
         .border_style(edge)
-        .padding(padding);
+        .padding(GIT_DETAILS_PADDING);
         let inner = block.inner(area);
         frame.render_widget(block, area);
         if let Some(pane) = &view.working_changes {
@@ -3023,6 +2993,7 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
     let git_area = panels.git;
     let expanded = panels.git_history_area().is_some();
     if let Some(git_area) = git_area {
+        hits.add(git_area, mouse::Target::GitPane);
         if selected_git_repository(browser).is_none() {
             frame.render_widget(
                 Paragraph::new(if view.can_open_git() {
@@ -3311,7 +3282,6 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
                 range.start + state.offset(),
             );
         } else {
-            hits.add(git_area, mouse::Target::GitPane);
             draw_rail(frame, git_area, panels.mode, " Git Worktrees ");
         }
     }
@@ -4685,7 +4655,6 @@ enum Command {
     ReleaseFolderSessions,
     RecoverDiscard,
     GitToggle,
-    GitZoom,
     FolderToggle,
     GitReturn,
     GitUp,
@@ -5065,7 +5034,7 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
                     "Session information"
                 } else if view.git_details_focused {
                     "Focus Git history"
-                } else if view.git_zoomed {
+                } else if view.git_details_visible {
                     if changes_selected {
                         "Focus working changes"
                     } else {
@@ -5124,28 +5093,7 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
                 (GitEnd, "Git", "End", "Last loaded item"),
             ]);
         }
-        entries.push((
-            GitZoom,
-            "Git",
-            "z",
-            if view.git_zoomed {
-                "Restore Git panel"
-            } else {
-                "Full-screen Git"
-            },
-        ));
-        entries.push((
-            GitReturn,
-            "Navigation",
-            if view.git_zoomed { "Backspace" } else { "Esc" },
-            if view.git_details_focused {
-                "Focus Git history"
-            } else if view.git_zoomed {
-                "Restore Git panel"
-            } else {
-                "Close drawer"
-            },
-        ));
+        entries.push((GitReturn, "Navigation", "Esc", "Hide modes"));
     }
     if view.git_details_focused {
         entries.retain(|entry| {
@@ -5226,7 +5174,7 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
             "→",
             "Expand folder",
         ));
-    } else if view.drawer_open && view.context() == 2 && !view.git_zoomed {
+    } else if view.drawer_open && view.context() == 2 && !view.git_details_visible {
         entries.push((BackgroundTerminal, "Navigation", "→", "Open Sessions"));
     }
     if !view.drawer_open && view.terminals.borrow().active.is_some() {
@@ -5242,11 +5190,8 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
         entries.push((PaneUp, "Navigation", "Alt+Up / Alt+Left", "Previous tab"));
         entries.push((PaneDown, "Navigation", "Alt+Down / Alt+Right", "Next tab"));
     }
-    if view.git_zoomed {
-        entries.retain(|entry| {
-            !(entry.0 == ToggleDrawer && entry.2 == "→")
-                && !(entry.0 == GitReturn && !view.git_details_focused)
-        });
+    if view.git_details_visible {
+        entries.retain(|entry| !(entry.0 == ToggleDrawer && entry.2 == "→"));
         for entry in &mut entries {
             match entry.0 {
                 CyclePane | CyclePaneBack => {
@@ -5398,7 +5343,7 @@ fn sync_git_details(browser: &Browser, view: &mut View) {
     }
     // A pending checkout navigation cannot reuse the previous checkout’s changes.
     let changes = view
-        .git_zoomed
+        .git_details_visible
         .then(|| selected_working_changes(browser, view))
         .flatten();
     if view
@@ -5415,11 +5360,11 @@ fn sync_git_details(browser: &Browser, view: &mut View) {
         return;
     }
     // The commit pane can retain details while the matching graph preview is visible.
-    if view.git_zoomed && git_preview_pending(browser, view) {
+    if view.git_details_visible && git_preview_pending(browser, view) {
         return;
     }
     let selected = view
-        .git_zoomed
+        .git_details_visible
         .then(|| selected_commit(browser, view))
         .flatten();
     if selected != view.git_details_key {
@@ -5464,7 +5409,7 @@ fn selected_commit(browser: &Browser, view: &View) -> Option<(std::path::PathBuf
         || view.git_hidden
         || view.git_size_limited
         || selected_working_changes(browser, view).is_some()
-        || (!view.git_zoomed && selected_git_session(browser, view).is_some())
+        || (!view.git_details_visible && selected_git_session(browser, view).is_some())
     {
         return None;
     }
@@ -9948,7 +9893,7 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
             _ => {}
         }
     }
-    if view.git_zoomed && view.git_details_focused && key.modifiers == KeyModifiers::NONE {
+    if view.git_details_visible && view.git_details_focused && key.modifiers == KeyModifiers::NONE {
         if view.working_changes.is_some() {
             sync_git_details(browser, view);
         }
@@ -9996,18 +9941,9 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
             return Action::Continue;
         }
     }
-    if view.git_zoomed
-        && key.modifiers == KeyModifiers::NONE
-        && matches!(key.code, KeyCode::Esc | KeyCode::Backspace)
-    {
-        if key.kind == KeyEventKind::Press {
-            return execute_command(Command::GitReturn, browser, view);
-        }
-        return Action::Continue;
-    }
     if view.drawer_open && key.code == KeyCode::Right && key.modifiers == KeyModifiers::NONE {
         if key.kind == KeyEventKind::Press {
-            if view.git_zoomed {
+            if view.git_details_visible {
                 view.git_details_focused = true;
             } else if view.context() == 0 {
                 return execute_command(Command::ExpandFolderOrFocusSessions, browser, view);
@@ -10026,17 +9962,10 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
         };
         return execute_command(command, browser, view);
     }
-    if key.code == KeyCode::Char('z')
-        && key.modifiers == KeyModifiers::NONE
-        && matches!(view.context(), 0 | 2)
+    if key.code == KeyCode::Char('z') && key.modifiers == KeyModifiers::NONE && view.context() == 0
     {
         if key.kind == KeyEventKind::Press {
-            let command = if view.git_focus {
-                Command::GitZoom
-            } else {
-                Command::FolderFocus
-            };
-            return execute_command(command, browser, view);
+            return execute_command(Command::FolderFocus, browser, view);
         }
         return Action::Continue;
     }
@@ -10361,15 +10290,8 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
         }
 
         Command::FolderToggle | Command::GitToggle => {}
-        Command::GitZoom => {
-            if view.git_focus && view.history.present() {
-                view.git_zoomed = !view.git_zoomed;
-            }
-        }
         Command::GitReturn => {
-            if view.git_details_focused {
-                view.git_details_focused = false;
-            } else if !view.git_zoomed && view.drawer_open {
+            if view.drawer_open {
                 view.toggle_drawer();
             }
         }
@@ -10421,14 +10343,14 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
         }
         Command::CommitInfo => {
             if let Some(root) = selected_working_changes(browser, view) {
-                if view.git_zoomed {
+                if view.git_details_visible {
                     sync_git_details(browser, view);
                     view.git_details_focused = !view.git_details_focused;
                 } else {
                     view.working_changes_dialog = Some(working_changes::Dialog::new(root, browser));
                 }
             } else if let Some((repository, oid)) = selected_commit(browser, view) {
-                if view.git_zoomed {
+                if view.git_details_visible {
                     sync_git_details(browser, view);
                     view.git_details_focused = !view.git_details_focused;
                 } else {
@@ -10537,7 +10459,7 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
         }
         Command::Archives => browser.include_archived = !browser.include_archived,
         Command::CyclePane | Command::CyclePaneBack => {
-            if view.git_zoomed {
+            if view.git_details_visible {
                 view.git_details_focused = !view.git_details_focused;
             } else if view.drawer_open {
                 if let Some(focus) = view.actions_focus_mut() {
@@ -10550,7 +10472,7 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
         }
         Command::PaneUp | Command::PaneDown | Command::PaneLeft | Command::PaneRight => {
             let forward = matches!(command, Command::PaneDown | Command::PaneRight);
-            if view.git_zoomed {
+            if view.git_details_visible {
                 view.git_details_focused = forward;
             } else {
                 view.cycle_workspace_tab(browser, forward);
@@ -11677,11 +11599,19 @@ pub async fn run_with_browser_settings(
             view.select_dialog_area(view.drawer_open);
             view.normalize_focus();
 
+            let size = terminal.size()?;
+            let panels = panel_layout(
+                workspace_content(Rect::new(0, 0, size.width, size.height)),
+                size.height,
+                &view,
+                &browser,
+                selected_git_repository(&browser).is_some(),
+            );
+            view.apply_git_layout(&panels);
             sync_git_details(&browser, &mut view);
             if let Some(info) = view.git_details.as_mut() { info.tick().await; }
             if let Some(pane) = view.working_changes.as_mut() { pane.tick(&browser).await; }
             let frame_timing = trace.span("ui_draw_frame");
-            let size = terminal.size()?;
             let folder_rows = view.folder_rows(&browser);
             reconcile_subagent_selection(&mut browser, &mut view, &folder_rows);
             if view.folder_navigation.return_from_sessions.as_ref().is_some_and(
@@ -13321,14 +13251,9 @@ mod cleanup_tests {
             Some(Path::new("/detached"))
         );
 
-        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 32)).unwrap();
-        for zoomed in [false, true] {
-            if view.git_zoomed != zoomed {
-                let previous = selected_working_changes(&browser, &view);
-                press(&mut browser, &mut view, KeyCode::Char('z'));
-                assert_eq!(selected_working_changes(&browser, &view), previous);
-            }
-            assert_eq!(view.git_zoomed, zoomed);
+        for height in [18, 32] {
+            let mut terminal =
+                Terminal::new(ratatui::backend::TestBackend::new(120, height)).unwrap();
             let mut hits = mouse::HitMap::default();
             terminal
                 .draw(|frame| draw_frame(frame, &browser, &view, &mut hits))
@@ -16702,9 +16627,9 @@ mod cleanup_tests {
     }
 
     #[tokio::test]
-    async fn zoom_details_follow_selection_and_keep_focus_local() {
+    async fn git_details_follow_selection_and_keep_focus_local() {
         let (mut browser, mut view) = navigation_fixture(&["selected-oid"]).await;
-        view.git_zoomed = true;
+        view.git_details_visible = true;
         sync_git_details(&browser, &mut view);
         assert!(view.git_details.is_some());
         assert!(!view.modal_open());
@@ -16730,7 +16655,7 @@ mod cleanup_tests {
         for code in [KeyCode::Backspace, KeyCode::Char('i')] {
             press(&mut browser, &mut view, code);
             assert!(!view.git_details_focused);
-            assert!(view.git_zoomed);
+            assert!(view.git_details_visible);
             press(&mut browser, &mut view, KeyCode::Char('i'));
         }
         view.history.rows[0].oid = Some("new-oid".into());
@@ -16741,12 +16666,6 @@ mod cleanup_tests {
         tokio::task::yield_now().await;
         view.git_details.as_mut().unwrap().tick().await;
         assert_eq!(view.git_details_key.as_ref().unwrap().1, "new-oid");
-        press(&mut browser, &mut view, KeyCode::Char('z'));
-        assert!(!view.git_zoomed);
-        assert!(view.git_details.is_none());
-        assert!(!view.git_details_focused);
-        view.git_zoomed = true;
-        sync_git_details(&browser, &mut view);
         view.history.rows.clear();
         sync_git_details(&browser, &mut view);
         assert!(view.git_details.is_none());
@@ -16754,7 +16673,7 @@ mod cleanup_tests {
     }
 
     #[tokio::test]
-    async fn zoom_details_follow_the_commit_for_branches_and_sessions() {
+    async fn git_details_follow_the_commit_for_branches_and_sessions() {
         use crate::git_sessions::tests::{add_session, fixture};
         let (mut browser, history) = fixture().await;
         select_git_fixture(&mut browser, "/repo/.git");
@@ -16771,7 +16690,7 @@ mod cleanup_tests {
             history,
             git_focus: true,
             drawer_git: true,
-            git_zoomed: true,
+            git_details_visible: true,
             ..folder_view()
         };
         sync_git_details(&browser, &mut view);
@@ -16822,14 +16741,14 @@ mod cleanup_tests {
         press(&mut browser, &mut view, KeyCode::Right);
         assert!(view.git_details_focused);
         assert!(worktree_unavailable(&browser, &view).is_some());
-        view.git_zoomed = false;
+        view.git_details_visible = false;
         assert!(selected_commit(&browser, &view).is_none());
     }
 
     #[tokio::test]
-    async fn zoom_details_remember_tab_across_commits_empty_rows_and_refresh() {
+    async fn git_details_remember_tab_across_commits_empty_rows_and_refresh() {
         let (mut browser, mut view) = navigation_fixture(&["selected-oid"]).await;
-        view.git_zoomed = true;
+        view.git_details_visible = true;
         sync_git_details(&browser, &mut view);
         for (code, tab) in [('2', 1), ('3', 2)] {
             press(&mut browser, &mut view, KeyCode::Tab);
@@ -17778,7 +17697,7 @@ mod cleanup_tests {
     }
 
     #[tokio::test]
-    async fn numbered_tabs_restore_git_detail_focus_and_render_inline_hints() {
+    async fn entering_git_focuses_history_and_numbered_tabs_render_inline_hints() {
         use crossterm::event::ModifierKeyCode::LeftAlt;
         let mut browser = Browser::new(vec![]);
         let mut view = View::default();
@@ -17788,15 +17707,22 @@ mod cleanup_tests {
         select_git_fixture(&mut browser, "/synthetic/repo");
         seed_workspace(&browser, &mut view);
         view.show_workspace_tab(2);
-        view.git_zoomed = true;
+        view.git_details_visible = true;
         view.git_details_focused = true;
         view.git_details_tab = 2;
         let alt = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT);
         handle_key(&mut browser, &mut view, alt('2'));
         assert!(!view.git_details_focused);
         handle_key(&mut browser, &mut view, alt('3'));
-        assert!(view.git_zoomed && view.git_details_focused);
+        assert!(!view.git_details_focused);
         assert_eq!(view.git_details_tab, 2);
+        view.git_details_visible = true;
+        press(&mut browser, &mut view, KeyCode::Tab);
+        assert!(view.git_details_focused);
+        press(&mut browser, &mut view, KeyCode::Esc);
+        assert!(!view.drawer_open);
+        handle_key(&mut browser, &mut view, alt('3'));
+        assert!(view.drawer_open && view.git_focus && !view.git_details_focused);
 
         for (width, height) in [(100, 30), (55, 15), (40, 15)] {
             let mut terminal =
@@ -17975,97 +17901,35 @@ mod cleanup_tests {
     }
 
     #[tokio::test]
-    async fn git_zoom_preserves_navigation_and_restores_context() {
-        let mut browser = Browser::new(vec![]);
-        select_git_fixture(&mut browser, "/synthetic/repo");
-        let mut view = View::default();
-        seed_workspace(&browser, &mut view);
-        view.history
-            .tick(Some("/synthetic/repo".into()), 0, false, 1)
-            .await;
-        view.toggle_drawer();
-        handle_key(
-            &mut browser,
-            &mut view,
-            KeyEvent::new(KeyCode::Char('3'), KeyModifiers::ALT),
-        );
-        let zoom = KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE);
-        handle_key(
-            &mut browser,
-            &mut view,
-            KeyEvent::new(KeyCode::Char('z'), KeyModifiers::ALT),
-        );
-        assert!(!view.git_zoomed);
-        handle_key(&mut browser, &mut view, zoom);
-        assert!(view.git_zoomed);
-        assert_eq!(view.context(), 2);
-        for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
-            handle_key(&mut browser, &mut view, KeyEvent { kind, ..zoom });
-            assert!(view.git_zoomed);
-        }
-        view.history.horizontal.set(10);
-        press(&mut browser, &mut view, KeyCode::Left);
-        assert!(view.git_zoomed);
-        assert!(view.history.horizontal.get() < 10);
-        press(&mut browser, &mut view, KeyCode::Char('l'));
-        assert!(view.git_zoomed);
-        assert!(matches!(
-            handle_key(
-                &mut browser,
-                &mut view,
-                KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE)
-            ),
-            Action::Refresh
-        ));
-        assert!(view.git_zoomed);
-
-        press(&mut browser, &mut view, KeyCode::Char('?'));
-        assert!(view.help);
+    async fn git_details_focus_follows_resizes_and_preserves_selection() {
+        let (mut browser, mut view) = navigation_fixture(&["selected-oid"]).await;
+        select_git_fixture(&mut browser, "/project/.git");
+        let resize = |view: &mut View, browser: &Browser, width| {
+            let panels = panel_layout(Rect::new(0, 0, width, 25), 27, view, browser, true);
+            view.apply_git_layout(&panels);
+            sync_git_details(browser, view);
+        };
+        resize(&mut view, &browser, 100);
+        assert!(view.git_details_visible && !view.git_details_focused);
+        let selected = view.git_details_key.clone().unwrap();
+        press(&mut browser, &mut view, KeyCode::Char('z'));
+        assert!(view.git_details_visible);
+        press(&mut browser, &mut view, KeyCode::Tab);
+        assert!(view.git_details_focused);
+        resize(&mut view, &browser, 75);
+        assert!(!view.git_details_focused && view.git_details.is_none());
+        press(&mut browser, &mut view, KeyCode::Char('i'));
+        assert!(view.commit_info.is_some());
         press(&mut browser, &mut view, KeyCode::Esc);
-        assert!(!view.help);
-        assert!(view.git_zoomed);
-        press(&mut browser, &mut view, KeyCode::Backspace);
-        assert!(view.git_zoomed);
-        assert!(view.drawer_open);
-        assert_eq!(view.context(), 2);
-        for code in [KeyCode::Tab, KeyCode::BackTab] {
-            press(&mut browser, &mut view, code);
-            assert!(view.git_zoomed);
-            assert!(view.git_details_focused);
-            sync_git_details(&browser, &mut view);
-            assert!(view.git_details_focused); // Empty details still accepts focus.
-            press(&mut browser, &mut view, code);
-            assert!(view.git_zoomed);
-            assert!(!view.git_details_focused);
-        }
-        handle_key(
-            &mut browser,
-            &mut view,
-            KeyEvent::new(KeyCode::Down, KeyModifiers::ALT),
-        );
-        assert!(view.git_zoomed && view.git_details_focused);
-        handle_key(
-            &mut browser,
-            &mut view,
-            KeyEvent::new(KeyCode::Up, KeyModifiers::ALT),
-        );
-        assert!(view.git_zoomed && !view.git_details_focused);
-        press(&mut browser, &mut view, KeyCode::Right);
-        assert!(view.git_zoomed && view.git_details_focused);
-        handle_key(&mut browser, &mut view, zoom);
-        assert!(!view.git_zoomed);
-        assert!(view.drawer_open);
+        assert_eq!(selected_commit(&browser, &view), Some(selected.clone()));
+        resize(&mut view, &browser, 100);
         assert!(!view.git_details_focused);
-        handle_key(&mut browser, &mut view, zoom);
-        view.history.tick(None, 1, false, 1).await;
-        view.normalize_focus();
-        assert!(!view.git_zoomed);
-        assert_eq!(view.context(), 2);
+        assert_eq!(view.git_details_key, Some(selected));
     }
 
     #[tokio::test]
-    async fn git_zoom_geometry_survives_resize_and_restores_panels() {
-        let (mut browser, mut view) = navigation_fixture(&["selected-oid"]).await;
+    async fn git_pane_geometry_uses_available_width_and_height() {
+        let (mut browser, view) = navigation_fixture(&["selected-oid"]).await;
         select_git_fixture(&mut browser, "/project/.git");
         for (width, height, details_width) in [
             (240, 80, Some(50)),
@@ -18080,31 +17944,22 @@ mod cleanup_tests {
             (8, 3, None),
         ] {
             let area = Rect::new(0, 0, width, height - 2);
-            view.git_zoomed = false;
-            let normal = panel_layout(area, height, &view, &browser, true);
-            view.git_zoomed = true;
-            let zoomed = panel_layout(area, height, &view, &browser, true);
-            let left = zoomed.git.unwrap();
+            let panels = panel_layout(area, height, &view, &browser, true);
+            let left = panels.git.unwrap();
             if let Some(details_width) = details_width {
-                let right = zoomed.details.unwrap();
+                let right = panels.details.unwrap();
                 assert_eq!(left.x, area.x);
                 assert_eq!(left.right(), right.x);
                 assert_eq!(right.right(), area.right());
                 assert_eq!(right.width, details_width, "terminal width {width}");
             } else {
-                assert_eq!(Some(left), normal.git);
-                assert!(zoomed.details.is_none());
-                view.git_details_focused = true;
-                let details = panel_layout(area, height, &view, &browser, true);
-                assert_eq!(details.details, normal.git);
-                assert!(details.git.is_none());
-                assert_eq!(details.git_history_area(), zoomed.git_history_area());
-                view.git_details_focused = false;
+                assert_eq!(left, area);
+                assert!(panels.details.is_none());
             }
-            assert!(zoomed.folders.is_none());
-            assert!(zoomed.sessions.is_none());
+            assert!(panels.folders.is_none());
+            assert!(panels.sessions.is_none());
             assert_eq!(
-                zoomed.git_history_area().is_some(),
+                panels.git_history_area().is_some(),
                 left.width >= 12 && left.height >= 4
             );
             let mut terminal =
@@ -18120,11 +17975,6 @@ mod cleanup_tests {
                     .collect();
                 assert!(screen.contains("Projects"));
             }
-            view.git_zoomed = false;
-            let restored = panel_layout(area, height, &view, &browser, true);
-            assert_eq!(restored.git, normal.git);
-            assert_eq!(restored.folders, normal.folders);
-            assert_eq!(restored.sessions, normal.sessions);
         }
     }
 

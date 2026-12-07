@@ -2751,7 +2751,9 @@ mod tests {
                 }
                 let expected_counter = format!(" {} ", indicators.join(" "));
                 let area = crate::tui::workspace_content(Rect::new(0, 0, width, height));
-                let right = area.right();
+                let right = (area.x..area.right())
+                    .find(|&x| buffer[(x, area.y)].symbol() == "│")
+                    .unwrap_or(area.right());
                 let title: String = (area.x..right)
                     .map(|x| buffer[(x, area.y)].symbol())
                     .collect();

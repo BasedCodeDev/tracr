@@ -59,7 +59,6 @@ struct MenuState {
     project_filter: project_filter::Filter,
     git_sessions: crate::git_sessions::Presentation,
     history: crate::git_history::History,
-    zoomed: bool,
     details: Option<crate::commit_info::Dialog>,
     changes: Option<working_changes::Pane>,
     details_key: Option<(PathBuf, String)>,
@@ -93,7 +92,6 @@ impl MenuState {
             project_filter: std::mem::take(&mut view.project_filter),
             git_sessions: std::mem::take(view.git_sessions.get_mut()),
             history: std::mem::take(&mut view.history),
-            zoomed: view.git_zoomed,
             details: view.git_details.take(),
             changes: view.working_changes.take(),
             details_key: view.git_details_key.take(),
@@ -126,7 +124,6 @@ impl MenuState {
         view.transferred_workspace.git_row = self.pending_git;
         view.workspace_keyboard = self.keyboard;
         view.workspace_keyboard.alt_down = 0;
-        view.git_zoomed = self.zoomed;
         view.git_details = self.details;
         view.working_changes = self.changes;
         view.git_details_key = self.details_key;
@@ -183,14 +180,8 @@ pub(super) fn outgoing(
         search_control: Some(view.search_control),
         search_selected: view.search_selected.clone(),
         actions_focused: view.workspace_actions_focused(),
-        git_inspection: if view.git_zoomed {
-            Some((view.git_details_focused, view.git_details_tab))
-        } else {
-            view.workspace_keyboard
-                .saved_git_focus
-                .filter(|(zoom, _, _)| *zoom)
-                .map(|(_, focus, tab)| (focus, tab))
-        },
+        git_inspection: (view.git_focus || view.git_details_tab != 0)
+            .then_some((view.git_details_focused, view.git_details_tab)),
         tab: match view.context() {
             0 => WorkspaceTab::Folders,
             2 => WorkspaceTab::Git,
@@ -313,13 +304,8 @@ pub(super) fn receive(browser: &mut Browser, view: &mut View) -> bool {
         *focus = state.actions_focused;
     }
     if let Some((focused, tab)) = state.git_inspection {
-        if view.context() == 2 {
-            view.git_zoomed = true;
-            view.git_details_focused = focused;
-            view.git_details_tab = tab;
-        } else {
-            view.workspace_keyboard.saved_git_focus = Some((true, focused, tab));
-        }
+        view.git_details_focused = view.git_focus && focused;
+        view.git_details_tab = tab;
     }
     true
 }
