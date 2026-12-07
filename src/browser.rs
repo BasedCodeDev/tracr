@@ -282,6 +282,18 @@ pub struct ProjectResult {
     pub root: PathBuf,
 }
 
+impl ProjectResult {
+    pub(crate) fn matches_filter(&self, lowercase_query: &str) -> bool {
+        self.name.to_lowercase().contains(lowercase_query)
+            || self.root.file_name().is_some_and(|alias| {
+                alias
+                    .to_string_lossy()
+                    .to_lowercase()
+                    .contains(lowercase_query)
+            })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct FolderCheckout {
     pub repository: PathBuf,
@@ -1670,12 +1682,7 @@ impl Browser {
         let query = query.to_lowercase();
         projects
             .iter()
-            .filter(|project| {
-                project.name.to_lowercase().contains(&query)
-                    || project.root.file_name().is_some_and(|alias| {
-                        alias.to_string_lossy().to_lowercase().contains(&query)
-                    })
-            })
+            .filter(|project| project.matches_filter(&query))
             .cloned()
             .collect()
     }

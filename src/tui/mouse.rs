@@ -855,6 +855,7 @@ fn dialog_control(target: &Target, browser: &mut Browser, view: &mut View) -> Op
                     2
                 };
                 if !button {
+                    p.focus_path();
                     p.caret = caret;
                 }
             }
@@ -1104,6 +1105,7 @@ fn select_target(target: &Target, browser: &mut Browser, view: &mut View) -> boo
             } else if let Some(m) = &mut view.folder_move {
                 m.picker.as_mut().map(|picker| (picker, &mut m.input))
             } else if let Some(m) = &mut view.relink {
+                m.error = None;
                 m.picker.as_mut().map(|picker| (picker, &mut m.input))
             } else {
                 None

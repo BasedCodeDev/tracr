@@ -103,7 +103,14 @@ pub fn destination(input: &str, launch: &Path) -> Result<PathBuf, String> {
         let p = PathBuf::from(input);
         if p.is_absolute() { p } else { launch.join(p) }
     };
-    if input.is_empty() || classify_folder(Some(&path)) != FolderStatus::Available {
+    if input.is_empty() {
+        return Err("Choose an existing accessible directory.".into());
+    }
+    accessible_destination(&path)
+}
+
+pub(crate) fn accessible_destination(path: &Path) -> Result<PathBuf, String> {
+    if classify_folder(Some(path)) != FolderStatus::Available {
         return Err("Choose an existing accessible directory.".into());
     }
     fs::canonicalize(path).map_err(err)

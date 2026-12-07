@@ -4391,7 +4391,11 @@ fn draw_path_picker(
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
-            field: "New folder",
+            field: if modal.fork {
+                "New folder"
+            } else {
+                "Enter path"
+            },
             busy: modal.busy,
             error: modal.error.as_deref(),
             sidebar: None,
@@ -4454,11 +4458,59 @@ pub(crate) fn render_picker(
         .line_count(inner.width)
         .min(usize::from(inner.height.saturating_sub(8)))
         .max(2) as u16;
+    let worktrees = picker.worktrees.as_ref().filter(|w| w.active);
+    let session_picker = picker.session_filter().is_some();
+    let target = picker.session_target(input);
+    let status = if session_picker {
+        let path = target
+            .as_deref()
+            .map(|p| safe_text(&p.display().to_string()))
+            .unwrap_or_default();
+        let explanation = if text.busy {
+            "Checking native state… Esc cancels"
+        } else if let Some(error) = text.error {
+            error
+        } else if picker.focus == 1 && picker.rows.is_empty() {
+            "No matching destinations."
+        } else {
+            ""
+        };
+        if explanation.is_empty() {
+            path
+        } else {
+            format!("{}\n{path}", safe_text(explanation))
+        }
+    } else if text.busy {
+        "Checking native state… Esc cancels".into()
+    } else if let Some(error) = text.error.or(picker.error.as_deref()) {
+        safe_text(error)
+    } else if picker.loading {
+        if worktrees.is_some() {
+            "Loading worktrees…".into()
+        } else {
+            "Loading folders…".into()
+        }
+    } else {
+        if picker.is_folder_move() {
+            "End with / to keep the current folder name.".into()
+        } else {
+            "Tab switch controls · Esc cancel".into()
+        }
+    };
+    let status = Paragraph::new(status).wrap(Wrap { trim: false });
+    let status_height = if session_picker {
+        status.line_count(inner.width).clamp(
+            1,
+            usize::from(inner.height.saturating_sub(heading_height + 6).max(1)),
+        ) as u16
+    } else {
+        2
+    };
     let parts = Layout::vertical([
         Constraint::Length(heading_height),
         Constraint::Length(3),
         Constraint::Min(1),
-        Constraint::Length(2),
+        Constraint::Length(status_height),
         Constraint::Length(1),
         Constraint::Length(1),
     ])
@@ -4471,9 +4523,8 @@ pub(crate) fn render_picker(
         input,
         picker.caret,
         picker.focus == 0,
-        !text.busy && !picker.branches_only,
+        !text.busy && (!picker.branches_only || picker.session_filter().is_some()),
     );
-    let worktrees = picker.worktrees.as_ref().filter(|w| w.active);
     let tree_area = if let Some((lines, scroll, limit)) = text.sidebar {
         let regions = if parts[2].width >= 90 {
             Layout::horizontal([Constraint::Percentage(55), Constraint::Percentage(45)])
@@ -4552,7 +4603,12 @@ pub(crate) fn render_picker(
             .rows
             .iter()
             .map(|row| {
-                let mut label = crate::path_picker::tree_label(&row.path, row.depth, row.expanded);
+                let mut label = picker
+                    .session_label(&row.path)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        crate::path_picker::tree_label(&row.path, row.depth, row.expanded)
+                    });
                 if let Some(error) = &row.error {
                     label.push_str(&format!(" [{error}]"));
                 }
@@ -4567,7 +4623,11 @@ pub(crate) fn render_picker(
                 .position(|r| Some(&r.path) == picker.selected.as_ref()),
         )
     };
-    let title = if picker.branches_only {
+    let session_title;
+    let title = if let Some(filter) = picker.session_filter() {
+        session_title = format!("Projects · Filter: {}", safe_text(filter));
+        &session_title
+    } else if picker.branches_only {
         "Worktrees"
     } else if picker.worktrees.is_some() {
         if worktrees.is_some() {
@@ -4669,12 +4729,21 @@ pub(crate) fn render_picker(
             lines.top(state.offset()),
         );
     }
-    let ready = picker.valid && !picker.loading && !text.busy;
+    let ready = !text.busy
+        && if session_picker {
+            target.is_some()
+        } else {
+            picker.valid && !picker.loading
+        };
     modal_actions(
         frame,
         parts[4],
         "Cancel",
-        "Use this folder",
+        if session_picker {
+            "Review move"
+        } else {
+            "Use this folder"
+        },
         match picker.focus {
             3 => 1,
             2 => 2,
@@ -4683,7 +4752,9 @@ pub(crate) fn render_picker(
         ready,
         true,
     );
-    let hint = if picker.branches_only {
+    let hint = if session_picker {
+        "Type to filter · ←/→ collapse/expand · Enter reviews · Tab controls"
+    } else if picker.branches_only {
         "↑/↓ select · Enter reviews · Tab controls"
     } else if picker.focus == 1 && worktrees.is_some() {
         "←/→ views · ↑/↓ select · Enter fills path"
@@ -4694,24 +4765,7 @@ pub(crate) fn render_picker(
     } else {
         "Enter focuses Use this folder · Tab controls"
     };
-    let status = if text.busy {
-        "Checking native state… Esc cancels".into()
-    } else if let Some(error) = text.error.or(picker.error.as_deref()) {
-        safe_text(error)
-    } else if picker.loading {
-        if worktrees.is_some() {
-            "Loading worktrees…".into()
-        } else {
-            "Loading folders…".into()
-        }
-    } else {
-        if picker.is_folder_move() {
-            "End with / to keep the current folder name.".into()
-        } else {
-            "Tab switch controls · Esc cancel".into()
-        }
-    };
-    frame.render_widget(Paragraph::new(status).wrap(Wrap { trim: false }), parts[3]);
+    frame.render_widget(status, parts[3]);
     frame.render_widget(Paragraph::new(hint), parts[5]);
 }
 
@@ -8477,6 +8531,7 @@ enum FolderMoveResult {
 }
 enum RelinkResult {
     ChooseDestination,
+    DestinationError(String),
     Forked(Result<crate::domain::SessionSummary, String>),
     Terminals(Result<Vec<crate::providers::codex_terminals::Terminal>, crate::relocation::Failure>),
     Preview(Result<crate::family_relink::Plan, crate::relocation::Failure>),
@@ -11634,6 +11689,9 @@ pub async fn run_with_browser_settings(
                         };
                         show_relink_failure(&mut view,failure,false);
                     }
+                    Ok(RelinkResult::DestinationError(error)) => {
+                        if let Some(modal) = view.relink.as_mut() { modal.busy = false; modal.error = Some(error); }
+                    }
                     Ok(RelinkResult::ChooseDestination) => {
                         if let Some(modal) = view.relink.as_mut() { modal.busy=false; }
                     }
@@ -11721,7 +11779,7 @@ pub async fn run_with_browser_settings(
                 destination.picker.tick(&mut destination.input);
             }
             if let Some(modal)=view.relink.as_mut(){
-                if !modal.busy && !modal.reviewing(){if let Some(picker)=modal.picker.as_mut(){picker.tick(&mut modal.input);}}
+                if !modal.busy && !modal.reviewing(){if let Some(picker)=modal.picker.as_mut(){if modal.error.is_none() { picker.refresh_session_inventory(&browser); } picker.tick(&mut modal.input);}}
             }
             if let Some(modal)=view.folder_move.as_mut(){ modal.monitor(&browser); }
             if folder_checks_dirty || browser.loading() {
@@ -12046,7 +12104,7 @@ pub async fn run_with_browser_settings(
                         if let Some(modal)=view.discard.as_mut(){modal.paste(text);}
                         if let Some(modal)=view.worktree_create.as_mut(){modal.paste(text);}
                         if let Some(modal)=view.folder_move.as_mut(){modal.paste(text);}
-                        if let Some(modal)=view.relink.as_mut(){if !modal.busy && !modal.reviewing(){if let Some(picker)=modal.picker.as_mut(){picker.paste(&mut modal.input,text);}}}
+                        if let Some(modal)=view.relink.as_mut(){if !modal.busy && !modal.reviewing(){if let Some(picker)=modal.picker.as_mut(){modal.error=None;picker.paste(&mut modal.input,text);}}}
                     }
                     if let Event::Key(key) = incoming {
                         let was_help = view.help;
@@ -12297,13 +12355,13 @@ pub async fn run_with_browser_settings(
                                 Err(reason) => { view.message = Some(reason); continue; }
                             };
                             let branches_only = fork || (!from_recovery && detached_git_session(&browser, &view));
-                            let (picker, input) = if branches_only {
+                            let picker = if fork {
                                 let Some(origin) = session.cwd.clone() else { continue; };
-                                (crate::path_picker::Picker::for_branch_checkout(launch_dir.clone(), origin), String::new())
+                                crate::path_picker::Picker::for_branch_checkout(launch_dir.clone(), origin)
                             } else {
-                                let input = session.cwd.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
-                                (crate::path_picker::Picker::for_relink(launch_dir.clone(), session.cwd.clone()), input)
+                                crate::path_picker::Picker::for_session_move(launch_dir.clone(), &browser, session.cwd.as_deref(), branches_only)
                             };
+                            let input = String::new();
                             if !fork {
                                 let Some((binary,source))=browser.specs.iter().find_map(|s|match s{crate::browser::SourceSpec::Codex{binary,source} if source.id==session.key.source_id=>Some((binary.clone(),source.clone())),_=>None}) else {continue};
                                 let Some(state)=relocation_state.clone() else {continue};
@@ -12400,27 +12458,28 @@ pub async fn run_with_browser_settings(
                                 continue;
                             }
                             if action==Action::PreviewRelink {
-                                let input=modal.input.clone();let launch=launch_dir.clone();
-                                let worktree=modal.picker.as_ref().and_then(|p|p.worktree_validation(&input));
-                                let branches_only = modal.picker.as_ref().is_some_and(|p| p.branches_only);
-                                if branches_only && worktree.is_none() { continue; }
+                                let Some(picker) = modal.picker.as_ref() else { continue };
+                                let Some(attempt) = picker.session_target(&modal.input) else {
+                                    modal.error = Some("Choose a destination or enter a directory.".into()); continue;
+                                };
+                                let branch_origin = picker.branch_origin();
+                                if picker.branches_only && branch_origin.is_none() {
+                                    modal.error = Some("The original checkout is unavailable.".into()); continue;
+                                }
                                 let Some(state)=relocation_state.clone() else{continue};
                                 let session=modal.session.clone();modal.busy=true;modal.error=None;
                                 relink_task[task_area]=Some(tokio::spawn(async move {
-                                    if let Some((origin, target)) = worktree {
-                                        let result = if branches_only {
-                                            crate::worktrees::validate_branch(&origin, &target).await
-                                        } else {
-                                            crate::worktrees::validate(&origin, &target).await
-                                        };
-                                        if let Err(error) = result { return RelinkResult::Preview(Err(error.into())); }
-                                    }
-                                    let destination=tokio::task::spawn_blocking(move||crate::relocation::destination(&input,&launch)).await;
-                                    let result=match destination {
-                                        Ok(Ok(target))=>crate::family_relink::preview(&binary,&source,&state,&session,&target).await.map_err(Into::into),
-                                        Ok(Err(error))=>Err(error.into()),Err(error)=>Err(error.to_string().into()),
+                                    let target = match crate::path_picker::validate_session_target(&attempt, branch_origin.as_deref()).await {
+                                        Ok(target) => target,
+                                        Err(error) => return RelinkResult::DestinationError(error),
                                     };
-                                    RelinkResult::Preview(result)
+                                    let result = crate::family_relink::preview(&binary, &source, &state, &session, &target).await;
+                                    match crate::path_picker::validate_session_target(&attempt, branch_origin.as_deref()).await {
+                                        Ok(current) if current == target => {}
+                                        Ok(_) => return RelinkResult::DestinationError("The destination changed. Choose the directory again.".into()),
+                                        Err(error) => return RelinkResult::DestinationError(error),
+                                    }
+                                    RelinkResult::Preview(result.map_err(Into::into))
                                 }));
                             } else {
                                 if let Some(plan)=modal.family.clone() {
