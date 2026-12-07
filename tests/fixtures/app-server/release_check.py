@@ -29,7 +29,9 @@ def check(binary, initial, *, cancel=False):
             assert json.loads(native.read_text()) == original
             t.send(b'\x1b' if cancel else b'\r')
             if cancel:
-                t.wait(lambda: 'Enter confirms' not in t.text())
+                t.expect('Review move')
+                t.send(b'\x1b')
+                t.wait(lambda: 'Review move' not in t.text())
             else:
                 t.expect('Session relinked and verified.')
             assert json.loads(native.read_text()) == {**original, 'cwd': str(old if cancel else target)}

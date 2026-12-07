@@ -192,6 +192,7 @@ impl Picker {
                         continue;
                     }
                     let branch = wt.branch.as_deref().unwrap_or("Detached HEAD");
+                    let branch = branch.strip_prefix("refs/heads/").unwrap_or(branch);
                     let children = folders
                         .remove(&wt.path)
                         .into_iter()

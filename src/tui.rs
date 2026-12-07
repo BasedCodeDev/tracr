@@ -67,16 +67,17 @@ impl RelinkModal {
         self.reviewing() && self.picker.is_some() && !self.recovery && !self.fork
     }
 
-    fn destination(&self) -> &Path {
-        self.family
+    fn destination(&self) -> PathBuf {
+        if let Some(plan) = &self.family {
+            return plan.destination().to_owned();
+        }
+        if let Some(preview) = &self.preview {
+            return preview.target.clone();
+        }
+        self.picker
             .as_ref()
-            .map(crate::family_relink::Plan::destination)
-            .or_else(|| {
-                self.preview
-                    .as_ref()
-                    .map(|preview| preview.target.as_path())
-            })
-            .unwrap_or_else(|| Path::new(&self.input))
+            .and_then(|picker| picker.session_target(&self.input))
+            .unwrap_or_else(|| PathBuf::from(&self.input))
     }
 
     fn reviewing(&self) -> bool {
