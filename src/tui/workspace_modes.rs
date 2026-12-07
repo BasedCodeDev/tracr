@@ -302,8 +302,8 @@ mod tests {
                 .collect::<String>()
         };
         let startup = header(100, &browser, &view);
-        assert!(startup.contains("Projects [1]"));
-        assert!(!startup.contains("[2]") && !startup.contains("[3]"));
+        assert!(startup.contains("1 · Projects"));
+        assert!(!startup.contains("2 · ") && !startup.contains("3 · "));
         assert!(startup.ends_with("/places/another-candidate╮"));
         view.project_filter.query = "tmp".into();
         assert!(header(100, &browser, &view).ends_with("/tmp╮"));
@@ -321,14 +321,14 @@ mod tests {
         view.workspace_keyboard.alt_down = 1;
         assert!(
             header(100, &browser, &view)
-                .starts_with("╭─[Projects [1]]─[Sessions [2]]─[  Git [3]   ]─")
+                .starts_with("╭─[1 · Projects]─[2 · Sessions]─[  3 · Git   ]─")
         );
         for tab in [1, 2] {
             view.show_workspace_tab(tab);
             assert!(header(100, &browser, &view).ends_with("/very/long/path/to/a/workspace/root╮"));
             let narrow = header(48, &browser, &view);
             assert!(
-                narrow.contains("Git [3]") && narrow.contains('…') && narrow.ends_with("root╮"),
+                narrow.contains("3 · Git") && narrow.contains('…') && narrow.ends_with("root╮"),
                 "{narrow}"
             );
         }

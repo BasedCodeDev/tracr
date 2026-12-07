@@ -1225,7 +1225,7 @@ mod tests {
                 let text: String = (field.x..field.right())
                     .map(|x| cells[(x, field.y)].symbol())
                     .collect();
-                assert!(text.contains(&format!("[{}]", index + 1)));
+                assert!(text.contains(&format!("{} · ", index + 1)));
                 assert_eq!(
                     cells[(field.x, field.y)].bg == ratatui::style::Color::Cyan,
                     index == 2

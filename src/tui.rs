@@ -2841,7 +2841,7 @@ fn draw_workspace_tabs(
             if inner_width == 1 {
                 (tab + 1).to_string()
             } else {
-                format!("{label} [{}]", tab + 1)
+                format!("{} · {label}", tab + 1)
             }
         } else {
             label.to_owned()
@@ -17826,7 +17826,7 @@ mod cleanup_tests {
                 for (index, label) in labels.iter().enumerate() {
                     assert!(header.contains(label));
                     assert_eq!(
-                        header.contains(&format!("{label} [{}]", index + 1)),
+                        header.contains(&format!("{} · {label}", index + 1)),
                         visible
                     );
                 }

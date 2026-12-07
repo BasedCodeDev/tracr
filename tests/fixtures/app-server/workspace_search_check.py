@@ -37,15 +37,14 @@ def wait_screen(terminal, pane, present=(), absent=()):
 def check_hints(terminal, tabs):
     row, before = terminal.workspace_header()
     positions = [terminal.tab_column(before, tab) for tab in tabs]
-    assert None not in positions and '[1]' not in before
+    assert None not in positions and '1 · Projects' not in before
     terminal.send(b'\x1b[57443;3u')  # Kitty left Alt press.
-    terminal.wait(lambda: '[1]' in terminal.line(row))
+    terminal.wait(lambda: '1 · Projects' in terminal.line(row))
     after = terminal.line(row)
     for number in range(1, 4):
-        hint = f'[{number}]'
+        hint = f'{number} · '
         if number <= len(tabs):
-            col = after.index(tabs[number - 1], positions[number - 1]) + len(tabs[number - 1])
-            assert after[col:col + 4].strip() == hint, after
+            assert hint + tabs[number - 1] in after, after
             assert terminal.tab_column(after, tabs[number - 1]) == positions[number - 1]
         else:
             assert hint not in after, after
