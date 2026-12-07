@@ -65,7 +65,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-drawer-') as directory:
             except AssertionError:
                 pass
         t.expect('project/.worktrees/')
-        t.send(b'\x1b')  # The branch field accepts a literal backtick.
+        t.send(b'`')  # The branch field accepts a literal backtick.
         t.expect('`')
         t.send(b'\x1b')
         t.resize(80, 240)

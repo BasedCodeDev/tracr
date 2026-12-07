@@ -228,7 +228,7 @@ class Terminal:
                 # until the prompt actually disappears.
                 if self._dismissing_project_prompt or (
                         (self._startup_frame_pending or self._auto_dismiss_project_prompt)
-                        and data.endswith((b'\x1b[?25l', b'\x1b[?25h'))):
+                        and re.search(rb'\x1b\[\?25[lh]', data)):
                     screen = self.text()
                     if self._startup_frame_pending and self.workspace_visible():
                         self._startup_frame_pending = False
@@ -333,12 +333,10 @@ class Terminal:
         self.send(label.encode())
         self.wait(lambda: self.text().count(label) >= 2)
         self.send(b'\r')
+        self.wait(lambda: 'Actions & shortcuts' not in self.text() or self.child.poll() is not None)
 
     def expect_creation_dialog(self):
         self.wait(lambda: 'choose worktree' in self.text() or '╭ New session ' in self.text())
-        if 'choose worktree' in self.text():
-            self.send(b'\r')
-        self.expect('╭ New session ')
 
     def create_session(self):
         self.action('Create new session')
@@ -349,7 +347,7 @@ class Terminal:
         self.wait(self.workspace_visible)
         self.wait(lambda: all(marker not in self.text() for marker in ('Loading', 'refreshing', 'Fetching metadata')) and '? Actions' in self.text())
         self.action('Session information')
-        self.expect('Session information')
+        self.expect('╭ Session information')
         if expected.startswith('ID: '):
             self.send(b'\x1b[F')
             expected='Session ID '+expected[4:]

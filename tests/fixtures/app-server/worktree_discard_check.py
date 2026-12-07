@@ -951,7 +951,7 @@ def check_selected_sessions(root, binary):
         assert not json.loads(store.read_text()).get('archive_requests')
         t.send(b'\x1b')
         t.wait(lambda: 'terminal before archiving.' not in t.text())
-        t.send(b'\x1b[3;2~')
+        t.send(b'\x1b[B\x1b[3;2~')
         t.expect('1 terminal in Tracr')
 
         sessions = home / 'sessions'
@@ -1053,6 +1053,16 @@ def check_archive(root, binary):
         assert json.loads(other_store.read_text()) == other_state
         return saved['chats']
 
+    def check_archive_disabled(reason):
+        t.send(b'?')
+        t.expect('Actions & shortcuts')
+        t.send(b'Archive session')
+        t.expect(reason)
+        t.send(b'\r')
+        t.expect(reason)
+        t.send(b'?')
+        t.wait(lambda: 'Actions & shortcuts' not in t.text())
+
     def inspect_archive_row(conversation):
         t.send(b'\x15' + conversation['name'].encode() + b'\t\t')
         t.expect(conversation['name'])
@@ -1071,11 +1081,8 @@ def check_archive(root, binary):
         t.action('Archive session')
         t.wait(lambda: '[archived] ' + second['name'] in t.text())
         inspect_archive_row(second)
-        t.action('Archive session')
-        t.expect('This session is already archived.')
+        check_archive_disabled('This session is already archived.')
         assert archive_requests(first, second)[second['id']]['archived']
-        t.send(b'\x1b')
-        t.wait(lambda: 'This session is already archived.' not in t.text())
 
         t.action('Hide archived sessions')
         inspect_archive_row(busy)
@@ -1123,12 +1130,8 @@ def check_archive(root, binary):
     t = Terminal([binary, '--fixture', str(fixture), str(folder)], env)
     try:
         t.expect('Read-only conversation')
-        t.action('Archive session')
-        t.expect('Could not start archiving.')
-        t.expect('Fixture data is browse-only.')
+        check_archive_disabled('Fixture data is browse-only.')
         archive_requests(first, second, rejected, unverified)
-        t.send(b'\x1b')
-        t.wait(lambda: 'Could not start archiving.' not in t.text())
         t.finish()
     finally:
         t.close()
@@ -1268,7 +1271,7 @@ def check_native(root, binary, codex):
             })['data'])
         finally:
             server.close()
-        t.send(b'\x1b[3;2~')
+        t.send(b'\x1b[B\x1b[3;2~')
         t.expect('Permanently delete this Codex session?')
         t.expect('Status Archived')
         t.send(b'\t')
@@ -1289,7 +1292,7 @@ def check_native(root, binary, codex):
                   str(folder)], session_env)
     try:
         t.inspect('ID: ' + tid)
-        t.send(b'\x1b[3;2~')
+        t.send(b'\x1b[B\x1b[3;2~')
         t.expect('Permanently delete this Codex session?')
         t.send(b'\t')
         t.expect('>[ Delete session ]')

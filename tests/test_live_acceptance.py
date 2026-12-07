@@ -221,10 +221,11 @@ class SimulatedFlowTests(unittest.TestCase):
                     elif data == b'\x02': self.state = browser + ' Open here'
                     elif data == b'\x1b~': self.state = 'Activity panel (1)'
                     elif data == b'/exit': self.state = '› /exit'
-                    elif data == b'r':
-                        self.output.extend(b'refreshing')
-                        self.state = 'refreshing'
-                        self.refreshing = True
+                def action(self, label):
+                    assert label == 'Refresh sessions'
+                    self.output.extend(b'refreshing')
+                    self.state = 'refreshing'
+                    self.refreshing = True
                 def wait(self, predicate, timeout=15):
                     if predicate(): return
                     if self.refreshing:

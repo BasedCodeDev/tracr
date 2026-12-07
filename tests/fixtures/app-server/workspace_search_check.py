@@ -92,7 +92,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-workspace-') as directory:
         t.expect('╭ Activity panel')
         t.send(b'\x1b')
         wait_screen(t, 'Projects', (), ('╭ Activity panel',))
-        t.send(b'\x1b')
+        t.send(b'\x1b[27u')
         check_hints(t, ['Projects'])
         for unavailable in (b'\x1b[50;6u', b'\x1b[51;6u'):
             t.send(unavailable)

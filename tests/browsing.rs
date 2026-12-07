@@ -2312,7 +2312,7 @@ async fn focused_folder_ui_shows_scope_and_blocks_navigation_above_root() {
         &mut view,
         KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
     );
-    assert!(!view.drawer_open);
+    assert!(view.drawer_open && view.focus == 0);
     handle_key(
         &mut browser,
         &mut view,

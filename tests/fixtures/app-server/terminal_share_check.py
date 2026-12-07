@@ -108,7 +108,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-share-') as directory:
         picker(second)
         second.expect('Untitled · listed')
         second.expect('Open · Task')
-        second.expect('other/listed')
+        second.wait(lambda: any('▣ Open · Task first' in row for row in second.activity_items()))
         second.resize(80, 145)
         second.select_open_session('Untitled · listed')
         second.send(b'\r')

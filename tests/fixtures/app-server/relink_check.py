@@ -81,7 +81,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-relink-ui-') as tmp:
         data=json.loads(journal.read_text());data['phase']='verifying';journal.write_text(json.dumps(data))
         reopened.action('Refresh sessions');reopened.expect_action('Inspect/recover relocation')
         data['phase']='complete';journal.write_text(json.dumps(data))
-        reopened.send(b'u');reopened.expect_action('Inspect/recover relocation', False)
+        reopened.action('Refresh sessions');reopened.expect_action('Inspect/recover relocation', False)
         reopened.expect_focus('Search')
         assert 'Inspect/recover relocation' not in reopened.text()
         assert 'No unfinished relocations' not in reopened.text()
@@ -127,8 +127,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-relink-ui-') as tmp:
         t.send(b'\x15'+str(child).encode()+b'\r');t.expect('>[ Use this folder ]');t.send(b'\r');t.expect('Enter confirms')
         t.expect('Project files stay where they are.')
         t.send(b'\r');t.expect('Session relinked and verified.')
-        t.expect('Relink fixture')
-        t.expect(str(child))
+        t.expect('Relink fixture child')
         t.inspect('ID: session')
         assert json.loads((home/'native.json').read_text())['cwd']==str(child)
         assert (new/'sentinel').read_text()=='unchanged'

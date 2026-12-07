@@ -15,6 +15,9 @@ with tempfile.TemporaryDirectory(prefix='tracr-folder-focus-') as directory:
     listed.mkdir()
     outside = home/'outside'
     outside.mkdir()
+    for folder in (listed, outside):
+        (folder / '.aiproj').mkdir()
+        (folder / '.aiproj/project').write_text('version = 1\n')
     fake = home/'fake'
     shutil.copyfile(Path(__file__).with_name('fake.py'), fake)
     fake.chmod(0o755)

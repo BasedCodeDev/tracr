@@ -105,7 +105,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-pointer-') as directory:
         click(t, 'New session')
         t.expect_creation_dialog()
         t.send(b'\x1b')
-        t.wait(lambda: '╭ New session ' not in t.text())
+        t.wait(lambda: 'choose worktree' not in t.text() and '╭ New session ' not in t.text())
         click(t, '[ ] Deep search')
         t.expect('[x] Deep search')
         t.send(b'Task')

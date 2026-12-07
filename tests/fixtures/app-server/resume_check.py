@@ -54,13 +54,15 @@ for action in ('normal', 'nonzero', 'ctrl-c', 'sigterm', 'kill-timeout', 'reload
             wait(lambda: 'Task first' in screen.text())
             # Wait for discovery and detail readiness before resuming.
             wait(lambda: (home / 'requests.jsonl').exists() and 'thread/read' in (home / 'requests.jsonl').read_text())
-            os.write(master,b'i')
+            os.write(master,b'?')
+            wait(lambda: 'Actions & shortcuts' in screen.text())
+            os.write(master,b'Session information\r')
             wait(lambda: "Folder differs from Codex's current resume destination." in screen.text())
             os.write(master,b'i')
             wait(lambda: 'Session information' not in screen.text())
             session_id = 'first'
             if action == 'normal':
-                os.write(master, b'/second\r')
+                os.write(master, b'second\r')
                 wait(lambda: 'Session folder changed' in screen.text())
                 assert not (home / 'launch.json').exists()
                 wait(lambda: "Folder differs from Codex's current resume destination." in screen.text())
@@ -100,7 +102,7 @@ for action in ('normal', 'nonzero', 'ctrl-c', 'sigterm', 'kill-timeout', 'reload
                     # The exit returns to Projects, and Sessions remains available.
                     os.write(master, b'\x1b2')
                     wait(lambda: screen.mode_focused('Sessions'))
-                os.write(master, b'\x02q' if action == 'normal' else b'\x03')
+                os.write(master, b'\x03')
             wait(lambda: child.poll() is not None)
             assert child.returncode == (75 if action == 'reload' else 0), bytes(output)
             if action == 'reload':

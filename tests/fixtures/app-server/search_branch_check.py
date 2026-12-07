@@ -40,11 +40,11 @@ with tempfile.TemporaryDirectory(prefix="search-") as directory:
     t = Terminal([binary, "--fixture", str(catalog), str(main)], env, size=(48, 420))
     try:
         t.expect("Nested result")
-        t.expect("⑂ topic · " + str(nested))
+        t.expect("Nested result ⑂ topic")
         git(main, "merge", "--no-ff", "-qm", "merge topic", "topic")
-        t.expect("⑃ topic · " + str(nested))
+        t.expect("Nested result ⑃ topic")
         git(topic, "commit", "--allow-empty", "-qm", "reopen topic")
-        t.expect("⑂ topic · " + str(nested))
+        t.expect("Nested result ⑂ topic")
         t.finish()
     finally:
         t.close()
