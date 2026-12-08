@@ -36,6 +36,10 @@ For a native implementation, also exercise the real platform with two
 live Tracr views, stale and unreachable destinations, and input ownership
 after a successful switch or read-only fallback.
 
-The Linux adapter currently reports discovery unavailable: a matching terminal
-title cannot prove which compositor window owns the calling terminal. Existing
-registered destinations remain version-compatible and are revalidated on use.
+For interactive switching on Hyprland, the Linux adapter writes a temporary
+random marker to the terminal, requires a unique exact match in Hyprland, then
+restores the previous title. It uses the compositor's stable ID to focus the
+registered window after the title changes. For a local Herdr client, it probes
+the outer terminal and verifies the attachment and pane identities. The
+`session-window` CLI requires native ownership proof and does not report
+windows discovered through title markers.
