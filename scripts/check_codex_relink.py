@@ -25,7 +25,7 @@ def connect_owner(owner_type,binary,env,daemon):
             time.sleep(.1)
 
 
-SCENARIOS = ('existing-child','existing-parent','existing-other','normal','archived','workspace','stale','locked','shared','shared-working','shared-waiting','custom','builtin-workspace','builtin-read-only','builtin-parent','builtin-archived','builtin-locked','builtin-stale')
+SCENARIOS = ('existing-child','existing-parent','existing-other','normal','archived','workspace','stale','locked','shared','shared-working','shared-waiting','custom','builtin-workspace','builtin-read-only','builtin-parent','builtin-archived','builtin-locked','builtin-stale','unnamed-workspace','unnamed-extra-root')
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
@@ -68,26 +68,34 @@ def main():
                         seed.call('thread/settings/update',{'threadId':tid,'permissions':profile})
                         profiles.settle(seed,tid,lambda r:(r.get('activePermissionProfile') or {}).get('id')==profile)
                     finally:seed.close()
-                if scenario in ('workspace','custom'):
+                if scenario in ('workspace','custom') or scenario.startswith('unnamed-'):
                     config=home/'codex/config.toml'
                     (home/'extra').mkdir()
                     config.write_text('sandbox_mode = "workspace-write"\n'+config.read_text()+
                         f'\n[projects."{home / "old"}"]\ntrust_level = "trusted"\n'+
                         f'\n[projects."{home / "new folder"}"]\ntrust_level = "trusted"\n'+
                         (f'\n[sandbox_workspace_write]\nexclude_slash_tmp = true\nexclude_tmpdir_env_var = true\nwritable_roots = ["{home / "extra"}"]\n' if scenario=='custom' else ''))
-                if scenario in ('workspace','custom'):
                     seed=probe.Server(binary,home,env)
                     seed.call('thread/resume',{'threadId':tid,'excludeTurns':True})
-                    seed.call('thread/settings/update',{'threadId':tid,'sandboxPolicy':{'type':'workspaceWrite','writableRoots':[str(home/'extra')] if scenario=='custom' else [],'excludeSlashTmp':scenario=='custom','excludeTmpdirEnvVar':scenario=='custom'}})
+                    seed.call('thread/settings/update',{'threadId':tid,'sandboxPolicy':{'type':'workspaceWrite','writableRoots':[str(home/'extra')] if scenario in ('custom','unnamed-extra-root') else [],'excludeSlashTmp':scenario=='custom','excludeTmpdirEnvVar':scenario=='custom'}})
                     time.sleep(.2)
                     seeded=seed.call('thread/resume',{'threadId':tid,'excludeTurns':True})
                     seed.close()
-                    verify=probe.Server(binary,home,env)
-                    persisted=verify.call('thread/resume',{'threadId':tid,'excludeTurns':True})
-                    verify.close()
-                    (home/'permissions.json').write_text(json.dumps({'seeded':seeded['sandbox'],'persisted':persisted['sandbox']},indent=2))
-                    assert persisted['sandbox']['type']=='workspaceWrite',persisted['sandbox']
-                    if scenario=='custom':assert persisted['sandbox']['writableRoots'],persisted['sandbox']
+                    if scenario.startswith('unnamed-'):
+                        saved=profiles.durable_snapshot(home,tid)
+                        assert saved['active_permission_profile'] is None, saved
+                        if scenario=='unnamed-extra-root':
+                            assert str(home/'extra') in seeded['sandbox']['writableRoots'], seeded['sandbox']
+                        # Reproduce a session created with legacy workspace permissions
+                        # and opened later with the equivalent named default.
+                        config.write_text(config.read_text().replace('sandbox_mode = "workspace-write"', 'default_permissions = ":workspace"'))
+                    else:
+                        verify=probe.Server(binary,home,env)
+                        persisted=verify.call('thread/resume',{'threadId':tid,'excludeTurns':True})
+                        verify.close()
+                        (home/'permissions.json').write_text(json.dumps({'seeded':seeded['sandbox'],'persisted':persisted['sandbox']},indent=2))
+                        assert persisted['sandbox']['type']=='workspaceWrite',persisted['sandbox']
+                        if scenario=='custom':assert persisted['sandbox']['writableRoots'],persisted['sandbox']
                 if archived or scenario in ('locked','builtin-locked'):
                     owner=probe.Server(binary,home,env)
                     if archived:
@@ -172,10 +180,14 @@ def main():
                     if scenario in ('shared-working','shared-waiting'):
                         assert all(message in json.dumps(after) for message in fixture['expected_messages']),'fixture history lost'
                     else:assert after==fixture['history_before'],'history changed'
-                    if scenario in ('stale','locked','shared','shared-working','shared-waiting','custom','builtin-locked','builtin-stale'):
+                    if scenario in ('stale','locked','shared','shared-working','shared-waiting','custom','builtin-locked','builtin-stale','unnamed-extra-root'):
                         assert probe.read(check,tid)['cwd']==str(home/'old'),'rejection changed cwd'
                     assert any(t['id']==tid for t in probe.inventory(check,archived)), 'archive state changed'
                 finally:check.close()
+                if scenario=='unnamed-workspace':
+                    stored=profiles.durable_snapshot(home,tid)
+                    assert stored['active_permission_profile']['id']==':workspace', stored
+                    assert stored['cwd']==str(target) and stored['runtime_workspace_roots']==[str(target)], stored
                 if builtin and scenario not in ('builtin-locked','builtin-stale'):
                     stored=profiles.durable_snapshot(home,tid)
                     assert stored['active_permission_profile']['id']==profile,stored

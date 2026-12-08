@@ -48,23 +48,28 @@ with tempfile.TemporaryDirectory(prefix='tracr-relink-ui-') as tmp:
         t.resize(80, 240)
         open_recovery(t)
         inspect_recovery_session(t)
-        t.send(b'\r');t.expect('New folder');t.expect('Use this folder')
-        t.wait(lambda:'Loading folders' not in t.text())
-        t.send(b'\x1b[B')
-        t.wait(lambda:'Loading folders' not in t.text())
+        t.send(b'\r');t.expect('Review move')
+        t.send(b'\t'+str(new/'absent').encode()+b'\r')
+        t.expect('accessible directory');t.expect('new folder/absent')
+        t.send(b'\x15'+str(new).encode()+b'\r')
+        t.expect('Enter confirms');t.expect('Permissions: Workspace')
         assert json.loads((home/'native.json').read_text())['cwd']==str(old)
-        t.send(b'\r')  # Tree Enter expands/collapses, never confirms.
+        t.send(b'\x1b');t.expect('Review move');t.expect('new folder')
         assert json.loads((home/'native.json').read_text())['cwd']==str(old)
-        t.send(b'\x15'+str(new).encode()+b'\r');t.expect('>[ Use this folder ]');t.send(b'\r');t.expect('Enter confirms');t.expect('Permissions: Workspace')
-        t.send(b'\x1b');t.wait(lambda:'Enter confirms' not in t.text())
-        assert json.loads((home/'native.json').read_text())['cwd']==str(old)
-        t.send(b'\r');t.expect('New folder');t.expect('Use this folder')
-        t.resize(24, 36);t.expect('New folder');t.expect('Use this folder')
+        t.resize(24, 36);t.expect('Review move')
         t.resize(10, 24);t.expect('Enlarge terminal')
-        t.resize(80, 240);t.expect('Use this folder')
-        t.send(b'\x15\x1b[200~'+str(new).encode()+b'\x1b[201~\r');t.expect('>[ Use this folder ]');t.send(b'\r');t.expect('Enter confirms')
-        t.send(b'\r');t.expect('Session relinked and verified.')
-        t.expect('Session recovery')
+        t.resize(80, 240);t.expect('Review move')
+        t.send(b'\x15\x1b[200~'+str(new).encode()+b'\x1b[201~\r');t.expect('Enter confirms')
+        # At this size the recovery dialog covers the workspace status line.
+        t.resize(24,80);t.expect('Enter confirms')
+        t.send(b'\r');t.expect('Session recovery')
+        t.expect('Session relinked and verified.')
+        # The full destination may wrap across rows, including inside a path component.
+        def recovery_status():
+            rows = [t.line(row, 1, 79) for row in range(1, 23)]
+            return ''.join(''.join(rows).split())
+        expected = f'Session relinked and verified. Destination: {new}'
+        t.wait(lambda: ''.join(expected.split()) in recovery_status())
         t.wait(lambda:'Unlinked ·' not in t.text())
         t.send(b'\x1b')
         t.wait(lambda:'Session recovery' not in t.text())
@@ -119,16 +124,19 @@ with tempfile.TemporaryDirectory(prefix='tracr-relink-ui-') as tmp:
     requests=(home/'requests.jsonl').read_text()
     assert 'turn/start' not in requests
     assert json.loads(journals[0].read_text())['phase']=='complete'
-    child=new/'child';child.mkdir()
+    child=new/('child-' + 'x' * 90);child.mkdir()
     (new/'sentinel').write_text('unchanged')
     t=Terminal([binary,'--codex-home',str(home),'--codex-bin',fake,str(new)],env)
     try:
-        t.inspect('ID: session');t.action('Move session');t.expect('New folder')
-        t.send(b'\x15'+str(child).encode()+b'\r');t.expect('>[ Use this folder ]');t.send(b'\r');t.expect('Enter confirms')
+        t.inspect('ID: session');t.action('Move session');t.expect('Review move')
+        t.send(b'\t'+str(child).encode()+b'\r');t.expect('Enter confirms')
         t.expect('Project files stay where they are.')
+        t.resize(24,80);t.expect('Enter confirms')
         t.send(b'\r');t.expect('Session relinked and verified.')
-        t.expect('Relink fixture child')
-        t.inspect('ID: session')
+        t.expect_focus('Search')
+        def workspace_text():
+            return ''.join(t.line(row, 3, 77).strip() for row in range(2, 22))
+        t.wait(lambda: ''.join(str(child).split()) in ''.join(workspace_text().split()))
         assert json.loads((home/'native.json').read_text())['cwd']==str(child)
         assert (new/'sentinel').read_text()=='unchanged'
         t.finish()
@@ -155,8 +163,8 @@ for uncertain in (False, True):
         try:
             open_recovery(t)
             inspect_recovery_session(t)
-            t.send(b'\r');t.expect('New folder')
-            t.send(b'\x15'+str(new).encode()+b'\r');t.expect('>[ Use this folder ]');t.send(b'\r')
+            t.send(b'\r');t.expect('Review move')
+            t.send(b'\t'+str(new).encode()+b'\r')
             if uncertain:
                 t.expect('Enter confirms');t.send(b'\r')
             t.expect('! Relink failed')

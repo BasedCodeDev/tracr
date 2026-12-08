@@ -49,7 +49,7 @@ def main():
     tested = stage('rust-tests', cargo + ['test', *locked])
     stage('python-tests', ['python3', '-m', 'unittest', 'discover', '-s', 'tests', '-v'])
     stage('startup_trace_check', ['python3', 'tests/fixtures/app-server/startup_trace_check.py', str(root / 'target/debug/tracr')], built)
-    for helper in ['keybindings_check', 'mouse_browse_check', 'reminder_check', 'activity_check', 'drawer_check', 'terminal_check', 'checkout_preview_check', 'attention_legacy_check', 'dev_reload_check', 'git_lifecycle_check', 'git_watch_check', 'stash_history_check', 'git_sessions_check', 'idle_check', 'folder_check', 'resume_check', 'inline_check', 'terminal_share_check', 'scroll_check', 'focus_check', 'edge_check', 'browse_check', 'create_check', 'menu_check', 'status_check', 'relink_check', 'folder_move_check', 'release_check', 'session_release_check', 'family_release_check', 'recovery_stop_check', 'terminal_recovery_check', 'info_check', 'move_readiness_check', 'worktree_check', 'worktree_create_check', 'workspace_creation_check', 'workspace_search_check', 'search_branch_check', 'worktree_status_check', 'working_changes_check', 'worktree_overlay_check', 'worktree_discard_check']:
+    for helper in ['keybindings_check', 'mouse_browse_check', 'reminder_check', 'activity_check', 'drawer_check', 'terminal_check', 'checkout_preview_check', 'attention_legacy_check', 'dev_reload_check', 'git_lifecycle_check', 'git_watch_check', 'stash_history_check', 'git_sessions_check', 'idle_check', 'folder_check', 'resume_check', 'inline_check', 'terminal_share_check', 'scroll_check', 'focus_check', 'edge_check', 'browse_check', 'create_check', 'menu_check', 'status_check', 'relink_check', 'folder_move_check', 'release_check', 'hosted_move_check', 'session_release_check', 'family_release_check', 'recovery_stop_check', 'terminal_recovery_check', 'info_check', 'move_readiness_check', 'worktree_check', 'worktree_create_check', 'workspace_creation_check', 'workspace_search_check', 'search_branch_check', 'worktree_status_check', 'working_changes_check', 'worktree_overlay_check', 'worktree_discard_check']:
         command = ['python3', f'tests/fixtures/app-server/{helper}.py', str(root / 'target/debug/tracr')]
         if helper == 'terminal_check':
             command.append(str(root / 'tests/fixtures/sessions/catalog.json'))
@@ -62,19 +62,23 @@ def main():
         stage('real-shared', ['python3', 'tests/fixtures/app-server/shared_check.py', str(root / 'target/debug/tracr'), args.codex], built)
         # Ask Cargo for the exact acceptance executable instead of guessing a hash or
         # accidentally selecting an old test artifact from another toolchain.
-        relink_test = None
-        if built and tested:
-            artifact = subprocess.run(cargo + ['test', *locked, '--test', 'relocation', '--no-run', '--message-format=json'],
-                                      capture_output=True, text=True, timeout=120)
-            (logs / 'real-relink-build.log').write_text(artifact.stdout + artifact.stderr)
-            if artifact.returncode == 0:
-                for line in artifact.stdout.splitlines():
-                    try: message = json.loads(line)
-                    except ValueError: continue
-                    if message.get('reason') == 'compiler-artifact' and message.get('target', {}).get('name') == 'relocation':
-                        relink_test = message.get('executable')
-        stage('real-relink', ['python3', 'scripts/check_codex_relink.py', '--codex', args.codex,
-                             '--test-binary', relink_test or ''], bool(relink_test))
+        for target, script, label in (
+            ('relocation', 'check_codex_relink.py', 'real-relink'),
+            ('family_relink', 'check_codex_family_relink.py', 'real-family-relink'),
+        ):
+            executable = None
+            if built and tested:
+                artifact = subprocess.run(cargo + ['test', *locked, '--test', target, '--no-run', '--message-format=json'],
+                                          capture_output=True, text=True, timeout=120)
+                (logs / (label + '-build.log')).write_text(artifact.stdout + artifact.stderr)
+                if artifact.returncode == 0:
+                    for line in artifact.stdout.splitlines():
+                        try: message = json.loads(line)
+                        except ValueError: continue
+                        if message.get('reason') == 'compiler-artifact' and message.get('target', {}).get('name') == target:
+                            executable = message.get('executable')
+            stage(label, ['python3', 'scripts/' + script, '--codex', args.codex,
+                          '--test-binary', executable or ''], bool(executable))
     if args.codex and built and tested:
         artifact = subprocess.run(cargo + ['test', *locked, '--test', 'folder_move', '--no-run', '--message-format=json'],
                                   capture_output=True, text=True, timeout=120)

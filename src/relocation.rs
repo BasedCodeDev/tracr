@@ -1,7 +1,7 @@
 //! Native single-session relinking. Journals contain metadata, never transcript text.
 pub(crate) mod transcript;
 
-use crate::relocation_profile::Profile;
+use crate::relocation_profile::{Profile, Settings};
 use crate::{config::SourceConfig, domain::*, providers::codex::Rpc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -27,6 +27,8 @@ pub struct Preview {
     pub fingerprint: Value,
     #[serde(default)]
     pub profile: Profile,
+    #[serde(default)]
+    pub unnamed_workspace: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript: Option<Box<TranscriptRelink>>,
 }
@@ -101,7 +103,14 @@ pub fn destination(input: &str, launch: &Path) -> Result<PathBuf, String> {
         let p = PathBuf::from(input);
         if p.is_absolute() { p } else { launch.join(p) }
     };
-    if input.is_empty() || classify_folder(Some(&path)) != FolderStatus::Available {
+    if input.is_empty() {
+        return Err("Choose an existing accessible directory.".into());
+    }
+    accessible_destination(&path)
+}
+
+pub(crate) fn accessible_destination(path: &Path) -> Result<PathBuf, String> {
+    if classify_folder(Some(path)) != FolderStatus::Available {
         return Err("Choose an existing accessible directory.".into());
     }
     fs::canonicalize(path).map_err(err)
@@ -188,23 +197,53 @@ pub(crate) async fn listed_with_parent(
     id: &str,
     parent: Option<(&str, &str)>,
 ) -> Result<(Value, bool), String> {
+    let mut filters = json!({"sourceKinds": crate::providers::codex::SOURCE_KINDS});
+    if let Some((field, parent_id)) = parent {
+        filters = json!({(field): parent_id});
+    }
+    if let Some(found) = find_listed(rpc, id, &filters).await? {
+        return Ok(found);
+    }
+    // Codex can omit spawned threads from the general inventory, even with
+    // every source kind selected. Use the native spawn lineage for lookup.
+    if parent.is_none() {
+        let detail = read(rpc, id).await?;
+        let parent = detail["parentThreadId"]
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| crate::providers::codex::subagent(&detail).and_then(|s| s.parent_id));
+        if let Some(parent) = parent {
+            filters["parentThreadId"] = json!(parent);
+            if let Some(found) = find_listed(rpc, id, &filters).await? {
+                return Ok(found);
+            }
+        }
+    }
+    Err("Codex did not return this session in its native database listing. Refresh the session list and retry.".into())
+}
+
+pub(crate) async fn find_listed(
+    rpc: &mut Rpc,
+    id: &str,
+    filters: &Value,
+) -> Result<Option<(Value, bool)>, String> {
     for archived in [false, true] {
         let mut cursor = Value::Null;
         let mut seen = std::collections::BTreeSet::new();
         loop {
-            let mut params = json!({"useStateDbOnly":true,"limit":100,"archived":archived,"cursor":cursor,"modelProviders":[]});
-            if let Some((field, id)) = parent {
-                params[field] = json!(id);
-            } else {
-                params["sourceKinds"] = json!([]);
-            }
+            let mut params = filters.clone();
+            params["useStateDbOnly"] = json!(true);
+            params["limit"] = json!(100);
+            params["modelProviders"] = json!([]);
+            params["archived"] = json!(archived);
+            params["cursor"] = cursor;
             let page = rpc.call("thread/list", params).await.map_err(err)?;
             for thread in page["data"]
                 .as_array()
                 .ok_or("Invalid directory inventory")?
             {
                 if thread["id"].as_str() == Some(id) {
-                    return Ok((thread.clone(), archived));
+                    return Ok(Some((thread.clone(), archived)));
                 }
             }
             cursor = page["nextCursor"].clone();
@@ -216,7 +255,7 @@ pub(crate) async fn listed_with_parent(
             }
         }
     }
-    Err("Session no longer appears in native database listing.".into())
+    Ok(None)
 }
 pub(crate) fn matches_thread(thread: &Value, p: &Preview) -> bool {
     thread["id"].as_str() == Some(&p.key.native_id)
@@ -263,6 +302,13 @@ pub(crate) async fn recorded_profile(
     source: &SourceConfig,
     thread: &Value,
 ) -> Result<Profile, String> {
+    Profile::from_native(
+        &recorded_settings(source, thread)
+            .await?
+            .active_permission_profile,
+    )
+}
+async fn recorded_settings(source: &SourceConfig, thread: &Value) -> Result<Settings, String> {
     let path = thread["path"]
         .as_str()
         .ok_or("Codex did not provide a path for permission metadata verification.")?;
@@ -274,7 +320,9 @@ pub(crate) async fn recorded_profile(
         .to_owned();
     tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        tokio::task::spawn_blocking(move || crate::relocation_profile::read(&home, &path, &id)),
+        tokio::task::spawn_blocking(move || {
+            crate::relocation_profile::read_metadata(&home, &path, &id, false)
+        }),
     )
     .await
     .map_err(|_| "Timed out reading permission metadata".to_owned())?
@@ -330,10 +378,16 @@ pub async fn preview(
         if !matches!(thread["historyMode"].as_str(), Some("legacy" | "paginated")) {
             return Err("This history format is not verified for relinking.".into());
         }
+        if crate::providers::codex::subagent(&detail).is_some() {
+            crate::providers::codex_release::check_spawned_relink(binary, source, session).await?;
+        }
         if thread["canAcceptDirectInput"] == false || crate::providers::codex::is_guardian(&thread)
         {
             return Err("This session cannot be relocated.".into());
         }
+        let saved = recorded_settings(source, &detail).await?;
+        let profile = Profile::from_native(&saved.active_permission_profile)?;
+        let unnamed_workspace = profile == Profile::Legacy && saved.standard_workspace(&old);
         Ok(Preview {
             key: session.key.clone(),
             old,
@@ -342,7 +396,8 @@ pub async fn preview(
             created_at: session.created_at,
             version,
             fingerprint: fingerprint(&thread),
-            profile: recorded_profile(source, &detail).await?,
+            profile,
+            unnamed_workspace,
             transcript: None,
         })
     }
@@ -376,8 +431,14 @@ pub(crate) fn simple_permissions(
             detail,
         })?;
     if expected == Profile::Unknown || active != expected {
-        return Err("The permission profile changed or could not be verified. Refresh and review the session again; profile fallback is not accepted.".into());
+        return Err(format!(
+            "The reviewed permission profile was {}. Codex reported {} on resume. Refresh and review the session again.", expected.label(), active.label()
+        ).into());
     }
+    verify_sandbox(response, cwd, expected)
+}
+
+fn verify_sandbox(response: &Value, cwd: &Path, expected: Profile) -> Result<(), Failure> {
     if expected != Profile::Legacy {
         let sandbox = &response["sandbox"];
         let compatible = match expected {
@@ -418,11 +479,25 @@ pub(crate) fn simple_permissions(
     }
 }
 pub(crate) async fn resume(rpc: &mut Rpc, id: &str) -> Result<Value, String> {
+    resume_with_parent_hint(rpc, id, None).await
+}
+
+async fn resume_with_parent_hint(
+    rpc: &mut Rpc,
+    id: &str,
+    parent: Option<String>,
+) -> Result<Value, String> {
     rpc.call("thread/resume", json!({"threadId":id,"excludeTurns":true}))
         .await
         .map_err(|error| {
             if error.is_active_writer(id) {
                 "Another Codex client has an active writer for this session. Close the session in that client and retry.".into()
+            } else if let crate::providers::ProviderError::CodexRpc { packet, .. } = &error
+                && packet["code"] == -32600
+                && packet["message"].as_str().is_some_and(|m| m.starts_with("cannot resume an unloaded multi-agent v2 sub-agent"))
+            {
+                let parent = parent.map_or_else(|| "its parent conversation".into(), |id| format!("parent conversation {id}"));
+                format!("Codex requires the parent to resume this subagent. Open {parent} to continue working with it.")
             } else {
                 err(error)
             }
@@ -520,12 +595,57 @@ async fn execute_inner(
     binary: &Path,
     source: &SourceConfig,
     state: &Path,
-    mut p: Preview,
+    p: Preview,
     recovery: bool,
     progress: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     preparation: WriterPreparation,
 ) -> Result<(), Failure> {
-    let _coordination = crate::folder_move::lock(state)?;
+    let coordination = crate::folder_move::lock(state)?;
+    execute_locked(
+        binary,
+        source,
+        state,
+        p,
+        recovery,
+        progress,
+        preparation,
+        &coordination,
+    )
+    .await
+}
+
+pub(crate) async fn execute_family_root(
+    binary: &Path,
+    source: &SourceConfig,
+    state: &Path,
+    p: Preview,
+    recovery: bool,
+    coordination: &crate::folder_move::CoordinationLock,
+) -> Result<(), Failure> {
+    execute_locked(
+        binary,
+        source,
+        state,
+        p,
+        recovery,
+        None,
+        WriterPreparation::Direct,
+        coordination,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_locked(
+    binary: &Path,
+    source: &SourceConfig,
+    state: &Path,
+    mut p: Preview,
+    recovery: bool,
+    progress: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    preparation: WriterPreparation,
+    _coordination: &crate::folder_move::CoordinationLock,
+) -> Result<(), Failure> {
     crate::move_session::require_no_pending_live(state, |key| key == &p.key)?;
     if crate::folder_move::pending(state)?.is_some() {
         return Err("Recover the unfinished folder move first.".into());
@@ -573,6 +693,7 @@ async fn execute_inner(
         {
             return Err("Journal changed; inspect it again".into());
         }
+        p = saved.preview.clone();
         saved
     } else {
         Journal {
@@ -631,8 +752,14 @@ async fn execute_inner(
             return Err("Destination changed since preview".into());
         }
         let detail = read(&mut rpc, &p.key.native_id).await?;
-        let recorded = recorded_profile(source, &detail).await?;
-        if recorded != p.profile || p.profile == Profile::Unknown {
+        let saved = recorded_settings(source, &detail).await?;
+        let recorded = Profile::from_native(&saved.active_permission_profile)?;
+        let can_name_workspace = p.unnamed_workspace && p.profile == Profile::Legacy
+            && saved.standard_workspace(&p.old) && j.settings.is_none();
+        let resuming_acquisition = recovery && j.phase == "acquiring-writer"
+            && can_name_workspace && recorded == Profile::Workspace;
+        if (recorded != p.profile && !resuming_acquisition) || p.profile == Profile::Unknown
+            || (p.unnamed_workspace && j.settings.is_none() && !can_name_workspace) {
             return Err("Recorded permission profile changed or is unverified; create a fresh relink preview.".into());
         }
         if recovery && p.profile != Profile::Legacy && !j.permission_validation.as_ref().is_some_and(|v| v.version == 1 && v.profile == p.profile) {
@@ -653,7 +780,8 @@ async fn execute_inner(
         j.phase = "acquiring-writer".into();
         persist(&path, &j)?;
         // No cwd override here: competing writers are rejected BEFORE any directory mutation.
-        let before = resume(&mut rpc, &p.key.native_id).await?;
+        let parent = crate::providers::codex::subagent(&detail).and_then(|agent| agent.parent_id);
+        let before = resume_with_parent_hint(&mut rpc, &p.key.native_id, parent).await?;
         if !matches_thread(&before["thread"], &p) {
             return Err("Writer acquisition returned a different session identity".into());
         }
@@ -662,6 +790,23 @@ async fn execute_inner(
             && (!recovery || current != p.target.to_string_lossy())
         {
             return Err("Conflict: current directory changed".into());
+        }
+        if can_name_workspace {
+            verify_sandbox(&before, Path::new(current), Profile::Workspace)?;
+            if Profile::from_native(&before["activePermissionProfile"])? == Profile::Workspace {
+                // Resume may persist a name for an existing unnamed policy. Check
+                // the full saved rules again while we own the writer.
+                let after = recorded_settings(source, &before["thread"]).await?;
+                if Profile::from_native(&after.active_permission_profile)? != Profile::Workspace
+                    || !after.standard_workspace(&p.old) {
+                    return Err("Codex reported Workspace on resume, but its saved permissions do not match the reviewed workspace rules.".into());
+                }
+                p.profile = Profile::Workspace;
+                p.unnamed_workspace = false;
+                j.preview = p.clone();
+            } else if recorded == Profile::Workspace {
+                return Err("The saved Workspace profile was lost on resume. Refresh and review the session again.".into());
+            }
         }
         simple_permissions(&before, Path::new(current), p.profile)?;
         if let Some(expected) = &j.settings {

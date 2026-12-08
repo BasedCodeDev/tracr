@@ -6,6 +6,7 @@ use crate::{
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 use ratatui::{
     Frame,
+    layout::{Constraint, Layout},
     text::Line,
     widgets::{List, ListItem, ListState, Paragraph, Wrap},
 };
@@ -70,10 +71,10 @@ impl Picker {
         Ok(session)
     }
 
-    pub(super) fn relinked(&mut self, key: &SessionKey) {
+    pub(super) fn relinked(&mut self, key: &SessionKey, message: String) {
         self.relinked = Some(key.clone());
         self.selected = None;
-        self.status = Some("Session relinked and verified.".into());
+        self.status = Some(message);
     }
 
     pub(super) fn draw(
@@ -85,7 +86,6 @@ impl Picker {
     ) {
         let rows = self.rows(browser);
         let inner = modal::shell(frame, "Session recovery", 84, 24);
-        let regions = modal::regions(inner);
         let status = self.status.as_deref().unwrap_or_else(|| {
             if browser.loading() {
                 "Looking for sessions…"
@@ -95,19 +95,25 @@ impl Picker {
                 ""
             }
         });
-        frame.render_widget(
-            Paragraph::new(safe_text(status)).wrap(Wrap { trim: true }),
-            regions.status,
-        );
-        frame.render_widget(
-            Paragraph::new("Enter relinks · i info · Esc closes"),
-            regions.hints,
-        );
-        let body = scrollbar::content_area(regions.body, rows.len());
+        let status = Paragraph::new(safe_text(status)).wrap(Wrap { trim: true });
+        let status_height = status
+            .line_count(inner.width)
+            .max(2)
+            .min(usize::from(inner.height.saturating_sub(3)));
+        let [list, status_area, _, hints] = Layout::vertical([
+            Constraint::Min(1),
+            Constraint::Length(status_height as u16),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
+        .areas(inner);
+        frame.render_widget(status, status_area);
+        frame.render_widget(Paragraph::new("Enter relinks · i info · Esc closes"), hints);
+        let body = scrollbar::content_area(list, rows.len());
         self.page_size.set(usize::from(body.height));
         let viewport = mouse::ListViewport::new(
             body,
-            scrollbar::border_track(regions.body, body),
+            scrollbar::border_track(list, body),
             mouse::Surface::SessionRecovery,
         );
         let selected = self.selection(&rows);

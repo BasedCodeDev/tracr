@@ -57,6 +57,9 @@ async fn real_native_relink() {
         .unwrap();
     let state = root.join("tracr-state");
     let scenario = record["scenario"].as_str().unwrap_or("normal");
+    if scenario == "unnamed-workspace" {
+        assert!(preview.unnamed_workspace);
+    }
     if scenario == "stale" || scenario == "builtin-stale" {
         std::fs::remove_dir_all(&target).unwrap();
     }
@@ -72,6 +75,7 @@ async fn real_native_relink() {
         || scenario == "builtin-locked"
         || scenario.starts_with("shared")
         || scenario == "custom"
+        || scenario == "unnamed-extra-root"
     {
         assert!(
             !matches!(outcome, relocation::Outcome::Verified(_)),
@@ -160,6 +164,7 @@ fn relink_modal_has_separate_confirmation_and_ignores_escape_while_busy() {
     };
     let mut view = View {
         relink: Some(RelinkModal {
+            family: None,
             session: session.clone(),
             input: String::new(),
             picker: None,
@@ -207,8 +212,33 @@ fn relink_modal_has_separate_confirmation_and_ignores_escape_while_busy() {
         version: "codex-cli 0.169.0".into(),
         fingerprint: serde_json::json!({}),
         profile: tracr::relocation_profile::Profile::Legacy,
+        unnamed_workspace: false,
         transcript: None,
     });
+    let preview = modal.preview.clone();
+    let picker = tracr::path_picker::Picker::for_relink("/launch".into(), None);
+    modal.picker = Some(picker);
+    modal.input = "edited path draft".into();
+    let focus = modal.picker.as_ref().unwrap().focus;
+    for back in [KeyCode::Esc, KeyCode::Enter] {
+        let modal = view.relink.as_mut().unwrap();
+        modal.preview = preview.clone();
+        if back == KeyCode::Enter {
+            tui::handle_key(&mut browser, &mut view, key(KeyCode::Tab));
+        }
+        assert_eq!(
+            tui::handle_key(&mut browser, &mut view, key(back)),
+            Action::Continue
+        );
+        let modal = view.relink.as_ref().unwrap();
+        assert!(modal.preview.is_none());
+        assert_eq!(modal.input, "edited path draft");
+        assert_eq!(modal.picker.as_ref().unwrap().focus, focus);
+    }
+    let modal = view.relink.as_mut().unwrap();
+    modal.preview = preview;
+    modal.picker = None;
+    modal.recovery = true;
     assert_eq!(
         tui::handle_key(&mut browser, &mut view, key(KeyCode::Enter)),
         Action::ApplyRelink
@@ -426,6 +456,49 @@ async fn fake_profile_fixture(
     let session = provider.read(&key).await.unwrap().unwrap();
     provider.close().await;
     (root, binary, source, session)
+}
+
+#[tokio::test]
+async fn relink_finds_spawned_subagent_from_browser_inventory() {
+    let (root, binary, source, _) = fake_profile_fixture(None).await;
+    let native = source.home.join("native.json");
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&native).unwrap()).unwrap();
+    record["spawned"] = true.into();
+    std::fs::write(&native, record.to_string()).unwrap();
+
+    let provider = CodexProvider::connect(&binary, source.clone())
+        .await
+        .unwrap();
+    let mut page = provider.list(None).await.unwrap();
+    while page.sessions.is_empty() {
+        page = provider.list(Some(page.next.unwrap())).await.unwrap();
+    }
+    let session = &page.sessions[0];
+    assert!(session.subagent.is_some());
+    provider.close().await;
+    let preview = relocation::preview(&binary, &source, session, root.path().join("new"))
+        .await
+        .unwrap();
+    let state = root.path().join("state");
+    record["requires_parent"] = true.into();
+    std::fs::write(&native, record.to_string()).unwrap();
+    let denied = relocation::execute(&binary, &source, &state, preview.clone(), false).await;
+    assert!(
+        matches!(denied, relocation::Outcome::Rejected(f) if f.detail.contains("Open parent conversation parent "))
+    );
+    assert_eq!(
+        std::fs::read_to_string(&native).unwrap(),
+        record.to_string()
+    );
+
+    record["requires_parent"] = false.into();
+    std::fs::write(native, record.to_string()).unwrap();
+    let outcome = relocation::execute(&binary, &source, &state, preview, false).await;
+    assert!(
+        matches!(outcome, relocation::Outcome::Verified(_)),
+        "{outcome:?}"
+    );
 }
 
 #[tokio::test]

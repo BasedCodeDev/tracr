@@ -55,6 +55,7 @@ pub struct RelinkModal {
     pub input: String,
     pub picker: Option<crate::path_picker::Picker>,
     pub preview: Option<crate::relocation::Preview>,
+    pub family: Option<crate::family_relink::Plan>,
     pub recovery: bool,
     pub busy: bool,
     pub executing: bool,
@@ -62,8 +63,25 @@ pub struct RelinkModal {
     pub fork: bool,
 }
 impl RelinkModal {
+    fn can_go_back(&self) -> bool {
+        self.reviewing() && self.picker.is_some() && !self.recovery && !self.fork
+    }
+
+    fn destination(&self) -> PathBuf {
+        if let Some(plan) = &self.family {
+            return plan.destination().to_owned();
+        }
+        if let Some(preview) = &self.preview {
+            return preview.target.clone();
+        }
+        self.picker
+            .as_ref()
+            .and_then(|picker| picker.session_target(&self.input))
+            .unwrap_or_else(|| PathBuf::from(&self.input))
+    }
+
     fn reviewing(&self) -> bool {
-        self.preview.is_some() || (self.fork && self.picker.is_none())
+        self.family.is_some() || self.preview.is_some() || (self.fork && self.picker.is_none())
     }
 }
 pub fn relink_error(
@@ -144,9 +162,10 @@ fn show_relink_failure(view: &mut View, failure: crate::relocation::Failure, nee
             &modal
                 .session
                 .cwd
+                .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
-            &modal.input,
+            &modal.destination().display().to_string(),
             &failure,
             needs_recovery,
         ));
@@ -917,7 +936,17 @@ impl Default for View {
     }
 }
 
+const RELINK_SUCCESS: &str = "Session relinked and verified.";
+
 impl View {
+    fn report_relinked(&mut self, key: &crate::domain::SessionKey, destination: &std::path::Path) {
+        let message = format!("{RELINK_SUCCESS} Destination: {}", destination.display());
+        if let Some(picker) = &mut self.session_recovery {
+            picker.relinked(key, message.clone());
+        }
+        self.message = Some(message);
+    }
+
     fn session_rows(&self, browser: &Browser) -> std::rc::Rc<SessionRows> {
         let listed = browser.visible_rows();
         if let Some((key, groups, rows)) = &*self.browser_rows.sessions.borrow()
@@ -1635,6 +1664,9 @@ fn refresh_recovery(state: Option<&std::path::Path>, view: &mut View) -> Option<
     view.recovery_available = false;
     let state = state?;
     let result = (|| {
+        if crate::family_relink::pending(state)?.is_some() {
+            return Ok((1, false));
+        }
         let relocations = crate::relocation::pending(state)
             .map_err(|e| format!("Cannot inspect relocation journals: {e}"))?;
         let folder = crate::folder_move::pending(state)
@@ -1823,6 +1855,10 @@ fn panel_layout(
     browser: &Browser,
     present: bool,
 ) -> PanelLayout {
+    let mut area = area;
+    if let Some((_, destination_area)) = relocation_destination_row(view, area) {
+        area.height = area.height.saturating_sub(destination_area.height);
+    }
     let mode = LayoutMode::for_size(area.width, terminal_height);
     view.layout_mode.set(mode);
     let mut result = PanelLayout {
@@ -2885,6 +2921,24 @@ fn draw_workspace_tabs(
     Rect::new(x.min(right), area.y, right.saturating_sub(x), 1)
 }
 
+// Keep the verified path above the one-line footer so it can wrap within the workspace.
+fn relocation_destination_row(view: &View, area: Rect) -> Option<(Paragraph<'static>, Rect)> {
+    let destination = view
+        .message
+        .as_deref()?
+        .strip_prefix(RELINK_SUCCESS)?
+        .strip_prefix(" Destination: ")?;
+    let paragraph = Paragraph::new(format!("Destination: {}", safe_text(destination)))
+        .wrap(Wrap { trim: false });
+    let height = paragraph
+        .line_count(area.width)
+        .min(usize::from(area.height.saturating_sub(1))) as u16;
+    Some((
+        paragraph,
+        Rect::new(area.x, area.bottom() - height, area.width, height),
+    ))
+}
+
 fn draw_workspace_footer(
     frame: &mut Frame<'_>,
     shell: Rect,
@@ -2916,7 +2970,16 @@ fn draw_workspace_footer(
         }
     }
     let field = Rect::new(left, y, right.saturating_sub(left), 1);
-    let text = ellipsize(browser_footer(browser, view), usize::from(field.width));
+    let mut text = browser_footer(browser, view);
+    if let Some((destination, row)) =
+        relocation_destination_row(view, Block::bordered().inner(shell))
+    {
+        if row.height > 0 && text.starts_with(RELINK_SUCCESS) {
+            frame.render_widget(destination, row);
+            text.truncate(RELINK_SUCCESS.len());
+        }
+    }
+    let text = ellipsize(text, usize::from(field.width));
     frame.render_widget(Paragraph::new(text), field);
 }
 
@@ -4219,25 +4282,41 @@ fn draw_relink(
     modal: &RelinkModal,
     hits: &mut mouse::HitMap,
 ) {
-    if !modal.reviewing() && modal.picker.is_some() {
+    if !modal.busy && !modal.reviewing() && modal.picker.is_some() {
         draw_path_picker(frame, modal, view.terminal_background, hits);
         return;
     }
-    let mut text = format!(
-        "{}\nSource: {}\nFrom: {}\nArchived: {}\n\nDestination: {}\n\n",
-        safe_text(&modal.session.title),
-        safe_text(&browser.specs.iter().find(|spec|matches!(spec,crate::browser::SourceSpec::Codex{source,..} if source.id==modal.session.key.source_id)).map(|spec|spec.label()).unwrap_or_else(||modal.session.key.source_id.0.clone())),
-        safe_text(
-            &modal
-                .session
-                .cwd
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default()
-        ),
-        modal.session.archived,
-        safe_text(&modal.input)
-    );
+    let source = browser.specs.iter()
+        .find(|spec| matches!(spec, crate::browser::SourceSpec::Codex {source,..} if source.id == modal.session.key.source_id))
+        .map(|spec| spec.label())
+        .unwrap_or_else(|| modal.session.key.source_id.0.clone());
+    let mut text = if let Some(plan) = &modal.family {
+        format!(
+            "Source: {}\n\n{}",
+            safe_text(&source),
+            plan.review_text()
+                .lines()
+                .map(safe_text)
+                .collect::<Vec<_>>()
+                .join("\n")
+        )
+    } else {
+        format!(
+            "{}\nSource: {}\nFrom: {}\nArchived: {}\n\nDestination: {}\n\n",
+            safe_text(&modal.session.title),
+            safe_text(&source),
+            safe_text(
+                &modal
+                    .session
+                    .cwd
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default()
+            ),
+            modal.session.archived,
+            safe_text(&modal.input)
+        )
+    };
     if let Some(preview) = &modal.preview {
         text.push_str(&format!(
             "Permissions: {}\nOther session settings are preserved.\nOnly this session changes folders.{}\nDetached idle sessions are released automatically after confirmation.\nIdle describes agent activity; background commands may still block moving.\n\n",
@@ -4263,6 +4342,8 @@ fn draw_relink(
             .error
             .as_deref()
             .unwrap_or("Checking native state… Please wait.")
+    } else if modal.can_go_back() {
+        "Enter confirms • Esc back"
     } else if modal.reviewing() {
         "Enter confirms • Esc cancels"
     } else {
@@ -4297,9 +4378,19 @@ fn draw_relink(
     modal_actions(
         frame,
         regions.actions,
-        "Cancel",
+        if modal.can_go_back() {
+            "Back"
+        } else {
+            "Cancel"
+        },
         if modal.fork {
             "Fork session"
+        } else if modal.family.is_some() {
+            if modal.recovery {
+                "Resume relink"
+            } else {
+                "Stop and relink"
+            }
         } else if modal.recovery {
             "Continue recovery"
         } else {
@@ -4365,7 +4456,11 @@ fn draw_path_picker(
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
-            field: "New folder",
+            field: if modal.fork {
+                "New folder"
+            } else {
+                "Enter path"
+            },
             busy: modal.busy,
             error: modal.error.as_deref(),
             sidebar: None,
@@ -4428,11 +4523,59 @@ pub(crate) fn render_picker(
         .line_count(inner.width)
         .min(usize::from(inner.height.saturating_sub(8)))
         .max(2) as u16;
+    let worktrees = picker.worktrees.as_ref().filter(|w| w.active);
+    let session_picker = picker.session_filter().is_some();
+    let target = picker.session_target(input);
+    let status = if session_picker {
+        let path = target
+            .as_deref()
+            .map(|p| safe_text(&p.display().to_string()))
+            .unwrap_or_default();
+        let explanation = if text.busy {
+            "Checking native state… Esc cancels"
+        } else if let Some(error) = text.error {
+            error
+        } else if picker.focus == 1 && picker.rows.is_empty() {
+            "No matching destinations."
+        } else {
+            ""
+        };
+        if explanation.is_empty() {
+            path
+        } else {
+            format!("{}\n{path}", safe_text(explanation))
+        }
+    } else if text.busy {
+        "Checking native state… Esc cancels".into()
+    } else if let Some(error) = text.error.or(picker.error.as_deref()) {
+        safe_text(error)
+    } else if picker.loading {
+        if worktrees.is_some() {
+            "Loading worktrees…".into()
+        } else {
+            "Loading folders…".into()
+        }
+    } else {
+        if picker.is_folder_move() {
+            "End with / to keep the current folder name.".into()
+        } else {
+            "Tab switch controls · Esc cancel".into()
+        }
+    };
+    let status = Paragraph::new(status).wrap(Wrap { trim: false });
+    let status_height = if session_picker {
+        status.line_count(inner.width).clamp(
+            1,
+            usize::from(inner.height.saturating_sub(heading_height + 6).max(1)),
+        ) as u16
+    } else {
+        2
+    };
     let parts = Layout::vertical([
         Constraint::Length(heading_height),
         Constraint::Length(3),
         Constraint::Min(1),
-        Constraint::Length(2),
+        Constraint::Length(status_height),
         Constraint::Length(1),
         Constraint::Length(1),
     ])
@@ -4445,9 +4588,8 @@ pub(crate) fn render_picker(
         input,
         picker.caret,
         picker.focus == 0,
-        !text.busy && !picker.branches_only,
+        !text.busy && (!picker.branches_only || picker.session_filter().is_some()),
     );
-    let worktrees = picker.worktrees.as_ref().filter(|w| w.active);
     let tree_area = if let Some((lines, scroll, limit)) = text.sidebar {
         let regions = if parts[2].width >= 90 {
             Layout::horizontal([Constraint::Percentage(55), Constraint::Percentage(45)])
@@ -4526,7 +4668,12 @@ pub(crate) fn render_picker(
             .rows
             .iter()
             .map(|row| {
-                let mut label = crate::path_picker::tree_label(&row.path, row.depth, row.expanded);
+                let mut label = picker
+                    .session_label(&row.path)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        crate::path_picker::tree_label(&row.path, row.depth, row.expanded)
+                    });
                 if let Some(error) = &row.error {
                     label.push_str(&format!(" [{error}]"));
                 }
@@ -4541,7 +4688,11 @@ pub(crate) fn render_picker(
                 .position(|r| Some(&r.path) == picker.selected.as_ref()),
         )
     };
-    let title = if picker.branches_only {
+    let session_title;
+    let title = if let Some(filter) = picker.session_filter() {
+        session_title = format!("Projects · Filter: {}", safe_text(filter));
+        &session_title
+    } else if picker.branches_only {
         "Worktrees"
     } else if picker.worktrees.is_some() {
         if worktrees.is_some() {
@@ -4643,12 +4794,21 @@ pub(crate) fn render_picker(
             lines.top(state.offset()),
         );
     }
-    let ready = picker.valid && !picker.loading && !text.busy;
+    let ready = !text.busy
+        && if session_picker {
+            target.is_some()
+        } else {
+            picker.valid && !picker.loading
+        };
     modal_actions(
         frame,
         parts[4],
         "Cancel",
-        "Use this folder",
+        if session_picker {
+            "Review move"
+        } else {
+            "Use this folder"
+        },
         match picker.focus {
             3 => 1,
             2 => 2,
@@ -4657,7 +4817,9 @@ pub(crate) fn render_picker(
         ready,
         true,
     );
-    let hint = if picker.branches_only {
+    let hint = if session_picker {
+        "Type to filter · ←/→ collapse/expand · Enter reviews · Tab controls"
+    } else if picker.branches_only {
         "↑/↓ select · Enter reviews · Tab controls"
     } else if picker.focus == 1 && worktrees.is_some() {
         "←/→ views · ↑/↓ select · Enter fills path"
@@ -4668,24 +4830,7 @@ pub(crate) fn render_picker(
     } else {
         "Enter focuses Use this folder · Tab controls"
     };
-    let status = if text.busy {
-        "Checking native state… Esc cancels".into()
-    } else if let Some(error) = text.error.or(picker.error.as_deref()) {
-        safe_text(error)
-    } else if picker.loading {
-        if worktrees.is_some() {
-            "Loading worktrees…".into()
-        } else {
-            "Loading folders…".into()
-        }
-    } else {
-        if picker.is_folder_move() {
-            "End with / to keep the current folder name.".into()
-        } else {
-            "Tab switch controls · Esc cancel".into()
-        }
-    };
-    frame.render_widget(Paragraph::new(status).wrap(Wrap { trim: false }), parts[3]);
+    frame.render_widget(status, parts[3]);
     frame.render_widget(Paragraph::new(hint), parts[5]);
 }
 
@@ -8388,9 +8533,23 @@ fn relink_unavailable(browser: &Browser) -> Option<String> {
 }
 
 fn relink_session(browser: &Browser, view: &View) -> Result<crate::domain::SessionSummary, String> {
-    let session = match view.context() {
-        1 => selected_saved_row(browser, view).ok_or("Select a session first.")?,
-        _ => selected_session_details(browser, view)?,
+    let session = if view.context() == 1 && view.drawer_open && view.editing {
+        let rows = search_rows(browser, view);
+        let terminals = workspace_terminals(browser, view, &rows);
+        let index = search_index(view, &rows, &terminals).ok_or("Select a session first.")?;
+        if let Some(row) = rows.get(index) {
+            row.clone()
+        } else {
+            terminals
+                .get(index - rows.len())
+                .and_then(|terminal| terminal.key.as_ref())
+                .and_then(|key| session_details(browser, key))
+                .ok_or("Waiting for Codex to identify this session.")?
+        }
+    } else if view.context() == 1 && view.selected_session_terminal(browser).is_none() {
+        selected_saved_row(browser, view).ok_or("Select a session first.")?
+    } else {
+        selected_session_details(browser, view)?
     };
     if let Some(reason) = relink_blocker(browser, &session) {
         return Err(reason);
@@ -8420,16 +8579,6 @@ fn relink_blocker(browser: &Browser, session: &crate::domain::SessionSummary) ->
     if browser.sources[index].error.is_some() || !browser.sources[index].warnings.is_empty() {
         return Some("Resolve source discovery warnings before relinking.".into());
     }
-    if browser.sources[index].live.contains_key(&session.key)
-        && browser.runtime_status(&session.key) != crate::domain::RuntimeStatus::Idle
-    {
-        use crate::domain::RuntimeStatus;
-        return Some(match browser.runtime_status(&session.key) {
-            RuntimeStatus::Running => "This session is running in Codex. Close it and wait for Codex to release it before relinking.",
-            RuntimeStatus::Waiting { .. } => "This session is waiting in Codex. Close it and wait for Codex to release it before relinking.",
-            _ => "Codex still reports this session as loaded. Wait for it to be released before relinking.",
-        }.into());
-    }
     if !matches!(
         crate::domain::classify_folder(session.cwd.as_deref()),
         crate::domain::FolderStatus::Available | crate::domain::FolderStatus::Unlinked
@@ -8446,9 +8595,12 @@ enum FolderMoveResult {
     Applied(crate::folder_move::Outcome),
 }
 enum RelinkResult {
+    ChooseDestination,
+    DestinationError(String),
     Forked(Result<crate::domain::SessionSummary, String>),
     Terminals(Result<Vec<crate::providers::codex_terminals::Terminal>, crate::relocation::Failure>),
-    Preview(Result<crate::relocation::Preview, crate::relocation::Failure>),
+    Preview(Result<crate::family_relink::Plan, crate::relocation::Failure>),
+    FamilyApplied(Result<(), String>),
     Applied(crate::relocation::Outcome),
 }
 fn creation_sources(browser: &Browser) -> Vec<usize> {
@@ -9648,6 +9800,17 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
             view.relink_back = !view.relink_back;
             return Action::Continue;
         }
+        if modal.can_go_back()
+            && (key.code == KeyCode::Esc
+                || (view.relink_back && matches!(key.code, KeyCode::Enter | KeyCode::Char(' '))))
+        {
+            modal.family = None;
+            modal.preview = None;
+            modal.error = None;
+            view.relink_back = false;
+            view.relink_scroll = 0;
+            return Action::Continue;
+        }
         if modal.reviewing()
             && view.relink_back
             && matches!(key.code, KeyCode::Enter | KeyCode::Char(' '))
@@ -9677,11 +9840,11 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
                     Action::PreviewRelink
                 };
             }
-            KeyCode::Backspace if modal.preview.is_none() => {
+            KeyCode::Backspace if !modal.reviewing() => {
                 modal.input.pop();
             }
             KeyCode::Char(c)
-                if modal.preview.is_none() && !key.modifiers.contains(KeyModifiers::CONTROL) =>
+                if !modal.reviewing() && !key.modifiers.contains(KeyModifiers::CONTROL) =>
             {
                 modal.input.push(c)
             }
@@ -10233,10 +10396,7 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
         return Action::Continue;
     }
     if view.context() == 1
-        && matches!(
-            command,
-            Command::Relink | Command::ArchiveSession | Command::DeleteSession
-        )
+        && matches!(command, Command::ArchiveSession | Command::DeleteSession)
         && view.selected_session_terminal(browser).is_some()
     {
         return Action::Continue;
@@ -10976,7 +11136,6 @@ pub async fn run_with_browser_settings(
             Err(error) => view.message = Some(format!("Cannot inspect discard journal: {error}")),
         }
     }
-    let mut relocated: Option<crate::relocation::Preview> = None;
     let mut git_discovery = crate::git_discovery::Controller::default();
     let mut status_monitor = crate::worktree_status::Monitor::default();
     let mut git_watch = crate::git_watch::Monitor::default();
@@ -11605,33 +11764,38 @@ pub async fn run_with_browser_settings(
                         };
                         show_relink_failure(&mut view,failure,false);
                     }
+                    Ok(RelinkResult::DestinationError(error)) => {
+                        if let Some(modal) = view.relink.as_mut() { modal.busy = false; modal.error = Some(error); }
+                    }
+                    Ok(RelinkResult::ChooseDestination) => {
+                        if let Some(modal) = view.relink.as_mut() { modal.busy=false; }
+                    }
                     Ok(RelinkResult::Preview(result))=>match result {
-                        Ok(p)=>if let Some(modal)=view.relink.as_mut(){modal.busy=false;modal.input=p.target.display().to_string();modal.preview=Some(p);view.relink_back=false;view.relink_scroll=0;},
-                        Err(e)=>show_relink_failure(&mut view,e,false),
+                        Ok(p)=>if let Some(modal)=view.relink.as_mut(){modal.busy=false;if p.selected_has_parent(){modal.picker=None;}modal.family=Some(p);view.relink_back=false;view.relink_scroll=0;},
+                        Err(e)=>{
+                            let recovering=view.relink.as_ref().is_some_and(|m|m.recovery);
+                            show_relink_failure(&mut view,e,recovering);
+                        },
+                    },
+                    Ok(RelinkResult::FamilyApplied(result)) => match result {
+                        Ok(()) => {
+                            if let Some(modal) = view.relink.take() {
+                                view.report_relinked(&modal.session.key, &modal.destination());
+                            }
+                            browser.invalidate_git();
+                            discovery.refresh(&mut browser);
+                        }
+                        Err(error) => {
+                            let pending=relocation_state.as_deref().is_some_and(|s|crate::family_relink::pending(s).map_or(true,|p|p.is_some()));
+                            show_relink_failure(&mut view,error.into(),pending);
+                            browser.invalidate_git();
+                            discovery.refresh(&mut browser);
+                        }
                     },
                     Ok(RelinkResult::Applied(crate::relocation::Outcome::Verified(p)))=>{
                         view.terminal_recovery = None;
                         view.relink = None;
-                        if let Some(picker) = view.session_recovery.as_mut() {
-                            picker.relinked(&p.key);
-                        } else {
-                            view.git_focus = false;
-                            view.focus = 1;
-                            if p.archived { browser.include_archived = true; }
-                            browser.open_folder(p.target.clone());
-                            if view.dialog_area {
-                                view.search_query.clear();
-                                view.search_selected = Some(p.key.clone());
-                            }
-                            browser.selected = Some(p.key.clone());
-                            relocated = Some(p);
-                        }
-                        let mut message = "Session relinked and verified.".to_owned();
-                        if let Some(notice) = browser.focus_notice.take() {
-                            message.push(' ');
-                            message.push_str(&notice);
-                        }
-                        view.message = Some(message);
+                        view.report_relinked(&p.key, &p.target);
                         browser.invalidate_git();
                         discovery.refresh(&mut browser);
                     },
@@ -11653,14 +11817,12 @@ pub async fn run_with_browser_settings(
                     browser.open_folder(path);
                     if selected.as_ref().is_some_and(|k|browser.visible().iter().any(|s|&s.key==k)){browser.selected=selected;}
                 }
-                if let Some(p)=relocated.take(){browser.open_folder(p.target);browser.selected=Some(p.key);}
-
             }
             if let Some(destination) = &mut view.creation_destination {
                 destination.picker.tick(&mut destination.input);
             }
             if let Some(modal)=view.relink.as_mut(){
-                if !modal.busy && modal.preview.is_none(){if let Some(picker)=modal.picker.as_mut(){picker.tick(&mut modal.input);}}
+                if !modal.busy && !modal.reviewing(){if let Some(picker)=modal.picker.as_mut(){if modal.error.is_none() { picker.refresh_session_inventory(&browser); } picker.tick(&mut modal.input);}}
             }
             if let Some(modal)=view.folder_move.as_mut(){ modal.monitor(&browser); }
             if folder_checks_dirty || browser.loading() {
@@ -11985,7 +12147,7 @@ pub async fn run_with_browser_settings(
                         if let Some(modal)=view.discard.as_mut(){modal.paste(text);}
                         if let Some(modal)=view.worktree_create.as_mut(){modal.paste(text);}
                         if let Some(modal)=view.folder_move.as_mut(){modal.paste(text);}
-                        if let Some(modal)=view.relink.as_mut(){if !modal.busy && modal.preview.is_none(){if let Some(picker)=modal.picker.as_mut(){picker.paste(&mut modal.input,text);}}}
+                        if let Some(modal)=view.relink.as_mut(){if !modal.busy && !modal.reviewing(){if let Some(picker)=modal.picker.as_mut(){modal.error=None;picker.paste(&mut modal.input,text);}}}
                     }
                     if let Event::Key(key) = incoming {
                         let was_help = view.help;
@@ -12236,19 +12398,47 @@ pub async fn run_with_browser_settings(
                                 Err(reason) => { view.message = Some(reason); continue; }
                             };
                             let branches_only = fork || (!from_recovery && detached_git_session(&browser, &view));
-                            let (picker, input) = if branches_only {
+                            let picker = if fork {
                                 let Some(origin) = session.cwd.clone() else { continue; };
-                                (crate::path_picker::Picker::for_branch_checkout(launch_dir.clone(), origin), String::new())
+                                crate::path_picker::Picker::for_branch_checkout(launch_dir.clone(), origin)
                             } else {
-                                let input = session.cwd.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
-                                (crate::path_picker::Picker::for_relink(launch_dir.clone(), session.cwd.clone()), input)
+                                crate::path_picker::Picker::for_session_move(launch_dir.clone(), &browser, session.cwd.as_deref(), branches_only)
                             };
-                            view.relink = Some(RelinkModal { session, input, picker: Some(picker), preview: None, recovery: false, busy: false, executing: false, error: None, fork });
+                            let input = String::new();
+                            if !fork {
+                                let Some((binary,source))=browser.specs.iter().find_map(|s|match s{crate::browser::SourceSpec::Codex{binary,source} if source.id==session.key.source_id=>Some((binary.clone(),source.clone())),_=>None}) else {continue};
+                                let Some(state)=relocation_state.clone() else {continue};
+                                let selected=session.clone();
+                                let target=launch_dir.clone();
+                                relink_task[task_area]=Some(tokio::spawn(async move {
+                                    match crate::family_inventory::has_parent(&binary,&source,&selected).await {
+                                        Ok(true) => RelinkResult::Preview(crate::family_relink::preview(&binary,&source,&state,&selected,&target).await.map_err(Into::into)),
+                                        Ok(false) => RelinkResult::ChooseDestination,
+                                        Err(e) => RelinkResult::Preview(Err(e.into())),
+                                    }
+                                }));
+                            }
+                            view.relink = Some(RelinkModal { session, input, picker: Some(picker), preview: None, family: None, recovery: false, busy: !fork, executing: false, error: None, fork });
                         }
                         Action::RecoverRelink => {
                             refresh_recovery(relocation_state.as_deref(), &mut view);
                             if !view.recovery_available { continue; }
                             let Some(state)=&relocation_state else{view.message=Some("No persistent state directory.".into());continue};
+                            match crate::family_relink::pending(state) {
+                                Ok(Some(plan)) => {
+                                    let session=plan.selected().clone();
+                                    let input=plan.destination().display().to_string();
+                                    let state=state.clone();
+                                    let Some((binary,source))=browser.specs.iter().find_map(|s|match s{crate::browser::SourceSpec::Codex{binary,source} if source.id==session.key.source_id=>Some((binary.clone(),source.clone())),_=>None}) else {view.message=Some("Relink source is no longer configured.".into());continue};
+                                    view.relink=Some(RelinkModal{session,input,picker:None,preview:None,family:None,recovery:true,busy:true,executing:false,error:None,fork:false});
+                                    relink_task[task_area]=Some(tokio::spawn(async move {
+                                        RelinkResult::Preview(crate::family_relink::review_recovery(&binary,&source,&state,plan).await.map_err(Into::into))
+                                    }));
+                                    continue;
+                                }
+                                Err(error)=>{view.message=Some(error);continue;}
+                                Ok(None)=>{}
+                            }
                             let folder=match crate::folder_move::pending(state){Ok(j)=>j,Err(e)=>{view.message=Some(e);continue;}};
                             let count=match crate::relocation::pending(state){Ok(j)=>j.len(),Err(e)=>{view.message=Some(e);continue;}};
                             let total=count+usize::from(folder.is_some());
@@ -12262,7 +12452,7 @@ pub async fn run_with_browser_settings(
                                 Ok(journals)=>if let Some(j)=journals.get(index){
                                     let p=j.preview.clone();
                                     let session=crate::domain::SessionSummary{key:p.key.clone(),title:"Unfinished relocation".into(),cwd:Some(p.old.clone()),created_at:p.created_at,updated_at:0,archived:p.archived,can_accept_direct_input:None,source_kind:None,subagent:None,git:None};
-                                    view.relink=Some(RelinkModal{session,input:p.target.display().to_string(),picker:None,preview:Some(p),recovery:true,busy:false,executing:false,error:Some(format!("Recorded phase: {}. Enter attempts guarded completion. u cycles through {} unfinished operation(s).",j.phase,journals.len())),fork:false});
+                                    view.relink=Some(RelinkModal{session,input:p.target.display().to_string(),picker:None,preview:Some(p),family:None,recovery:true,busy:false,executing:false,error:Some(format!("Recorded phase: {}. Enter attempts guarded completion. u cycles through {} unfinished operation(s).",j.phase,journals.len())),fork:false});
                                 }else{view.message=Some("No unfinished relocations.".into());},
                                 Err(e)=>view.message=Some(e),
                             }
@@ -12311,29 +12501,44 @@ pub async fn run_with_browser_settings(
                                 continue;
                             }
                             if action==Action::PreviewRelink {
-                                let input=modal.input.clone();let launch=launch_dir.clone();
-                                let worktree=modal.picker.as_ref().and_then(|p|p.worktree_validation(&input));
-                                let branches_only = modal.picker.as_ref().is_some_and(|p| p.branches_only);
-                                if branches_only && worktree.is_none() { continue; }
+                                let Some(picker) = modal.picker.as_ref() else { continue };
+                                let Some(attempt) = picker.session_target(&modal.input) else {
+                                    modal.error = Some("Choose a destination or enter a directory.".into()); continue;
+                                };
+                                let branch_origin = picker.branch_origin();
+                                if picker.branches_only && branch_origin.is_none() {
+                                    modal.error = Some("The original checkout is unavailable.".into()); continue;
+                                }
                                 let Some(state)=relocation_state.clone() else{continue};
                                 let session=modal.session.clone();modal.busy=true;modal.error=None;
                                 relink_task[task_area]=Some(tokio::spawn(async move {
-                                    if let Some((origin, target)) = worktree {
-                                        let result = if branches_only {
-                                            crate::worktrees::validate_branch(&origin, &target).await
-                                        } else {
-                                            crate::worktrees::validate(&origin, &target).await
-                                        };
-                                        if let Err(error) = result { return RelinkResult::Preview(Err(error.into())); }
-                                    }
-                                    let destination=tokio::task::spawn_blocking(move||crate::relocation::destination(&input,&launch)).await;
-                                    let result=match destination {
-                                        Ok(Ok(target))=>crate::relocation::preview_with_transcript(&binary,&source,&state,&session,target).await,
-                                        Ok(Err(error))=>Err(error.into()),Err(error)=>Err(error.to_string().into()),
+                                    let target = match crate::path_picker::validate_session_target(&attempt, branch_origin.as_deref()).await {
+                                        Ok(target) => target,
+                                        Err(error) => return RelinkResult::DestinationError(error),
                                     };
-                                    RelinkResult::Preview(result)
+                                    let result = crate::family_relink::preview(&binary, &source, &state, &session, &target).await;
+                                    match crate::path_picker::validate_session_target(&attempt, branch_origin.as_deref()).await {
+                                        Ok(current) if current == target => {}
+                                        Ok(_) => return RelinkResult::DestinationError("The destination changed. Choose the directory again.".into()),
+                                        Err(error) => return RelinkResult::DestinationError(error),
+                                    }
+                                    RelinkResult::Preview(result.map_err(Into::into))
                                 }));
                             } else {
+                                if let Some(plan)=modal.family.clone() {
+                                    let Some(state)=relocation_state.clone() else {continue};
+                                    let recovery=modal.recovery;
+                                    let origin=modal.picker.as_ref().filter(|picker|picker.branches_only).and(modal.session.cwd.clone());
+                                    modal.busy=true;
+                                    modal.executing=true;
+                                    relink_task[task_area]=Some(tokio::spawn(async move {
+                                        if let Some(origin)=origin && let Err(error)=crate::worktrees::validate_branch(&origin,plan.destination()).await {
+                                            return RelinkResult::FamilyApplied(Err(error));
+                                        }
+                                        RelinkResult::FamilyApplied(crate::family_relink::execute(&binary,&source,&state,plan,recovery).await)
+                                    }));
+                                    continue;
+                                }
                                 let Some(p)=modal.preview.clone() else{continue};
                                 let Some(state)=relocation_state.clone() else{continue};
                                 let recovery=modal.recovery;modal.busy=true;modal.executing=true;modal.error=None;
@@ -12618,6 +12823,7 @@ mod cleanup_tests {
         let browser = entry_fixture(1, 1);
         let view = View {
             relink: Some(RelinkModal {
+                family: None,
                 session: browser.visible()[0].clone(),
                 input: "/new".into(),
                 picker: None,
@@ -18617,17 +18823,8 @@ mod cleanup_tests {
                 assert_eq!(line.spans.last().unwrap().style.fg, Some(color));
             }
             let reason = relink_unavailable(&browser);
-            match status {
-                RuntimeStatus::Idle => assert!(reason.is_none()),
-                RuntimeStatus::Running => assert!(reason.unwrap().contains("running in Codex")),
-                RuntimeStatus::Waiting { .. } => {
-                    assert!(reason.unwrap().contains("waiting in Codex"));
-                }
-                RuntimeStatus::Error => {
-                    assert!(reason.unwrap().contains("reports this session as loaded"))
-                }
-                _ => assert!(reason.is_none(), "{reason:?}"),
-            }
+            // Activity is reviewed through the native owner when the move is opened.
+            assert!(reason.is_none(), "{status:?}: {reason:?}");
             if matches!(status, RuntimeStatus::Idle | RuntimeStatus::Unloaded) {
                 assert_eq!(
                     activity_color(browser.folder_activity(&crate::browser::FolderFilter::All)),

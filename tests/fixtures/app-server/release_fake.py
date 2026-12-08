@@ -17,7 +17,7 @@ if sys.argv[1:2] == ['resume']:
 
     tid = sys.argv[-1]
     root_id = settings.get('session_id', 'session')
-    assert settings.get('managed') and (tid == root_id or tid in settings['members']), sys.argv
+    assert (settings.get('managed') or settings.get('hosted_client')) and (tid == root_id or tid in settings['members']), sys.argv
     suffix = '' if tid == root_id else '-' + tid
 
     def detach(_signal, _frame):
@@ -100,7 +100,10 @@ if sys.argv[1:]==['app-server','proxy']:
             member = settings.get('members', {}).get(tid)
             target = settings if member is None else member
             if method.startswith(('thread/', 'turn/')) and 'threadId' in params:
-                assert tid in {settings.get('session_id', 'session'), 'side-fixture', *settings.get('members', {})}, params
+                allowed = {settings.get('session_id', 'session'), 'side-fixture', *settings.get('members', {})}
+                if settings.get('managed_spawn') and method == 'thread/read':
+                    allowed.add('parent')
+                assert tid in allowed, params
             if method == 'initialize':
                 if (params['clientInfo']['name'] == 'tracr_release'
                         and settings.pop('unload_before_stop', False)):
@@ -117,6 +120,10 @@ if sys.argv[1:]==['app-server','proxy']:
                 result = {'thread':dict(id=settings.get('session_id','session'), createdAt=100, cwd=settings['cwd'], path=str(home/'sessions/fixture.jsonl'), status=settings.get('status',{'type':'idle'}))}
                 result['thread'].update(name=settings.get('title', 'Relink fixture'),
                                         updatedAt=settings.get('updated_at', 200))
+                if settings.get('managed_spawn'):
+                    result['thread'].update(parentThreadId='parent', canAcceptDirectInput=False)
+                    if params['threadId'] == 'parent':
+                        result = {'thread': {'id': 'parent', 'name': 'Activity Menu Shortcut'}}
                 if 'attached_to' in settings:
                     result['thread']['attachedToThreadId'] = settings['attached_to']
                 if params.get('threadId') == 'side-fixture':
@@ -169,6 +176,20 @@ if sys.argv[1:]==['app-server','proxy']:
                 target[field]=entries
                 save_settings(settings)
                 result={} if mode=='malformed' else {'terminated':mode!='false_removed'}
+            elif method == 'thread/settings/update':
+                assert params['threadId'] == settings.get('session_id', 'session') and settings['loaded']
+                settings['cwd'] = params['cwd']
+                save_settings(settings)
+                result = {}
+            elif method == 'thread/resume' and 'config' not in params:
+                assert params == {'threadId': settings.get('session_id', 'session'), 'excludeTurns': True} and settings['loaded']
+                cwd = settings['cwd']
+                thread = dict(id=tid, createdAt=100, cwd=cwd, path=str(home/'sessions/fixture.jsonl'),
+                              source='cli', historyMode='legacy', canAcceptDirectInput=True,
+                              environments=[dict(environmentId='local', cwd=cwd, runtimeWorkspaceRoots=[cwd])])
+                result = dict(thread=thread, cwd=cwd, runtimeWorkspaceRoots=[cwd], model='probe',
+                              modelProvider='probe', approvalPolicy='never', activePermissionProfile=None,
+                              sandbox=dict(type='readOnly', networkAccess=False))
             elif method == 'thread/resume':
                 assert params == {'threadId':tid,'excludeTurns':True,'config':{'thread_unload_delay_secs':0}},params
                 if settings.get('stall'): time.sleep(60)

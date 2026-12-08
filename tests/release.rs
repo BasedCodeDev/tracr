@@ -99,6 +99,38 @@ async fn release_distinguishes_detached_attached_busy_and_unavailable() {
     }
 }
 #[tokio::test]
+async fn parent_managed_child_explains_ownership_before_preview_or_unload() {
+    let (root, binary, source, plan) = fixture(json!({})).await;
+    let file = root.path().join("native.json");
+    let mut state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    state["spawned"] = true.into();
+    state["managed_spawn"] = true.into();
+    std::fs::write(&file, state.to_string()).unwrap();
+
+    let provider = CodexProvider::connect(&binary, source.clone())
+        .await
+        .unwrap();
+    let selected = provider.read(&plan.key).await.unwrap().unwrap();
+    provider.close().await;
+    let preview_error = relocation::preview(&binary, &source, &selected, plan.target.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        preview_error
+            .detail
+            .contains("Activity Menu Shortcut (parent)")
+    );
+
+    // A preview approved before the child became parent-managed must also stop.
+    let err = release(&binary, &source, &plan, false).await.unwrap_err();
+    assert_eq!(err, preview_error.detail);
+    let log = std::fs::read_to_string(root.path().join("live_requests.jsonl")).unwrap();
+    assert!(!log.contains("thread/resume"));
+    assert!(!log.contains("thread/unsubscribe"));
+}
+
+#[tokio::test]
 async fn unsafe_release_is_blocked_before_resume() {
     for extra in [json!({"terminals":true}), json!({"archived":true})] {
         // Build preview unarchived, then change archive state to exercise fresh validation.

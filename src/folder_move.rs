@@ -298,6 +298,14 @@ impl Drop for CoordinationLock {
     }
 }
 pub(crate) fn lock(state: &Path) -> Result<CoordinationLock> {
+    let guard = lock_for_family(state)?;
+    if crate::family_relink::pending(state)?.is_some() {
+        return Err("Recover the unfinished family relink in the workspace first.".into());
+    }
+    Ok(guard)
+}
+
+pub(crate) fn lock_for_family(state: &Path) -> Result<CoordinationLock> {
     fs::create_dir_all(state).map_err(|e| e.to_string())?;
     let file = fs::OpenOptions::new()
         .write(true)
@@ -530,6 +538,7 @@ pub async fn preview(
                         version: version.clone(),
                         fingerprint: r::fingerprint(thread),
                         profile,
+                        unnamed_workspace: false,
                         transcript,
                     },
                     title: thread["name"].as_str().unwrap_or(&key.native_id).into(),

@@ -52,6 +52,12 @@ fn unfinished_live_moves(state: &Path) -> Result<Vec<(PathBuf, LiveJournal)>, St
     Ok(pending)
 }
 
+pub(crate) fn has_pending_live(state: &Path, key: &SessionKey) -> Result<bool, String> {
+    Ok(unfinished_live_moves(state)?
+        .iter()
+        .any(|(_, j)| &j.key == key))
+}
+
 pub(crate) fn require_no_pending_live(
     state: &Path,
     includes: impl Fn(&SessionKey) -> bool,
@@ -78,6 +84,8 @@ pub struct Report {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transcript_change: Option<String>,
     pub error: Option<String>,
+    #[serde(skip)]
+    review: Option<LiveReview>,
 }
 impl Report {
     pub fn failure(destination: PathBuf, error: String) -> Self {
@@ -89,6 +97,7 @@ impl Report {
             journal: None,
             transcript_change: None,
             error: Some(error),
+            review: None,
         }
     }
     pub fn success(&self) -> bool {
@@ -281,6 +290,7 @@ async fn perform(
                 report,
                 &session,
                 &mut client,
+                None,
             )
             .await;
         }
@@ -349,7 +359,7 @@ fn at_destination(thread: &Value, session: &SessionSummary, target: &Path) -> bo
         && thread["cwd"].as_str() == target.to_str()
 }
 
-async fn saved_at_destination(
+pub(crate) async fn saved_at_destination(
     binary: &Path,
     source: &SourceConfig,
     session: &SessionSummary,
@@ -394,6 +404,7 @@ fn invariant_settings(value: &Value) -> Value {
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn live(
     binary: &Path,
     source: &SourceConfig,
@@ -402,6 +413,7 @@ async fn live(
     report: &mut Report,
     session: &SessionSummary,
     client: &mut OperationalClient,
+    reviewed: Option<(&LiveReview, Option<&Path>)>,
 ) -> Result<(), String> {
     if session.archived {
         return Err("Archived sessions cannot be moved live.".into());
@@ -444,6 +456,18 @@ async fn live(
         return Ok(());
     }
     let transcript = relocation::transcript::preview(state, &session.key, old, target).await?;
+    let review = LiveReview {
+        settings: invariant_settings(&before),
+        transcript: transcript.clone(),
+        profile,
+    };
+    if reviewed.is_some_and(|(expected, _)| expected != &review) {
+        return Err(
+            "Live settings, permission profile or transcript changed. Review the move again."
+                .into(),
+        );
+    }
+    report.review = Some(review);
     report.transcript_change = transcript.as_ref().map(|plan| plan.description());
     if request.dry_run {
         report.status = "preview".into();
@@ -455,13 +479,17 @@ async fn live(
     let capture = crate::capture::Store::new(state).lock(&session.key)?;
     relocation::TranscriptRelink::verify_preview(transcript.as_ref(), &capture, old, target)
         .await?;
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|e| e.to_string())?
-        .as_nanos();
-    let path = state
-        .join("live-relocations")
-        .join(format!("{stamp}-{}.json", std::process::id()));
+    let path = if let Some((_, Some(path))) = reviewed {
+        path.to_owned()
+    } else {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_nanos();
+        state
+            .join("live-relocations")
+            .join(format!("{stamp}-{}.json", std::process::id()))
+    };
     let mut journal = LiveJournal {
         schema_version: 1,
         key: session.key.clone(),
@@ -540,4 +568,210 @@ fn live_conflict(path: &Path, mut journal: LiveJournal, error: String) -> Result
     journal.verification_error = Some(error.clone());
     relocation::persist(path, &journal)?;
     Err(error)
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct LiveReview {
+    settings: Value,
+    transcript: Option<relocation::TranscriptRelink>,
+    profile: crate::relocation_profile::Profile,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) enum RootMove {
+    Live(LiveReview),
+    Exclusive(relocation::Preview),
+}
+
+impl RootMove {
+    pub(crate) fn description(&self) -> String {
+        let (mode, profile, effect) = match self {
+            Self::Live(review) => (
+                "Move through the loaded session",
+                review.profile,
+                review.transcript.as_ref(),
+            ),
+            Self::Exclusive(review) => (
+                "Move the saved session",
+                review.profile,
+                review.transcript.as_deref(),
+            ),
+        };
+        let files = effect.map_or_else(
+            || "Project files stay where they are.".into(),
+            |t| t.description(),
+        );
+        format!("{mode}\nPermissions: {}\n{files}", profile.label())
+    }
+}
+
+pub(crate) async fn review_root(
+    binary: &Path,
+    source: &SourceConfig,
+    state: &Path,
+    session: &SessionSummary,
+    target: &Path,
+) -> Result<RootMove, String> {
+    if !session.archived
+        && let Ok(mut owner) = OperationalClient::connect(binary, source.clone()).await
+        && owner.is_loaded(&session.key.native_id).await?
+    {
+        let request = Request {
+            id: session.key.native_id.clone(),
+            target: target.into(),
+            from: session.cwd.clone(),
+            live: true,
+            dry_run: true,
+        };
+        let mut report = Report::failure(target.into(), String::new());
+        live(
+            binary,
+            source,
+            state,
+            &request,
+            &mut report,
+            session,
+            &mut owner,
+            None,
+        )
+        .await?;
+        return Ok(RootMove::Live(
+            report.review.ok_or("Missing live settings preview")?,
+        ));
+    }
+    let review = relocation::preview_with_transcript(binary, source, state, session, target.into())
+        .await
+        .map_err(|e| e.to_string())?;
+    if review.profile == crate::relocation_profile::Profile::Unknown {
+        return Err("Unverified permission profile on the selected session.".into());
+    }
+    Ok(RootMove::Exclusive(review))
+}
+
+pub(crate) async fn move_root(
+    binary: &Path,
+    source: &SourceConfig,
+    state: &Path,
+    session: &SessionSummary,
+    target: &Path,
+    review: &RootMove,
+    coordination: &crate::folder_move::CoordinationLock,
+) -> Result<(), String> {
+    match review {
+        RootMove::Exclusive(plan) => {
+            let pending = relocation::pending(state)?
+                .into_iter()
+                .find(|j| j.preview.key == session.key);
+            if pending
+                .as_ref()
+                .is_some_and(|j| j.preview.target != target || j.preview.old != plan.old)
+            {
+                return Err("Another saved relocation is pending.".into());
+            }
+            if pending.is_none()
+                && saved_at_destination(binary, source, session, target, session.archived).await?
+            {
+                return Ok(());
+            }
+            relocation::execute_family_root(
+                binary,
+                source,
+                state,
+                plan.clone(),
+                pending.is_some(),
+                coordination,
+            )
+            .await
+            .map_err(|e| e.to_string())
+        }
+        RootMove::Live(expected) => {
+            let mut client = OperationalClient::connect(binary, source.clone()).await?;
+            client.validate_server_home(&source.home)?;
+            if !client.is_loaded(&session.key.native_id).await? {
+                return Err(
+                    "The reviewed session is no longer loaded. Review its ownership before moving."
+                        .into(),
+                );
+            }
+            let mut pending = unfinished_live_moves(state)?
+                .into_iter()
+                .filter(|(_, j)| j.key == session.key);
+            let pending_move = pending.next();
+            if pending.next().is_some() {
+                return Err("Multiple unfinished live moves refer to the reviewed session.".into());
+            }
+            if let Some((_, j)) = &pending_move
+                && (j.schema_version != 1
+                    || j.phase != "updating"
+                    || j.destination != target
+                    || j.created_at != Some(session.created_at)
+                    || session.cwd.as_ref() != Some(&j.old)
+                    || j.verification_error.is_some()
+                    || j.settings != expected.settings
+                    || j.transcript != expected.transcript)
+            {
+                return Err("The pending live move conflicts with the family review.".into());
+            }
+            if saved_at_destination(binary, source, session, target, session.archived).await? {
+                let after = settings(&mut client, &session.key.native_id).await?;
+                if !at_destination(&after["thread"], session, target)
+                    || after["cwd"].as_str() != target.to_str()
+                    || invariant_settings(&after) != expected.settings
+                {
+                    return Err("Live readback disagrees with the reviewed session.".into());
+                }
+                relocation::simple_permissions(&after, target, expected.profile)
+                    .map_err(|e| e.to_string())?;
+                if let Some((path, mut j)) = pending_move {
+                    if let Some(effect) = &j.transcript {
+                        effect
+                            .apply(
+                                &crate::capture::Store::new(state).lock(&session.key)?,
+                                target,
+                            )
+                            .await?;
+                    }
+                    j.phase = "complete".into();
+                    relocation::persist(&path, &j)?;
+                }
+                return Ok(());
+            }
+            // A crash can precede the native write. Reuse that journal only
+            // after verifying the saved, live and transcript preconditions again.
+            if pending_move.is_some()
+                && !saved_at_destination(
+                    binary,
+                    source,
+                    session,
+                    session.cwd.as_deref().ok_or("Missing original directory")?,
+                    session.archived,
+                )
+                .await?
+            {
+                return Err("The pending live move is in neither reviewed directory.".into());
+            }
+            let request = Request {
+                id: session.key.native_id.clone(),
+                target: target.into(),
+                from: session.cwd.clone(),
+                live: true,
+                dry_run: false,
+            };
+            let mut report = Report::failure(target.into(), String::new());
+            live(
+                binary,
+                source,
+                state,
+                &request,
+                &mut report,
+                session,
+                &mut client,
+                Some((
+                    expected,
+                    pending_move.as_ref().map(|(path, _)| path.as_path()),
+                )),
+            )
+            .await
+        }
+    }
 }

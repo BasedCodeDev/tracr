@@ -1,4 +1,5 @@
 pub mod codex;
+pub(crate) mod codex_inventory;
 pub mod codex_live;
 pub mod codex_release;
 pub(crate) mod codex_standalone;

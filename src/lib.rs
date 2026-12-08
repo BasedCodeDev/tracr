@@ -27,6 +27,7 @@ pub mod commit_info;
 
 pub mod relocation_profile;
 
+pub mod family_inventory;
 pub mod folder_move;
 
 mod folder_move_ui;
@@ -85,8 +86,11 @@ pub mod worktree_report;
 
 #[doc(hidden)]
 pub mod checkout_preview;
+pub mod family_child;
 pub mod move_session;
 mod session_archive;
 pub(crate) mod session_focus;
 pub mod session_preview;
 mod subagents;
+
+pub mod family_relink;

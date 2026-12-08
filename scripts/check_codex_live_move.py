@@ -17,6 +17,16 @@ import probe_codex_profiles as profiles
 from check_codex_release import connect
 
 
+def write_proxy(binary, root, port):
+    wrapper = root / 'codex-proxy'
+    wrapper.write_text('#!/usr/bin/env python3\nimport os,sys,socket,select\n' +
+                      f'if sys.argv[1:] != ["app-server","proxy"]: os.execv({binary!r},[{binary!r}]+sys.argv[1:])\n' +
+                      f's=socket.create_connection(("127.0.0.1",{port}))\n' +
+                      'while True:\n ready,_,_=select.select([s,sys.stdin.buffer],[],[])\n for stream in ready:\n  data=os.read(stream.fileno(),65536)\n  if not data: sys.exit(0)\n  if stream is s: sys.stdout.buffer.write(data);sys.stdout.buffer.flush()\n  else: s.sendall(data)\n')
+    wrapper.chmod(0o755)
+    return wrapper
+
+
 def check(binary, tracr, root, mode, profile, active, closeout=False):
     fixture = probe.prepare_fixture(binary, root, mode)
     env = fixture['env']
@@ -52,12 +62,7 @@ def check(binary, tracr, root, mode, profile, active, closeout=False):
     log = (root / 'daemon.log').open('w')
     daemon = subprocess.Popen([binary, 'app-server', '--listen', f'ws://127.0.0.1:{port}'], env=env, cwd=root, stdout=log, stderr=log)
     owner = None
-    wrapper = root / 'codex-proxy'
-    wrapper.write_text('#!/usr/bin/env python3\nimport os,sys,socket,select\n' +
-                      f'if sys.argv[1:] != ["app-server","proxy"]: os.execv({binary!r},[{binary!r}]+sys.argv[1:])\n' +
-                      f's=socket.create_connection(("127.0.0.1",{port}))\n' +
-                      'while True:\n ready,_,_=select.select([s,sys.stdin.buffer],[],[])\n for stream in ready:\n  data=os.read(stream.fileno(),65536)\n  if not data: sys.exit(0)\n  if stream is s: sys.stdout.buffer.write(data);sys.stdout.buffer.flush()\n  else: s.sendall(data)\n')
-    wrapper.chmod(0o755)
+    wrapper = write_proxy(binary, root, port)
     target = root / 'new folder'
 
     old = root / 'old'

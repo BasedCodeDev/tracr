@@ -660,14 +660,14 @@ fn catalog() -> Vec<Binding> {
         "Destination picker",
         PATH_LIST,
         "destination.folders",
-        "Select folder list",
+        "Collapse or select folders",
         "Left",
     );
     add(
         "Destination picker",
         PATH_LIST,
         "destination.worktrees",
-        "Select worktree list",
+        "Expand or select worktrees",
         "Right",
     );
     // A configured workspace toggle still dispatches its original internal key.

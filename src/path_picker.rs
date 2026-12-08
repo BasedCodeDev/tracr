@@ -1,5 +1,8 @@
 //! Lazy filesystem tree shared visually with the session folder tree.
+mod session;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use session::SessionTree;
+pub(crate) use session::validate_session_target;
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
@@ -92,6 +95,7 @@ impl WorktreeView {
     }
 }
 pub struct Picker {
+    session: Option<SessionTree>,
     pub focus: usize, // path, tree, button
     pub worktrees: Option<WorktreeView>,
     pub list_state: std::cell::RefCell<ratatui::widgets::ListState>,
@@ -118,6 +122,7 @@ impl Picker {
     pub fn new(launch: PathBuf) -> Self {
         let (tx, rx) = mpsc::channel();
         Self {
+            session: None,
             focus: 1,
             worktrees: None,
             list_state: Default::default(),
@@ -207,10 +212,10 @@ impl Picker {
         self.edited = Instant::now();
     }
     pub fn paste(&mut self, input: &mut String, text: &str) {
-        if self.branches_only {
+        if self.branches_only && self.session.is_none() {
             return;
         }
-        self.focus = 0;
+        self.focus_path();
         let text: String = text.chars().filter(|c| !c.is_control()).collect();
         self.caret = self.caret.min(input.len());
         input.insert_str(self.caret, &text);
@@ -236,6 +241,9 @@ impl Picker {
     }
 
     pub(crate) fn click_path(&mut self, input: &mut String, path: &Path, worktrees: bool) -> bool {
+        if self.session.is_some() {
+            return !worktrees && self.click_session_row(path);
+        }
         if self.worktrees_active() != worktrees {
             return false;
         }
@@ -258,6 +266,9 @@ impl Picker {
     }
 
     pub fn key(&mut self, input: &mut String, key: KeyEvent) -> bool {
+        if self.session.is_some() {
+            return self.session_key(input, key);
+        }
         if let Some(w) = self.worktrees.as_mut().filter(|_| {
             !self.branches_only
                 && self.focus == 1
@@ -433,6 +444,9 @@ impl Picker {
         false
     }
     pub fn needs_tick(&self) -> bool {
+        if self.session.is_some() {
+            return false;
+        }
         if let Some(worktrees) = self.worktrees.as_ref().filter(|view| view.active) {
             return worktrees.loading;
         }
@@ -441,6 +455,9 @@ impl Picker {
                 && self.edited.elapsed() >= Duration::from_millis(100))
     }
     pub fn tick(&mut self, input: &mut String) {
+        if self.session.is_some() {
+            return;
+        }
         if let Some(w) = self.worktrees.as_mut().filter(|w| w.active) {
             if let Some(result) = w.rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
                 w.loading = false;

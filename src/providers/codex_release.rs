@@ -238,6 +238,58 @@ fn dependent(thread: &Value) -> Result<Option<ReleaseOutcome>, String> {
     Ok(parent_id(thread, "parentThreadId")?.map(|_| ReleaseOutcome::Spawned))
 }
 
+async fn check_independent_relink(
+    client: &mut OperationalClient,
+    thread: &Value,
+) -> Result<(), String> {
+    if thread["canAcceptDirectInput"] != false {
+        return Ok(());
+    }
+    let Some(parent) = super::codex::subagent(thread).and_then(|agent| agent.parent_id) else {
+        return Ok(());
+    };
+    let response = client
+        .call(
+            "thread/read",
+            json!({"threadId":parent,"includeTurns":false}),
+        )
+        .await;
+    let name = response
+        .as_ref()
+        .ok()
+        .map(|value| &value["thread"])
+        .filter(|t| t["id"] == parent)
+        .and_then(|t| t["name"].as_str())
+        .filter(|name| !name.trim().is_empty());
+    let label = name.map_or_else(|| parent.clone(), |name| format!("{name} ({parent})"));
+    let child_id = shell_words::quote(thread["id"].as_str().ok_or("Missing subagent ID")?);
+    Err(format!(
+        "Codex manages this subagent through its parent and blocks a direct folder change. Open the parent conversation {label} to continue.\n\nTo fork this child's history into a new conversation, run this command from the destination folder:\n\ncodex fork -C . {child_id}"
+    ))
+}
+
+pub(crate) async fn check_spawned_relink(
+    binary: &Path,
+    source: &SourceConfig,
+    session: &SessionSummary,
+) -> Result<(), String> {
+    let Ok(mut client) = OperationalClient::connect(binary, source.clone()).await else {
+        return Ok(());
+    };
+    client.validate_server_home(&source.home)?;
+    if client.is_loaded(&session.key.native_id).await? {
+        let live = client
+            .call(
+                "thread/read",
+                json!({"threadId":session.key.native_id,"includeTurns":false}),
+            )
+            .await?;
+        verify_identity(&live["thread"], session)?;
+        check_independent_relink(&mut client, &live["thread"]).await?;
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReleaseOutcome {
     Released,
@@ -372,6 +424,9 @@ async fn release_inner(
     let thread = &live["thread"];
     if !p.matches(thread) {
         return Err("Release session identity changed".into());
+    }
+    if !verify_home && p.parent_filter().is_none() {
+        check_independent_relink(&mut client, thread).await?;
     }
     if let Some((field, parent)) = p.parent_filter() {
         if parent_id(thread, field)? != Some(parent) {
@@ -902,7 +957,7 @@ fn verify_identity(thread: &Value, session: &SessionSummary) -> Result<(), Strin
     Ok(())
 }
 
-async fn active_turn(
+pub(crate) async fn active_turn(
     client: &mut OperationalClient,
     id: &str,
     status: RuntimeStatus,
