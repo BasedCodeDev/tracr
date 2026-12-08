@@ -1040,7 +1040,8 @@ def check_archive(root, binary):
     other_state = dict(chats={first['id']: {**first, 'cwd': str(other_home)}}, deleted=[])
     save_state(store, state)
     save_state(other_store, other_state)
-    env = {**os.environ, 'XDG_STATE_HOME': str(root / 'state'), 'TMPDIR': str(root)}
+    env = {**os.environ, 'XDG_STATE_HOME': str(root / 'state'), 'TMPDIR': str(root),
+           'GIT_CEILING_DIRECTORIES': str(root)}
     env.pop('TRACR_DEV_CONTROL', None)
     fake_codex = str(Path(__file__).resolve())
     t = Terminal([binary, '--codex-home', str(home), '--codex-home', str(other_home),

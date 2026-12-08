@@ -39,6 +39,7 @@ mod project_filter;
 mod project_transcripts;
 mod session_navigation;
 mod session_recovery;
+mod window_title;
 pub(crate) mod working_changes;
 mod workspace_keyboard;
 mod workspace_modes;
@@ -10909,6 +10910,7 @@ pub async fn run_with_browser_settings(
         })
     };
     let mut platform_discovery = session_navigation::PlatformDiscovery::default();
+    let mut window_title = window_title::WindowTitle::new();
     *view.terminals.get_mut() = crate::inline_terminal::Manager::connected(host.clone(), false);
     view.session_preview.get_mut().terminals =
         crate::inline_terminal::Manager::connected(host.clone(), true);
@@ -11776,6 +11778,7 @@ pub async fn run_with_browser_settings(
                 draw_frame(frame, &browser, &view, &mut hits);
                 animation_deadline = view.activity_animation.finish(frame, std::time::Instant::now());
             })?;
+            let _ = window_title.update(&browser, &view);
             let displayed = session_navigation::manager_display(&view);
             if host.borrow().online() {
                 if let Err(error) = platform_discovery.register_after_draw(view.terminals.get_mut(), displayed, view.drawer_open) {

@@ -808,6 +808,10 @@ impl Manager {
         Some(self.host_session(id)?.conversation_revision)
     }
 
+    pub(crate) fn host_exact_key(&self, id: u64) -> Option<&SessionKey> {
+        self.conversation_key(self.host_session(id)?)
+    }
+
     pub(crate) fn host_has_session(&self, id: u64) -> bool {
         self.host_session(id).is_some()
     }

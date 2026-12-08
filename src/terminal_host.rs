@@ -339,6 +339,8 @@ pub(crate) enum Request {
         instance: String,
         window: String,
     },
+    FindSessionWindow(String),
+    RevalidateSessionWindow(String, Destination),
     RegisterView(Option<PlatformRegistration>),
     PublishDisplay(Box<ViewDisplay>),
     BeginStop(u64, SessionKey),
@@ -411,6 +413,7 @@ pub(crate) enum Reply {
         generation: u64,
     },
     Folder(Option<OsPath>),
+    SessionWindow(SessionWindowLookup),
     Published(u64),
     Destination(DestinationLookup),
     Validated(bool),
@@ -419,6 +422,33 @@ pub(crate) enum Reply {
         changed: bool,
         terminals: Vec<DiscardTerminal>,
     },
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) enum SessionWindowLookup {
+    Missing,
+    Ambiguous,
+    Stale,
+    Found(Box<Destination>),
+}
+
+#[derive(Serialize)]
+pub struct SessionWindowReport {
+    pub status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    window: Option<crate::session_focus::VerifiedWindow>,
+}
+
+impl SessionWindowReport {
+    fn error(status: &'static str) -> Self {
+        Self {
+            status,
+            window: None,
+        }
+    }
+    pub fn success(&self) -> bool {
+        self.status == "ok"
+    }
 }
 
 impl Reply {
@@ -658,6 +688,104 @@ pub fn view_folder(window: &str) -> Option<PathBuf> {
             Some(folder.path()).filter(|path| path.is_absolute() && path.is_dir())
         }
         _ => None,
+    }
+}
+
+/// Resolve a live controlling view without creating a host or changing focus.
+pub fn session_window(session_id: &str) -> SessionWindowReport {
+    use crate::session_focus;
+    if session_id.is_empty() {
+        return SessionWindowReport::error("missing");
+    }
+    let runtime = match Runtime::open_directory(false) {
+        Ok(runtime) => runtime,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return SessionWindowReport::error("missing");
+        }
+        Err(_) => return SessionWindowReport::error("platform"),
+    };
+    let stream = match UnixStream::connect(runtime.socket()) {
+        Ok(stream) => stream,
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            return SessionWindowReport::error("missing");
+        }
+        Err(_) => return SessionWindowReport::error("platform"),
+    };
+    session_window_on_stream(stream, session_id, session_focus::verified_window)
+}
+
+fn session_window_on_stream(
+    mut stream: UnixStream,
+    session_id: &str,
+    verify: impl FnOnce(
+        &PlatformRegistration,
+    ) -> Result<
+        crate::session_focus::VerifiedWindow,
+        crate::session_focus::FocusError,
+    >,
+) -> SessionWindowReport {
+    use crate::session_focus::FocusError;
+    if verify_peer(&stream).is_err()
+        || stream.set_read_timeout(Some(DEADLINE)).is_err()
+        || stream.set_write_timeout(Some(DEADLINE)).is_err()
+    {
+        return SessionWindowReport::error("platform");
+    }
+    if !matches!(
+        send(&mut stream, &Request::Hello(VERSION), MAX_REQUEST)
+            .and_then(|()| receive(&mut stream, MAX_REPLY)),
+        Ok(Reply::Ok)
+    ) {
+        return SessionWindowReport::error("unsupported");
+    }
+    let response = send(
+        &mut stream,
+        &Request::FindSessionWindow(session_id.into()),
+        MAX_REQUEST,
+    )
+    .and_then(|()| receive(&mut stream, MAX_REPLY));
+    let destination = match response {
+        Ok(Reply::SessionWindow(SessionWindowLookup::Found(destination))) => destination,
+        Ok(Reply::SessionWindow(SessionWindowLookup::Missing)) => {
+            return SessionWindowReport::error("missing");
+        }
+        Ok(Reply::SessionWindow(SessionWindowLookup::Ambiguous)) => {
+            return SessionWindowReport::error("ambiguous");
+        }
+        Ok(Reply::SessionWindow(SessionWindowLookup::Stale)) => {
+            return SessionWindowReport::error("stale");
+        }
+        _ => return SessionWindowReport::error("unsupported"),
+    };
+    let Some(registration) = destination.platform.as_ref() else {
+        return SessionWindowReport::error("unsupported");
+    };
+    let window = match verify(registration) {
+        Ok(window) => window,
+        Err(FocusError::Unsupported) => return SessionWindowReport::error("unsupported"),
+        Err(FocusError::Ambiguous) => return SessionWindowReport::error("ambiguous"),
+        Err(FocusError::Stale) => return SessionWindowReport::error("stale"),
+        Err(FocusError::Platform) => return SessionWindowReport::error("platform"),
+    };
+    let response = send(
+        &mut stream,
+        &Request::RevalidateSessionWindow(session_id.into(), *destination),
+        MAX_REQUEST,
+    )
+    .and_then(|()| receive(&mut stream, MAX_REPLY));
+    match response {
+        Ok(Reply::Validated(true)) => (),
+        Ok(Reply::Validated(false)) => return SessionWindowReport::error("stale"),
+        _ => return SessionWindowReport::error("platform"),
+    }
+    SessionWindowReport {
+        status: "ok",
+        window: Some(window),
     }
 }
 
@@ -1150,6 +1278,29 @@ impl Host {
         )
     }
 
+    fn find_session_window(&self, native_id: &str) -> SessionWindowLookup {
+        let mut ids = self
+            .manager
+            .host_catalog(0, false)
+            .into_iter()
+            .filter_map(|entry| {
+                self.manager
+                    .host_exact_key(entry.id)
+                    .filter(|key| key.native_id == native_id)
+                    .map(|_| entry.id)
+            });
+        let Some(id) = ids.next() else {
+            return SessionWindowLookup::Missing;
+        };
+        if ids.next().is_some() {
+            return SessionWindowLookup::Ambiguous;
+        }
+        match self.destination(id) {
+            Some(destination) => SessionWindowLookup::Found(Box::new(destination)),
+            None => SessionWindowLookup::Stale,
+        }
+    }
+
     fn handoff_workspace(
         &mut self,
         client: u64,
@@ -1326,6 +1477,12 @@ impl Host {
                 let folder = views.next().and_then(|view| view.display.folder.clone());
                 Ok(Reply::Folder(folder.filter(|_| views.next().is_none())))
             }
+            Request::FindSessionWindow(native_id) => {
+                Ok(Reply::SessionWindow(self.find_session_window(&native_id)))
+            }
+            Request::RevalidateSessionWindow(native_id, destination) => Ok(Reply::Validated(
+                matches!(self.find_session_window(&native_id), SessionWindowLookup::Found(current) if *current == destination),
+            )),
             Request::RegisterView(platform) => {
                 if platform
                     .as_ref()
@@ -1735,6 +1892,103 @@ pub(crate) mod tests {
             panic!("view did not register");
         };
         id
+    }
+
+    #[test]
+    fn session_window_pipeline_requires_final_revalidation() {
+        for still_valid in [true, false] {
+            let (client, mut server) = UnixStream::pair().unwrap();
+            let thread = std::thread::spawn(move || {
+                assert!(matches!(
+                    receive::<Request>(&mut server, MAX_REQUEST).unwrap(),
+                    Request::Hello(_)
+                ));
+                send(&mut server, &Reply::Ok, MAX_REPLY).unwrap();
+                assert!(matches!(
+                    receive::<Request>(&mut server, MAX_REQUEST).unwrap(),
+                    Request::FindSessionWindow(_)
+                ));
+                let destination = Destination {
+                    view: 1,
+                    terminal: 2,
+                    key: Some(session_key("known")),
+                    platform: Some(PlatformRegistration::test_raw(2, "fixture")),
+                    display_generation: 3,
+                    conversation_revision: 4,
+                    control: 5,
+                };
+                send(
+                    &mut server,
+                    &Reply::SessionWindow(SessionWindowLookup::Found(Box::new(destination))),
+                    MAX_REPLY,
+                )
+                .unwrap();
+                assert!(matches!(
+                    receive::<Request>(&mut server, MAX_REQUEST).unwrap(),
+                    Request::RevalidateSessionWindow(_, _)
+                ));
+                send(&mut server, &Reply::Validated(still_valid), MAX_REPLY).unwrap();
+            });
+            let report = session_window_on_stream(client, "known", |_| {
+                Ok(crate::session_focus::VerifiedWindow {
+                    instance: "instance".into(),
+                    stable_id: "abc".into(),
+                    address: "0xabc".into(),
+                    pid: 1,
+                    pane: None,
+                })
+            });
+            assert_eq!(report.status, if still_valid { "ok" } else { "stale" });
+            if still_valid {
+                assert_eq!(report.window.unwrap().address, "0xabc");
+            }
+            thread.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn session_window_lookup_revalidates_controller_and_detects_ambiguity() {
+        let mut host = host_with_clients();
+        let key = session_key("unique-session");
+        assert!(matches!(
+            host.find_session_window("unique-session"),
+            SessionWindowLookup::Missing
+        ));
+        let terminal = launch_with_policy(&mut host, 1, false, Some(key.clone()), false).unwrap();
+        register(&mut host, 1, "{}");
+        publish(&mut host, 1, Some(terminal.id));
+        let SessionWindowLookup::Found(destination) = host.find_session_window("unique-session")
+        else {
+            panic!("missing controller");
+        };
+        assert!(matches!(
+            host.request(
+                2,
+                Request::RevalidateSessionWindow("unique-session".into(), (*destination).clone())
+            )
+            .unwrap(),
+            Reply::Validated(true)
+        ));
+        publish(&mut host, 1, None);
+        assert!(matches!(
+            host.request(
+                2,
+                Request::RevalidateSessionWindow("unique-session".into(), *destination)
+            )
+            .unwrap(),
+            Reply::Validated(false)
+        ));
+        assert!(matches!(
+            host.find_session_window("unique-session"),
+            SessionWindowLookup::Stale
+        ));
+        let mut duplicate = key;
+        duplicate.source_id = SourceId("other-source".into());
+        launch_with_policy(&mut host, 2, false, Some(duplicate), false).unwrap();
+        assert!(matches!(
+            host.find_session_window("unique-session"),
+            SessionWindowLookup::Ambiguous
+        ));
     }
 
     #[test]
