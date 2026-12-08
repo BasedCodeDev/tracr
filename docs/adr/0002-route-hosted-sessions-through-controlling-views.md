@@ -1,6 +1,7 @@
 # Route hosted sessions through their controlling views
 
-> Update: title-marker window discovery has been removed. The current Linux adapter reports discovery unavailable until an exact native terminal-to-window association is available; existing ownership safeguards and fallback behavior remain in force.
+> Update: the temporary title probe supports interactive switching. The
+> `session-window` CLI requires native terminal-to-window ownership proof.
 
 ## Context
 
