@@ -49,7 +49,7 @@ impl Backend for Native {
         Box::pin(async move { crate::git::mainline(&path).await })
     }
     fn references(&self, path: PathBuf) -> BackendFuture<Result<crate::git::References, String>> {
-        Box::pin(async move { crate::git::references(&path).await })
+        Box::pin(async move { crate::git::history_references(&path).await })
     }
 
     fn history_at(
@@ -378,8 +378,7 @@ impl History {
                         let status = browser.checkout_branch_status(repo, tree);
                         let name = tree.branch.as_deref()?.strip_prefix("refs/heads/")?;
                         // A linked checkout keeps its diamond until classification is available.
-                        (index > 0 || status.is_some())
-                            .then(|| (crate::browser::safe_text(name), status.cloned()))
+                        (index > 0 || status.is_some()).then(|| (name.to_owned(), status.cloned()))
                     })
             })
             .collect();
@@ -505,19 +504,21 @@ impl History {
     ) -> Line<'static> {
         let mut spans = Vec::new();
         let (prefix, color) = match label.kind {
-            crate::git::RefKind::Local => ("", crate::git_render::BRANCH_COLOR),
-            crate::git::RefKind::Remote => ("remote: ", Color::Cyan),
+            crate::git::RefKind::Local | crate::git::RefKind::SymbolicLocal => {
+                ("", crate::git_render::BRANCH_COLOR)
+            }
+            crate::git::RefKind::Remote | crate::git::RefKind::SymbolicRemote => {
+                ("remote: ", Color::Cyan)
+            }
             crate::git::RefKind::Tag => ("tag: ", Color::Yellow),
         };
         let main_label = self.mainline.as_ref().is_some_and(|main| {
             let prefix = match label.kind {
                 crate::git::RefKind::Local => "refs/heads/",
                 crate::git::RefKind::Remote => "refs/remotes/",
-                crate::git::RefKind::Tag => return false,
+                _ => return false,
             };
-            main.reference
-                .strip_prefix(prefix)
-                .is_some_and(|name| crate::browser::safe_text(name) == label.name)
+            main.reference.strip_prefix(prefix) == Some(label.name.as_str())
         });
         let style =
             Style::default().fg(activity.unwrap_or(if main_label { Color::Cyan } else { color }));
@@ -525,8 +526,9 @@ impl History {
             .then(|| self.checkout_branches.get(&label.name))
             .flatten();
         let dirty = self.is_dirty(label);
+        let name = crate::browser::safe_text(&label.name);
         if checkout.is_none() && !dirty {
-            spans.push(Span::styled(format!("[{prefix}{}]", label.name), style));
+            spans.push(Span::styled(format!("[{prefix}{name}]"), style));
         } else {
             spans.push(Span::styled(format!("[{prefix}"), style));
             if let Some(status) = checkout {
@@ -543,7 +545,7 @@ impl History {
                 });
                 spans.push(Span::styled(" ", style));
             }
-            spans.push(Span::styled(label.name.clone(), style));
+            spans.push(Span::styled(name, style));
             if dirty {
                 spans.push(Span::styled(" ", style));
                 spans.push(Span::styled(
@@ -560,10 +562,7 @@ impl History {
     /// topologically ordered, so a loaded ancestor's descendants precede it.
     pub(crate) fn previous_open_branch(&self, last: usize) -> Option<&str> {
         let main = self.mainline.as_ref()?;
-        let default_branch = main
-            .reference
-            .strip_prefix("refs/heads/")
-            .map(crate::browser::safe_text);
+        let default_branch = main.reference.strip_prefix("refs/heads/");
         let mut merged = std::collections::HashSet::new();
         let mut nearest = None;
         for row in self.rows.get(..=last)? {
@@ -581,7 +580,7 @@ impl History {
                 && self.references.get(oid).is_some_and(|labels| {
                     labels.iter().any(|label| {
                         label.kind == crate::git::RefKind::Local
-                            && Some(label.name.as_str()) != default_branch.as_deref()
+                            && Some(label.name.as_str()) != default_branch
                     })
                 })
             {

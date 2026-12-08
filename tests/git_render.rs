@@ -303,17 +303,20 @@ fn reference_and_session_rows_preserve_topology_across_every_fixture_and_prefix(
                     match sessions {
                         [] => vec![],
                         [only] => vec![CommitSection::Checkout {
+                            branch: None,
                             dirty_checkout: None,
                             heading: vec![heading(), heading()],
                             sessions: vec![*only],
                         }],
                         [first, rest @ ..] => vec![
                             CommitSection::Checkout {
+                                branch: None,
                                 dirty_checkout: None,
                                 heading: vec![heading()],
                                 sessions: vec![*first],
                             },
                             CommitSection::Checkout {
+                                branch: None,
                                 dirty_checkout: None,
                                 heading: vec![heading()],
                                 sessions: rest.to_vec(),

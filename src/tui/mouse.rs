@@ -20,7 +20,7 @@ pub(super) enum Target {
     Child(FolderFilter, SessionKey),
     Disclosure(FolderFilter),
     Subagents(Box<Target>),
-    Git(PathBuf, crate::git_sessions::Selection),
+    Git(PathBuf, crate::git_sessions::Selection, usize),
     Divider(Rect),
     GitPane,
     GitDetails,
@@ -1036,13 +1036,13 @@ fn select_target(target: &Target, browser: &mut Browser, view: &mut View) -> boo
                 }
             }
         }
-        Target::Git(repo, key)
+        Target::Git(repo, key, offset)
             if view.history.repository().as_ref() == Some(repo)
                 && !super::git_preview_blocked(browser, view) =>
         {
             let presentation = view.git_sessions.get_mut();
             presentation.sync_with_retained(browser, &view.history, view.stop_rows.sessions());
-            return presentation.select_key(key, &mut view.history);
+            return presentation.select_mouse_key(key, *offset, &mut view.history);
         }
         Target::GitPane | Target::FolderPane => {}
         Target::OpenSession(key)
@@ -1695,6 +1695,63 @@ mod tests {
         assert!(view.terminals.borrow().active.is_none());
         view.session_preview.get_mut().shutdown().await;
         view.terminals.get_mut().shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn wrapped_branch_row_click_selects_and_double_click_copies() {
+        use crate::{
+            git::{RefKind, RefLabel},
+            git_sessions::{Selection, tests::fixture},
+        };
+        let (mut browser, mut history) = fixture().await;
+        super::super::select_git_fixture(&mut browser, "/repo/.git");
+        let name = format!("origin/feature/{}", "long-name-".repeat(12));
+        history.set_references(std::collections::BTreeMap::from([(
+            "head".into(),
+            vec![RefLabel {
+                kind: RefKind::Remote,
+                name: name.clone(),
+            }],
+        )]));
+        let mut view = View {
+            history,
+            drawer_open: true,
+            drawer_git: true,
+            ..Default::default()
+        };
+        super::super::seed_workspace(&browser, &mut view);
+        view.normalize_focus();
+        let mut display = Terminal::new(TestBackend::new(80, 30)).unwrap();
+        let mut router = Router::default();
+        router.publish(render(&mut display, &browser, &view), &mut view);
+        let wrapped = router
+            .hits
+            .targets
+            .iter()
+            .find(|(_, target)| matches!(target, Target::Git(_, Selection::Branch(_), 1)))
+            .unwrap()
+            .0;
+        let down = event(Kind::Down(MouseButton::Left), wrapped.x + 2, wrapped.y);
+        assert_eq!(
+            router.dispatch(down, &mut browser, &mut view),
+            Some(Action::Continue)
+        );
+        assert_eq!(
+            view.git_sessions.get_mut().branch_name(),
+            Some(name.as_str())
+        );
+        assert!(view.git_branch_copy_request.is_none());
+        router.publish(render(&mut display, &browser, &view), &mut view);
+        let up = event(Kind::Up(MouseButton::Left), down.column, down.row);
+        router.dispatch(up, &mut browser, &mut view);
+        assert_eq!(
+            router.dispatch(down, &mut browser, &mut view),
+            Some(Action::Continue)
+        );
+        assert_eq!(
+            view.git_branch_copy_request.take().as_deref(),
+            Some(name.as_str())
+        );
     }
 
     #[test]

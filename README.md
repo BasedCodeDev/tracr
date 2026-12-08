@@ -419,6 +419,8 @@ handles its own input.
   sessions come first within each status. Activity updates without reloading Git.
 - Highlighting a Git session keeps the background terminal visible beneath the menu. Activate the row to switch sessions.
 
+- Select a local or remote-tracking branch and press Enter to copy its name.
+  Click a branch row to select it, or double-click to copy it.
 - Enter on a Git session row resumes the session in its own working directory,
   or offers relinking if its folder is missing. Enter on a commit selects its worktree folder,
   offering a chooser when multiple worktrees match, then opens or browses sessions for that worktree. Session rows appear as their

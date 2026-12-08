@@ -67,6 +67,8 @@ pub struct GraphSpan {
 pub enum RefKind {
     Local,
     Remote,
+    SymbolicLocal,
+    SymbolicRemote,
     Tag,
 }
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -76,6 +78,10 @@ pub struct RefLabel {
 }
 
 impl RefLabel {
+    pub(crate) fn is_branch(&self) -> bool {
+        matches!(self.kind, RefKind::Local | RefKind::Remote)
+    }
+
     pub(crate) fn branch_display_order(&self) -> u8 {
         match (&self.kind, self.name.as_str()) {
             (RefKind::Local, "master") => 2,
@@ -87,21 +93,41 @@ impl RefLabel {
 
 pub type References = std::collections::BTreeMap<String, Vec<RefLabel>>;
 pub fn parse_references(bytes: &[u8]) -> Result<References, String> {
+    parse_references_with_branch_metadata(bytes, b"", crate::browser::safe_text)
+}
+
+fn parse_references_with_branch_metadata(
+    bytes: &[u8],
+    branch_metadata: &[u8],
+    label_name: impl Fn(&str) -> String,
+) -> Result<References, String> {
+    fn valid_oid(oid: &str) -> bool {
+        [40, 64].contains(&oid.len()) && oid.bytes().all(|byte| byte.is_ascii_hexdigit())
+    }
+
     let mut refs = std::collections::BTreeMap::new();
     let mut peeled = std::collections::BTreeMap::new();
     for line in String::from_utf8_lossy(bytes).lines() {
         let (oid, name) = line.split_once(' ').ok_or("Malformed Git reference")?;
-        if ![40, 64].contains(&oid.len()) || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if !valid_oid(oid) {
             return Err("Invalid reference object ID".into());
         }
         if let Some(name) = name.strip_suffix("^{}") {
             peeled.insert(name.to_owned(), oid.to_owned());
         } else {
-            refs.insert(name.to_owned(), oid.to_owned());
+            refs.insert(name.to_owned(), (oid.to_owned(), false));
         }
     }
+    for line in String::from_utf8_lossy(branch_metadata).lines() {
+        let (oid, fields) = line.split_once('\t').ok_or("Malformed Git branch")?;
+        let (name, target) = fields.split_once('\t').ok_or("Malformed Git branch")?;
+        if !valid_oid(oid) {
+            return Err("Invalid reference object ID".into());
+        }
+        refs.insert(name.to_owned(), (oid.to_owned(), !target.is_empty()));
+    }
     let mut result = References::new();
-    for (name, oid) in refs {
+    for (name, (oid, symbolic)) in refs {
         let kind_name = [
             ("refs/heads/", RefKind::Local),
             ("refs/remotes/", RefKind::Remote),
@@ -109,11 +135,18 @@ pub fn parse_references(bytes: &[u8]) -> Result<References, String> {
         ]
         .into_iter()
         .find_map(|(prefix, kind)| name.strip_prefix(prefix).map(|short| (kind, short)));
-        if let Some((kind, short)) = kind_name {
+        if let Some((mut kind, short)) = kind_name {
+            if symbolic {
+                kind = match kind {
+                    RefKind::Local => RefKind::SymbolicLocal,
+                    RefKind::Remote => RefKind::SymbolicRemote,
+                    kind => kind,
+                };
+            }
             let target = peeled.get(&name).cloned().unwrap_or(oid);
             result.entry(target).or_default().push(RefLabel {
                 kind,
-                name: crate::browser::safe_text(short),
+                name: label_name(short),
             });
         }
     }
@@ -129,6 +162,29 @@ pub async fn references(path: &Path) -> Result<References, String> {
         Err(error) if error.is_empty() => Ok(References::new()),
         Err(error) => Err(error),
     }
+}
+
+pub(crate) async fn history_references(path: &Path) -> Result<References, String> {
+    // Read each branch's object ID and symbolic status in the same snapshot.
+    // Keep show-ref's recursive tag peeling for annotations.
+    let (tags, branches) = tokio::join!(
+        read(path, &["show-ref", "--tags", "--dereference"]),
+        read(
+            path,
+            &[
+                "for-each-ref",
+                "--format=%(objectname)%09%(refname)%09%(symref)",
+                "refs/heads/",
+                "refs/remotes/",
+            ]
+        ),
+    );
+    let tags = match tags {
+        Ok(bytes) => bytes,
+        Err(error) if error.is_empty() => Vec::new(),
+        Err(error) => return Err(error),
+    };
+    parse_references_with_branch_metadata(&tags, &branches?, str::to_owned)
 }
 /// Repository default branch, independent of the selected checkout's HEAD.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -797,5 +853,29 @@ mod tests {
         assert_eq!(refs[&commit][3].kind, RefKind::Tag);
         assert!(parse_references(b"").unwrap().is_empty());
         assert!(parse_references(b"oops refs/heads/main").is_err());
+    }
+
+    #[test]
+    fn references_keep_exact_branch_names_and_identify_symbolic_aliases() {
+        let commit = "a".repeat(40);
+        let name = "feature/mark\u{202e}";
+        let metadata = format!(
+            "{commit}\trefs/heads/{name}\t\n{commit}\trefs/remotes/origin/HEAD\trefs/remotes/origin/main\n{commit}\trefs/remotes/upstream/HEAD\t\n"
+        );
+        let public_data = format!("{commit} refs/heads/{name}\n");
+        let public_refs = parse_references(public_data.as_bytes()).unwrap();
+        assert_eq!(
+            public_refs[&commit][0].name,
+            crate::browser::safe_text(name)
+        );
+        let refs =
+            parse_references_with_branch_metadata(b"", metadata.as_bytes(), str::to_owned).unwrap();
+        let labels = &refs[&commit];
+        assert_eq!(labels[0].name, name);
+        assert!(labels[0].is_branch());
+        assert_eq!(labels[1].name, "upstream/HEAD");
+        assert!(labels[1].is_branch());
+        assert_eq!(labels[2].name, "origin/HEAD");
+        assert!(!labels[2].is_branch());
     }
 }
