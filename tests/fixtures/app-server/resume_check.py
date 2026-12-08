@@ -1,16 +1,11 @@
 """Linux PTY acceptance checks against a compiled tracr, without inference or real homes.
 Run: python tests/fixtures/app-server/resume_check.py target/debug/tracr
 """
-import fcntl
 import json
 import os
 from pathlib import Path
-from pty_support import Terminal, terminal_runtime
-import pty
-import select
+from pty_support import Terminal
 import signal
-import struct
-import subprocess
 import sys
 import tempfile
 import termios
@@ -28,29 +23,14 @@ for action in ('normal', 'nonzero', 'ctrl-c', 'sigterm', 'kill-timeout', 'reload
         (home / 'resume').mkdir()
         (home / 'listed').mkdir()
         (home / 'fake.json').write_text(json.dumps({'resume_exit': 7 if action == 'nonzero' else 0, 'ignore_term': action == 'kill-timeout'}))
-        master, slave = pty.openpty()
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 80, 240, 0, 0))
-        original = termios.tcgetattr(slave)
-        def setup():
-            os.setsid()
-            fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
         command = [binary, '--codex-home', directory, '--codex-bin', str(executable), str(home / 'listed')]
-        child = subprocess.Popen(command,
-                                 stdin=slave, stdout=slave, stderr=slave, preexec_fn=setup,
-                                 env={**{k: v for k, v in os.environ.items() if k != 'NO_COLOR'}, 'XDG_STATE_HOME': str(home/'state'), 'XDG_RUNTIME_DIR': terminal_runtime(), 'TERM': 'xterm-256color', **({'TRACR_DEV_CONTROL': directory} if action == 'reload' else {})})
-        output = bytearray()
-        screen = Terminal.__new__(Terminal)
-        screen.output = output
-        def wait(predicate):
-            deadline = time.monotonic() + 12
-            while not predicate():
-                if time.monotonic() > deadline:
-                    raise AssertionError(f'{action} timeout: {screen.text()[-2500:]}')
-                if select.select([master], [], [], .05)[0]:
-                    output.extend(os.read(master, 65536))
+        env = {**os.environ, 'XDG_STATE_HOME': str(home / 'state')}
+        if action == 'reload':
+            env['TRACR_DEV_CONTROL'] = directory
+        screen = Terminal(command, env)
+        child, master, slave = screen.child, screen.master, screen.slave
+        original, output, wait = screen.original, screen.output, screen.wait
         try:
-            wait(lambda: screen.workspace_visible())
-            wait(lambda: screen.mode_focused('Sessions'))
             wait(lambda: 'Task first' in screen.text())
             # Wait for discovery and detail readiness before resuming.
             wait(lambda: (home / 'requests.jsonl').exists() and 'thread/read' in (home / 'requests.jsonl').read_text())
@@ -130,12 +110,4 @@ for action in ('normal', 'nonzero', 'ctrl-c', 'sigterm', 'kill-timeout', 'reload
             assert not Path(f"/proc/{launch['pid']}").exists(), 'resume child survived explicit close'
             print(action + ': passed')
         finally:
-            if child.poll() is None:
-                child.terminate()
-                try:
-                    child.wait(timeout=8)
-                except subprocess.TimeoutExpired:
-                    child.kill()
-            child.wait()
-            os.close(master)
-            os.close(slave)
+            screen.close()
