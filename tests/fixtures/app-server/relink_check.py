@@ -124,15 +124,19 @@ with tempfile.TemporaryDirectory(prefix='tracr-relink-ui-') as tmp:
     requests=(home/'requests.jsonl').read_text()
     assert 'turn/start' not in requests
     assert json.loads(journals[0].read_text())['phase']=='complete'
-    child=new/'child';child.mkdir()
+    child=new/('child-' + 'x' * 90);child.mkdir()
     (new/'sentinel').write_text('unchanged')
     t=Terminal([binary,'--codex-home',str(home),'--codex-bin',fake,str(new)],env)
     try:
         t.inspect('ID: session');t.action('Move session');t.expect('Review move')
         t.send(b'\t'+str(child).encode()+b'\r');t.expect('Enter confirms')
         t.expect('Project files stay where they are.')
+        t.resize(24,80);t.expect('Enter confirms')
         t.send(b'\r');t.expect('Session relinked and verified.')
-        t.expect_focus('Search');t.expect(str(child))
+        t.expect_focus('Search')
+        def workspace_text():
+            return ''.join(t.line(row, 3, 77).strip() for row in range(2, 22))
+        t.wait(lambda: ''.join(str(child).split()) in ''.join(workspace_text().split()))
         assert json.loads((home/'native.json').read_text())['cwd']==str(child)
         assert (new/'sentinel').read_text()=='unchanged'
         t.finish()

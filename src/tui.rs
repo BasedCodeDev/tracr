@@ -936,12 +936,11 @@ impl Default for View {
     }
 }
 
+const RELINK_SUCCESS: &str = "Session relinked and verified.";
+
 impl View {
     fn report_relinked(&mut self, key: &crate::domain::SessionKey, destination: &std::path::Path) {
-        let message = format!(
-            "Session relinked and verified. Destination: {}",
-            destination.display()
-        );
+        let message = format!("{RELINK_SUCCESS} Destination: {}", destination.display());
         if let Some(picker) = &mut self.session_recovery {
             picker.relinked(key, message.clone());
         }
@@ -1856,6 +1855,10 @@ fn panel_layout(
     browser: &Browser,
     present: bool,
 ) -> PanelLayout {
+    let mut area = area;
+    if let Some((_, destination_area)) = relocation_destination_row(view, area) {
+        area.height = area.height.saturating_sub(destination_area.height);
+    }
     let mode = LayoutMode::for_size(area.width, terminal_height);
     view.layout_mode.set(mode);
     let mut result = PanelLayout {
@@ -2918,6 +2921,24 @@ fn draw_workspace_tabs(
     Rect::new(x.min(right), area.y, right.saturating_sub(x), 1)
 }
 
+// Keep the verified path above the one-line footer so it can wrap within the workspace.
+fn relocation_destination_row(view: &View, area: Rect) -> Option<(Paragraph<'static>, Rect)> {
+    let destination = view
+        .message
+        .as_deref()?
+        .strip_prefix(RELINK_SUCCESS)?
+        .strip_prefix(" Destination: ")?;
+    let paragraph = Paragraph::new(format!("Destination: {}", safe_text(destination)))
+        .wrap(Wrap { trim: false });
+    let height = paragraph
+        .line_count(area.width)
+        .min(usize::from(area.height.saturating_sub(1))) as u16;
+    Some((
+        paragraph,
+        Rect::new(area.x, area.bottom() - height, area.width, height),
+    ))
+}
+
 fn draw_workspace_footer(
     frame: &mut Frame<'_>,
     shell: Rect,
@@ -2949,7 +2970,16 @@ fn draw_workspace_footer(
         }
     }
     let field = Rect::new(left, y, right.saturating_sub(left), 1);
-    let text = ellipsize(browser_footer(browser, view), usize::from(field.width));
+    let mut text = browser_footer(browser, view);
+    if let Some((destination, row)) =
+        relocation_destination_row(view, Block::bordered().inner(shell))
+    {
+        if row.height > 0 && text.starts_with(RELINK_SUCCESS) {
+            frame.render_widget(destination, row);
+            text.truncate(RELINK_SUCCESS.len());
+        }
+    }
+    let text = ellipsize(text, usize::from(field.width));
     frame.render_widget(Paragraph::new(text), field);
 }
 
