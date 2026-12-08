@@ -741,6 +741,8 @@ pub struct View {
     pub terminal_recovery: Option<crate::terminal_recovery::Dialog>,
     pub history: crate::git_history::History,
     pub git_sessions: std::cell::RefCell<crate::git_sessions::Presentation>,
+    #[doc(hidden)]
+    pub git_branch_copy_request: Option<String>,
     pub git_preview: std::cell::RefCell<Option<(FolderFilter, ratatui::buffer::Buffer)>>,
     pub git_navigation_loading: bool,
     pub git_navigation_error: bool,
@@ -860,6 +862,7 @@ impl Default for View {
             terminal_recovery: Default::default(),
             history: Default::default(),
             git_sessions: Default::default(),
+            git_branch_copy_request: None,
             git_preview: Default::default(),
             git_navigation_loading: false,
             git_navigation_error: false,
@@ -2428,6 +2431,20 @@ fn selected_git_session(browser: &Browser, view: &View) -> Option<crate::git_ses
     presentation.session().cloned()
 }
 
+fn selected_git_branch(browser: &Browser, view: &View) -> Option<String> {
+    if !view.git_focus
+        || view.git_details_focused
+        || view.git_hidden
+        || view.git_size_limited
+        || git_preview_blocked(browser, view)
+    {
+        return None;
+    }
+    let mut presentation = view.git_sessions.borrow_mut();
+    presentation.sync_with_retained(browser, &view.history, view.stop_rows.sessions());
+    presentation.branch_name().map(str::to_owned)
+}
+
 fn preview_session(browser: &Browser, view: &View) -> Option<crate::domain::SessionSummary> {
     (view.drawer_open && view.git_focus && !view.git_hidden && !view.git_size_limited)
         .then(|| selected_git_session(browser, view))
@@ -3221,7 +3238,7 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
                             checkout,
                             ..
                         } => working_changes_spans(*anchor, label, checkout),
-                        Row::References { anchor, line } => {
+                        Row::References { anchor, line, .. } => {
                             let mut spans = view.history.continuation_spans(*anchor);
                             spans.extend(line.spans.iter().map(|span| {
                                 if span.content == "⑂"
@@ -3322,8 +3339,8 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
                             1,
                         )));
                     }
-                    if let Some(key) = presentation.key(row, &view.history) {
-                        let target = mouse::Target::Git(repo.clone(), key);
+                    if let Some((key, row_offset)) = presentation.mouse_key(row, &view.history) {
+                        let target = mouse::Target::Git(repo.clone(), key, row_offset);
                         hits.row(body, y, 1, target.clone());
                         if let Row::Session {
                             anchor,
@@ -4872,6 +4889,7 @@ enum Command {
     GitEnd,
     GitFollow,
     GitSelectWorktree,
+    CopyGitBranch,
     ToggleSubagents,
     Help,
     PreviousPane,
@@ -5255,6 +5273,10 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
                 if !view.git_details_focused {
                     entries.push((CommitInfo, "Git", "Enter", "Open working changes"));
                 }
+            } else if !view.git_details_focused
+                && view.git_sessions.borrow().branch_name().is_some()
+            {
+                entries.push((CopyGitBranch, "Git", "Enter", "Copy branch name"));
             } else {
                 entries.push((
                     GitSelectWorktree,
@@ -5749,6 +5771,9 @@ fn unavailable(command: Command, browser: &Browser, view: &View) -> Option<Strin
         }
         Command::GitSelectWorktree if selected_working_changes(browser, view).is_some() => {
             Some("Select a commit to open its worktree.".into())
+        }
+        Command::CopyGitBranch if selected_git_branch(browser, view).is_none() => {
+            Some("Select a visible Git branch first.".into())
         }
         Command::FolderLeft | Command::FolderRight
             if !matches!(browser.folder, FolderFilter::Path(_)) =>
@@ -10288,6 +10313,12 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
             {
                 Command::CommitInfo
             }
+            KeyCode::Enter
+                if key.kind == KeyEventKind::Press
+                    && view.git_sessions.get_mut().branch_name().is_some() =>
+            {
+                Command::CopyGitBranch
+            }
             KeyCode::Enter if key.kind != KeyEventKind::Repeat => Command::GitSelectWorktree,
             KeyCode::Char('w') => Command::CreateWorktree,
             KeyCode::Char('F') => Command::ForkSession,
@@ -10405,6 +10436,7 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
         && matches!(
             command,
             Command::GitSelectWorktree
+                | Command::CopyGitBranch
                 | Command::CommitInfo
                 | Command::GitUp
                 | Command::GitDown
@@ -10480,6 +10512,12 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
         }
         Command::BackgroundTerminal => {
             view.select_workspace_mode(browser, 1);
+        }
+        Command::CopyGitBranch => {
+            if let Some(name) = selected_git_branch(browser, view) {
+                view.git_branch_copy_request = Some(name);
+            }
+            return Action::Continue;
         }
         Command::GitSelectWorktree => {
             if view.git_hidden
@@ -11000,7 +11038,10 @@ pub async fn run_with_browser_settings(
     guard.activate()?;
     let mut input_reader = crate::terminal_input::Reader::default();
     let mut outer_focused = true;
-    let mut terminal_copy: Option<tokio::task::JoinHandle<std::result::Result<(), String>>> = None;
+    let mut clipboard_copy: Option<(
+        bool,
+        tokio::task::JoinHandle<std::result::Result<(), String>>,
+    )> = None;
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         restore();
@@ -11170,15 +11211,26 @@ pub async fn run_with_browser_settings(
                 idle.wake();
             }
             if let Some(notice) = browser.focus_notice.take() { view.message = Some(notice); idle.wake(); }
-            // Terminal output and copy results belong to the coding surface even
-            // when the drawer currently owns input.
+            // Copy results belong to the surface where the user requested the copy.
             view.select_dialog_area(false);
-            if terminal_copy.as_ref().is_some_and(|task|task.is_finished()) {
-                view.message=Some(match terminal_copy.take().unwrap().await {Ok(Ok(()))=>"Terminal selection copied".into(),Ok(Err(error))=>error,Err(error)=>format!("Copy failed: {error}")});
+            if clipboard_copy.as_ref().is_some_and(|(_, task)| task.is_finished()) {
+                let (branch, task) = clipboard_copy.take().unwrap();
+                view.select_dialog_area(branch);
+                view.message = Some(match task.await {
+                    Ok(Ok(())) if branch => "Branch name copied".into(),
+                    Ok(Ok(())) => "Terminal selection copied".into(),
+                    Ok(Err(error)) => error,
+                    Err(error) => format!("Copy failed: {error}"),
+                });
+                view.select_dialog_area(false);
                 idle.wake();
             }
-            if terminal_copy.is_none() {
-                if let Some(text)=view.terminals.borrow_mut().copy_request.take() {terminal_copy=Some(tokio::spawn(crate::clipboard::copy(text)));}
+            if clipboard_copy.is_none() {
+                let request = view.git_branch_copy_request.take().map(|name| (true, name))
+                    .or_else(|| view.terminals.borrow_mut().copy_request.take().map(|text| (false, text)));
+                if let Some((branch, text)) = request {
+                    clipboard_copy = Some((branch, tokio::spawn(crate::clipboard::copy(text))));
+                }
             }
             let display_notice = host.borrow_mut().take_display_notification();
             if display_notice != DisplayNotice::Idle {
@@ -11980,7 +12032,7 @@ pub async fn run_with_browser_settings(
                 .chain(view.stop_notice.as_ref().and_then(|(_, deadline)| *deadline).filter(|until| *until > std::time::Instant::now()))
                 .chain(platform_discovery.retry_deadline().filter(|_| host.borrow().online())).min();
             }
-            let busy = view.workspace.resolving() || view.session_preview.borrow().active() || terminal_copy.is_some() || !view.terminals.borrow().is_empty() || browser.loading() || git_discovery.pending() || view.history.loading() || pending.iter().any(Option::is_some) || relink_task.iter().any(Option::is_some) || folder_task.iter().any(Option::is_some)
+            let busy = view.workspace.resolving() || view.session_preview.borrow().active() || clipboard_copy.is_some() || !view.terminals.borrow().is_empty() || browser.loading() || git_discovery.pending() || view.history.loading() || pending.iter().any(Option::is_some) || relink_task.iter().any(Option::is_some) || folder_task.iter().any(Option::is_some)
                 || view.relink.is_some() || view.folder_move.is_some() || view.worktree_create.is_some() || view.discard.is_some() || view.single_stop.is_some() || view.session_release.is_some()
                 || view.error_dialog.as_ref().is_some_and(|dialog| dialog.copy_task.is_some())
                 || view.info.as_ref().is_some_and(|info| info.dialog.copy_task.is_some());
@@ -16427,6 +16479,77 @@ mod cleanup_tests {
     }
 
     #[tokio::test]
+    async fn git_branch_enter_copies_exact_names_and_refresh_tracks_the_branch() {
+        use crate::git::{RefKind, RefLabel};
+        use crate::git_sessions::tests::fixture;
+        let (mut browser, mut history) = fixture().await;
+        select_git_fixture(&mut browser, "/repo/.git");
+        let local = "feature/mark\u{202e}";
+        browser
+            .repositories
+            .get_mut(Path::new("/repo/.git"))
+            .unwrap()
+            .worktrees[1]
+            .branch = Some(format!("refs/heads/{local}"));
+        history.set_worktrees(browser.repositories.get(Path::new("/repo/.git")), &browser);
+        let labels = [
+            (RefKind::Local, local),
+            (RefKind::Remote, "origin/feature/one"),
+            (RefKind::Remote, "origin/feature/two"),
+            (RefKind::SymbolicRemote, "origin/HEAD"),
+            (RefKind::Tag, "v1"),
+        ]
+        .map(|(kind, name)| RefLabel {
+            kind,
+            name: name.into(),
+        });
+        history.set_references(BTreeMap::from([("head".into(), labels.to_vec())]));
+        let mut view = View {
+            history,
+            git_focus: true,
+            drawer_git: true,
+            ..folder_view()
+        };
+        for name in [local, "origin/feature/one", "origin/feature/two"] {
+            press(&mut browser, &mut view, KeyCode::Char('j'));
+            assert_eq!(selected_git_branch(&browser, &view).as_deref(), Some(name));
+            assert_eq!(selected_commit(&browser, &view).unwrap().1, "head");
+            assert!(menu_entries(&browser, &view).iter().any(|entry| {
+                entry.command == Command::CopyGitBranch && entry.shortcut == "Enter"
+            }));
+            press(&mut browser, &mut view, KeyCode::Enter);
+            assert_eq!(view.git_branch_copy_request.take().as_deref(), Some(name));
+        }
+        press(&mut browser, &mut view, KeyCode::Down);
+        assert!(selected_git_branch(&browser, &view).is_none());
+        assert_eq!(selected_commit(&browser, &view).unwrap().1, "older");
+        press(&mut browser, &mut view, KeyCode::Char('k'));
+        view.git_sessions.get_mut().width = Some(12);
+        assert_eq!(
+            selected_git_branch(&browser, &view).as_deref(),
+            Some("origin/feature/two")
+        );
+
+        view.history.set_references(BTreeMap::from([
+            ("head".into(), labels[..2].to_vec()),
+            ("older".into(), vec![labels[2].clone()]),
+        ]));
+        assert_eq!(selected_commit(&browser, &view).unwrap().1, "older");
+        press(&mut browser, &mut view, KeyCode::Enter);
+        assert_eq!(
+            view.git_branch_copy_request.take().as_deref(),
+            Some("origin/feature/two")
+        );
+
+        view.history
+            .set_references(BTreeMap::from([("head".into(), labels[..2].to_vec())]));
+        assert_eq!(selected_commit(&browser, &view).unwrap().1, "older");
+        assert!(unavailable(Command::CopyGitBranch, &browser, &view).is_some());
+        execute_command(Command::CopyGitBranch, &mut browser, &mut view);
+        assert!(view.git_branch_copy_request.is_none());
+    }
+
+    #[tokio::test]
     async fn git_session_enter_resumes_selected_session_in_one_step() {
         use crate::git::{RefKind, RefLabel};
         use crate::git_sessions::tests::{add_session, fixture};
@@ -16462,6 +16585,11 @@ mod cleanup_tests {
                 drawer_git: true,
                 ..folder_view()
             };
+            press(&mut browser, &mut view, KeyCode::Down);
+            assert_eq!(
+                selected_git_branch(&browser, &view).as_deref(),
+                Some("feature")
+            );
             press(&mut browser, &mut view, KeyCode::Down);
             let original = browser.folder.clone();
             let selected = browser.selected.clone();
@@ -17291,14 +17419,21 @@ mod cleanup_tests {
         let mut seen = render(&mut narrow, &browser, &view);
         assert!(seen.contains("Selected commit"));
         assert!(!seen.contains(&branches[9]));
-        for _ in 0..branches.len() {
+        for branch in &branches {
             press(&mut browser, &mut view, KeyCode::Down);
+            assert_eq!(
+                selected_git_branch(&browser, &view).as_deref(),
+                Some(branch.as_str())
+            );
             seen.push_str(&render(&mut narrow, &browser, &view));
         }
         assert!(branches.iter().all(|name| seen.contains(name)));
         assert_eq!(view.history.selected, 0);
         assert_eq!(selected_commit(&browser, &view).unwrap().1, "selected-oid");
-        press(&mut browser, &mut view, KeyCode::Up);
+        for _ in &branches {
+            press(&mut browser, &mut view, KeyCode::Up);
+        }
+        assert!(selected_git_branch(&browser, &view).is_none());
         assert!(render(&mut narrow, &browser, &view).contains("Selected commit"));
     }
 

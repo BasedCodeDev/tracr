@@ -148,18 +148,28 @@ pub(super) fn outgoing(
     let git_row = (view.content_tab() == 2)
         .then(|| {
             let rows = view.git_sessions.borrow();
-            rows.rows
+            match rows
+                .rows
                 .get(rows.selected)
-                .and_then(|row| rows.key(row, &view.history))
-        })
-        .flatten()
-        .map(|key| match key {
-            Selection::Commit(oid) => WorkspaceGitRow::Commit(oid),
-            Selection::Session(key) => WorkspaceGitRow::Session(key),
-            Selection::WorkingChanges(path) => {
-                WorkspaceGitRow::WorkingChanges(path.as_path().into())
+                .and_then(|row| rows.key(row, &view.history))?
+            {
+                Selection::Commit(oid) => Some(WorkspaceGitRow::Commit(oid)),
+                Selection::Session(key) => Some(WorkspaceGitRow::Session(key)),
+                Selection::WorkingChanges(path) => {
+                    Some(WorkspaceGitRow::WorkingChanges(path.as_path().into()))
+                }
+                Selection::Branch(_) => {
+                    let anchor = rows.anchor()?;
+                    view.history
+                        .rows
+                        .get(anchor)?
+                        .oid
+                        .clone()
+                        .map(WorkspaceGitRow::Commit)
+                }
             }
-        });
+        })
+        .flatten();
     let row = match view.context() {
         0 if view.folder_navigation.selected_child.is_none() => match &browser.folder {
             FolderFilter::Path(path) => WorkspaceRow::Folder(path.as_path().into()),

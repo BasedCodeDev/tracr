@@ -2,7 +2,7 @@
 use crate::{
     browser::Browser,
     domain::{RuntimeStatus, SessionKey, SessionSummary},
-    git::{GraphRow, RefKind},
+    git::{GraphRow, RefKind, RefLabel},
     git_discovery::Outcome,
     git_history::{History, Movement},
 };
@@ -17,6 +17,24 @@ pub enum Selection {
     Commit(String),
     Session(SessionKey),
     WorkingChanges(PathBuf),
+    Branch(Branch),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Branch {
+    kind: RefKind,
+    pub(crate) name: String,
+    checkout: Option<PathBuf>,
+}
+
+impl Branch {
+    fn from_label(label: &RefLabel) -> Self {
+        Self {
+            kind: label.kind.clone(),
+            name: label.name.clone(),
+            checkout: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -135,7 +153,7 @@ fn annotations_with_retained<'a>(
                 .branch
                 .as_deref()
                 .and_then(|name| name.strip_prefix("refs/heads/"))
-                .map(crate::browser::safe_text),
+                .map(str::to_owned),
             family: Default::default(),
         });
     }
@@ -172,6 +190,7 @@ pub enum Row {
     References {
         anchor: usize,
         line: Line<'static>,
+        branch: Option<(Branch, usize)>,
     },
     Session {
         anchor: usize,
@@ -184,12 +203,32 @@ pub enum Row {
 
 pub enum CommitSection {
     References(Vec<Line<'static>>),
+    Branch {
+        branch: Branch,
+        heading: Vec<Line<'static>>,
+    },
     Checkout {
+        branch: Option<Branch>,
         dirty_checkout: Option<PathBuf>,
         heading: Vec<Line<'static>>,
         sessions: Vec<usize>,
     },
     Sessions(Vec<usize>),
+}
+
+fn reference_rows(
+    anchor: usize,
+    lines: Vec<Line<'static>>,
+    branch: Option<Branch>,
+) -> impl Iterator<Item = Row> {
+    lines
+        .into_iter()
+        .enumerate()
+        .map(move |(offset, line)| Row::References {
+            anchor,
+            line,
+            branch: branch.clone().map(|branch| (branch, offset)),
+        })
 }
 
 /// Share the first connector rows with the final sessions in each commit block.
@@ -226,24 +265,21 @@ pub fn compose_rows(
             for section in sections {
                 let (heading, sessions) = match section {
                     CommitSection::References(lines) => {
-                        result.extend(
-                            lines
-                                .into_iter()
-                                .map(|line| Row::References { anchor: i, line }),
-                        );
+                        result.extend(reference_rows(i, lines, None));
+                        continue;
+                    }
+                    CommitSection::Branch { branch, heading } => {
+                        result.extend(reference_rows(i, heading, Some(branch)));
                         continue;
                     }
                     CommitSection::Checkout {
+                        branch,
                         dirty_checkout,
                         heading,
                         sessions,
                     } => {
                         let start = result.len();
-                        result.extend(
-                            heading
-                                .into_iter()
-                                .map(|line| Row::References { anchor: i, line }),
-                        );
+                        result.extend(reference_rows(i, heading, branch));
                         if let Some(checkout) = dirty_checkout {
                             let name = checkout.file_name();
                             let label =
@@ -412,13 +448,15 @@ impl Presentation {
             }
         }
 
-        let checkout_section = |path: &Path, line, sessions| CommitSection::Checkout {
-            dirty_checkout: dirty
-                .filter(|dirty| dirty.contains_key(path))
-                .map(|_| path.to_path_buf()),
-            heading: history.wrap_reference_labels(width, [line]),
-            sessions,
-        };
+        let checkout_section =
+            |path: &Path, branch: Option<Branch>, line, sessions| CommitSection::Checkout {
+                branch,
+                dirty_checkout: dirty
+                    .filter(|dirty| dirty.contains_key(path))
+                    .map(|_| path.to_path_buf()),
+                heading: history.wrap_reference_labels(width, [line]),
+                sessions,
+            };
         let path_heading = |line: &Line<'static>, path: &Path| {
             let mut line = line.clone();
             line.spans.push(ratatui::text::Span::raw(format!(
@@ -446,7 +484,9 @@ impl Presentation {
                     };
                     let sessions = dirty_sessions.remove(path.as_path()).unwrap_or_default();
                     let has_sessions = !sessions.is_empty();
-                    let section = checkout_section(path, heading, sessions);
+                    let mut branch = Branch::from_label(label);
+                    branch.checkout = qualify.then(|| path.clone());
+                    let section = checkout_section(path, Some(branch), heading, sessions);
                     groups.push((label.branch_display_order(), has_sessions, section));
                 }
                 if !other_sessions {
@@ -454,11 +494,14 @@ impl Presentation {
                 }
             }
             let Some(sessions) = local.and_then(|name| attached.remove(name)) else {
-                if local.is_some() {
+                if label.is_branch() {
                     groups.push((
                         label.branch_display_order(),
                         false,
-                        CommitSection::References(history.wrap_reference_labels(width, [line])),
+                        CommitSection::Branch {
+                            branch: Branch::from_label(label),
+                            heading: history.wrap_reference_labels(width, [line]),
+                        },
                     ));
                 } else {
                     other_refs.push(line);
@@ -469,6 +512,7 @@ impl Presentation {
                 label.branch_display_order(),
                 true,
                 CommitSection::Checkout {
+                    branch: Some(Branch::from_label(label)),
                     dirty_checkout: None,
                     heading: history.wrap_reference_labels(width, [line]),
                     sessions,
@@ -482,6 +526,8 @@ impl Presentation {
 
         for (branch, paths) in dirty_branches {
             let Some(branch) = branch else { continue };
+            // Discovery can report a checkout before its corresponding ref is loaded.
+            // Keep its heading visible, but its branch is selectable once Git reports the ref.
             for path in paths {
                 let label = crate::git::RefLabel {
                     kind: RefKind::Local,
@@ -494,6 +540,7 @@ impl Presentation {
                     true,
                     checkout_section(
                         path,
+                        None,
                         path_heading(&line, path),
                         dirty_sessions.remove(path.as_path()).unwrap_or_default(),
                     ),
@@ -506,6 +553,7 @@ impl Presentation {
             let heading = path_heading(&Line::from("[Detached HEAD]"), root);
             sections.push(checkout_section(
                 root,
+                None,
                 heading,
                 dirty_sessions.remove(root).unwrap_or(sessions),
             ));
@@ -571,7 +619,7 @@ impl Presentation {
                         .branch
                         .as_deref()
                         .and_then(|name| name.strip_prefix("refs/heads/"))
-                        .map(crate::browser::safe_text),
+                        .map(str::to_owned),
                 );
             }
         }
@@ -604,7 +652,10 @@ impl Presentation {
             }
         } else if self.pending_checkout_head.is_none()
             && self.history_oid != history_oid
-            && !matches!(self.selection, Some(Selection::Session(_)))
+            && !matches!(
+                self.selection,
+                Some(Selection::Session(_) | Selection::Branch(_))
+            )
         {
             self.selection = history_oid.clone().map(Selection::Commit);
         }
@@ -683,6 +734,21 @@ impl Presentation {
             .as_ref()
             .and_then(locate)
             .or_else(|| {
+                let Selection::Branch(branch) = self.selection.as_ref()? else {
+                    return None;
+                };
+                self.positions
+                    .iter()
+                    .find_map(|(key, &position)| match key {
+                        Selection::Branch(other)
+                            if other.kind == branch.kind && other.name == branch.name =>
+                        {
+                            Some(position)
+                        }
+                        _ => None,
+                    })
+            })
+            .or_else(|| {
                 let Selection::Session(key) = self.selection.as_ref()? else {
                     return None;
                 };
@@ -735,10 +801,33 @@ impl Presentation {
             Row::WorkingChanges { checkout, .. } => {
                 Some(Selection::WorkingChanges(checkout.clone()))
             }
+            Row::References {
+                branch: Some((branch, 0)),
+                ..
+            } => Some(Selection::Branch(branch.clone())),
             Row::References { .. } => None,
             Row::Session { annotation, .. } => Some(Selection::Session(
                 self.annotations[*annotation].session.key.clone(),
             )),
+        }
+    }
+    pub(crate) fn mouse_key(&self, row: &Row, history: &History) -> Option<(Selection, usize)> {
+        match row {
+            Row::References {
+                branch: Some((branch, offset)),
+                ..
+            } => Some((Selection::Branch(branch.clone()), *offset)),
+            row => self.key(row, history).map(|key| (key, 0)),
+        }
+    }
+
+    pub(crate) fn branch_name(&self) -> Option<&str> {
+        match self.rows.get(self.selected)? {
+            Row::References {
+                branch: Some((branch, 0)),
+                ..
+            } => Some(&branch.name),
+            _ => None,
         }
     }
     pub fn session(&self) -> Option<&Annotation> {
@@ -785,10 +874,18 @@ impl Presentation {
         self.selected + self.reference_offset
     }
     fn reference_end(&self) -> usize {
+        let branch_selected = self.branch_name().is_some();
         self.rows
             .iter()
             .skip(self.selected + 1)
-            .take_while(|row| matches!(row, Row::References { .. }))
+            .take_while(|row| match row {
+                Row::References {
+                    branch: Some((_, offset)),
+                    ..
+                } => branch_selected && *offset > 0,
+                Row::References { branch: None, .. } => !branch_selected,
+                _ => false,
+            })
             .count()
             + self.selected
     }
@@ -818,9 +915,17 @@ impl Presentation {
                 Some(Row::WorkingChanges { heading_rows, .. }) if *heading_rows < height => {
                     first = cursor - heading_rows;
                 }
-                Some(Row::Graph(_)) => {
-                    // Keep the commit subject and its leading references together when they fit.
-                    let end = self.reference_end();
+                Some(row @ (Row::Graph(_) | Row::References { .. })) => {
+                    // Keep the commit and its leading references together when they fit.
+                    let end = if matches!(row, Row::Graph(_)) {
+                        cursor
+                            + self.rows[cursor + 1..]
+                                .iter()
+                                .take_while(|row| matches!(row, Row::References { .. }))
+                                .count()
+                    } else {
+                        self.reference_end()
+                    };
                     if end - self.selected < height {
                         bottom = end;
                     }
@@ -931,11 +1036,20 @@ impl Presentation {
         self.select_position(target, history);
     }
     pub(crate) fn select_key(&mut self, key: &Selection, history: &mut History) -> bool {
+        self.select_mouse_key(key, 0, history)
+    }
+
+    pub(crate) fn select_mouse_key(
+        &mut self,
+        key: &Selection,
+        offset: usize,
+        history: &mut History,
+    ) -> bool {
         let Some(&target) = self.positions.get(key) else {
             return false;
         };
-        self.reference_offset = 0;
         self.select_position(target, history);
+        self.reference_offset = offset.min(self.reference_end() - self.selected);
         true
     }
     fn select_position(&mut self, target: usize, history: &mut History) {
@@ -1609,7 +1723,7 @@ pub(crate) mod tests {
         assert_eq!(view.session().unwrap().session.key, key);
         assert!(view.range(2).contains(&1));
         assert!(
-            matches!(&view.rows[1], Row::References { anchor: 0, line } if line.to_string() == "[feature/branch]")
+            matches!(&view.rows[1], Row::References { anchor: 0, line, .. } if line.to_string() == "[feature/branch]")
         );
         assert_eq!(history.continuation_spans(0)[0].content, "│");
 
