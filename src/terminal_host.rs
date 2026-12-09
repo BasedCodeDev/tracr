@@ -171,6 +171,8 @@ pub(crate) struct ViewCursor {
     pub revision: u64,
     pub reset: u64,
     pub history: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graphics_revision: Option<u64>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -179,6 +181,8 @@ pub(crate) struct Display {
     pub screen: vt100::ScreenView,
     pub modes: Modes,
     pub alternate_scroll: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images: Option<Vec<crate::inline_terminal::kitty::Image>>,
 }
 
 /// A snapshot of an exact display and controller. Revalidate before platform activation.
@@ -367,6 +371,8 @@ pub(crate) enum Request {
         rows: Vec<u64>,
         exits: u64,
         swap_epoch: u64,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        graphics: bool,
     },
     Launch {
         command: Box<Launch>,
@@ -1608,6 +1614,7 @@ impl Host {
                 rows,
                 exits,
                 swap_epoch,
+                graphics,
             } => {
                 let workspace = if preview {
                     None
@@ -1673,7 +1680,9 @@ impl Host {
                     terminals: manager.host_catalog(client, preview),
                     focus_elsewhere: Some(focus_elsewhere),
                     display: active
-                        .and_then(|id| manager.host_display(client, preview, id, cursor, &rows))
+                        .and_then(|id| {
+                            manager.host_display(client, preview, id, cursor, &rows, graphics)
+                        })
                         .map(Box::new),
                     exits: self
                         .exits
@@ -2149,6 +2158,7 @@ pub(crate) mod tests {
                     rows: Vec::new(),
                     exits: 0,
                     swap_epoch: 0,
+                    graphics: false,
                 },
             )
             .unwrap();
@@ -2162,7 +2172,7 @@ pub(crate) mod tests {
     fn size(host: &Host, client: u64, id: u64) -> (u16, u16) {
         let display = host
             .manager
-            .host_display(client, false, id, None, &[])
+            .host_display(client, false, id, None, &[], false)
             .unwrap();
         let mut parser = vt100::Parser::default();
         parser.apply_view(display.screen);
@@ -2226,6 +2236,7 @@ pub(crate) mod tests {
             rows: Vec::new(),
             exits: 0,
             swap_epoch: 0,
+            graphics: false,
         };
         host.request(1, poll()).unwrap();
         host.notify_displays();
