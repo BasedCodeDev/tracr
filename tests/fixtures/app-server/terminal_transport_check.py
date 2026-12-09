@@ -15,7 +15,7 @@ import time
 from pty_support import Terminal, terminal_runtime
 
 
-PROTOCOL = 7
+PROTOCOL = 8
 UPGRADE_MESSAGE = 'Tracr host version mismatch. Finish sessions, close old windows, then retry.'
 NOTIFICATION_ERROR = 'Terminal notifications are unavailable. Try opening the session again.'
 
@@ -169,9 +169,7 @@ class Fixture:
         assert [record.get('count') for record in self.trace_events(terminal, stage, event)] == [count]
 
     def focus_sessions(self, terminal):
-        terminal.wait(terminal.workspace_visible)
-        terminal.send(b'\x1b[C')
-        terminal.expect_focus('Search')
+        terminal.workspace_tab('Sessions')
         terminal.expect('Task first')
 
     def start_composer(self, terminal):

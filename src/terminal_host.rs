@@ -33,7 +33,7 @@ use std::{
 
 pub(crate) use crate::session_focus::PlatformRegistration;
 
-pub(crate) const VERSION: u16 = 7;
+pub(crate) const VERSION: u16 = 8;
 const UPGRADE_MESSAGE: &str =
     "Tracr host version mismatch. Finish sessions, close old windows, then retry.";
 const DISCONNECTED: &str = "Terminal host disconnected. Reopen Tracr to reconnect.";
