@@ -640,6 +640,12 @@ keyboard focus.
 
 The coding terminal keeps its size underneath the Git view.
 
+Codex image previews, including PNG files opened in its sidebar, can render
+inside the coding terminal when Tracr runs directly in Ghostty or Kitty. The
+feature requires terminal host protocol 8. If Tracr reports a host version
+mismatch, finish the sessions on the older host and close its windows. Reopen
+Tracr with the new build to start the updated host.
+
 Up to 2,000 lines are kept per terminal. New output
 keeps your reading position; typing or pasting returns to the live screen. An
 indicator appears while viewing older output. CLIs that request mouse reporting

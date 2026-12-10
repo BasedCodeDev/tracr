@@ -22,6 +22,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) mod kitty;
 mod shared;
 pub(crate) mod titles;
 use shared::host_size;
@@ -175,6 +176,7 @@ pub(crate) struct Session {
     pending_mouse_release: Option<Vec<u8>>,
     parser: vt100::Parser,
     queries: vte::Parser,
+    graphics: kitty::Graphics,
     alternate_scroll: bool,
     pid: Option<u32>,
     size: (u16, u16),
@@ -1097,6 +1099,7 @@ impl Manager {
             pending_mouse_release: None,
             parser: vt100::Parser::new(rows, cols, 2000),
             queries: vte::Parser::new(),
+            graphics: Default::default(),
             alternate_scroll: true,
             pid,
             size: (rows, cols),
@@ -1153,6 +1156,7 @@ impl Manager {
                 }
                 for byte in bytes {
                     s.parser.process(&[byte]);
+                    s.graphics.advance(byte, s.parser.screen());
                     if matches!(byte, 0x07 | 0x1b)
                         && let Some(source) = &pty.title_source
                     {
@@ -1192,6 +1196,7 @@ impl Manager {
                         alternate_scroll: s.alternate_scroll,
                         modes: std::mem::take(&mut s.modes),
                         reset: false,
+                        clear_images: false,
                         codex_activity: s.codex_activity,
                     };
                     s.queries.advance(&mut queries, byte);
@@ -1220,6 +1225,9 @@ impl Manager {
                     }
                     if queries.reset {
                         s.reset += 1;
+                        s.graphics.clear();
+                    } else if queries.clear_images {
+                        s.graphics.clear_placements();
                     }
                     if queries.reset
                         || s.selection
@@ -1650,6 +1658,20 @@ impl Manager {
         }
         Ok(Input::Consumed)
     }
+    pub(crate) fn graphics_view(&self) -> Option<kitty::View<'_>> {
+        let session = self.sessions.iter().find(|s| Some(s.id) == self.active)?;
+        let screen = session.parser.screen();
+        let top = session
+            .reader_view(self.area.height)
+            .map_or_else(|| screen.viewport_start(), |(top, _)| top);
+        Some(kitty::View {
+            graphics: &session.graphics,
+            session: session.id,
+            pane: self.area,
+            top,
+        })
+    }
+
     pub fn draw(&mut self, frame: &mut Frame<'_>, area: Rect, focused: bool, framed: bool) -> bool {
         self.draw_with_worktree(frame, area, focused, framed, None, None)
     }
@@ -1932,6 +1954,7 @@ fn encode_key(key: KeyEvent, application: bool) -> Vec<u8> {
 
 struct Queries {
     reset: bool,
+    clear_images: bool,
     modes: crate::terminal_input::Modes,
     alternate_scroll: bool,
     cursor: (u16, u16),
@@ -1966,6 +1989,9 @@ impl vte::Perform for Queries {
             .and_then(|p| p.first())
             .copied()
             .unwrap_or(0);
+        if action == 'J' && first == 2 && intermediates.is_empty() {
+            self.clear_images = true;
+        }
         let reply = match (action, first, intermediates) {
             ('n', 6, []) => format!("\x1b[{};{}R", self.cursor.0 + 1, self.cursor.1 + 1),
             ('n', 5, []) => "\x1b[0n".into(),
@@ -3223,6 +3249,7 @@ time.sleep(60)
         let mut queries = Queries {
             modes: Default::default(),
             reset: false,
+            clear_images: false,
             alternate_scroll: true,
             cursor: (0, 0),
             replies: vec![],
@@ -3266,6 +3293,7 @@ time.sleep(60)
         let mut queries = Queries {
             modes: Default::default(),
             reset: false,
+            clear_images: false,
             alternate_scroll: true,
             cursor: (3, 7),
             replies: vec![],
@@ -3285,6 +3313,7 @@ time.sleep(60)
         let mut queries = Queries {
             modes: Default::default(),
             reset: false,
+            clear_images: false,
             alternate_scroll: true,
             cursor: (0, 0),
             replies: vec![],

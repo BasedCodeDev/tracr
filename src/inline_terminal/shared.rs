@@ -45,6 +45,7 @@ impl Session {
             controller: None,
             parser: vt100::Parser::new(1, 1, 2000),
             queries: vte::Parser::new(),
+            graphics: Default::default(),
             modes: Default::default(),
             focused: None,
             selection: None,
@@ -135,6 +136,9 @@ impl Session {
             self.focused = None;
         }
         self.parser.apply_view(display.screen);
+        if let Some(images) = display.images {
+            self.graphics.apply_snapshot(images);
+        }
         self.modes = display.modes;
         self.alternate_scroll = display.alternate_scroll;
         let screen = self.parser.screen();
@@ -584,6 +588,7 @@ impl Manager {
                 .unwrap_or_default(),
             exits: self.exit_cursor,
             swap_epoch: self.swap_epoch,
+            graphics: !self.preview && kitty::supported(),
         };
         let client = client.clone();
         let reply = client.borrow_mut().call(request);
@@ -883,6 +888,7 @@ impl Manager {
         id: u64,
         known: Option<host::ViewCursor>,
         rows: &[u64],
+        graphics: bool,
     ) -> Option<host::Display> {
         let s = self
             .sessions
@@ -893,12 +899,14 @@ impl Manager {
         if known.is_some_and(|cursor| cursor.revision == s.revision) {
             return None;
         }
+        let graphics_revision = graphics.then_some(s.graphics.revision);
         Some(host::Display {
             cursor: host::ViewCursor {
                 id,
                 revision: s.revision,
                 reset: s.reset,
                 history: screen.history_cursor(),
+                graphics_revision,
             },
             screen: screen.view_delta(
                 known.map(|cursor| cursor.history),
@@ -906,6 +914,11 @@ impl Manager {
             ),
             modes: s.modes.clone(),
             alternate_scroll: s.alternate_scroll,
+            images: graphics_revision
+                .filter(|revision| {
+                    known.and_then(|cursor| cursor.graphics_revision) != Some(*revision)
+                })
+                .map(|_| s.graphics.snapshot()),
         })
     }
 

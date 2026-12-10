@@ -11048,6 +11048,7 @@ pub async fn run_with_browser_settings(
         previous(info);
     }));
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+    let mut terminal_images = crate::inline_terminal::kitty::Window::default();
     input_reader.query_activity_palette(io::stdout());
     terminal_setup.finish("ok", None);
     let mut content_search = crate::search::Search::default();
@@ -11992,6 +11993,15 @@ pub async fn run_with_browser_settings(
                 draw_frame(frame, &browser, &view, &mut hits);
                 animation_deadline = view.activity_animation.finish(frame, std::time::Instant::now());
             })?;
+            if crate::inline_terminal::kitty::supported() {
+                let terminals = view.terminals.borrow();
+                let images = if view.drawer_open || view.checkout_modal().is_some() || view.workflow_modal().is_some() {
+                    None
+                } else {
+                    terminals.graphics_view()
+                };
+                terminal_images.draw(terminal.backend_mut(), Rect::new(0, 0, size.width, size.height), images)?;
+            }
             let _ = window_title.update(&browser, &view);
             let displayed = session_navigation::manager_display(&view);
             if host.borrow().online() {
@@ -12813,6 +12823,7 @@ pub async fn run_with_browser_settings(
     drop(pending);
     discovery.close(&mut browser).await;
     save_folder(&mut browser, last_folder.as_deref(), &mut view);
+    terminal_images.draw(terminal.backend_mut(), Rect::default(), None)?;
     guard.suspend()?;
     if let Some(warning) = browser.state_warning.as_ref() {
         eprintln!("tracr: {}", safe_text(warning));
