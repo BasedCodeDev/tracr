@@ -335,6 +335,7 @@ pub async fn release(
     preview: &r::Preview,
     recovery: bool,
 ) -> Result<ReleaseOutcome, String> {
+    let side_parent = preview.fingerprint["attachedToThreadId"].as_str();
     timeout(
         Duration::from_secs(30),
         release_inner(
@@ -344,13 +345,17 @@ pub async fn release(
                 key: preview.key.clone(),
                 old: preview.old.clone(),
                 recovery_target: recovery.then(|| preview.target.clone()),
-                parent: None,
+                parent: side_parent.map(|parent| ("attachedToThreadId", parent.to_owned())),
                 archived: preview.archived,
                 created_at: preview.created_at,
                 fingerprint: preview.fingerprint.clone(),
                 profile: preview.profile,
             },
-            ReleaseReview::Unreviewed,
+            if side_parent.is_some() {
+                ReleaseReview::Listing
+            } else {
+                ReleaseReview::Unreviewed
+            },
         ),
     )
     .await

@@ -257,9 +257,19 @@ pub(crate) async fn find_listed(
     }
     Ok(None)
 }
+pub(crate) async fn listed_for_move(rpc: &mut Rpc, p: &Preview) -> Result<(Value, bool), String> {
+    let parent = p.fingerprint["attachedToThreadId"].as_str();
+    let (thread, archived) = listed_with_parent(rpc, &p.key.native_id, parent.map(|id| ("attachedToThreadId", id))).await?;
+    if thread["attachedToThreadId"].as_str() != parent {
+        return Err("Session parent changed during relocation.".into());
+    }
+    Ok((thread, archived))
+}
+
 pub(crate) fn matches_thread(thread: &Value, p: &Preview) -> bool {
     thread["id"].as_str() == Some(&p.key.native_id)
         && thread["createdAt"].as_i64() == Some(p.created_at)
+        && thread["attachedToThreadId"] == p.fingerprint["attachedToThreadId"]
 }
 pub(crate) fn fingerprint(thread: &Value) -> Value {
     let mut fields = serde_json::Map::new();
@@ -274,6 +284,9 @@ pub(crate) fn fingerprint(thread: &Value) -> Value {
         "projectId",
     ] {
         fields.insert(name.into(), thread[name].clone());
+    }
+    if let Some(parent) = thread["attachedToThreadId"].as_str() {
+        fields.insert("attachedToThreadId".into(), json!(parent));
     }
     Value::Object(fields)
 }
@@ -367,8 +380,13 @@ pub async fn preview(
     let version = version(binary).await;
     let mut rpc = Rpc::start(binary, &source.home).await.map_err(err)?;
     let result = async {
-        let (thread, archived) = listed(&mut rpc, &session.key.native_id).await?;
         let detail = read(&mut rpc, &session.key.native_id).await?;
+        let parent = detail["attachedToThreadId"].as_str();
+        let (thread, archived) =
+            listed_with_parent(&mut rpc, &session.key.native_id, parent.map(|id| ("attachedToThreadId", id))).await?;
+        if thread["attachedToThreadId"].as_str() != parent {
+            return Err("Session parent changed during discovery.".into());
+        }
         if thread["cwd"].as_str() != old.to_str()
             || detail["cwd"].as_str() != old.to_str()
             || archived != session.archived
@@ -728,7 +746,7 @@ async fn execute_locked(
     let mut touched = false;
     let mut changing = false;
     let result: Result<(), Failure> = async {
-        let (thread, archived) = listed(&mut rpc, &p.key.native_id).await?;
+        let (thread, archived) = listed_for_move(&mut rpc, &p).await?;
         let cwd = thread["cwd"].as_str().ok_or("Missing native directory")?;
         if !matches_thread(&thread, &p)
             || (cwd != p.old.to_string_lossy() && (!recovery || cwd != p.target.to_string_lossy()))
@@ -854,7 +872,7 @@ async fn execute_locked(
         persist(&path, &j)?;
         rpc.close().await;
         rpc = Rpc::start(binary, &source.home).await.map_err(err)?;
-        let (listed, _) = listed(&mut rpc, &p.key.native_id).await?;
+        let (listed, _) = listed_for_move(&mut rpc, &p).await?;
         let detail = read(&mut rpc, &p.key.native_id).await?;
         let resumed = resume(&mut rpc, &p.key.native_id).await?;
         if !matches_thread(&listed, &p)
@@ -900,7 +918,7 @@ async fn execute_locked(
             .await
             .map_err(err);
         restored?;
-        let restored_state = listed(&mut restore, &p.key.native_id).await;
+        let restored_state = listed_for_move(&mut restore, &p).await;
         restore.close().await;
         if !restored_state?.1 {
             return Err("Archive restoration was not verified".into());

@@ -426,37 +426,84 @@ fn validate_paths(
     }
     Ok((dir, dest))
 }
+async fn inventory_page(rpc: &mut Rpc, parent: Option<&str>) -> Result<Vec<(Value, bool)>> {
+    let mut records = Vec::new();
+    for archived in [false, true] {
+        let mut cursor = Value::Null;
+        let mut seen = BTreeSet::new();
+        loop {
+            let mut params = json!({
+                "useStateDbOnly": true, "limit": 100, "archived": archived,
+                "cursor": cursor, "modelProviders": [],
+            });
+            if let Some(parent) = parent {
+                params["attachedToThreadId"] = json!(parent);
+            } else {
+                params["sourceKinds"] = json!([]);
+            }
+            let page = rpc
+                .call("thread/list", params)
+                .await
+                .map_err(|e| e.to_string())?;
+            let threads = page["data"]
+                .as_array()
+                .ok_or("Incomplete session inventory")?;
+            for thread in threads {
+                if thread["attachedToThreadId"].as_str() != parent {
+                    return Err("Codex returned a session outside its parent filter.".into());
+                }
+                records.push((thread.clone(), archived));
+            }
+            cursor = page
+                .get("nextCursor")
+                .ok_or("Incomplete session pagination")?
+                .clone();
+            if cursor.is_null() {
+                break;
+            }
+            if !seen.insert(cursor.to_string()) {
+                return Err("Repeated inventory cursor".into());
+            }
+        }
+    }
+    Ok(records)
+}
+
 async fn inventory(sources: &[Source]) -> Result<BTreeMap<SessionKey, (Value, bool)>> {
     let mut all = BTreeMap::new();
     for source in sources {
         let mut rpc = Rpc::start(&source.binary, &source.home)
             .await
             .map_err(|e| e.to_string())?;
-        let result:Result<()> = async {
-            for archived in [false,true] {
-                let mut cursor=Value::Null;
-                let mut seen=BTreeSet::new();
-                loop {
-                    let page=rpc.call("thread/list",json!({"useStateDbOnly":true,"limit":100,"archived":archived,"cursor":cursor,"modelProviders":[],"sourceKinds":[]})).await.map_err(|e|e.to_string())?;
-                    for thread in page["data"].as_array().ok_or("Incomplete session inventory")? {
-                        let id=thread["id"].as_str().ok_or("Session inventory has no ID")?;
-                        let cwd=thread["cwd"].as_str().ok_or("Session inventory has no folder")?;
-                        if !Path::new(cwd).is_absolute() {return Err("Session inventory has a relative folder".into());}
-                        let key=SessionKey{provider:ProviderId("codex".into()),source_id:source.id.clone(),native_id:id.into()};
-                        if all.insert(key,(thread.clone(),archived)).is_some() {return Err("Duplicate session in inventory".into());}
-                    }
-                    cursor=page.get("nextCursor").ok_or("Incomplete session pagination")?.clone();
-                    if cursor.is_null(){break;}
-                    if !seen.insert(cursor.to_string()){return Err("Repeated inventory cursor".into());}
+        let result: Result<()> = async {
+            let mut records = inventory_page(&mut rpc, None).await?;
+            while let Some((thread, archived)) = records.pop() {
+                let id = thread["id"].as_str().ok_or("Session inventory has no ID")?;
+                let cwd = thread["cwd"]
+                    .as_str()
+                    .ok_or("Session inventory has no folder")?;
+                if !Path::new(cwd).is_absolute() {
+                    return Err("Session inventory has a relative folder".into());
+                }
+                let key = SessionKey {
+                    provider: ProviderId("codex".into()),
+                    source_id: source.id.clone(),
+                    native_id: id.into(),
+                };
+                records.extend(inventory_page(&mut rpc, Some(id)).await?);
+                if all.insert(key, (thread, archived)).is_some() {
+                    return Err("Duplicate session in inventory".into());
                 }
             }
             Ok(())
-        }.await;
+        }
+        .await;
         rpc.close().await;
         result.map_err(|e| format!("{}: {e}", source.home.display()))?;
     }
     Ok(all)
 }
+
 fn affected(thread: &Value, old: &Path) -> bool {
     thread["cwd"]
         .as_str()
@@ -514,7 +561,7 @@ pub async fn preview(
                     );
                 }
                 let detail = r::read(&mut rpc, &key.native_id).await?;
-                if detail["cwd"] != thread["cwd"] {
+                if detail["cwd"] != thread["cwd"] || detail["attachedToThreadId"] != thread["attachedToThreadId"] {
                     return Err("Session changed during discovery.".into());
                 }
                 let profile = r::recorded_profile(&source.config(), &detail).await?;
@@ -817,7 +864,7 @@ async fn execute_inner(
                 )
                 .await
                 .map_err(|error| error.to_string())?;
-                if p.archived && r::listed(&mut rpc, &p.key.native_id).await?.1 {
+                if p.archived && r::listed_for_move(&mut rpc, &p).await?.1 {
                     j.plan.entries[i].archive_touched = true;
                     save(state, &j)?;
                     rpc.call("thread/unarchive", json!({"threadId":p.key.native_id}))
@@ -940,11 +987,12 @@ async fn execute_inner(
                 .map_err(|e| e.to_string())?;
             let verify: Result<()> = async {
                 let current = r::resume(&mut rpc, &p.key.native_id).await?;
-                let (listed, _) = r::listed(&mut rpc, &p.key.native_id).await?;
+                let (listed, _) = r::listed_for_move(&mut rpc, p).await?;
                 let detail = r::read(&mut rpc, &p.key.native_id).await?;
                 if current["cwd"].as_str() != p.target.to_str()
                     || listed["cwd"].as_str() != p.target.to_str()
                     || detail["cwd"].as_str() != p.target.to_str()
+                    || detail["attachedToThreadId"] != p.fingerprint["attachedToThreadId"]
                     || !r::matches_thread(&listed, p)
                 {
                     return Err("Native destination verification failed".into());
@@ -1005,7 +1053,7 @@ async fn execute_inner(
                 rpc.call("thread/archive", json!({"threadId":p.key.native_id}))
                     .await
                     .map_err(|e| e.to_string())?;
-                if !r::listed(rpc, &p.key.native_id).await?.1 {
+                if !r::listed_for_move(rpc, p).await?.1 {
                     return Err("Archive restoration failed".into());
                 }
                 Ok(())
