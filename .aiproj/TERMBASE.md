@@ -4,6 +4,10 @@
 
 The environment Tracr is being developed to provide for working with AI agents on development tasks. Use ADE rather than IDE when describing this environment.
 
+## Session
+
+A session is a coding-agent conversation that Tracr identifies by its provider, source, and provider-native ID. It remains the same session when closed and resumed, opened in another window, or moved to another worktree.
+
 ## Agent project
 
 An initialized project identified by a valid `.aiproj/project` marker. Git identifies the workspace independently of setup, and outside Git the nearest marked directory supplies the project root.

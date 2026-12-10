@@ -5,6 +5,8 @@ import argparse,json,subprocess,sqlite3
 from pathlib import Path
 import probe_codex_relocation as probe
 
+probe.ALLOWED_METHODS = set(probe.ALLOWED_METHODS) | {'thread/fork'}
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--keep-temp', action='store_true', help='Retain full diagnostic scratch instead of cleaning it')
@@ -29,6 +31,11 @@ def main():
             try:
                 server.call('thread/resume',{'threadId':tid})
                 server.call('thread/settings/update',{'threadId':tid,'permissions':':workspace'})
+                attached=None
+                if mode=='paginated':
+                    attached=server.call('thread/fork',{'threadId':tid,'attachToSource':True,
+                        'excludeTurns':True,'cwd':str(sub),'permissions':':workspace'})['thread']
+                    assert attached.get('attachedToThreadId')==tid
                 second=server.call('thread/start',{'cwd':str(sub),'historyMode':mode,'modelProvider':'probe',
                     'model':'probe','approvalPolicy':'never','sandbox':'read-only'})['thread']['id']
                 server.call('thread/inject_items',{'threadId':second,'items':[{'type':'message','role':'user','content':[{'type':'input_text','text':'Nested archived session'}]}]})
@@ -58,7 +65,8 @@ def main():
                 owner=probe.Server(binary,home,fixture['env'])
                 owner.call('thread/resume',{'threadId':tid})
             result=subprocess.run([test,'--ignored','--exact','native_folder_move','--nocapture'],
-                env={**fixture['env'],'TRACR_FOLDER_FIXTURE':str(home),'TRACR_FOLDER_CODEX':binary,'TRACR_FOLDER_SCENARIO':args.scenario},
+                env={**fixture['env'],'TRACR_FOLDER_FIXTURE':str(home),'TRACR_FOLDER_CODEX':binary,
+                     'TRACR_FOLDER_SCENARIO':args.scenario,'TRACR_FOLDER_ATTACHED':str(int(attached is not None))},
                 capture_output=True,text=True,timeout=180)
             (home/'rust.log').write_text(result.stdout+result.stderr)
             assert result.returncode==0,(result.stdout+result.stderr)[-3500:]
@@ -68,6 +76,9 @@ def main():
             try:
                 assert probe.read(server,tid)['cwd']==str(final)
                 assert probe.read(server,second)['cwd']==str(final/'sub')
+                if attached:
+                    side=probe.read(server,attached['id'])
+                    assert side['cwd']==str(final/'sub') and side['attachedToThreadId']==tid
                 assert probe.read(server,other)['cwd']==str(home/'new folder')
                 assert any(t['id']==second for t in probe.inventory(server,True))
                 assert probe.history(server,tid)==fixture['history_before']

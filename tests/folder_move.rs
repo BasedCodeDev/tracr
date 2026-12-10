@@ -225,7 +225,8 @@ async fn native_folder_move() {
     let plan = folder_move::preview(vec![source], root.join("old"), root.join("moved"), &state)
         .await
         .unwrap();
-    assert_eq!(plan.entries.len(), 2);
+    let attached = std::env::var("TRACR_FOLDER_ATTACHED").as_deref() == Ok("1");
+    assert_eq!(plan.entries.len(), 2 + usize::from(attached));
     let scenario = std::env::var("TRACR_FOLDER_SCENARIO").unwrap_or_default();
     if scenario == "locked" {
         let result = execute(plan, &state, false).await;

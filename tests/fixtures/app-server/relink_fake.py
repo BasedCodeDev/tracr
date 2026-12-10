@@ -52,6 +52,7 @@ for line in sys.stdin:
         if method=='initialize':result={}
         elif method=='thread/list':
             included = params.get('archived', False) == state.get('archived', False)
+            included &= params.get('attachedToThreadId') == state.get('attached_to')
             if 'attachedToThreadId' in params:
                 included &= thread.get('attachedToThreadId') == params['attachedToThreadId']
             elif 'parentThreadId' in params:
