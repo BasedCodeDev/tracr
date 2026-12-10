@@ -1,9 +1,9 @@
 //! Opt-in launch timing. Only stage names, timings, counts and source ordinals leave the process.
+use crate::platform::TracrOpenOptions;
 use serde::Serialize;
 use std::{
     fs::{File, OpenOptions},
     io::{self, Write},
-    os::unix::fs::OpenOptionsExt,
     path::Path,
     sync::{
         Arc, Mutex,
@@ -57,7 +57,7 @@ impl Trace {
         let file = OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(0o600)
+            .private()
             .open(path)?;
         Ok(Self {
             state: Some(Arc::new(State {

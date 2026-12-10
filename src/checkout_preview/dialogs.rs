@@ -25,7 +25,7 @@ pub(super) enum Action {
 }
 
 pub(super) enum Dialog {
-    Confirm(Confirmation),
+    Confirm(Box<Confirmation>),
     Edit(Box<Editor>),
     Failure(Failure),
 }
@@ -824,7 +824,7 @@ mod tests {
     fn launch_confirmation_colors_the_branch_on_the_title_row() {
         let temp = tempfile::tempdir().unwrap();
         let recipe = test_checkout(temp.path()).recipe(Scope::Shared, vec!["demo".into()]);
-        let dialog = Dialog::Confirm(Confirmation::new(recipe));
+        let dialog = Dialog::Confirm(Box::new(Confirmation::new(recipe)));
         for (width, branch, shown) in [
             (80, "feature", "feature"),
             (40, "feature/界-long-branch", "feature/…"),

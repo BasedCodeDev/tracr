@@ -1,6 +1,5 @@
 //! Read-only Git worktree discovery. The original session directory defines the project.
 use std::{
-    os::unix::ffi::OsStringExt,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -71,7 +70,7 @@ fn parse(data: &[u8]) -> Result<Vec<Worktree>, String> {
                 return Err("Invalid Git worktree listing.".into());
             }
             current = Some(Worktree {
-                path: PathBuf::from(std::ffi::OsString::from_vec(path.to_vec())),
+                path: crate::git::path_bytes(path),
                 branch: None,
                 main: entries.is_empty(),
                 unavailable: None,
@@ -116,6 +115,7 @@ async fn validated(origin: &Path, target: &Path) -> Result<Worktree, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     #[tokio::test]
     async fn unavailable_git_and_timeout_are_actionable() {
         use std::os::unix::fs::PermissionsExt;

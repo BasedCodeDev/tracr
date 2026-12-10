@@ -1,17 +1,16 @@
 //! Native single-session relinking. Journals contain metadata, never transcript text.
 pub(crate) mod transcript;
 
+use crate::platform::TracrOpenOptions;
 use crate::relocation_profile::{Profile, Settings};
 use crate::{config::SourceConfig, domain::*, providers::codex::Rpc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::{
     fs,
     io::Write,
-    os::{
-        fd::AsRawFd,
-        unix::fs::{OpenOptionsExt, PermissionsExt},
-    },
     path::{Path, PathBuf},
 };
 pub use transcript::TranscriptRelink;
@@ -129,22 +128,21 @@ pub(crate) fn journal_path(state: &Path, key: &SessionKey) -> PathBuf {
 pub(crate) fn persist<T: Serialize>(path: &Path, journal: &T) -> Result<(), String> {
     let parent = path.parent().ok_or("Invalid journal path")?;
     fs::create_dir_all(parent).map_err(err)?;
+    #[cfg(unix)]
     fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).map_err(err)?;
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
     let result = (|| {
         let mut file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(0o600)
+            .private()
             .open(&tmp)
             .map_err(err)?;
         file.write_all(&serde_json::to_vec(journal).map_err(err)?)
             .map_err(err)?;
         file.sync_all().map_err(err)?;
         fs::rename(&tmp, path).map_err(err)?;
-        fs::File::open(parent)
-            .and_then(|f| f.sync_all())
-            .map_err(err)
+        crate::platform::sync_directory(parent).map_err(err)
     })();
     let _ = fs::remove_file(tmp);
     result
@@ -689,12 +687,12 @@ async fn execute_locked(
         .write(true)
         .create(true)
         .truncate(false)
-        .mode(0o600)
+        .private()
         .open(path.with_extension("lock"))
         .map_err(err)?;
     // Advisory lock protects against another tracr process; Codex's native writer lock
     // below protects the actual session across all clients.
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+    if fs2::FileExt::try_lock_exclusive(&lock).is_err() {
         return Err("Another relocation is running for this source".into());
     }
     if !recovery

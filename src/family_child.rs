@@ -1,4 +1,5 @@
 //! Native owner operations for one reviewed, parent-managed conversation.
+use crate::platform::TracrOpenOptions;
 use crate::{
     config::SourceConfig,
     domain::{FolderStatus, RuntimeStatus, SessionSummary, classify_folder},
@@ -15,7 +16,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     fs,
-    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -296,16 +296,11 @@ impl Native {
                 .home
                 .join("thread-writer-locks")
                 .join(format!("{id}.lock"));
-            match fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(lock)
-            {
+            match fs::OpenOptions::new().read(true).no_follow().open(lock) {
                 Ok(file) if file.metadata().is_ok_and(|meta| meta.is_file()) => {
                     // Read-only observation of the native writer lock. Codex acquires its own
                     // exclusive lock when resuming; its ownership check remains authoritative.
-                    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0
-                    {
+                    if fs2::FileExt::try_lock_shared(&file).is_err() {
                         return Err(format!(
                             "Conversation {id} has a writer outside the shared owner."
                         ));

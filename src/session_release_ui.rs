@@ -1422,6 +1422,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn host_closes_a_verified_client_without_signaling_its_shared_daemon() {
         use crate::providers::codex_standalone::{exact_writer, group_writers};

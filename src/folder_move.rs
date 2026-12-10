@@ -1,4 +1,5 @@
 //! Recoverable directory rename plus native Codex session updates.
+use crate::platform::TracrOpenOptions;
 use crate::{
     capture::Store,
     config::SourceConfig,
@@ -9,17 +10,12 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::Write,
-    os::{
-        fd::AsRawFd,
-        unix::{
-            ffi::OsStrExt,
-            fs::{MetadataExt, OpenOptionsExt},
-        },
-    },
     path::{Path, PathBuf},
 };
 use tokio::sync::mpsc::UnboundedSender;
@@ -52,10 +48,8 @@ fn identity(path: &Path) -> Result<Identity> {
             path.display()
         ));
     }
-    Ok(Identity {
-        dev: meta.dev(),
-        ino: meta.ino(),
-    })
+    let (dev, ino) = crate::platform::path_identity(path).map_err(|e| e.to_string())?;
+    Ok(Identity { dev, ino })
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Entry {
@@ -235,9 +229,7 @@ impl LinkedProject {
 
     fn sync_links(root: &Path, git_dir: &Path) -> Result<()> {
         for directory in [root, git_dir] {
-            fs::File::open(directory)
-                .and_then(|file| file.sync_all())
-                .map_err(|e| e.to_string())?;
+            crate::platform::sync_directory(directory).map_err(|e| e.to_string())?;
         }
         Ok(())
     }
@@ -292,9 +284,7 @@ impl Drop for CoordinationLock {
         // A concurrently spawned child can briefly inherit an open file
         // description before exec closes it. Release the flock explicitly,
         // rather than depending on the last inherited descriptor closing.
-        unsafe {
-            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
-        }
+        let _ = fs2::FileExt::unlock(&self.0);
     }
 }
 pub(crate) fn lock(state: &Path) -> Result<CoordinationLock> {
@@ -311,10 +301,10 @@ pub(crate) fn lock_for_family(state: &Path) -> Result<CoordinationLock> {
         .write(true)
         .create(true)
         .truncate(false)
-        .mode(0o600)
+        .private()
         .open(state.join("relocation.lock"))
         .map_err(|e| e.to_string())?;
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+    if fs2::FileExt::try_lock_exclusive(&file).is_err() {
         return Err("Another relocation is running. Wait for it to finish.".into());
     }
     Ok(CoordinationLock(file))
@@ -644,6 +634,29 @@ fn renamed(plan: &Plan) -> Result<bool> {
     }
     Err("Folder identities conflict with the journal. Neither directory was changed; inspect the source and destination before recovery.".into())
 }
+#[cfg(windows)]
+fn rename_noreplace(old: &Path, target: &Path) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+    let wide = |p: &Path| {
+        p.as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect::<Vec<_>>()
+    };
+    if unsafe {
+        MoveFileExW(
+            wide(old).as_ptr(),
+            wide(target).as_ptr(),
+            MOVEFILE_WRITE_THROUGH,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    Ok(())
+}
+#[cfg(unix)]
 fn rename_noreplace(old: &Path, target: &Path) -> Result<()> {
     let a = std::ffi::CString::new(old.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
     let b = std::ffi::CString::new(target.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
@@ -666,9 +679,7 @@ fn rename_noreplace(old: &Path, target: &Path) -> Result<()> {
         ));
     }
     for parent in [old.parent(), target.parent()].into_iter().flatten() {
-        fs::File::open(parent)
-            .and_then(|f| f.sync_all())
-            .map_err(|e| e.to_string())?;
+        crate::platform::sync_directory(parent).map_err(|e| e.to_string())?;
     }
     Ok(())
 }
