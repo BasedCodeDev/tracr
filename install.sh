@@ -10,7 +10,7 @@ main() {
     case "$data_dir" in /*) ;; *) fail 'XDG_DATA_HOME must be an absolute path' ;; esac
     printf '%s\n' "$version" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || fail 'TRACR_VERSION must look like v0.8.0'
     [ "$#" -eq 0 ] || fail 'Use TRACR_VERSION and TRACR_INSTALL_DIR to configure installation; no arguments are accepted'
-    [ "$(uname -s)" = Linux ] || fail 'tracr currently supports Linux only; macOS and Windows are planned'
+    [ "$(uname -s)" = Linux ] || fail 'install.sh requires Linux; use the PowerShell command in the README on Windows'
     case "$(uname -m)" in
         x86_64|amd64) asset=tracr-linux-x86_64 ;;
         aarch64|arm64) asset=tracr-linux-aarch64 ;;

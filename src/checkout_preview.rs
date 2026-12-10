@@ -404,7 +404,7 @@ impl Controller {
                             } else {
                                 self.state = Some(State::Dialog(
                                     owner,
-                                    Dialog::Confirm(Confirmation::new(recipe)),
+                                    Dialog::Confirm(Box::new(Confirmation::new(recipe))),
                                 ));
                             }
                         } else {

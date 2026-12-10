@@ -5,6 +5,7 @@ pub mod app;
 mod completion;
 pub mod config;
 pub mod domain;
+mod platform;
 pub mod providers;
 
 pub mod browser;
@@ -14,6 +15,7 @@ mod scrollbar;
 pub mod startup_trace;
 pub mod tui;
 
+#[cfg_attr(windows, path = "resume_windows.rs")]
 pub mod resume;
 
 pub mod state;

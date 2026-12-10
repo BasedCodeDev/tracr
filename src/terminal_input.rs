@@ -4,9 +4,11 @@ use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers, MouseButton, MouseEvent,
     MouseEventKind,
 };
+#[cfg(unix)]
+use std::io::Read;
 use std::{
     collections::VecDeque,
-    io::{self, Read},
+    io,
     time::{Duration, Instant},
 };
 
@@ -234,6 +236,7 @@ impl Decoder {
         self.ambiguity_expired = false;
         self.decode(false);
     }
+    #[cfg(any(unix, test))]
     fn ambiguity_deadline(&mut self, now: Instant) -> Option<Instant> {
         let deadline = self.since? + Duration::from_millis(25);
         if now < deadline {
@@ -617,6 +620,7 @@ pub struct Reader {
     navigation_release: Option<KeyCode>,
 }
 impl Reader {
+    #[cfg(unix)]
     pub(crate) fn query_activity_palette(&mut self, mut out: impl io::Write) {
         let truecolor = std::env::var("COLORTERM")
             .is_ok_and(|value| matches!(value.as_str(), "truecolor" | "24bit"))
@@ -701,6 +705,36 @@ impl Reader {
         self.poll_with_display(timeout, None, true)
     }
 
+    #[cfg(windows)]
+    pub(crate) fn poll_with_display(
+        &mut self,
+        timeout: Duration,
+        display: Option<usize>,
+        read_input: bool,
+    ) -> io::Result<bool> {
+        // Console input and a Winsock socket cannot share poll(2). Bound the wait
+        // while a host is connected so display updates are served even when idle.
+        let timeout = if display.is_some() {
+            timeout.min(Duration::from_millis(20))
+        } else {
+            timeout
+        };
+        if !read_input {
+            std::thread::sleep(timeout);
+            return Ok(false);
+        }
+        if self.decoder.ready.is_empty() && crossterm::event::poll(timeout)? {
+            let event = crossterm::event::read()?;
+            let key = match event {
+                Event::Key(key) => Some(Key::from_event(key)),
+                _ => None,
+            };
+            self.decoder.ready.push_back(Input { event, key });
+        }
+        Ok(!self.decoder.ready.is_empty())
+    }
+
+    #[cfg(unix)]
     pub(crate) fn poll_with_display(
         &mut self,
         timeout: Duration,

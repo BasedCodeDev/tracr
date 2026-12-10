@@ -678,6 +678,7 @@ fn visit(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     #[test]
     fn tree_reveals_typed_paths_keeps_partial_input_and_handles_cycles() {
         let root = tempfile::tempdir().unwrap();
@@ -820,6 +821,7 @@ mod tests {
         );
         assert!(!picker.expanded.contains(root.path()));
     }
+    #[cfg(unix)]
     #[test]
     fn non_utf8_selection_cannot_confirm_a_lossy_destination() {
         use std::os::unix::ffi::OsStringExt;

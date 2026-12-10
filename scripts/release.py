@@ -1,4 +1,4 @@
-"""Build, inspect and assemble Linux release assets. Never publishes or changes Git."""
+"""Build, inspect and assemble native release assets. Never publishes or changes Git."""
 import argparse
 import hashlib
 from html.parser import HTMLParser
@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 TARGETS = {
     'x86_64-unknown-linux-musl': ('tracr-linux-x86_64', 'Advanced Micro Devices X86-64'),
     'aarch64-unknown-linux-musl': ('tracr-linux-aarch64', 'AArch64'),
+    'x86_64-pc-windows-msvc': ('tracr-windows-x86_64.exe', 'AMD64'),
 }
 COMMON = ('LICENSE', 'THIRD_PARTY_NOTICES.txt')
 
@@ -25,7 +26,7 @@ def run(command, **kwargs):
 
 
 def version():
-    return tomllib.loads((ROOT/'Cargo.toml').read_text())['package']['version']
+    return tomllib.loads((ROOT/'Cargo.toml').read_text(encoding='utf-8'))['package']['version']
 
 
 def validate_tag(tag):
@@ -34,7 +35,7 @@ def validate_tag(tag):
 
 
 def toolchain():
-    pinned = tomllib.loads((ROOT/'rust-toolchain.toml').read_text())['toolchain']['channel']
+    pinned = tomllib.loads((ROOT/'rust-toolchain.toml').read_text(encoding='utf-8'))['toolchain']['channel']
     chosen = os.environ.get('TRACR_TOOLCHAIN', pinned)
     rustup = shutil.which('rustup') or str(Path(os.environ.get('CARGO_HOME', str(Path.home()/'.cargo')))/'bin/rustup')
     actual = run([rustup, 'run', chosen, 'rustc', '--version']).split()[1]
@@ -48,13 +49,22 @@ def verify_binary(binary, target, expected_version):
         raise ValueError(f'unsupported target: {target}')
     if not binary.is_file() or not os.access(binary, os.X_OK):
         raise ValueError(f'missing or non-executable binary: {binary}')
-    header = run(['readelf', '-h', str(binary)])
-    if not re.search(r'Machine:\s*' + re.escape(TARGETS[target][1]) + r'\s*$', header, re.M):
-        raise ValueError('binary architecture does not match target')
-    program = run(['readelf', '-l', str(binary)])
-    dynamic = run(['readelf', '-d', str(binary)])
-    if re.search(r'\bINTERP\b', program) or '(NEEDED)' in dynamic:
-        raise ValueError('release binary must be statically linked')
+    if target.endswith('windows-msvc'):
+        with binary.open('rb') as stream:
+            if stream.read(2) != b'MZ':
+                raise ValueError('expected a Windows PE binary')
+            stream.seek(0x3c)
+            stream.seek(int.from_bytes(stream.read(4), 'little'))
+            if stream.read(6) != b'PE\x00\x00\x64\x86':
+                raise ValueError('binary architecture does not match target')
+    else:
+        header = run(['readelf', '-h', str(binary)])
+        if not re.search(r'Machine:\s*' + re.escape(TARGETS[target][1]) + r'\s*$', header, re.M):
+            raise ValueError('binary architecture does not match target')
+        program = run(['readelf', '-l', str(binary)])
+        dynamic = run(['readelf', '-d', str(binary)])
+        if re.search(r'\bINTERP\b', program) or '(NEEDED)' in dynamic:
+            raise ValueError('release binary must be statically linked')
     actual = run([str(binary.resolve()), '--version']).strip()
     if actual != 'tracr ' + expected_version:
         raise ValueError(f'binary version mismatch: {actual}')
@@ -78,16 +88,16 @@ def notices(metadata):
             raise ValueError(f'no license text found for {package["name"]}; review before release')
         sections.append(f'\n=== {package["name"]} {package["version"]} ({package.get("license") or "see license file"}) ===\n')
         for file in sorted(files):
-            sections.extend([f'\n--- {file.relative_to(folder)} ---\n', file.read_text()])
+            sections.extend([f'\n--- {file.relative_to(folder)} ---\n', file.read_text(encoding='utf-8')])
     return '\n'.join(sections)
 
 
-def runtime_notices(cargo):
+def runtime_notices(cargo, target):
     sysroot = Path(run(cargo[:-1] + ['rustc', '--print', 'sysroot']).strip())
     docs = sysroot/'share/doc/rust'
     copyright_file = docs/'COPYRIGHT-library.html'
     musl_copyright = Path('/usr/share/doc/musl/copyright')
-    if not copyright_file.is_file() or not musl_copyright.is_file():
+    if not copyright_file.is_file() or ('musl' in target and not musl_copyright.is_file()):
         raise ValueError('runtime license texts missing; install rust-docs and Ubuntu musl-tools/musl')
     class Text(HTMLParser):
         def __init__(self):
@@ -96,9 +106,11 @@ def runtime_notices(cargo):
         def handle_data(self, data):
             self.parts.append(data)
     parser = Text()
-    parser.feed(copyright_file.read_text())
-    return ('\n=== Rust standard library notices ===\n' + ''.join(parser.parts)
-            + '\n=== musl distribution copyright ===\n' + musl_copyright.read_text())
+    parser.feed(copyright_file.read_text(encoding='utf-8'))
+    text = '\n=== Rust standard library notices ===\n' + ''.join(parser.parts)
+    if 'musl' in target:
+        text += '\n=== musl distribution copyright ===\n' + musl_copyright.read_text(encoding='utf-8')
+    return text
 
 
 def checksums(folder, names):
@@ -107,7 +119,7 @@ def checksums(folder, names):
 
 def verify_checksums(folder, names):
     expected = checksums(folder, names)
-    if (folder/'SHA256SUMS').read_text() != expected:
+    if (folder/'SHA256SUMS').read_text(encoding='utf-8') != expected:
         raise ValueError('checksum mismatch or unexpected checksum inventory')
 
 
@@ -117,6 +129,8 @@ def smoke(binary):
     if not result['complete'] or not result['sessions']:
         raise ValueError('release fixture inventory failed')
     run([str(binary), '--help'])
+    if sys.platform == 'win32':
+        return  # Windows ConPTY is exercised by the native integration test below.
     for helper in ('terminal_check', 'folder_check', 'resume_check', 'edge_check', 'browse_check', 'folder_move_check', 'release_check', 'git_lifecycle_check', 'git_watch_check', 'idle_check', 'inline_check', 'scroll_check', 'focus_check', 'stash_history_check', 'worktree_create_check', 'drawer_check', 'worktree_discard_check', 'terminal_share_check', 'working_changes_check', 'activity_check', 'session_release_check', 'family_release_check', 'hosted_move_check'):
         command = [sys.executable, str(ROOT/f'tests/fixtures/app-server/{helper}.py'), str(binary)]
         if helper == 'terminal_check':
@@ -131,21 +145,22 @@ def build(args):
     cargo = toolchain()
     locked = ['--locked'] + (['--offline'] if args.offline else [])
     subprocess.run(cargo + ['build', '--release', '--target', args.target, '--target-dir', str(ROOT/'target'), *locked], cwd=ROOT, check=True)
-    binary = ROOT/'target'/args.target/'release/tracr'
+    binary = ROOT/'target'/args.target/'release'/('tracr.exe' if 'windows' in args.target else 'tracr')
     verify_binary(binary, args.target, version())
     smoke(binary)
+    tests = ['--test', 'windows_native'] if 'windows' in args.target else ['--test', 'worktree_report', '--test', 'move_session']
     subprocess.run(cargo + ['test', '--release', '--target', args.target, '--target-dir', str(ROOT/'target'),
-                           '--test', 'worktree_report', '--test', 'move_session', *locked], cwd=ROOT, check=True)
+                           *tests, *locked], cwd=ROOT, check=True)
     metadata = json.loads(run(cargo + ['metadata', '--format-version', '1', '--filter-platform', args.target, *locked], cwd=ROOT))
-    text = notices(metadata) + runtime_notices(cargo)
+    text = notices(metadata) + runtime_notices(cargo, args.target)
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent) as temp:
         stage = Path(temp)/'assets'
         stage.mkdir()
         name = TARGETS[args.target][0]
         shutil.copy2(binary, stage/name)
-        shutil.copy2(ROOT/'LICENSE', stage/'LICENSE')
-        (stage/'THIRD_PARTY_NOTICES.txt').write_text(text)
+        (stage/'LICENSE').write_bytes((ROOT/'LICENSE').read_bytes().replace(b'\r\n', b'\n'))
+        (stage/'THIRD_PARTY_NOTICES.txt').write_text(text, encoding='utf-8')
         (stage/'SHA256SUMS').write_text(checksums(stage, (name, *COMMON)))
         stage.rename(output)
     print(f'Verified release assets: {output}')
@@ -159,7 +174,7 @@ def assemble(args):
     inputs = [args.input/TARGETS[target][0] for target in TARGETS]
     for folder, (name, _) in zip(inputs, TARGETS.values()):
         verify_checksums(folder, (name, *COMMON))
-    if (inputs[0]/'LICENSE').read_bytes() != (inputs[1]/'LICENSE').read_bytes():
+    if len({(folder/'LICENSE').read_bytes() for folder in inputs}) != 1:
         raise ValueError('target license files differ')
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent) as temp:
@@ -169,7 +184,7 @@ def assemble(args):
         shutil.copy2(inputs[0]/'LICENSE', stage/'LICENSE')
         # Target-specific graphs can differ; retain both complete notice sets.
         (stage/'THIRD_PARTY_NOTICES.txt').write_text('\n'.join(
-            f'=== {folder.name} ===\n' + (folder/'THIRD_PARTY_NOTICES.txt').read_text() for folder in inputs))
+            f'=== {folder.name} ===\n' + (folder/'THIRD_PARTY_NOTICES.txt').read_text(encoding='utf-8') for folder in inputs))
         (stage/'SHA256SUMS').write_text(checksums(stage, (*[v[0] for v in TARGETS.values()], *COMMON)))
         stage.rename(output)
 
@@ -181,7 +196,7 @@ def verify_download(args):
     # GitHub artifact transport does not preserve executable permissions.
     # Install into a disposable directory without touching the user's PATH.
     with tempfile.TemporaryDirectory(prefix='tracr-install-check-') as temp:
-        installed = Path(temp)/'tracr'
+        installed = Path(temp)/('tracr.exe' if 'windows' in args.target else 'tracr')
         shutil.copyfile(args.input/name, installed)
         installed.chmod(0o755)
         verify_binary(installed, args.target, version())

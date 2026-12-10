@@ -293,14 +293,13 @@ pub(crate) async fn ignored_paths(
     paths: &[PathBuf],
     no_index: bool,
 ) -> Result<std::collections::BTreeSet<PathBuf>, String> {
-    use std::os::unix::ffi::OsStrExt;
     if paths.is_empty() {
         return Ok(Default::default());
     }
     let mut input = Vec::new();
     for path in paths {
         input.extend_from_slice(b"./");
-        input.extend_from_slice(path.as_os_str().as_bytes());
+        input.extend_from_slice(path.as_os_str().as_encoded_bytes());
         input.push(0);
     }
     let mut args = vec!["check-ignore", "-z", "--stdin"];
@@ -434,8 +433,15 @@ fn checked_output(output: std::process::Output, no_index: bool) -> Result<Vec<u8
 }
 
 pub(crate) fn path_bytes(bytes: &[u8]) -> PathBuf {
-    use std::os::unix::ffi::OsStringExt;
-    std::ffi::OsString::from_vec(bytes.to_vec()).into()
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        std::ffi::OsString::from_vec(bytes.to_vec()).into()
+    }
+    #[cfg(windows)]
+    {
+        PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
+    }
 }
 fn output_path(mut bytes: Vec<u8>) -> PathBuf {
     if bytes.last() == Some(&b'\n') {

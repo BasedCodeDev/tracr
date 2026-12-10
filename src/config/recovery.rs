@@ -3,7 +3,6 @@ use crate::tui::bindings::Bindings;
 use std::{
     fs,
     io::{self, Write},
-    os::fd::AsRawFd,
 };
 use tempfile::{Builder, NamedTempFile};
 
@@ -26,11 +25,9 @@ fn parse(path: &Path, bytes: &[u8]) -> Result<(FileConfig, Bindings), String> {
 // None means another writer changed the config. Load the new version.
 fn reset(path: &Path, target: &Path, bytes: &[u8]) -> io::Result<Option<PathBuf>> {
     let parent = target.parent().expect("regular file has a parent");
-    let directory = fs::File::open(parent)?;
+    let directory = crate::platform::directory_lock(parent)?;
     // Coordinate with preview and keybinding saves, which lock the same directory.
-    if unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
+    fs2::FileExt::lock_exclusive(&directory)?;
     let unchanged = || -> io::Result<bool> {
         Ok(fs::canonicalize(path)? == target && fs::read(target)? == bytes)
     };
@@ -51,7 +48,7 @@ fn reset(path: &Path, target: &Path, bytes: &[u8]) -> io::Result<Option<PathBuf>
         return Ok(None);
     }
     let (_, saved) = backup.keep()?;
-    fs::File::open(saved.parent().unwrap())?.sync_all()?;
+    crate::platform::sync_directory(saved.parent().unwrap())?;
     replacement.persist(target).map_err(|e| {
         io::Error::other(format!(
             "Backup saved to {}. Reset failed: {}",
@@ -124,6 +121,7 @@ pub fn resolve_browser(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     fn setup() -> (tempfile::TempDir, Environment, PathBuf) {
@@ -141,6 +139,7 @@ mod tests {
         (dir, env, path)
     }
 
+    #[cfg(unix)]
     #[test]
     fn invalid_contents_reset_once_and_preserve_original() {
         for bytes in [
@@ -185,6 +184,7 @@ mod tests {
         assert_eq!(fs::read_to_string(path).unwrap(), "keybindings = {}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn unwritable_config_directory_allows_in_memory_defaults() {
         let (_dir, env, path) = setup();

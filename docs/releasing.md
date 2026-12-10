@@ -55,6 +55,18 @@ CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc \
   ./scripts/release.sh build --target x86_64-unknown-linux-musl --output dist/x86_64
 ```
 
+On x64 Windows with Visual Studio C++ Build Tools, build and test the Windows bundle in PowerShell:
+
+```powershell
+rustup component add rust-docs
+python -X utf8 scripts/release.py build --target x86_64-pc-windows-msvc --output target/windows-release
+.\install.ps1 -ReleaseDirectory .\target\windows-release
+```
+
+The Windows job verifies the PE architecture, version, fixture inventory, ConPTY launch and installer before assembly.
+Update each installer's preview pin when the corresponding asset is available. Linux currently selects v0.8.0.
+The first Windows preview targets v0.8.1.
+
 For ARM64 substitute `aarch64-unknown-linux-musl` and
 `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER`. Use a fresh output directory;
 existing outputs are not overwritten. `--offline` forbids dependency fetching.
@@ -62,27 +74,21 @@ existing outputs are not overwritten. `--offline` forbids dependency fetching.
 version exactly matches the pin. Release packaging never chooses a different
 Rust version as a fallback.
 
-Packaging validates architecture, static linkage, version, fixture inventory and
-all five PTY checks. It includes verbatim dependency license texts from the
+Packaging validates architecture, version, fixture inventory and native terminal behavior. Linux binaries also undergo static linkage checks. It includes verbatim dependency license texts from the
 resolved Cargo graph (a superset including test dependencies). Missing license
 texts fail packaging and require review. Rust standard-library and Ubuntu musl
 copyright notices are also included; local packaging expects their installed
 documentation, as provided by the CI prerequisite steps. Target artifacts contain their own
-checksums; assembly verifies both before producing the combined SHA256SUMS.
+checksums. Assembly verifies every target before producing the combined SHA256SUMS.
 
 ## Draft workflow
 
-1. Update Cargo version, the default preview version in `install.sh`, and release
-   notes together; keep Cargo.lock committed. The installer downloads an explicit
-   version so GitHub prereleases work without a latest-stable API dependency.
-   Its default version is checked by the Python test suite. After the first public
-   release, remove the README notice that binary installation is not yet available.
-2. Run `./scripts/check.sh` and build/test both native musl artifacts. CI performs
-   these checks on Ubuntu 24.04 x86_64 and ARM64, with exact pinned Rust.
+1. Update the Cargo version, lockfile and release notes. Each installer pins a specific preview tag. Advance a platform's default when its verified assets are available.
+2. Build and test the Linux x86_64 and ARM64 musl binaries and the Windows x64 MSVC binary on their native runners.
 3. Commit the release changes, create an annotated `v0.1.0` tag for the first
    preview, and push that tag. The workflow also accepts manual dispatch with an
    existing version tag; it resolves the tag to a commit before building.
-4. The workflow creates or refreshes a draft prerelease after both builds pass.
+4. The workflow creates or refreshes a draft prerelease after all builds pass.
    A version mismatch, failed check, missing artifact, checksum mismatch, or
    existing published release blocks the job. Reruns replace assets only in drafts.
 5. Download assets with `gh release download v0.1.0 --repo BasedCodeDev/tracr

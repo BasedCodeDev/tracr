@@ -2,6 +2,7 @@
 use std::{process::Stdio, time::Duration};
 use tokio::{io::AsyncWriteExt, process::Command};
 
+#[cfg(unix)]
 fn backend(wayland: bool, x11: bool) -> Result<(&'static str, &'static [&'static str]), String> {
     if wayland {
         Ok(("wl-copy", &["--type", "text/plain;charset=utf-8"]))
@@ -12,10 +13,19 @@ fn backend(wayland: bool, x11: bool) -> Result<(&'static str, &'static [&'static
     }
 }
 
+#[cfg(unix)]
 pub async fn copy(text: String) -> Result<(), String> {
     let present = |name| std::env::var_os(name).is_some_and(|v| !v.is_empty());
     let (program, args) = backend(present("WAYLAND_DISPLAY"), present("DISPLAY"))?;
     run(program, args, &text, Duration::from_secs(3)).await
+}
+
+#[cfg(windows)]
+pub async fn copy(text: String) -> Result<(), String> {
+    // PowerShell reads UTF-8 explicitly, preserving Unicode and exact newlines.
+    run("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command",
+        "[Console]::InputEncoding = [Text.UTF8Encoding]::new($false); Set-Clipboard -Value ([Console]::In.ReadToEnd())"],
+        &text, Duration::from_secs(5)).await
 }
 
 async fn run(program: &str, args: &[&str], text: &str, timeout: Duration) -> Result<(), String> {
@@ -60,6 +70,7 @@ async fn run(program: &str, args: &[&str], text: &str, timeout: Duration) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     #[test]
     fn selects_native_desktop_backend() {
         assert_eq!(backend(true, true).unwrap().0, "wl-copy");
