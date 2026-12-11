@@ -3,9 +3,10 @@ use super::{Cursor, ProviderError, SessionPage, SessionProvider};
 use crate::{config::SourceConfig, domain::*};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+#[cfg(unix)]
+use std::os::{fd::AsRawFd, unix::net::UnixStream};
 use std::{
     collections::{BTreeSet, VecDeque},
-    os::{fd::AsRawFd, unix::net::UnixStream},
     path::Path,
     process::Stdio,
     sync::{Arc, Mutex as StdMutex},
@@ -1038,6 +1039,16 @@ fn daemon_ready(home: &Path) -> bool {
     daemon_pid(home).is_some()
 }
 
+#[cfg(windows)]
+pub(crate) fn daemon_pid(home: &Path) -> Option<u32> {
+    let socket = home
+        .join("app-server-control")
+        .join("app-server-control.sock");
+    let stream = uds_windows::UnixStream::connect(socket).ok()?;
+    crate::platform::windows::verify_peer(&stream).ok()
+}
+
+#[cfg(unix)]
 pub(crate) fn daemon_pid(home: &Path) -> Option<u32> {
     let directory = std::fs::File::open(home.join("app-server-control")).ok()?;
     let stream = UnixStream::connect(format!(

@@ -2,7 +2,11 @@
 
 ## Agentic development environment (ADE)
 
-The environment Tracr is being developed to provide for working with AI agents on development tasks. Use ADE rather than IDE when describing this environment.
+Tracr’s terminal workspace for working with coding agents. It provides project, Git checkout, session, preview, and review context around the coding-agent harness.
+
+## Coding-agent harness
+
+The tool that runs a coding agent’s conversation and actions. Codex is the first harness Tracr supports.
 
 ## Session
 

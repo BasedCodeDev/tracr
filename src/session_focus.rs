@@ -42,6 +42,7 @@ pub enum FocusError {
     #[error("this terminal environment cannot be focused")]
     Unsupported,
     #[error("the terminal destination is ambiguous")]
+    #[cfg_attr(windows, allow(dead_code))]
     Ambiguous,
     #[error("the terminal destination is no longer available")]
     Stale,

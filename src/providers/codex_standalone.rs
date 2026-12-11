@@ -1,24 +1,33 @@
 //! Read activity from live local Codex writers outside the shared app server.
+#[cfg(unix)]
+use crate::domain::ProviderId;
+use crate::platform::TracrOpenOptions;
 use crate::{
     config::SourceConfig,
-    domain::{ProviderId, RuntimeStatus, SessionKey},
+    domain::{RuntimeStatus, SessionKey},
 };
 use serde_json::Value;
+#[cfg(unix)]
+use std::os::{
+    fd::AsRawFd,
+    fd::{FromRawFd, OwnedFd},
+    unix::fs::MetadataExt,
+};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
-    ffi::CString,
-    fs::{self, OpenOptions},
+    collections::{BTreeMap, BTreeSet},
+    fs::OpenOptions,
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
-    os::{
-        fd::AsRawFd,
-        fd::{FromRawFd, OwnedFd},
-        unix::fs::{MetadataExt, OpenOptionsExt},
-    },
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+#[cfg(unix)]
+use std::{ffi::CString, fs};
+
+#[cfg(any(unix, test))]
+use std::collections::HashSet;
 
 const READ_LIMIT: u64 = 1024 * 1024;
+#[cfg(any(unix, test))]
 const MAX_REQUEST_ID: usize = 256;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -27,6 +36,7 @@ pub(crate) struct Observation {
     pub request_id: Option<String>,
 }
 
+#[cfg(any(unix, test))]
 impl Observation {
     fn status(status: RuntimeStatus) -> Self {
         Self {
@@ -46,6 +56,7 @@ pub(crate) struct Writer {
     inode: u64,
 }
 
+#[cfg(unix)]
 impl Writer {
     fn parse(line: &str) -> Option<Self> {
         let mut fields = line.split_whitespace();
@@ -64,6 +75,7 @@ impl Writer {
     }
 }
 
+#[cfg(unix)]
 fn writers() -> std::io::Result<HashSet<Writer>> {
     Ok(fs::read_to_string("/proc/locks")?
         .lines()
@@ -80,6 +92,7 @@ pub(crate) struct Process {
     started: u64,
 }
 
+#[cfg(unix)]
 fn process(pid: u32) -> std::io::Result<Process> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
     let fields: Vec<_> = stat
@@ -104,6 +117,7 @@ fn process(pid: u32) -> std::io::Result<Process> {
     })
 }
 
+#[cfg(unix)]
 fn has_lock(fd: &fs::DirEntry, lock: Writer) -> std::io::Result<bool> {
     let info = fs::read_to_string(
         PathBuf::from(format!("/proc/{}/fdinfo", lock.pid)).join(fd.file_name()),
@@ -123,11 +137,7 @@ pub(crate) fn exact_writer(home: &Path, id: &str) -> Result<Option<Process>, Str
         return Err("Invalid conversation writer identity.".into());
     }
     let path = home.join("thread-writer-locks").join(format!("{id}.lock"));
-    let file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&path)
-    {
+    let file = match OpenOptions::new().read(true).no_follow().open(&path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.to_string()),
@@ -136,33 +146,43 @@ pub(crate) fn exact_writer(home: &Path, id: &str) -> Result<Option<Process>, Str
     if !metadata.is_file() {
         return Err("Unexpected conversation writer lock file.".into());
     }
-    // The shared probe is nonblocking and never creates or truncates the native lock.
-    // SAFETY: the file descriptor remains open until this function returns.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
-        return Ok(None);
+    #[cfg(windows)]
+    {
+        fs2::FileExt::try_lock_shared(&file).map_err(|error| {
+            format!("Cannot verify the owner of the conversation writer: {error}")
+        })?;
+        Ok(None)
     }
-    let error = std::io::Error::last_os_error();
-    if error.kind() != std::io::ErrorKind::WouldBlock {
-        return Err(error.to_string());
-    }
-    // Btrfs reports a subvolume device in stat and a superblock device in
-    // /proc/locks. Match the kernel record to fdinfo and stat the two files.
-    for lock in writers().map_err(|e| e.to_string())? {
-        if lock.inode != metadata.ino() {
-            continue;
+    #[cfg(unix)]
+    {
+        // The shared probe is nonblocking and never creates or truncates the native lock.
+        // SAFETY: the file descriptor remains open until this function returns.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
+            return Ok(None);
         }
-        let fds = fs::read_dir(format!("/proc/{}/fd", lock.pid)).map_err(|e| e.to_string())?;
-        for fd in fds {
-            let fd = fd.map_err(|e| e.to_string())?;
-            if fs::metadata(fd.path())
-                .is_ok_and(|m| (m.dev(), m.ino()) == (metadata.dev(), metadata.ino()))
-                && has_lock(&fd, lock).map_err(|e| e.to_string())?
-            {
-                return process(lock.pid).map(Some).map_err(|e| e.to_string());
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::WouldBlock {
+            return Err(error.to_string());
+        }
+        // Btrfs reports a subvolume device in stat and a superblock device in
+        // /proc/locks. Match the kernel record to fdinfo and stat the two files.
+        for lock in writers().map_err(|e| e.to_string())? {
+            if lock.inode != metadata.ino() {
+                continue;
+            }
+            let fds = fs::read_dir(format!("/proc/{}/fd", lock.pid)).map_err(|e| e.to_string())?;
+            for fd in fds {
+                let fd = fd.map_err(|e| e.to_string())?;
+                if fs::metadata(fd.path())
+                    .is_ok_and(|m| (m.dev(), m.ino()) == (metadata.dev(), metadata.ino()))
+                    && has_lock(&fd, lock).map_err(|e| e.to_string())?
+                {
+                    return process(lock.pid).map(Some).map_err(|e| e.to_string());
+                }
             }
         }
+        Err("Could not identify the process holding the conversation writer.".into())
     }
-    Err("Could not identify the process holding the conversation writer.".into())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -171,6 +191,7 @@ pub(crate) struct GroupWriters {
     pub conversations: BTreeMap<String, (Writer, Process, bool)>,
 }
 
+#[cfg(unix)]
 fn guardian_rollout(paths: &[PathBuf], id: &str) -> bool {
     paths.iter().any(|p| {
         let Some(mut reader) = fs::File::open(p)
@@ -189,6 +210,7 @@ fn guardian_rollout(paths: &[PathBuf], id: &str) -> bool {
     })
 }
 
+#[cfg(unix)]
 pub(crate) fn group_writers(home: &Path, pid: u32) -> Result<GroupWriters, String> {
     let home = home.canonicalize().map_err(|e| e.to_string())?;
     let leader = process(pid).map_err(|e| e.to_string())?;
@@ -279,6 +301,7 @@ pub(crate) fn legacy_group(
     Ok(Some(group))
 }
 
+#[cfg(unix)]
 pub(crate) fn stop_legacy_writer(
     home: &Path,
     id: &str,
@@ -313,6 +336,7 @@ pub(crate) fn stop_legacy_writer(
     Ok(())
 }
 
+#[cfg(unix)]
 pub(crate) fn snapshot(source: &SourceConfig) -> BTreeMap<SessionKey, Observation> {
     let Ok(locks) = source.home.join("thread-writer-locks").canonicalize() else {
         return BTreeMap::new();
@@ -397,6 +421,32 @@ pub(crate) fn snapshot(source: &SourceConfig) -> BTreeMap<SessionKey, Observatio
         .collect()
 }
 
+// Linux attributes standalone writers to a process via /proc. Without that evidence
+// Windows can report app-server and hosted activity, but must not signal a guessed PID.
+#[cfg(windows)]
+pub(crate) fn snapshot(_: &SourceConfig) -> BTreeMap<SessionKey, Observation> {
+    BTreeMap::new()
+}
+#[cfg(windows)]
+pub(crate) fn group_writers(_: &Path, _: u32) -> Result<GroupWriters, String> {
+    Err("Standalone process ownership cannot be verified on Windows.".into())
+}
+#[cfg(windows)]
+pub(crate) fn stop_legacy_writer(
+    _: &Path,
+    _: &str,
+    _: u32,
+    _: &GroupWriters,
+) -> Result<(), String> {
+    Err("Close the standalone Codex session in its original window.".into())
+}
+#[cfg(windows)]
+fn rollout_time(timestamp: &str) -> Option<SystemTime> {
+    chrono::DateTime::parse_from_rfc3339(timestamp)
+        .ok()
+        .map(SystemTime::from)
+}
+
 /// Only use the rollout named by Codex for this thread and contained in its sessions tree.
 pub(crate) fn capture_rollout(home: &Path, path: &Path) -> Option<PathBuf> {
     let name = path.file_name()?.to_str()?;
@@ -423,16 +473,12 @@ pub(crate) fn capture_starts(
     through: SystemTime,
     cursor: Option<RolloutCursor>,
 ) -> Option<(BTreeSet<String>, RolloutCursor)> {
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .ok()?;
+    let mut file = OpenOptions::new().read(true).no_follow().open(path).ok()?;
     let metadata = file.metadata().ok()?;
     if !metadata.is_file() {
         return None;
     }
-    let identity = (metadata.dev(), metadata.ino());
+    let identity = crate::platform::file_identity(&file).ok()?;
     let mut offset = match cursor {
         Some(cursor) if cursor.identity == identity && cursor.offset <= metadata.len() => {
             cursor.offset
@@ -518,6 +564,7 @@ pub(crate) fn capture_starts(
     Some((turns, RolloutCursor { identity, offset }))
 }
 
+#[cfg(unix)]
 fn rollout_time(timestamp: &str) -> Option<SystemTime> {
     // Codex serializes envelope timestamps in UTC to milliseconds.
     let (date, fractional) = timestamp.split_once('.')?;
@@ -540,12 +587,9 @@ fn rollout_time(timestamp: &str) -> Option<SystemTime> {
         .checked_add(Duration::from_millis(millis.parse().ok()?))
 }
 
+#[cfg(unix)]
 fn read_rollout(fd: &Path, path: &Path, id: &str) -> Option<Observation> {
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .ok()?;
+    let mut file = OpenOptions::new().read(true).no_follow().open(path).ok()?;
     let metadata = file.metadata().ok()?;
     let held = fs::metadata(fd).ok()?;
     if !metadata.is_file() || (metadata.dev(), metadata.ino()) != (held.dev(), held.ino()) {
@@ -577,6 +621,7 @@ fn read_rollout(fd: &Path, path: &Path, id: &str) -> Option<Observation> {
     }
 }
 
+#[cfg(any(unix, test))]
 fn rollout_status(tail: &[u8]) -> Option<Observation> {
     // Ignore the final line while the writer is still appending it.
     let last_newline = tail.iter().rposition(|&byte| byte == b'\n')?;
@@ -676,6 +721,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn direct_writer_identifies_native_lock_without_rollout_and_checks_release() {
         let home = tempfile::tempdir().unwrap();
@@ -704,6 +750,7 @@ mod tests {
         assert!(exact_writer(home.path(), "../other").is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn snapshot_requires_a_held_lock_and_a_matching_open_rollout() {
         let home = tempfile::tempdir().unwrap();

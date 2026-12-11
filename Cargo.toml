@@ -1,6 +1,6 @@
 [package]
 name = "tracr"
-version = "0.8.0"
+version = "0.8.1"
 edition = "2024"
 rust-version = "1.85"
 description = "Browse coding-agent sessions by folder"
@@ -8,6 +8,8 @@ license = "MIT"
 repository = "https://github.com/BasedCodeDev/tracr"
 
 [dependencies]
+fs2 = "=0.4.3"
+getrandom = "=0.3.4"
 clap = { version = "=4.5.32", features = ["derive"] }
 serde = { version = "=1.0.219", features = ["derive"] }
 serde_json = { version = "=1.0.140", features = ["raw_value"] }
@@ -37,6 +39,12 @@ vte = "=0.11.1"
 tempfile = "=3.19.1"
 zstd = { version = "=0.13.3", default-features = false }
 rusqlite = { version = "=0.32.1", features = ["bundled"] }
+
+[target.'cfg(windows)'.dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+os_pipe = "=1.2.3"
+uds_windows = "=1.2.1"
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Networking_WinSock", "Win32_System_IO", "Win32_Security", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_SystemInformation"] }
 
 [patch.crates-io]
 vt100 = { path = "vendor/vt100" }

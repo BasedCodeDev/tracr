@@ -1,24 +1,28 @@
 use super::settings;
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+use std::os::unix::{net::UnixStream, process::CommandExt};
 use std::{
     collections::VecDeque,
     ffi::OsString,
     io::{self, Read},
-    os::unix::{fs::MetadataExt, net::UnixStream, process::CommandExt},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Command, Stdio},
     sync::{
         Arc, Mutex,
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
+#[cfg(unix)]
+use std::{process::Child, time::Instant};
 use tokio::sync::watch;
 
 pub(crate) type Environment = Vec<(OsString, OsString)>;
 
 const OUTPUT_LIMIT: usize = 64 * 1024;
+#[cfg(unix)]
 const STOP_GRACE: Duration = Duration::from_secs(1);
 const CHECK_INTERVAL: Duration = Duration::from_millis(25);
 
@@ -32,11 +36,11 @@ pub(super) struct Location {
 
 impl Location {
     pub(super) fn read(path: PathBuf) -> io::Result<Self> {
-        let stat = std::fs::symlink_metadata(&path)?;
+        let (device, inode) = crate::platform::path_identity(&path)?;
         Ok(Self {
             path,
-            device: stat.dev(),
-            inode: stat.ino(),
+            device,
+            inode,
         })
     }
 
@@ -215,8 +219,10 @@ fn safe_output(bytes: &[u8]) -> String {
     output
 }
 
+#[cfg(unix)]
 struct Process(Option<Child>);
 
+#[cfg(unix)]
 impl Process {
     fn group_signal(&self, signal: i32) {
         if let Some(child) = &self.0 {
@@ -255,6 +261,7 @@ impl Process {
     }
 }
 
+#[cfg(unix)]
 impl Drop for Process {
     fn drop(&mut self) {
         if self.0.is_some() {
@@ -263,6 +270,7 @@ impl Drop for Process {
     }
 }
 
+#[cfg(unix)]
 fn drain(reader: &mut UnixStream, output: &mut VecDeque<u8>) -> io::Result<()> {
     let mut buffer = [0; 8192];
     // Keep up with a busy command without starving the stop or exit checks.
@@ -282,6 +290,7 @@ fn drain(reader: &mut UnixStream, output: &mut VecDeque<u8>) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn run(
     recipe: ExecutionRecipe,
     environment: Option<Environment>,
@@ -375,7 +384,87 @@ fn run(
     })
 }
 
-#[cfg(test)]
+#[cfg(windows)]
+fn run(
+    recipe: ExecutionRecipe,
+    environment: Option<Environment>,
+    stop: Receiver<()>,
+    status: &watch::Sender<ExecutionStatus>,
+    output: &Mutex<VecDeque<u8>>,
+) -> Result<ExecutionStatus, String> {
+    use std::os::windows::process::CommandExt;
+    let error = |e: io::Error| e.to_string();
+    if !matches!(stop.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+        return Ok(ExecutionStatus::Stopped);
+    }
+    recipe.validate()?;
+    let root = recipe.root();
+    let executable = Path::new(&recipe.command[0]);
+    let program = if executable.components().count() > 1 {
+        root.join(executable)
+    } else {
+        executable.to_owned()
+    };
+    let (mut reader, writer) = os_pipe::pipe().map_err(error)?;
+    let mut command = Command::new(program);
+    if let Some(environment) = environment {
+        command.env_clear().envs(environment);
+    }
+    let mut child = command
+        .args(&recipe.command[1..])
+        .current_dir(root)
+        .creation_flags(0x08000000)
+        .stdin(Stdio::null())
+        .stdout(writer.try_clone().map_err(error)?)
+        .stderr(writer)
+        .spawn()
+        .map_err(error)?;
+    drop(command);
+    let job =
+        match crate::platform::ChildJob::new(std::os::windows::io::AsHandle::as_handle(&child)) {
+            Ok(job) => job,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e.to_string());
+            }
+        };
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut bytes = [0; 8192];
+            while let Ok(count) = reader.read(&mut bytes) {
+                if count == 0 {
+                    break;
+                }
+                let mut output = output.lock().unwrap();
+                let excess = (output.len() + count).saturating_sub(OUTPUT_LIMIT);
+                output.drain(..excess);
+                output.extend(&bytes[..count]);
+            }
+        });
+        let result = loop {
+            match child.try_wait() {
+                Ok(Some(exit)) if exit.success() => break Ok(ExecutionStatus::Completed),
+                Ok(Some(exit)) => break Err(format!("Preview exited with {exit}.")),
+                Err(e) => break Err(e.to_string()),
+                Ok(None) => (),
+            }
+            if !matches!(
+                stop.recv_timeout(CHECK_INTERVAL),
+                Err(RecvTimeoutError::Timeout)
+            ) || !recipe.present()
+            {
+                status.send_replace(ExecutionStatus::Stopping);
+                break Ok(ExecutionStatus::Stopped);
+            }
+        };
+        drop(job);
+        let _ = child.wait();
+        result
+    })
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::checkout_preview::settings::{Scope, test_checkout};

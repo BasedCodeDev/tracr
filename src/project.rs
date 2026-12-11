@@ -274,6 +274,7 @@ pub(crate) mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn marker_rejects_symlinks_and_preserves_unknown_versions() {
         let temp = tempfile::tempdir().unwrap();
