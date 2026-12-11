@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Tracr is an open-source terminal UI for agentic development on Linux. Find and switch Codex sessions across projects.">
+  <meta name="theme-color" content="#121014">
+  <title>Tracr — Agentic development environment</title>
+  <link rel="icon" href="favicon.ico" sizes="16x16 32x32">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml" sizes="any">
+  <link rel="stylesheet" href="styles.css">
+  <script src="site.js" defer></script>
+</head>
+<body>
+  <svg class="capture-palette" width="0" height="0" aria-hidden="true" focusable="false">
+    <defs>
+      <filter id="terminal-palette" color-interpolation-filters="sRGB">
+        <feColorMatrix type="matrix" values="
+          .90 -.11 .40 0 -.016
+          .24 .90 -.08 0 -.008
+          .095 0 .87 0 -.016
+          0 0 0 1 0"/>
+      </filter>
+    </defs>
+  </svg>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="statusbar" id="top">
+    <div class="shell statusbar-inner">
+      <a class="wordmark" href="#top" aria-label="Tracr, top of page"><img src="assets/tracr-icon.svg" width="24" height="24" alt=""> tracr</a>
+      <nav aria-label="Main navigation">
+        <a href="#workflow">Workflow</a>
+        <a href="#install">Install</a>
+        <a href="https://github.com/BasedCodeDev/tracr/">GitHub <span aria-hidden="true">↗</span></a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="shell" tabindex="-1">
+    <section class="hero" aria-labelledby="hero-heading">
+      <div class="hero-content">
+        <p class="category">Agentic development environment</p>
+        <h1 id="hero-heading">See which agents need you</h1>
+        <p class="lede">Find and switch to sessions waiting for input or approval in Tracr’s terminal UI (TUI).</p>
+        <p class="platform"><span aria-hidden="true">●</span> Linux preview · Codex supported</p>
+        <div class="actions">
+          <a class="action primary" href="#install">
+            <span>Install Tracr</span>
+          </a>
+          <a class="action" href="#workflow">See how it works</a>
+        </div>
+      </div>
+      <figure class="capture hero-capture">
+        <div class="capture-bar">
+          <span class="capture-label">Activity</span>
+          <button class="capture-playback" type="button" aria-label="Play Activity video" data-capture-playback hidden>Play</button>
+          <a href="assets/activity.webp" aria-label="View full-size Activity capture">Full size <span aria-hidden="true">↗</span></a>
+        </div>
+        <div class="capture-media">
+          <img src="assets/activity.webp" width="858" height="292" fetchpriority="high" alt="Tracr’s Activity panel groups open sessions by project. Project 1’s Add latency panel is selected and marked Approval. Project 2’s Fix export timeout is marked Running.">
+          <video data-capture-video="activity" muted loop playsinline preload="none" aria-hidden="true" hidden></video>
+        </div>
+        <figcaption>Activity groups sessions by project. Press <kbd>Enter</kbd> to switch.</figcaption>
+      </figure>
+    </section>
+
+    <section class="workflow" id="workflow" aria-labelledby="workflow-heading">
+      <h2 id="workflow-heading">From project to worktree</h2>
+      <ol class="steps" role="list">
+        <li class="step">
+          <div class="step-copy">
+            <h3>Projects</h3>
+            <p>Open Project 1 to see its worktrees and their sessions.</p>
+            <p class="shortcut"><kbd>Alt</kbd> + <kbd>1</kbd></p>
+          </div>
+          <figure class="capture">
+            <div class="capture-bar">
+              <span class="capture-label"><span class="dim">Project 1 /</span> Projects</span>
+              <button class="capture-playback" type="button" aria-label="Play Projects video" data-capture-playback hidden>Play</button>
+              <a href="assets/projects.webp" aria-label="View full-size Projects capture">Full size <span aria-hidden="true">↗</span></a>
+            </div>
+            <div class="capture-media">
+              <img src="assets/projects.webp" width="1368" height="1272" loading="lazy" decoding="async" alt="Tracr’s Projects tree shows nine repositories and their open sessions. Project 1 has four linked worktrees.">
+              <video data-capture-video="projects" muted loop playsinline preload="none" aria-hidden="true" hidden></video>
+            </div>
+          </figure>
+        </li>
+
+        <li class="step">
+          <div class="step-copy">
+            <h3>Sessions</h3>
+            <p>Search session history. Resume “Add latency panel” on Worktree 1.</p>
+            <p class="shortcut"><kbd>Alt</kbd> + <kbd>2</kbd></p>
+          </div>
+          <figure class="capture">
+            <div class="capture-bar">
+              <span class="capture-label"><span class="dim">Project 1 /</span> Sessions</span>
+              <button class="capture-playback" type="button" aria-label="Play Sessions video" data-capture-playback hidden>Play</button>
+              <a href="assets/sessions.webp" aria-label="View full-size Sessions capture">Full size <span aria-hidden="true">↗</span></a>
+            </div>
+            <div class="capture-media">
+              <img src="assets/sessions.webp" width="1368" height="1272" loading="lazy" decoding="async" alt="Project 1’s Sessions view lists open and older conversations across the main checkout and four linked worktrees. Add latency panel is on worktree-1 and waiting for approval.">
+              <video data-capture-video="sessions" muted loop playsinline preload="none" aria-hidden="true" hidden></video>
+            </div>
+          </figure>
+        </li>
+
+        <li class="step">
+          <div class="step-copy">
+            <h3>Git</h3>
+            <p>Browse branches, commits, and changed files. Open sessions from their worktrees.</p>
+            <p class="shortcut"><kbd>Alt</kbd> + <kbd>3</kbd></p>
+          </div>
+          <figure class="capture">
+            <div class="capture-bar">
+              <span class="capture-label"><span class="dim">Project 1 /</span> Git</span>
+              <button class="capture-playback" type="button" aria-label="Play Git video" data-capture-playback hidden>Play</button>
+              <a href="assets/git.webp" aria-label="View full-size Git capture">Full size <span aria-hidden="true">↗</span></a>
+            </div>
+            <div class="capture-media">
+              <img src="assets/git.webp" width="1368" height="1272" loading="lazy" decoding="async" alt="Project 1’s Git graph shows commit history, four linked worktrees, and their open sessions. Worktree 1 has working changes, and the Files pane shows what the selected latency test commit changed.">
+              <video data-capture-video="git" muted loop playsinline preload="none" aria-hidden="true" hidden></video>
+            </div>
+          </figure>
+        </li>
+      </ol>
+      <p class="workflow-tip">Switch sessions across projects with <strong>Activity</strong> <span class="shortcut"><kbd>Alt</kbd> + <kbd>&#96;</kbd></span></p>
+    </section>
+
+    <section class="compatibility" id="how-it-fits" aria-labelledby="compatibility-heading">
+      <div class="compatibility-intro">
+        <h2 id="compatibility-heading">Works with your terminal tools</h2>
+        <p>Use Tracr alongside tools like <a href="https://herdr.dev/tui">Herdr TUI</a>. On Linux, jump to a running Tracr session’s workspace, tab, or pane in one attached local Herdr client. Open the same checkout in your editor or IDE.</p>
+      </div>
+
+      <div class="compatibility-support">
+        <h3>Harness support</h3>
+        <dl class="harnesses">
+          <div><dt>Codex</dt><dd class="available">Supported</dd></div>
+          <div><dt>Claude Code</dt><dd>Coming soon</dd></div>
+          <div><dt>Pi</dt><dd>Coming soon</dd></div>
+        </dl>
+      </div>
+    </section>
+
+    <section class="preview" id="preview" aria-labelledby="preview-heading">
+      <h2 id="preview-heading">Preview and review</h2>
+      <p>Press <kbd>F5</kbd> to run the checkout’s preview command. Approve if prompted. Review the preview alongside the agent’s latest completed reply, when available.</p>
+      <div class="preview-captures">
+        <figure class="capture">
+          <div class="capture-bar"><span class="capture-label">Launch preview</span><a href="assets/launch.webp" aria-label="View full-size launch capture">Full size <span aria-hidden="true">↗</span></a></div>
+          <img src="assets/launch.webp" width="1114" height="656" loading="lazy" decoding="async" alt="Tracr’s launch approval shows the path to Project 1’s Worktree 1 and the exact preview command.">
+        </figure>
+        <figure class="capture">
+          <div class="capture-bar"><span class="capture-label">Review the result</span><a href="assets/review.webp" aria-label="View full-size review capture">Full size <span aria-hidden="true">↗</span></a></div>
+          <img src="assets/review.webp" width="1114" height="656" loading="lazy" decoding="async" alt="Tracr’s running preview shows output from Project 1’s Worktree 1 and Codex’s note to check that the 95th percentile reads 184 ms.">
+        </figure>
+      </div>
+    </section>
+
+    <section class="install" id="install" aria-labelledby="install-heading">
+      <div class="install-intro">
+        <h2 id="install-heading">Install Tracr</h2>
+        <p>Install Codex separately. Run the installer, then run <code>tracr .</code> in your project.</p>
+        <a class="install-docs" href="https://github.com/BasedCodeDev/tracr/#install">Installation docs <span aria-hidden="true">↗</span></a>
+      </div>
+      <div>
+        <section class="install-platform" id="linux-installer" data-install-platform="linux" aria-labelledby="install-linux">
+          <h3 id="install-linux">Linux</h3>
+          <p>x86_64 and ARM64</p>
+          <div class="commands">
+            <div class="capture-bar"><span>Shell</span></div>
+            <div class="command"><span class="prompt" aria-hidden="true">$</span><code data-install-command>curl -fsSL https://raw.githubusercontent.com/BasedCodeDev/tracr/main/install.sh | sh</code></div>
+            <div class="command"><span class="prompt" aria-hidden="true">$</span><code>tracr .</code></div>
+          </div>
+          <button class="action primary" data-copy-install type="button" hidden>Copy Linux command</button>
+          <p class="copy-status" role="status"></p>
+        </section>
+      </div>
+    </section>
+  </main>
+
+  <footer class="statusbar footer">
+    <div class="shell statusbar-inner">
+      <span><span class="prompt" aria-hidden="true">❯</span> <a href="https://basedcode.dev/">BasedCode</a> / <a href="https://github.com/BasedCodeDev/tracr/blob/main/LICENSE">MIT license</a></span>
+      <a href="#top">Back to top <span aria-hidden="true">↑</span></a>
+    </div>
+  </footer>
+</body>
+</html>
