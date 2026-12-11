@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="description" content="Find, monitor, and resume Codex sessions across projects and Git worktrees with Tracr, an open-source terminal app for Linux.">
+  <title>Tracr — Pick up where you left off</title>
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="styles.css">
+  <script src="site.js" defer></script>
+</head>
+<body id="top">
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a class="brand" href="#top" aria-label="Tracr home"><span class="brand-mark" aria-hidden="true"></span>tracr<span class="brand-period">.</span></a>
+      <nav aria-label="Main navigation">
+        <a href="#preview">Preview</a>
+        <a href="#features">Features</a>
+        <a href="#install">Install</a>
+      </nav>
+      <a class="source-link" href="https://github.com/BasedCodeDev/tracr">GitHub <span aria-hidden="true">↗</span></a>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="hero wrap" aria-labelledby="hero-heading">
+      <p class="eyebrow"><span class="signal" aria-hidden="true"></span> Open-source terminal app for Linux</p>
+      <h1 id="hero-heading">Pick up where<br>you <em>left off.</em></h1>
+      <p class="hero-description">Find the Codex session you need, see which agents are waiting, and get back to work in the right Git checkout. All from your terminal.</p>
+      <div class="hero-actions">
+        <a class="button button-primary" href="#install">Install Tracr <span aria-hidden="true">↓</span></a>
+        <a class="button button-secondary" href="#preview">Explore the preview <span aria-hidden="true">↘</span></a>
+      </div>
+    </section>
+
+    <section class="showcase" id="preview" aria-labelledby="preview-heading">
+      <div class="wrap preview-wrap">
+        <div class="preview-heading">
+          <h2 class="eyebrow" id="preview-heading">Workspace preview</h2>
+          <p>Sample data</p>
+        </div>
+        <div class="terminal" data-preview>
+          <div class="terminal-title">
+            <span class="window-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+            <code>tracr ~/code/atlas</code>
+          </div>
+          <div class="terminal-tabs" aria-label="Preview views" hidden>
+            <button type="button" id="tab-sessions" aria-controls="view-sessions">Sessions</button>
+            <button type="button" id="tab-activity" aria-controls="view-activity">Activity</button>
+            <button type="button" id="tab-git" aria-controls="view-git">Git</button>
+          </div>
+          <section class="terminal-panel workspace" id="view-sessions" aria-labelledby="sessions-title">
+            <div class="checkout-list">
+              <h3 id="sessions-title">Worktrees</h3>
+              <div class="checkout-main"><span aria-hidden="true">▾</span> atlas <span class="muted">main</span></div>
+              <div class="checkout-item"><span aria-hidden="true">├─</span> api-cleanup</div>
+              <div class="checkout-item active-checkout"><span aria-hidden="true">├─</span> search-index</div>
+              <div class="checkout-item"><span aria-hidden="true">└─</span> docs-refresh</div>
+            </div>
+            <div class="session-list">
+              <div class="terminal-label"><span>Sessions</span><span class="muted">search-index</span></div>
+              <ul class="terminal-rows">
+                <li class="selected-row"><span><span class="row-pointer" aria-hidden="true">›</span> Rebuild search index</span><span class="state waiting">Input</span></li>
+                <li><span>Add query benchmarks</span><span class="state running">Running</span></li>
+                <li><span>Review search results</span><span class="state idle">Idle</span></li>
+              </ul>
+              <div class="session-path"><span aria-hidden="true">›</span> ~/code/atlas/.worktrees/search-index</div>
+            </div>
+          </section>
+          <section class="terminal-panel alternate-panel" id="view-activity" aria-labelledby="activity-title" hidden>
+            <div class="terminal-label"><h3 id="activity-title">Agent activity</h3><span class="muted">atlas</span></div>
+            <ul class="terminal-rows activity-rows">
+              <li class="selected-row"><span><span class="row-pointer" aria-hidden="true">›</span> Rebuild search index <small>search-index</small></span><span class="state waiting">Input</span></li>
+              <li><span>Update API examples <small>api-cleanup</small></span><span class="state waiting">Approval</span></li>
+              <li><span>Add query benchmarks <small>search-index</small></span><span class="state running">Running</span></li>
+            </ul>
+          </section>
+          <section class="terminal-panel alternate-panel" id="view-git" aria-labelledby="git-title" hidden>
+            <div class="terminal-label"><h3 id="git-title">Git history</h3><span class="muted">atlas</span></div>
+            <ul class="terminal-rows git-rows">
+              <li class="selected-row"><span><span class="row-pointer" aria-hidden="true">◆</span> Add query cache</span><span class="branch">search-index</span></li>
+              <li><span>Refresh API examples</span><span class="branch">api-cleanup</span></li>
+              <li><span>Document index format</span><span class="branch">main</span></li>
+            </ul>
+          </section>
+          <div class="terminal-footer"><span><b class="signal" aria-hidden="true"></b> Codex</span><span>~/code/atlas</span></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="wrap features" id="features" aria-labelledby="features-heading">
+      <h2 id="features-heading">Your work, in context.</h2>
+      <p class="section-intro">From a conversation you started last week to an agent that needs you now.</p>
+      <div class="feature-grid">
+        <article>
+          <span class="feature-icon icon-search" aria-hidden="true"></span>
+          <h3>Find any thread</h3>
+          <p>Browse Codex sessions by project or folder. Search titles and conversation content for the detail you remember.</p>
+        </article>
+        <article>
+          <span class="feature-icon icon-activity" aria-hidden="true"></span>
+          <h3>See who needs you</h3>
+          <p>Check which agents are running, idle, or waiting for input or approval across the open sessions in your workspace.</p>
+        </article>
+        <article>
+          <span class="feature-icon icon-branch" aria-hidden="true"></span>
+          <h3>Work in the right checkout</h3>
+          <p>See sessions alongside Git branches and worktrees, resume in their working directories, and relink sessions when folders move.</p>
+        </article>
+      </div>
+    </section>
+
+    <section class="install" id="install" aria-labelledby="install-heading">
+      <div class="wrap install-grid">
+        <div>
+          <p class="eyebrow"><span class="signal" aria-hidden="true"></span> Linux · x86-64 / ARM64</p>
+          <h2 id="install-heading">Get Tracr.</h2>
+          <p class="section-intro">Install the preview, then run <code>tracr .</code> from your project. Install Codex separately.</p>
+          <div class="install-links">
+            <a href="https://github.com/BasedCodeDev/tracr/releases">GitHub releases <span aria-hidden="true">↗</span></a>
+            <a href="https://github.com/BasedCodeDev/tracr#install-from-source">Build from source <span aria-hidden="true">↗</span></a>
+          </div>
+        </div>
+        <div class="install-terminal">
+          <div class="install-toolbar">
+            <span>Shell</span>
+            <button type="button" data-copy hidden>Copy</button>
+          </div>
+          <div class="install-command"><span aria-hidden="true">$</span><code id="install-command">curl -fsSL https://raw.githubusercontent.com/BasedCodeDev/tracr/main/install.sh | sh</code></div>
+          <div class="install-command"><span aria-hidden="true">$</span><code>tracr .</code></div>
+          <p class="copy-status" role="status"></p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer wrap">
+    <a class="brand" href="#top" aria-label="Tracr home"><span class="brand-mark" aria-hidden="true"></span>tracr<span class="brand-period">.</span></a>
+    <p>Open source under the <a href="https://github.com/BasedCodeDev/tracr/blob/main/LICENSE">MIT license</a>.</p>
+    <a class="source-link" href="https://github.com/BasedCodeDev/tracr">GitHub <span aria-hidden="true">↗</span></a>
+  </footer>
+</body>
+</html>
