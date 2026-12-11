@@ -3,9 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Tracr is a Linux terminal workspace for Codex. Start and resume sessions, launch Git checkout previews, and review your agent's work.">
-  <meta name="theme-color" content="#15161e">
-  <title>Tracr — A terminal workspace for Codex</title>
+  <meta name="description" content="Tracr is an open-source agentic development environment for Linux. Organize agent sessions by Git checkout, launch previews, and review changes. Codex is supported today.">
+  <meta name="theme-color" content="#121014">
+  <title>Tracr — Agentic development environment</title>
   <link rel="stylesheet" href="styles.css">
   <script src="site.js" defer></script>
 </head>
@@ -25,12 +25,13 @@
   <main id="main" class="shell" tabindex="-1">
     <section class="hero" aria-labelledby="hero-heading">
       <div class="hero-content">
-        <p class="platform"><span aria-hidden="true">●</span> Open-source Linux preview</p>
-        <h1 id="hero-heading">Build with Codex.<br><span>Run it in Tracr.</span></h1>
-        <p class="lede">Tracr is an agentic development environment for your Linux terminal. Start or resume a Codex session, launch a preview from its Git checkout, and review the result with the agent’s notes.</p>
+        <p class="category">Open-source agentic development environment</p>
+        <h1 id="hero-heading">Keep your coding agents and <span>checkouts in sync.</span></h1>
+        <p class="lede">Tracr gives your coding agent a workspace in your Linux terminal. Find the right session, run the change from its Git checkout, and review it with the agent’s notes.</p>
+        <p class="platform"><span aria-hidden="true">●</span> Linux preview · Codex supported</p>
         <div class="actions">
           <a class="action primary" href="#install"><span aria-hidden="true">↓</span> Install on Linux</a>
-          <a class="action" href="https://github.com/BasedCodeDev/tracr/">View on GitHub <span aria-hidden="true">↗</span></a>
+          <a class="action" href="#how-it-fits"><span aria-hidden="true">↓</span> See how it works</a>
         </div>
       </div>
       <div class="branch-graph" aria-hidden="true">
@@ -40,24 +41,56 @@
       </div>
     </section>
 
+    <section class="compatibility" id="how-it-fits" aria-labelledby="compatibility-heading">
+      <div class="compatibility-intro">
+        <div>
+          <h2 id="compatibility-heading">How it fits</h2>
+          <p>Open the same Git checkout in your usual editor or IDE. Your harness runs the coding session. Tracr keeps the session with its project and checkout, and gives you a place to launch and review the work.</p>
+        </div>
+
+        <figure class="checkout-map" aria-label="Your editor and the agent session in Tracr work in the same Git checkout">
+          <div class="checkout-tools">
+            <div class="checkout-tool">
+              <strong>Your editor or IDE</strong>
+              <span>Edit project files</span>
+            </div>
+            <div class="checkout-tool">
+              <strong>Tracr <span class="tool-category">· ADE</span></strong>
+              <span>Harness runs the session</span>
+            </div>
+          </div>
+          <figcaption class="checkout-base">Same Git checkout</figcaption>
+        </figure>
+      </div>
+
+      <div class="compatibility-support">
+        <h3>Harness support</h3>
+        <dl class="harnesses">
+          <div><dt>Codex</dt><dd class="available">Supported</dd></div>
+          <div><dt>Claude Code</dt><dd>Coming soon</dd></div>
+          <div><dt>Pi</dt><dd>Coming soon</dd></div>
+        </dl>
+      </div>
+    </section>
+
     <section class="workflow" id="workflow" aria-labelledby="workflow-heading">
       <h2 id="workflow-heading" class="workflow-heading">Follow one change</h2>
       <ol class="steps">
         <li class="step step-session">
+          <div class="step-copy">
+            <h3>Find or start a session</h3>
+            <p>Open a workspace in Projects. Use Sessions to start in a chosen checkout or resume where you left off. Activity lets you switch between open sessions across projects. Here, Codex has added a latency panel to Atlas.</p>
+          </div>
           <figure class="capture">
             <div class="capture-bar"><span><span class="dim">atlas /</span> session</span><a href="assets/session.webp" aria-label="View full-size session capture">Full size <span aria-hidden="true">↗</span></a></div>
             <img src="assets/session.webp" width="1108" height="603" alt="Tracr’s active Codex session for the Atlas latency panel, with the F5 Preview shortcut in the footer.">
           </figure>
-          <div class="step-copy">
-            <h3>Open the session.</h3>
-            <p>Pick a Git checkout when starting a session, or resume an existing session in its own checkout. Here, Codex has just added a latency panel to Atlas.</p>
-          </div>
         </li>
 
         <li class="step">
           <div class="step-copy">
-            <h3>Launch the checkout.</h3>
-            <p>Press <kbd>F5</kbd> from the active session. If the launcher needs approval, Tracr shows the checkout and exact command before running it.</p>
+            <h3>Run the checkout preview</h3>
+            <p>Press <kbd>F5</kbd> from the active session. Tracr runs the configured preview command from that session’s checkout, and the project’s launcher builds and opens the preview. If approval is needed, Tracr shows the checkout and command first.</p>
           </div>
           <figure class="capture">
             <div class="capture-bar"><span><span class="dim">atlas /</span> launch</span><a href="assets/launch.webp" aria-label="View full-size launch capture">Full size <span aria-hidden="true">↗</span></a></div>
@@ -67,8 +100,8 @@
 
         <li class="step">
           <div class="step-copy">
-            <h3>Review the result.</h3>
-            <p>Try the latency panel in the running preview. When available, Tracr shows Codex’s latest completed reply so you can see what changed and what to check. Use Git mode to inspect the diff.</p>
+            <h3>Review what changed</h3>
+            <p>Try the latency panel in the running preview. Tracr shows the agent’s latest completed reply when available, so you can see what changed and what to check. Open Git to inspect the checkout’s file diffs.</p>
           </div>
           <figure class="capture">
             <div class="capture-bar"><span><span class="dim">atlas /</span> review</span><a href="assets/review.webp" aria-label="View full-size review capture">Full size <span aria-hidden="true">↗</span></a></div>
