@@ -313,11 +313,32 @@ h1, h2, h3, p, figure { margin: 0; }
 .capture-palette { position: absolute; }
 
 /* Tint the inline captures while their full-size links show the originals. */
-.capture img {
+.capture img, .capture video {
   filter: url("#terminal-palette");
   display: block;
   width: 100%;
   height: auto;
+}
+
+.capture-media { position: relative; }
+
+.capture video {
+  position: absolute;
+  inset: 0;
+  height: 100%;
+}
+
+.capture video[hidden] { display: none; }
+
+.capture-playback {
+  margin-inline-start: auto;
+  min-height: 2.75rem;
+  padding-inline: .35rem;
+  color: var(--bright);
+  background: none;
+  border: 0;
+  text-decoration: underline;
+  cursor: pointer;
 }
 
 .dim { color: var(--dim); }

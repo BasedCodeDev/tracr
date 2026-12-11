@@ -59,9 +59,13 @@
       <figure class="capture hero-capture">
         <div class="capture-bar">
           <span class="capture-label">Activity</span>
+          <button class="capture-playback" type="button" aria-label="Play Activity video" data-capture-playback hidden>Play</button>
           <a href="assets/activity.webp" aria-label="View full-size Activity capture">Full size <span aria-hidden="true">↗</span></a>
         </div>
-        <img src="assets/activity.webp" width="858" height="292" fetchpriority="high" alt="Tracr’s Activity panel groups open sessions by project. Project 1’s Add latency panel is selected and marked Approval. Project 2’s Fix export timeout is marked Running.">
+        <div class="capture-media">
+          <img src="assets/activity.webp" width="858" height="292" fetchpriority="high" alt="Tracr’s Activity panel groups open sessions by project. Project 1’s Add latency panel is selected and marked Approval. Project 2’s Fix export timeout is marked Running.">
+          <video data-capture-video="activity" muted loop playsinline preload="none" aria-hidden="true" hidden></video>
+        </div>
         <figcaption>Activity groups sessions by project. Press <kbd>Enter</kbd> to switch.</figcaption>
       </figure>
     </section>
@@ -76,8 +80,15 @@
             <p class="shortcut"><kbd>Alt</kbd> + <kbd>1</kbd></p>
           </div>
           <figure class="capture">
-            <div class="capture-bar"><span class="capture-label"><span class="dim">Project 1 /</span> Projects</span><a href="assets/projects.webp" aria-label="View full-size Projects capture">Full size <span aria-hidden="true">↗</span></a></div>
-            <img src="assets/projects.webp" width="1368" height="1272" loading="lazy" decoding="async" alt="Tracr’s Projects tree shows nine repositories and their open sessions. Project 1 has four linked worktrees.">
+            <div class="capture-bar">
+              <span class="capture-label"><span class="dim">Project 1 /</span> Projects</span>
+              <button class="capture-playback" type="button" aria-label="Play Projects video" data-capture-playback hidden>Play</button>
+              <a href="assets/projects.webp" aria-label="View full-size Projects capture">Full size <span aria-hidden="true">↗</span></a>
+            </div>
+            <div class="capture-media">
+              <img src="assets/projects.webp" width="1368" height="1272" loading="lazy" decoding="async" alt="Tracr’s Projects tree shows nine repositories and their open sessions. Project 1 has four linked worktrees.">
+              <video data-capture-video="projects" muted loop playsinline preload="none" aria-hidden="true" hidden></video>
+            </div>
           </figure>
         </li>
 
@@ -88,8 +99,15 @@
             <p class="shortcut"><kbd>Alt</kbd> + <kbd>2</kbd></p>
           </div>
           <figure class="capture">
-            <div class="capture-bar"><span class="capture-label"><span class="dim">Project 1 /</span> Sessions</span><a href="assets/sessions.webp" aria-label="View full-size Sessions capture">Full size <span aria-hidden="true">↗</span></a></div>
-            <img src="assets/sessions.webp" width="1368" height="1272" loading="lazy" decoding="async" alt="Project 1’s Sessions view lists open and older conversations across the main checkout and four linked worktrees. Add latency panel is on worktree-1 and waiting for approval.">
+            <div class="capture-bar">
+              <span class="capture-label"><span class="dim">Project 1 /</span> Sessions</span>
+              <button class="capture-playback" type="button" aria-label="Play Sessions video" data-capture-playback hidden>Play</button>
+              <a href="assets/sessions.webp" aria-label="View full-size Sessions capture">Full size <span aria-hidden="true">↗</span></a>
+            </div>
+            <div class="capture-media">
+              <img src="assets/sessions.webp" width="1368" height="1272" loading="lazy" decoding="async" alt="Project 1’s Sessions view lists open and older conversations across the main checkout and four linked worktrees. Add latency panel is on worktree-1 and waiting for approval.">
+              <video data-capture-video="sessions" muted loop playsinline preload="none" aria-hidden="true" hidden></video>
+            </div>
           </figure>
         </li>
 
@@ -100,8 +118,15 @@
             <p class="shortcut"><kbd>Alt</kbd> + <kbd>3</kbd></p>
           </div>
           <figure class="capture">
-            <div class="capture-bar"><span class="capture-label"><span class="dim">Project 1 /</span> Git</span><a href="assets/git.webp" aria-label="View full-size Git capture">Full size <span aria-hidden="true">↗</span></a></div>
-            <img src="assets/git.webp" width="1368" height="1272" loading="lazy" decoding="async" alt="Project 1’s Git graph shows commit history, four linked worktrees, and their open sessions. Worktree 1 has working changes, and the Files pane shows what the selected latency test commit changed.">
+            <div class="capture-bar">
+              <span class="capture-label"><span class="dim">Project 1 /</span> Git</span>
+              <button class="capture-playback" type="button" aria-label="Play Git video" data-capture-playback hidden>Play</button>
+              <a href="assets/git.webp" aria-label="View full-size Git capture">Full size <span aria-hidden="true">↗</span></a>
+            </div>
+            <div class="capture-media">
+              <img src="assets/git.webp" width="1368" height="1272" loading="lazy" decoding="async" alt="Project 1’s Git graph shows commit history, four linked worktrees, and their open sessions. Worktree 1 has working changes, and the Files pane shows what the selected latency test commit changed.">
+              <video data-capture-video="git" muted loop playsinline preload="none" aria-hidden="true" hidden></video>
+            </div>
           </figure>
         </li>
       </ol>
