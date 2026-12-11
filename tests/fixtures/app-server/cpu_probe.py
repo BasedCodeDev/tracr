@@ -96,6 +96,11 @@ os.execv(os.environ['PROBE_GIT'], [os.environ['PROBE_GIT'], *args])
         try:
             if case == 'hidden':
                 term.expect('Task first')
+                # Session rows can arrive before the worktree inventory. Wait
+                # for Git discovery before confirming a creation destination.
+                term.workspace_tab('Git')
+                term.expect('[HEAD]')
+                term.workspace_tab('Sessions')
                 term.create_session()
                 term.expect('FAKE CODING SESSION')
                 term.send(b'\x02')
