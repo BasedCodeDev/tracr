@@ -87,6 +87,8 @@ h1, h2, h3, p, figure { margin: 0; }
   letter-spacing: -.055em;
 }
 
+.wordmark img { flex: none; }
+
 .prompt { color: var(--accent); }
 
 .statusbar nav {
@@ -106,6 +108,11 @@ h1, h2, h3, p, figure { margin: 0; }
   align-items: center;
   gap: clamp(1.5rem, 4vw, 3rem);
   padding-block: clamp(2rem, 5vw, 4rem) 2rem;
+}
+
+.hero-wake {
+  display: block;
+  margin-block-end: .65rem;
 }
 
 .category, .platform {

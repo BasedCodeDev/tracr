@@ -6,6 +6,8 @@
   <meta name="description" content="Tracr is an open-source agentic development environment with a terminal user interface (TUI) for Linux and Windows. See which Codex sessions need you and switch to the right worktree.">
   <meta name="theme-color" content="#121014">
   <title>Tracr — Agentic development environment</title>
+  <link rel="icon" href="favicon.ico" sizes="16x16 32x32">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml" sizes="any">
   <link rel="stylesheet" href="styles.css">
   <script src="site.js" defer></script>
 </head>
@@ -30,7 +32,7 @@
   <a class="skip-link" href="#main">Skip to content</a>
   <header class="statusbar" id="top">
     <div class="shell statusbar-inner">
-      <a class="wordmark" href="#top" aria-label="Tracr, top of page"><span class="prompt" aria-hidden="true">❯</span> tracr</a>
+      <a class="wordmark" href="#top" aria-label="Tracr, top of page"><img src="assets/tracr-icon.svg" width="24" height="24" alt=""> tracr</a>
       <nav aria-label="Main navigation">
         <a href="#workflow">Workflow</a>
         <a href="#install">Install</a>
@@ -42,6 +44,7 @@
   <main id="main" class="shell" tabindex="-1">
     <section class="hero" aria-labelledby="hero-heading">
       <div class="hero-content">
+        <img class="hero-wake" src="assets/tracr-wake.svg" width="144" height="38" alt="">
         <p class="category">Agentic development environment · Terminal UI (TUI)</p>
         <h1 id="hero-heading">See which agents need you</h1>
         <p class="lede">Spot sessions waiting for input or approval. Jump straight to the right one, across projects.</p>

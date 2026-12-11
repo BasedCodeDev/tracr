@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 144 38">
+  <defs>
+    <linearGradient id="wake" x1="2" y1="35" x2="139" y2="5" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#63354d" stop-opacity=".2"/>
+      <stop offset=".55" stop-color="#b54c43"/>
+      <stop offset="1" stop-color="#ff984a"/>
+    </linearGradient>
+    <radialGradient id="flare" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(124 12) scale(19 11)">
+      <stop stop-color="#ff8946" stop-opacity=".42"/>
+      <stop offset="1" stop-color="#ff6732" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <path fill="url(#flare)" d="M96 0h48v37H96z"/>
+  <path fill="#754563" d="m17 31 32-13 46-8-40 15Z"/>
+  <path fill="url(#wake)" d="m2 36 63-15 45-15 29-2-19 13-49 9-29 6Z"/>
+  <path fill="#f37d3c" d="m61 25 48-17 30-4-23 10Z"/>
+  <path fill="#ffd38b" d="m91 18 25-10 23-4-19 8Z"/>
+  <path fill="#fff0c7" d="m116 10 14-5 9-1-9 5Z"/>
+  <path fill="#b95c52" d="m44 37 22-9 22-3-20 7Z"/>
+</svg>
