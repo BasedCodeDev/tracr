@@ -57,16 +57,19 @@
 
     <section class="workflow" id="workflow" aria-labelledby="workflow-heading">
       <h2 id="workflow-heading">From project to worktree</h2>
+      <p class="workflow-scroll-tip">Swipe or scroll across a capture to see the full terminal.</p>
       <ol class="steps" role="list">
         <li class="step">
           <div class="step-copy">
             <h3>Projects</h3>
-            <p>Open Project 1 from the tree. Worktree 1 and Worktree 2 are linked checkouts of the same repository.</p>
+            <p>Open Project 1 from the tree. Its linked worktrees are separate checkouts of the same repository, each with its own sessions.</p>
             <p class="shortcut"><kbd>Alt</kbd> + <kbd>1</kbd></p>
           </div>
           <figure class="capture">
             <div class="capture-bar"><span class="capture-label"><span class="dim">Project 1 /</span> Projects</span><a href="assets/projects.webp" aria-label="View full-size Projects capture">Full size <span aria-hidden="true">↗</span></a></div>
-            <img src="assets/projects.webp" width="1096" height="736" loading="lazy" decoding="async" alt="Tracr’s Projects tree shows two repositories and their open sessions. Project 1 has linked worktrees worktree-1 and worktree-2.">
+            <div class="capture-scroll" role="region" tabindex="0" aria-label="Scrollable Projects capture">
+              <img src="assets/projects.webp" width="1368" height="1272" loading="lazy" decoding="async" alt="Tracr’s Projects tree shows nine repositories and their open sessions. Project 1 has four linked worktrees.">
+            </div>
           </figure>
         </li>
 
@@ -78,7 +81,9 @@
           </div>
           <figure class="capture">
             <div class="capture-bar"><span class="capture-label"><span class="dim">Project 1 /</span> Sessions</span><a href="assets/sessions.webp" aria-label="View full-size Sessions capture">Full size <span aria-hidden="true">↗</span></a></div>
-            <img src="assets/sessions.webp" width="1096" height="736" loading="lazy" decoding="async" alt="Project 1’s Sessions view shows open and older conversations across main, worktree-1, and worktree-2. Add latency panel is on worktree-1.">
+            <div class="capture-scroll" role="region" tabindex="0" aria-label="Scrollable Sessions capture">
+              <img src="assets/sessions.webp" width="1368" height="1272" loading="lazy" decoding="async" alt="Project 1’s Sessions view lists open and older conversations across the main checkout and four linked worktrees. Add latency panel is on worktree-1 and waiting for approval.">
+            </div>
           </figure>
         </li>
 
@@ -90,7 +95,9 @@
           </div>
           <figure class="capture">
             <div class="capture-bar"><span class="capture-label"><span class="dim">Project 1 /</span> Git</span><a href="assets/git.webp" aria-label="View full-size Git capture">Full size <span aria-hidden="true">↗</span></a></div>
-            <img src="assets/git.webp" width="1096" height="736" loading="lazy" decoding="async" alt="The Git graph shows Project 1’s worktree branches and working changes. Add latency panel appears under Worktree 1, and the selected commit’s files are listed beside the graph.">
+            <div class="capture-scroll" role="region" tabindex="0" aria-label="Scrollable Git capture">
+              <img src="assets/git.webp" width="1368" height="1272" loading="lazy" decoding="async" alt="Project 1’s Git graph shows commit history, four linked worktrees, and their open sessions. Worktree 1 has working changes, and the Files pane shows what the selected latency test commit changed.">
+            </div>
           </figure>
         </li>
       </ol>
