@@ -50,8 +50,8 @@
           <span class="capture-label">Activity</span>
           <a href="assets/activity.webp" aria-label="View full-size Activity capture">Full size <span aria-hidden="true">↗</span></a>
         </div>
-        <img src="assets/activity.webp" width="861" height="271" fetchpriority="high" alt="Tracr’s Activity panel showing sessions from two example projects. Add a latency panel is awaiting approval in Atlas, and Check the incident feed is running in Northstar.">
-        <figcaption>The example project Atlas has a session waiting for approval, while a session in Northstar is running. Select a session and press <kbd>Enter</kbd> to switch.</figcaption>
+        <img src="assets/activity.webp" width="858" height="292" fetchpriority="high" alt="Tracr’s Activity panel groups open sessions by project. Project 1’s Add latency panel is selected and marked Approval. Project 2’s Fix export timeout is marked Running.">
+        <figcaption>Project 1 has a session waiting for approval. Project 2 has one running. Select a session and press <kbd>Enter</kbd> to switch.</figcaption>
       </figure>
     </section>
 
@@ -61,36 +61,36 @@
         <li class="step">
           <div class="step-copy">
             <h3>Projects</h3>
-            <p>Open the Atlas project from the tree. Its workspace brings the main checkout and linked worktrees together.</p>
+            <p>Open Project 1 from the tree. Worktree 1 and Worktree 2 are linked checkouts of the same repository.</p>
             <p class="shortcut"><kbd>Alt</kbd> + <kbd>1</kbd></p>
           </div>
           <figure class="capture">
-            <div class="capture-bar"><span class="capture-label"><span class="dim">Atlas /</span> Projects</span><a href="assets/projects.webp" aria-label="View full-size Projects capture">Full size <span aria-hidden="true">↗</span></a></div>
-            <img src="assets/projects.webp" width="1089" height="687" loading="lazy" decoding="async" alt="Tracr’s Projects tree showing the Atlas project with its latency-panel and cache-metrics worktrees.">
+            <div class="capture-bar"><span class="capture-label"><span class="dim">Project 1 /</span> Projects</span><a href="assets/projects.webp" aria-label="View full-size Projects capture">Full size <span aria-hidden="true">↗</span></a></div>
+            <img src="assets/projects.webp" width="1096" height="736" loading="lazy" decoding="async" alt="Tracr’s Projects tree shows two repositories and their open sessions. Project 1 has linked worktrees worktree-1 and worktree-2.">
           </figure>
         </li>
 
         <li class="step">
           <div class="step-copy">
             <h3>Sessions</h3>
-            <p>Search conversation history in the Atlas workspace. Find the latency-panel session and check its worktree before you resume it.</p>
+            <p>Search open and older conversations in Project 1. Find “Add latency panel” on Worktree 1 and resume the session.</p>
             <p class="shortcut"><kbd>Alt</kbd> + <kbd>2</kbd></p>
           </div>
           <figure class="capture">
-            <div class="capture-bar"><span class="capture-label"><span class="dim">Atlas /</span> Sessions</span><a href="assets/sessions.webp" aria-label="View full-size Sessions capture">Full size <span aria-hidden="true">↗</span></a></div>
-            <img src="assets/sessions.webp" width="1089" height="687" loading="lazy" decoding="async" alt="Tracr’s Atlas session list showing Add a latency panel on the latency-panel worktree.">
+            <div class="capture-bar"><span class="capture-label"><span class="dim">Project 1 /</span> Sessions</span><a href="assets/sessions.webp" aria-label="View full-size Sessions capture">Full size <span aria-hidden="true">↗</span></a></div>
+            <img src="assets/sessions.webp" width="1096" height="736" loading="lazy" decoding="async" alt="Project 1’s Sessions view shows open and older conversations across main, worktree-1, and worktree-2. Add latency panel is on worktree-1.">
           </figure>
         </li>
 
         <li class="step">
           <div class="step-copy">
             <h3>Git</h3>
-            <p>See the open session beside its worktree and commit history. Open it from that context or inspect the checkout’s working changes.</p>
+            <p>Follow Project 1’s branches and commits in the Git graph. Inspect the files a commit changed or open the session beside Worktree 1’s working changes.</p>
             <p class="shortcut"><kbd>Alt</kbd> + <kbd>3</kbd></p>
           </div>
           <figure class="capture">
-            <div class="capture-bar"><span class="capture-label"><span class="dim">Atlas /</span> Git</span><a href="assets/git.webp" aria-label="View full-size Git capture">Full size <span aria-hidden="true">↗</span></a></div>
-            <img src="assets/git.webp" width="1089" height="687" loading="lazy" decoding="async" alt="Tracr’s Git view showing multiple Atlas worktrees and Add a latency panel beneath its checkout’s HEAD commit.">
+            <div class="capture-bar"><span class="capture-label"><span class="dim">Project 1 /</span> Git</span><a href="assets/git.webp" aria-label="View full-size Git capture">Full size <span aria-hidden="true">↗</span></a></div>
+            <img src="assets/git.webp" width="1096" height="736" loading="lazy" decoding="async" alt="The Git graph shows Project 1’s worktree branches and working changes. Add latency panel appears under Worktree 1, and the selected commit’s files are listed beside the graph.">
           </figure>
         </li>
       </ol>
@@ -119,11 +119,11 @@
       <div class="preview-captures">
         <figure class="capture">
           <div class="capture-bar"><span class="capture-label">Launch preview</span><a href="assets/launch.webp" aria-label="View full-size launch capture">Full size <span aria-hidden="true">↗</span></a></div>
-          <img src="assets/launch.webp" width="1108" height="603" loading="lazy" decoding="async" alt="Tracr’s launch approval for the Atlas checkout, showing the checkout path and exact preview command.">
+          <img src="assets/launch.webp" width="1114" height="656" loading="lazy" decoding="async" alt="Tracr’s launch approval shows the path to Project 1’s Worktree 1 and the exact preview command.">
         </figure>
         <figure class="capture">
           <div class="capture-bar"><span class="capture-label">Review the result</span><a href="assets/review.webp" aria-label="View full-size review capture">Full size <span aria-hidden="true">↗</span></a></div>
-          <img src="assets/review.webp" width="1108" height="603" loading="lazy" decoding="async" alt="Tracr’s running Atlas checkout preview with Codex’s review notes for the latency panel.">
+          <img src="assets/review.webp" width="1114" height="656" loading="lazy" decoding="async" alt="Tracr’s running preview shows output from Project 1’s Worktree 1 and Codex’s note to check that the 95th percentile reads 184 ms.">
         </figure>
       </div>
     </section>
