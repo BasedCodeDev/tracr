@@ -1,5 +1,6 @@
 //! Forward-only capture of visible Codex turns in initialized worktrees.
 
+use crate::platform::TracrOpenOptions;
 use crate::{
     browser::{Browser, Provider, SourceSpec},
     domain::SessionKey,
@@ -9,14 +10,12 @@ use crate::{
     transcript::{Transcript, VisibleHistoryTurn},
 };
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
-    os::{
-        fd::AsRawFd,
-        unix::fs::{MetadataExt, OpenOptionsExt},
-    },
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -110,12 +109,12 @@ impl Store {
             .create(true)
             .truncate(false)
             .write(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
+            .private()
+            .no_follow()
             .open(self.directory.join(format!("{stem}.lock")))
             .map_err(|error| error.to_string())?;
         // SAFETY: the owned descriptor remains open for the lifetime of SessionLock.
-        if unsafe { libc::flock(guard.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        if fs2::FileExt::try_lock_exclusive(&guard).is_err() {
             return Err(io::Error::last_os_error().to_string());
         }
         Ok(SessionLock {
@@ -136,7 +135,7 @@ impl Drop for SessionLock {
     fn drop(&mut self) {
         // A forked child can briefly share this open description before exec.
         // Release the lock explicitly so a completed operation releases capture promptly.
-        unsafe { libc::flock(self.guard.as_raw_fd(), libc::LOCK_UN) };
+        let _ = fs2::FileExt::unlock(&self.guard);
     }
 }
 
@@ -212,9 +211,7 @@ fn validate(enrollment: &Enrollment) -> Result<(), String> {
 
 fn random_id() -> Result<String, String> {
     let mut bytes = [0; 16];
-    File::open("/dev/urandom")
-        .and_then(|mut file| file.read_exact(&mut bytes))
-        .map_err(|error| error.to_string())?;
+    getrandom::fill(&mut bytes).map_err(|error| error.to_string())?;
     Ok(bytes
         .iter()
         .fold(String::with_capacity(32), |mut id, byte| {
@@ -227,11 +224,7 @@ fn random_id() -> Result<String, String> {
 /// Read a regular file without following a symlink at its final path component.
 pub fn read_file(path: &Path) -> Result<Option<String>, String> {
     let read = || -> io::Result<Option<String>> {
-        let mut file = match OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)
-        {
+        let mut file = match OpenOptions::new().read(true).no_follow().open(path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
@@ -324,9 +317,7 @@ fn update_transcript(
         temp.persist_noclobber(&path)
     }
     .map_err(|error| format!("{}: {}", path.display(), error.error))?;
-    File::open(&directory)
-        .and_then(|file| file.sync_all())
-        .map_err(|error| error.to_string())
+    crate::platform::sync_directory(&directory).map_err(|error| error.to_string())
 }
 
 #[derive(Clone)]
@@ -376,7 +367,21 @@ fn marker_stamp(checkout: &Checkout) -> Result<Option<MarkerStamp>, String> {
         if (index < 2 && !metadata.is_dir()) || (index == 2 && !metadata.is_file()) {
             return Err(format!("{} is not a regular project path", path.display()));
         }
-        stamp.identity[index] = (metadata.dev(), metadata.ino());
+        #[cfg(unix)]
+        {
+            stamp.identity[index] = (metadata.dev(), metadata.ino());
+        }
+        #[cfg(windows)]
+        {
+            let file = crate::platform::open_metadata(path).map_err(|e| e.to_string())?;
+            stamp.identity[index] =
+                crate::platform::file_identity(&file).map_err(|e| e.to_string())?;
+            if index != 0 {
+                stamp.changed[index] =
+                    crate::platform::windows::change_time(&file).map_err(|e| e.to_string())?;
+            }
+        }
+        #[cfg(unix)]
         if index != 0 {
             let seconds = u64::try_from(metadata.ctime()).map_err(|error| error.to_string())?;
             let nanos = u32::try_from(metadata.ctime_nsec()).map_err(|error| error.to_string())?;
@@ -828,7 +833,7 @@ async fn replay_enrollment(
     capture(store, key, &target, prepared, provider).await
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::{
@@ -917,7 +922,9 @@ mod tests {
             // The fixture publishes a start after the full reported second is eligible.
             let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
             tokio::time::sleep(
-                Duration::from_secs(1) - now.subsec_nanos() * Duration::from_nanos(1),
+                // ext4 can round a subsequent marker ctime down to the last kernel tick.
+                // Place the fixture event well inside its second before creating the marker.
+                Duration::from_millis(1050) - now.subsec_nanos() * Duration::from_nanos(1),
             )
             .await;
             let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();

@@ -1,10 +1,10 @@
 //! Version-pinned profile provenance from native rollout metadata only.
+use crate::platform::TracrOpenOptions;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     fs,
     io::{self, BufRead, BufReader, Read},
-    os::unix::fs::OpenOptionsExt,
     path::Path,
     time::Duration,
 };
@@ -211,10 +211,7 @@ fn open_history(home: &Path, path: &Path) -> io::Result<fs::File> {
             "Session permission metadata is outside the configured Codex history directories.",
         ));
     }
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
+    let file = fs::OpenOptions::new().read(true).no_follow().open(path)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::other("Session metadata is not a regular file."));
     }
@@ -336,6 +333,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn compressed_rollout_requires_valid_history_in_the_codex_home() {
         let home = tempfile::tempdir().unwrap();

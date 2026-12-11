@@ -244,6 +244,20 @@ pub(crate) fn wrap(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
+#[cfg(windows)]
+pub fn local_date(seconds: i64) -> String {
+    if seconds == 0 {
+        return "Not recorded".into();
+    }
+    chrono::DateTime::from_timestamp(seconds, 0)
+        .map(|time| {
+            time.with_timezone(&chrono::Local)
+                .format("%d %b %Y, %H:%M %:z")
+                .to_string()
+        })
+        .unwrap_or_else(|| "Unknown".into())
+}
+#[cfg(unix)]
 pub fn local_date(seconds: i64) -> String {
     if seconds == 0 {
         return "Not recorded".into();

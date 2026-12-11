@@ -377,6 +377,48 @@ async fn run(cli: Cli, launched: std::time::Instant) -> Result<u8, Box<dyn std::
         _ => unreachable!(),
     }
 }
+// Rust and ConPTY launch executables directly. npm installs a batch shim on
+// PATH and ships the native executable inside its platform-specific package.
+#[cfg(windows)]
+fn windows_codex_binary(requested: PathBuf) -> PathBuf {
+    if requested != std::path::Path::new("codex") {
+        return requested;
+    }
+    let Some(path) = std::env::var_os("PATH") else {
+        return requested;
+    };
+    for dir in std::env::split_paths(&path) {
+        if !dir.is_absolute() {
+            continue;
+        }
+        let exe = dir.join("codex.exe");
+        if exe.is_file() {
+            return exe;
+        }
+        if dir.join("codex.cmd").is_file() {
+            let package = dir.join("node_modules/@openai/codex");
+            let (npm_arch, target) = if cfg!(target_arch = "aarch64") {
+                ("arm64", "aarch64")
+            } else {
+                ("x64", "x86_64")
+            };
+            let vendor = format!("vendor/{target}-pc-windows-msvc");
+            for base in [
+                package.join(format!("node_modules/@openai/codex-win32-{npm_arch}")),
+                package,
+            ] {
+                for subdir in ["bin", "codex"] {
+                    let exe = base.join(&vendor).join(subdir).join("codex.exe");
+                    if exe.is_file() {
+                        return exe;
+                    }
+                }
+            }
+            return dir.join("codex.cmd");
+        }
+    }
+    requested
+}
 fn main() -> ExitCode {
     // Keep the detached host on a small dedicated runtime.
     if std::env::args_os().nth(1).as_deref()
@@ -402,6 +444,11 @@ async fn terminal_host_main() -> std::io::Result<()> {
 async fn window_main() -> ExitCode {
     let launched = std::time::Instant::now();
     let cli = Cli::parse();
+    #[cfg(windows)]
+    let cli = Cli {
+        codex_bin: windows_codex_binary(cli.codex_bin),
+        ..cli
+    };
     // Validate after global arguments have propagated from the parent command.
     // Clap's subcommand conflict check alone misses --codex-home before `list`.
     let fixture = cli.fixture.is_some()

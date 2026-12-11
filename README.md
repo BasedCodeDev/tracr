@@ -1,7 +1,7 @@
 # tracr
 
-tracr is a Linux terminal application for browsing Codex sessions by folder,
-searching metadata and conversation content, and resuming work in the same terminal. Browsing and
+tracr runs on Linux and Windows. Use it to browse Codex sessions by folder,
+search metadata and conversation content, and resume work in the same terminal. Browsing and
 resume pass automated checks and isolated real-Codex acceptance with Codex 0.167.2.
 Relink individual sessions or move a folder and its sessions together, with
 single-session recovery verified on Codex 0.167.2 and 0.169.0 and family relinking verified on 0.173.0.
@@ -14,7 +14,7 @@ On Linux x86_64 or ARM64:
 curl -fsSL https://raw.githubusercontent.com/BasedCodeDev/tracr/main/install.sh | sh
 ```
 
-The current preview is [v0.8.0](https://github.com/BasedCodeDev/tracr/releases/tag/v0.8.0).
+The current Linux preview is [v0.8.0](https://github.com/BasedCodeDev/tracr/releases/tag/v0.8.0).
 You can also [install from source](#install-from-source).
 
 The installer downloads the preview binary, verifies SHA-256 checksums, and
@@ -33,7 +33,22 @@ export PATH="$HOME/.local/bin:$PATH"
 
 Add that line to your shell configuration to keep it across terminals. Run the
 install command again to update to the preview selected by the current installer.
-macOS and Windows support are planned.
+
+On **Windows 10 (1809 or newer) or Windows 11, x64**, run this in PowerShell to install or update:
+
+```powershell
+& ([scriptblock]::Create((Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/BasedCodeDev/tracr/main/install.ps1').Content))
+```
+
+The Windows installer selects preview **v0.8.1**, verifies the binary and license notices,
+and adds `%LOCALAPPDATA%\Programs\tracr` to your user PATH. Install Codex separately,
+then run `tracr .` from your project in Windows Terminal. Rerun the same command to update.
+If Windows reports that the executable is in use, close Tracr and its hosted sessions and retry.
+Set `TRACR_INSTALL_DIR` or `TRACR_VERSION` in PowerShell to override the directory or preview.
+To install a locally built release before publication, run `.\install.ps1 -ReleaseDirectory <bundle-directory>` from the checkout.
+
+Session browsing, search, and hosted terminals use native Windows paths and processes.
+Hyprland window activation and inspection of standalone Linux process groups are Linux-specific.
 
 <details>
 <summary>Custom installation, specific versions, and removal</summary>

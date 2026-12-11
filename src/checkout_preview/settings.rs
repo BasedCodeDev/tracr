@@ -1,10 +1,11 @@
 use super::{Approval, Location, Recipe};
 use crate::config::{PreviewOverrides, absolute_path, preview_overrides};
 use crate::project::{LAUNCHER, PROJECT_DIR};
+#[cfg(all(test, unix))]
+use std::os::fd::AsRawFd;
 use std::{
     fs, io,
     io::Write,
-    os::fd::AsRawFd,
     path::{Path, PathBuf},
 };
 use toml_edit::{Array, DocumentMut, Item, Table, value};
@@ -15,7 +16,7 @@ impl Drop for DirectoryLock {
     fn drop(&mut self) {
         // Release explicitly: a concurrently forked terminal may still hold a
         // duplicate descriptor, keeping the open-file-description lock alive.
-        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+        let _ = fs2::FileExt::unlock(&self.0);
     }
 }
 
@@ -154,9 +155,9 @@ impl Snapshot {
             .expect("absolute file path has a parent");
         let save = || -> io::Result<DirectoryLock> {
             fs::create_dir_all(parent)?;
-            let directory = fs::File::open(parent)?;
+            let directory = crate::platform::directory_lock(parent)?;
             // SAFETY: the descriptor remains live while the lock is held.
-            if unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            if fs2::FileExt::try_lock_exclusive(&directory).is_err() {
                 return Err(io::Error::last_os_error());
             }
             Ok(DirectoryLock(directory))
@@ -410,6 +411,7 @@ pub(super) fn test_checkout(root: &Path) -> Checkout {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn directory_lock_releases_even_when_a_child_retains_the_descriptor() {
         let temp = tempfile::tempdir().unwrap();
@@ -524,6 +526,7 @@ mod tests {
         assert_eq!(settings.effective().unwrap(), Some((Scope::Shared, shared)));
     }
 
+    #[cfg(unix)]
     #[test]
     fn launcher_write_refuses_a_replaced_project_directory_symlink() {
         let temp = tempfile::tempdir().unwrap();

@@ -1,7 +1,7 @@
 //! Reviewed, non-destructive creation of relative-linked Git worktrees.
+use crate::platform::TracrOpenOptions;
 use std::{
     fs,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -44,7 +44,9 @@ async fn drain(mut pipe: impl tokio::io::AsyncRead + Unpin) -> std::io::Result<V
     }
     Ok(result)
 }
+#[cfg(unix)]
 struct ProcessGroup(Option<u32>);
+#[cfg(unix)]
 impl Drop for ProcessGroup {
     fn drop(&mut self) {
         if let Some(pid) = self.0 {
@@ -75,11 +77,14 @@ async fn run(root: &Path, args: &[&str], seconds: u64) -> Result<(bool, String)>
     ] {
         command.env_remove(name);
     }
+    #[cfg(unix)]
     command.process_group(0);
     let mut child = command
         .spawn()
         .map_err(|e| format!("Could not run Git: {e}"))?;
+    #[cfg(unix)]
     let pid = child.id().unwrap();
+    #[cfg(unix)]
     let mut group = ProcessGroup(Some(pid));
     let out = child.stdout.take().unwrap();
     let err = child.stderr.take().unwrap();
@@ -87,13 +92,20 @@ async fn run(root: &Path, args: &[&str], seconds: u64) -> Result<(bool, String)>
         let (status, stdout, stderr) = tokio::try_join!(child.wait(), drain(out), drain(err))?;
         Ok::<_, std::io::Error>((
             status.success(),
-            if status.success() { stdout } else { stderr },
+            if status.success() || stderr.is_empty() {
+                stdout
+            } else {
+                stderr
+            },
         ))
     })
     .await;
     match result {
         Ok(Ok((success, bytes))) => {
-            group.0 = None;
+            #[cfg(unix)]
+            {
+                group.0 = None;
+            }
             Ok((
                 success,
                 String::from_utf8(bytes).map_err(|_| "Git returned non-UTF-8 output")?,
@@ -101,9 +113,12 @@ async fn run(root: &Path, args: &[&str], seconds: u64) -> Result<(bool, String)>
         }
         failure => {
             // Reap owned Git and any hooks/filters when a deadline or pipe fails.
+            #[cfg(unix)]
             unsafe {
                 libc::kill(-(pid as i32), libc::SIGKILL);
             }
+            #[cfg(windows)]
+            let _ = child.start_kill();
             let _ = child.wait().await;
             Err(match failure {
                 Ok(Err(e)) => format!("Git command failed: {e}"),
@@ -126,8 +141,7 @@ fn utf8(path: &Path) -> Result<&str> {
         .ok_or_else(|| "Worktree creation requires UTF-8 paths.".into())
 }
 fn identity(path: &Path) -> Result<(u64, u64)> {
-    let m = fs::metadata(path).map_err(|e| e.to_string())?;
-    Ok((m.dev(), m.ino()))
+    crate::platform::path_identity(path).map_err(|e| e.to_string())
 }
 
 pub async fn context(origin: &Path, commit: Option<&str>) -> Result<Context> {
@@ -381,7 +395,7 @@ fn add_exclusion(plan: &Plan) -> Result<()> {
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .mode(0o600)
+        .private()
         .open(&lock)
         .map_err(|e| format!("Cannot lock local Git exclusions: {e}"))?;
     let result = (|| {

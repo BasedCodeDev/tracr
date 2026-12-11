@@ -1380,6 +1380,7 @@ pub(super) mod tests {
         });
     }
 
+    #[cfg(unix)]
     #[test]
     fn swap_here_exchanges_pty_output_and_routes_only_the_reviewed_stop() {
         use std::{

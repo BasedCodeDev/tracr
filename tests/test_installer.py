@@ -1,6 +1,7 @@
 """Exercise the real POSIX installer with isolated homes and stubbed HTTPS downloads."""
 import hashlib
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -10,7 +11,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 INSTALLER = (ROOT/'install.sh').read_text()
-VERSION = tomllib.loads((ROOT/'Cargo.toml').read_text())['package']['version']
+VERSION = re.search(r'version=\$\{TRACR_VERSION:-v([0-9.]+)\}', INSTALLER)[1]
 
 
 class InstallerTests(unittest.TestCase):
@@ -88,9 +89,10 @@ shutil.copyfile(pathlib.Path(os.environ['TEST_DOWNLOADS'])/url.rsplit('/',1)[1],
             with self.subTest(scenario=scenario):
                 self.exercise(scenario=scenario)
 
-    def test_default_preview_matches_cargo_version(self):
+    def test_default_previews_are_documented(self):
+        self.assertIn(f'releases/tag/v{VERSION}', (ROOT/'README.md').read_text())
         version = tomllib.loads((ROOT/'Cargo.toml').read_text())['package']['version']
-        self.assertIn('version=${TRACR_VERSION:-v'+version+'}', INSTALLER)
+        self.assertIn("else { 'v" + version + "' }", (ROOT/'install.ps1').read_text())
 
 
 if __name__ == '__main__':

@@ -16,7 +16,7 @@ pub enum ConfigError {
     #[error("invalid TOML configuration {path}: {source}")]
     Parse {
         path: PathBuf,
-        source: toml::de::Error,
+        source: Box<toml::de::Error>,
     },
     #[error("home directory is unavailable; set HOME or configure explicit paths")]
     MissingHome,
@@ -151,10 +151,9 @@ pub fn absolute_path(path: &Path, base: &Path) -> Result<PathBuf, ConfigError> {
 
 pub fn source_id(provider: &ProviderId, home: &Path) -> SourceId {
     // Linux bytes are preserved; lossy Unicode conversion could collide.
-    use std::os::unix::ffi::OsStrExt;
     let hex: String = home
         .as_os_str()
-        .as_bytes()
+        .as_encoded_bytes()
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
@@ -170,7 +169,7 @@ pub fn resolve(
     let file = match std::fs::read_to_string(&config_path) {
         Ok(text) => toml::from_str::<FileConfig>(&text).map_err(|source| ConfigError::Parse {
             path: config_path.clone(),
-            source,
+            source: Box::new(source),
         })?,
         Err(error) if explicit.is_none() && error.kind() == std::io::ErrorKind::NotFound => {
             FileConfig::default()

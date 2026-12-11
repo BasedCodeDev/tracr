@@ -1,25 +1,32 @@
 //! Same-user IPC for the PTYs that outlive a Tracr window.
+#[cfg(unix)]
+use std::os::{
+    fd::{AsRawFd, RawFd},
+    unix::{
+        ffi::{OsStrExt, OsStringExt},
+        fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt},
+        net::{UnixListener, UnixStream},
+        process::CommandExt,
+    },
+};
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use crate::platform::windows::verify_peer;
 use crate::{
     domain::{LaunchCommand, RuntimeStatus, SessionKey, SessionSummary, SourceId},
     inline_terminal::{DiscardTerminal, ExitNotice, Manager},
     terminal_input::Modes,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+#[cfg(unix)]
+use std::fs::File;
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     io::{self, Read, Write},
-    os::{
-        fd::{AsRawFd, RawFd},
-        unix::{
-            ffi::{OsStrExt, OsStringExt},
-            fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt},
-            net::{UnixListener, UnixStream},
-            process::CommandExt,
-        },
-    },
     path::{Path, PathBuf},
     process::{Command, Stdio},
     rc::Rc,
@@ -30,6 +37,10 @@ use std::{
     },
     time::{Duration, Instant},
 };
+#[cfg(windows)]
+use uds_windows::{UnixListener, UnixStream};
+#[cfg(windows)]
+use windows::{Runtime, is_socket};
 
 pub(crate) use crate::session_focus::PlatformRegistration;
 
@@ -72,15 +83,38 @@ impl Target {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) struct OsPath(Vec<u8>);
 
+#[cfg(unix)]
+fn encode_os(value: &std::ffi::OsStr) -> Vec<u8> {
+    value.as_bytes().to_vec()
+}
+#[cfg(unix)]
+fn decode_os(bytes: Vec<u8>) -> OsString {
+    OsString::from_vec(bytes)
+}
+#[cfg(windows)]
+fn encode_os(value: &std::ffi::OsStr) -> Vec<u8> {
+    use std::os::windows::ffi::OsStrExt;
+    value.encode_wide().flat_map(u16::to_le_bytes).collect()
+}
+#[cfg(windows)]
+fn decode_os(bytes: Vec<u8>) -> OsString {
+    use std::os::windows::ffi::OsStringExt;
+    let units: Vec<_> = bytes
+        .chunks_exact(2)
+        .map(|b| u16::from_le_bytes([b[0], b[1]]))
+        .collect();
+    OsString::from_wide(&units)
+}
+
 impl From<&Path> for OsPath {
     fn from(path: &Path) -> Self {
-        Self(path.as_os_str().as_bytes().to_vec())
+        Self(encode_os(path.as_os_str()))
     }
 }
 
 impl OsPath {
     pub(crate) fn path(&self) -> PathBuf {
-        OsString::from_vec(self.0.clone()).into()
+        decode_os(self.0.clone()).into()
     }
 }
 
@@ -94,18 +128,13 @@ pub(crate) struct Launch {
 
 impl From<&LaunchCommand> for Launch {
     fn from(command: &LaunchCommand) -> Self {
-        let encode = |value: OsString| value.into_vec();
         Self {
             executable: OsPath::from(command.executable.as_path()),
             cwd: OsPath::from(command.cwd.as_path()),
-            args: command
-                .args
-                .iter()
-                .map(|arg| arg.as_bytes().to_vec())
-                .collect(),
+            args: command.args.iter().map(|arg| encode_os(arg)).collect(),
             env: std::env::vars_os()
                 .chain(command.env.iter().cloned())
-                .map(|(key, value)| (encode(key), encode(value)))
+                .map(|(key, value)| (encode_os(&key), encode_os(&value)))
                 .collect(),
         }
     }
@@ -116,11 +145,11 @@ impl From<Launch> for LaunchCommand {
         Self {
             executable: command.executable.path(),
             cwd: command.cwd.path(),
-            args: command.args.into_iter().map(OsString::from_vec).collect(),
+            args: command.args.into_iter().map(decode_os).collect(),
             env: command
                 .env
                 .into_iter()
-                .map(|(key, value)| (OsString::from_vec(key), OsString::from_vec(value)))
+                .map(|(key, value)| (decode_os(key), decode_os(value)))
                 .collect(),
         }
     }
@@ -612,8 +641,17 @@ impl Client {
         verify_peer(self.stream.as_ref()?).ok()
     }
 
+    #[cfg(unix)]
     pub(crate) fn notification_fd(&self) -> Option<RawFd> {
         self.notifications.as_ref().map(AsRawFd::as_raw_fd)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn notification_fd(&self) -> Option<usize> {
+        use std::os::windows::io::AsRawSocket;
+        self.notifications
+            .as_ref()
+            .map(|s| s.as_raw_socket() as usize)
     }
 
     pub(crate) fn take_display_notification(&mut self) -> DisplayNotice {
@@ -839,15 +877,18 @@ fn receive<T: DeserializeOwned>(stream: &mut UnixStream, limit: usize) -> io::Re
     Ok(serde_json::from_slice(&bytes)?)
 }
 
+#[cfg(unix)]
 struct Runtime {
     directory: File,
 }
 
+#[cfg(unix)]
 fn uid() -> u32 {
     // SAFETY: geteuid has no preconditions.
     unsafe { libc::geteuid() }
 }
 
+#[cfg(unix)]
 impl Runtime {
     fn open() -> io::Result<Self> {
         Self::open_directory(true)
@@ -897,6 +938,7 @@ impl Runtime {
     }
 }
 
+#[cfg(unix)]
 fn verify_peer(stream: &UnixStream) -> io::Result<u32> {
     let mut credential = std::mem::MaybeUninit::<libc::ucred>::uninit();
     let mut size = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
@@ -931,13 +973,15 @@ fn spawn() -> io::Result<()> {
     let mut command = Command::new(std::env::current_exe()?);
     command
         .arg("--terminal-host-internal")
-        .current_dir("/")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     // SAFETY: the pre-exec closure only calls async-signal-safe setsid.
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x08000000);
+    #[cfg(unix)]
     unsafe {
-        command.pre_exec(|| {
+        command.current_dir("/").pre_exec(|| {
             if libc::setsid() == -1 {
                 Err(io::Error::last_os_error())
             } else {
@@ -975,6 +1019,11 @@ enum Event {
 }
 
 fn serve_stream(id: u64, mut stream: UnixStream, events: mpsc::SyncSender<Event>) {
+    #[cfg(windows)]
+    if stream.set_nonblocking(false).is_err() {
+        let _ = events.send(Event::Disconnected(id));
+        return;
+    }
     let _ = stream.set_write_timeout(Some(DEADLINE));
     let _ = stream.set_read_timeout(Some(DEADLINE));
     let mut ready = false;
@@ -1017,26 +1066,29 @@ fn serve_stream(id: u64, mut stream: UnixStream, events: mpsc::SyncSender<Event>
 /// Internal CLI entry point. The window starts this process detached from its terminal.
 #[doc(hidden)]
 pub async fn run() -> io::Result<()> {
+    use crate::platform::TracrOpenOptions;
     let runtime = Runtime::open()?;
     let lock = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
+        .private()
+        .no_follow()
         .open(runtime.path("terminals.lock"))?;
     // SAFETY: the file remains open for as long as the host owns the socket.
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        let error = io::Error::last_os_error();
-        return if error.kind() == io::ErrorKind::WouldBlock {
-            Ok(())
-        } else {
-            Err(error)
-        };
+    match fs2::FileExt::try_lock_exclusive(&lock) {
+        Ok(()) => (),
+        Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+            return Ok(());
+        }
+        Err(error) => return Err(error),
     }
     let socket = runtime.socket();
     match fs::symlink_metadata(&socket) {
+        #[cfg(windows)]
+        Ok(_) if is_socket(&socket)? => fs::remove_file(&socket)?,
+        #[cfg(unix)]
         Ok(meta) if meta.file_type().is_socket() && meta.uid() == uid() => {
             fs::remove_file(&socket)?
         }
@@ -1053,6 +1105,7 @@ pub async fn run() -> io::Result<()> {
 async fn serve(listener: UnixListener) -> io::Result<()> {
     listener.set_nonblocking(true)?;
     let stop = std::sync::Arc::new(AtomicBool::new(false));
+    #[cfg(unix)]
     for signal in [libc::SIGTERM, libc::SIGINT] {
         signal_hook::flag::register(signal, stop.clone())?;
     }
@@ -1152,6 +1205,7 @@ struct Host {
     exits: std::collections::VecDeque<(u64, ExitNotice)>,
 }
 
+#[cfg(unix)]
 fn notify(stream: &UnixStream) -> io::Result<()> {
     let byte = 1u8;
     // SAFETY: write one byte without blocking the host or raising SIGPIPE.
@@ -1173,6 +1227,11 @@ fn notify(stream: &UnixStream) -> io::Result<()> {
     } else {
         Err(error)
     }
+}
+
+#[cfg(windows)]
+fn notify(mut stream: &UnixStream) -> io::Result<()> {
+    stream.write_all(&[1])
 }
 
 impl Host {
@@ -2105,6 +2164,9 @@ pub(crate) mod tests {
             selected,
             search_query: "match this".into(),
             global_search: false,
+            #[cfg(windows)]
+            selected_folder: Some(Path::new(r"C:\folder\folder name").into()),
+            #[cfg(unix)]
             selected_folder: Some(Path::new(std::ffi::OsStr::from_bytes(b"/folder/\xff")).into()),
             deep_search: true,
             include_archived: true,

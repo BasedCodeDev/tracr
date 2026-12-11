@@ -10,7 +10,6 @@ use std::{
     collections::BTreeMap,
     fs::File,
     io::{self, BufRead, BufReader},
-    os::unix::fs::MetadataExt,
     path::Path,
     time::{Duration, Instant, SystemTime},
 };
@@ -27,7 +26,11 @@ impl History {
     fn refresh(&mut self, home: &Path) -> io::Result<()> {
         let file = File::open(home.join("history.jsonl"))?;
         let metadata = file.metadata()?;
-        let stamp = (metadata.ino(), metadata.len(), metadata.modified()?);
+        let stamp = (
+            crate::platform::file_identity(&file)?.1,
+            metadata.len(),
+            metadata.modified()?,
+        );
         if self.stamp == Some(stamp) {
             return Ok(());
         }
