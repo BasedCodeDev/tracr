@@ -61,6 +61,18 @@ with tempfile.TemporaryDirectory(prefix='tracr-git-sessions-') as tmp:
                 if time.monotonic() >= deadline:
                     raise
 
+    def select_first_session():
+        select_session_anchor()
+        for _ in range(6):
+            t.send(b'\x1b[B')
+            try:
+                t.wait(lambda: any('> ' in t.line(row) and 'Task first' in t.line(row)
+                                   for row in range(t.dimensions[0])), timeout=.5)
+                return
+            except AssertionError:
+                pass
+        raise AssertionError('Could not select the annotated session')
+
     try:
         t.expect('Search')
         t.resize(40, 119)
@@ -116,7 +128,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-git-sessions-') as tmp:
             t.expect_focus('Commit information')
             t.send(tab)
             t.expect_focus('Git Worktrees')
-        t.send(b'\x1b[B')  # First session beneath the commit.
+        select_first_session()
         t.expect_action('Open session')
         t.wait(lambda: details_show_subject('Session anchor'))
         assert 'Select a commit to view details' not in t.text()
@@ -156,7 +168,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-git-sessions-') as tmp:
         t.workspace_tab('Git')
         select_session_anchor()
         t.expect_action('Select worktree folder')
-        t.send(b'\x1b[B')
+        select_first_session()
         t.expect_action('Open session')
         settings({'type': 'notLoaded'})
         # This fixture has one annotated session; wait for its connector regardless of status.

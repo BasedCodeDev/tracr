@@ -1117,13 +1117,20 @@ impl Manager {
             Err(_) => return (true, current),
         };
         if writer.is_some_and(|writer| {
-            !groups.iter().any(|proof| {
-                proof
-                    .writers
-                    .conversations
-                    .get(&key.native_id)
-                    .is_some_and(|(_, owner, _)| owner == &writer)
-            })
+            // Shared-daemon clients have no local conversation writers. The
+            // checks below still pin their managed process groups and history;
+            // closing those clients never signals the external daemon.
+            !(groups
+                .iter()
+                .all(|proof| proof.writers.conversations.is_empty())
+                && crate::providers::codex::daemon_pid(home) == Some(writer.pid))
+                && !groups.iter().any(|proof| {
+                    proof
+                        .writers
+                        .conversations
+                        .get(&key.native_id)
+                        .is_some_and(|(_, owner, _)| owner == &writer)
+                })
         }) || current.len() != groups.len()
             || current.iter().any(|handle| {
                 let Some(proof) = groups.iter().find(|proof| &proof.terminal == handle) else {

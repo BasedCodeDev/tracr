@@ -28,7 +28,7 @@ def main():
     root = Path(scratch_dir(prefix='tracr-shared-'))
     home = root / 'fixture'
     clients = []
-    owner = server = None
+    owner = server = daemon = daemon_log = None
     result = {'status': 'failed', 'checks': []}
     env = None
     try:
@@ -82,6 +82,13 @@ def main():
         threading.Thread(target=server.serve_forever, daemon=True).start()
         config.write_text(config.read_text().replace('http://127.0.0.1:1/v1', f'http://127.0.0.1:{server.server_port}/v1')
                           + f'\n[projects.{json.dumps(str(project))}]\ntrust_level = "trusted"\n')
+        daemon_log = (home / 'daemon.log').open('w')
+        daemon = subprocess.Popen([codex, 'app-server', '--listen', 'unix://'],
+                                  env=env, cwd=home, stdout=daemon_log, stderr=daemon_log)
+        deadline = time.monotonic() + 15
+        while not (home / 'codex/app-server-control/app-server-control.sock').exists():
+            assert daemon.poll() is None and time.monotonic() < deadline, 'daemon did not bind socket'
+            time.sleep(.05)
         tid = fixture['baseline']['id']
         result['version'] = subprocess.check_output([codex, '--version'], env=env, text=True).strip()
         command = [binary, '--codex-home', env['CODEX_HOME'], '--codex-bin', codex, str(project)]
@@ -91,9 +98,11 @@ def main():
             client.inspect('ID: ' + tid)
             client.send(b'\r')
             client.wait(lambda: history_visible(client.text(), fixture['expected_messages']), timeout=30)
-            submit_status(client)
-            client.wait(lambda: tid in client.text())
-            verify_status(client.text(), tid, str(project))
+            status = submit_status(client)
+            verify_status(status, tid, str(project))
+            if 'Session status' in client.text():
+                client.send(b'\x1b')
+                client.wait(lambda: 'Session status' not in client.text())
         result['checks'].append('two ordinary resumes share one terminal')
         first, second = clients
         first.expect('Read-only')
@@ -101,6 +110,8 @@ def main():
         first.resize(60, 180)
         first.expect('Read-only')
         result['checks'].append('the latest attachment controls the terminal')
+        # Compare the same visible viewport during the response assertions.
+        first.resize(40, 180)
         # Connect using a relative path to stay below AF_UNIX's pathname limit.
         previous = Path.cwd()
         try:
@@ -123,7 +134,9 @@ def main():
         assert len(turns) == 3, 'expected fixture turn plus two UI turns'
         assert len({turn['id'] for turn in turns}) == 3, 'duplicate turns'
         result['checks'].append('input from either UI produces one response visible in both')
-        second.send(b'\x02q')
+        second.send(b'\x02')
+        second.wait(second.workspace_visible)
+        second.action('Quit tracr')
         second.wait(lambda: second.child.poll() is not None)
         assert second.child.returncode == 0
         take_control(first)
@@ -172,6 +185,11 @@ def main():
             stop_terminal_host()
         if owner:
             owner.close()
+        if daemon:
+            daemon.terminate()
+            daemon.wait(timeout=10)
+        if daemon_log:
+            daemon_log.close()
         if env:
             stop_daemons(codex, env, home)
         if server:

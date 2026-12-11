@@ -9,6 +9,16 @@ use std::{
 };
 use toml_edit::{Array, DocumentMut, Item, Table, value};
 
+struct DirectoryLock(fs::File);
+
+impl Drop for DirectoryLock {
+    fn drop(&mut self) {
+        // Release explicitly: a concurrently forked terminal may still hold a
+        // duplicate descriptor, keeping the open-file-description lock alive.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Checkout {
     pub locations: [Location; 3],
@@ -142,14 +152,14 @@ impl Snapshot {
             .target
             .parent()
             .expect("absolute file path has a parent");
-        let save = || -> io::Result<fs::File> {
+        let save = || -> io::Result<DirectoryLock> {
             fs::create_dir_all(parent)?;
             let directory = fs::File::open(parent)?;
             // SAFETY: the descriptor remains live while the lock is held.
             if unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
                 return Err(io::Error::last_os_error());
             }
-            Ok(directory)
+            Ok(DirectoryLock(directory))
         };
         let report = |error| format!("Cannot save {}: {error}", self.filename.display());
         self.unchanged()?;
@@ -399,6 +409,25 @@ pub(super) fn test_checkout(root: &Path) -> Checkout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directory_lock_releases_even_when_a_child_retains_the_descriptor() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = fs::File::open(temp.path()).unwrap();
+        assert_eq!(
+            unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        let inherited = directory.try_clone().unwrap();
+        drop(DirectoryLock(directory));
+        let next_writer = fs::File::open(temp.path()).unwrap();
+        assert_eq!(
+            unsafe { libc::flock(next_writer.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        drop(DirectoryLock(next_writer));
+        drop(inherited);
+    }
 
     #[test]
     fn refuses_changed_settings_and_unwritable_destination() {

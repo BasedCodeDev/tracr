@@ -20,17 +20,7 @@ from real_status_check import Owner
 
 
 def connect(binary, env, port):
-    original = socket.socket
-    class TcpSocket(original):
-        def __init__(self, *args, **kwargs):
-            super().__init__(socket.AF_INET, socket.SOCK_STREAM)
-        def connect(self, address):
-            return super().connect(('127.0.0.1', port))
-    try:
-        socket.socket = TcpSocket
-        return Owner(binary, env)
-    finally:
-        socket.socket = original
+    return Owner(binary, env, endpoint=('127.0.0.1', port))
 
 
 def main():

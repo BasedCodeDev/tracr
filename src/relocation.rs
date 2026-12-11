@@ -259,7 +259,12 @@ pub(crate) async fn find_listed(
 }
 pub(crate) async fn listed_for_move(rpc: &mut Rpc, p: &Preview) -> Result<(Value, bool), String> {
     let parent = p.fingerprint["attachedToThreadId"].as_str();
-    let (thread, archived) = listed_with_parent(rpc, &p.key.native_id, parent.map(|id| ("attachedToThreadId", id))).await?;
+    let (thread, archived) = listed_with_parent(
+        rpc,
+        &p.key.native_id,
+        parent.map(|id| ("attachedToThreadId", id)),
+    )
+    .await?;
     if thread["attachedToThreadId"].as_str() != parent {
         return Err("Session parent changed during relocation.".into());
     }
@@ -382,8 +387,12 @@ pub async fn preview(
     let result = async {
         let detail = read(&mut rpc, &session.key.native_id).await?;
         let parent = detail["attachedToThreadId"].as_str();
-        let (thread, archived) =
-            listed_with_parent(&mut rpc, &session.key.native_id, parent.map(|id| ("attachedToThreadId", id))).await?;
+        let (thread, archived) = listed_with_parent(
+            &mut rpc,
+            &session.key.native_id,
+            parent.map(|id| ("attachedToThreadId", id)),
+        )
+        .await?;
         if thread["attachedToThreadId"].as_str() != parent {
             return Err("Session parent changed during discovery.".into());
         }

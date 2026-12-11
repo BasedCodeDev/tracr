@@ -62,8 +62,18 @@ os.execv(os.environ['WATCH_GIT'], [os.environ['WATCH_GIT'], *sys.argv[1:]])
         git('pack-refs', '--all'); settle()
         assert '[watch-branch]' in t.text()
         # Manual navigation must survive an external commit.
-        t.send(b'\x1b[B'); t.expect_action('Focus commit details')
         selected_oid = git('rev-parse', '--short=7', 'HEAD~1')
+        selected_title = git('show', '-s', '--format=%s', selected_oid)
+        for _ in range(12):
+            t.send(b'\x1b[B')
+            try:
+                t.expect_selected_commit(selected_title, timeout=.5)
+                break
+            except AssertionError:
+                pass
+        else:
+            raise AssertionError('Could not navigate past branch rows to ' + selected_title)
+        t.expect_action('Focus commit details')
         commit('Watch manual preserved'); t.expect('Watch manual preserved'); t.expect_action('Focus commit details')
         t.expect_selected_commit(git('show', '-s', '--format=%s', selected_oid))
         t.send(b'f'); t.expect('[HEAD]')

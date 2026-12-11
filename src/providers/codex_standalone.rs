@@ -694,6 +694,10 @@ mod tests {
             exact_writer(home.path(), "selected").unwrap().unwrap().pid,
             std::process::id()
         );
+        // Concurrent tests may fork while this descriptor is open. Release the
+        // lock explicitly so an inherited descriptor cannot keep it held.
+        // SAFETY: the descriptor is live and owned by this test.
+        assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) }, 0);
         drop(lock);
         assert_eq!(exact_writer(home.path(), "selected").unwrap(), None);
         assert!(exact_writer(home.path(), "other").unwrap().is_some());
