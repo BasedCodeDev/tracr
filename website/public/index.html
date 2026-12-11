@@ -10,6 +10,17 @@
   <script src="site.js" defer></script>
 </head>
 <body>
+  <svg class="capture-palette" width="0" height="0" aria-hidden="true" focusable="false">
+    <defs>
+      <filter id="terminal-palette" color-interpolation-filters="sRGB">
+        <feColorMatrix type="matrix" values="
+          .90 -.11 .40 0 -.016
+          .24 .90 -.08 0 -.008
+          .095 0 .87 0 -.016
+          0 0 0 1 0"/>
+      </filter>
+    </defs>
+  </svg>
   <a class="skip-link" href="#main">Skip to content</a>
   <header class="statusbar" id="top">
     <div class="shell statusbar-inner">
@@ -88,24 +99,8 @@
 
     <section class="compatibility" id="how-it-fits" aria-labelledby="compatibility-heading">
       <div class="compatibility-intro">
-        <div>
-          <h2 id="compatibility-heading">How it fits</h2>
-          <p>Open the same Git checkout in your usual editor or IDE. Your harness runs the coding session. Tracr keeps the session with its project and checkout, and gives you a place to launch and review the work.</p>
-        </div>
-
-        <figure class="checkout-map" aria-label="Your editor and the agent session in Tracr work in the same Git checkout">
-          <div class="checkout-tools">
-            <div class="checkout-tool">
-              <strong>Your editor or IDE</strong>
-              <span>Edit project files</span>
-            </div>
-            <div class="checkout-tool">
-              <strong>Tracr <span class="tool-category">· ADE</span></strong>
-              <span>Harness runs the session</span>
-            </div>
-          </div>
-          <figcaption class="checkout-base">Same Git checkout</figcaption>
-        </figure>
+        <h2 id="compatibility-heading">Keep your editor</h2>
+        <p>Open the same Git checkout in your usual editor or IDE. Your harness runs the coding session in Tracr. You can inspect or edit its changes in the same project files.</p>
       </div>
 
       <div class="compatibility-support">
