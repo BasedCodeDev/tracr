@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Tracr is an open-source agentic development environment for Linux. Organize agent sessions by Git checkout, launch previews, and review changes. Codex is supported today.">
+  <meta name="description" content="See which agent sessions are waiting for input or approval, then switch to the right project and Git worktree. Tracr is an open-source Linux ADE with Codex support.">
   <meta name="theme-color" content="#121014">
   <title>Tracr — Agentic development environment</title>
   <link rel="stylesheet" href="styles.css">
@@ -26,18 +26,64 @@
     <section class="hero" aria-labelledby="hero-heading">
       <div class="hero-content">
         <p class="category">Open-source agentic development environment</p>
-        <h1 id="hero-heading">Keep your coding agents and checkouts in sync.</h1>
-        <p class="lede">Tracr gives your coding agent a workspace in your Linux terminal. Find the right session, run the change from its Git checkout, and review it with the agent’s notes.</p>
+        <h1 id="hero-heading">See which agent sessions need your attention.</h1>
+        <p class="lede">See when an agent is waiting for input or approval, then jump to that session from Activity and pick up work in the right checkout.</p>
         <p class="platform"><span aria-hidden="true">●</span> Linux preview · Codex supported</p>
         <div class="actions">
           <a class="action primary" href="#install">Install on Linux</a>
-          <a class="action" href="#how-it-fits">See how it works</a>
+          <a class="action" href="#workflow">See how it works</a>
         </div>
       </div>
-      <figure class="hero-capture">
-        <img src="assets/review-hero.webp" width="924" height="308" fetchpriority="high" alt="Tracr’s Preview running dialog for the Atlas latency-panel checkout, with Codex’s What to review notes.">
-        <figcaption>Atlas · Checkout preview and review</figcaption>
+      <figure class="capture hero-capture">
+        <div class="capture-bar">
+          <span class="capture-label">Activity</span>
+          <a href="assets/activity.webp" aria-label="View full-size Activity capture">Full size <span aria-hidden="true">↗</span></a>
+        </div>
+        <img src="assets/activity.webp" width="861" height="271" fetchpriority="high" alt="Tracr’s Activity panel showing Add a latency panel awaiting approval in Atlas and Check the incident feed running in Northstar.">
+        <figcaption>An Atlas session needs approval while a Northstar session is running. Select a session and press <kbd>Enter</kbd> to switch.</figcaption>
       </figure>
+    </section>
+
+    <section class="workflow" id="workflow" aria-labelledby="workflow-heading">
+      <h2 id="workflow-heading">From project to worktree</h2>
+      <ol class="steps" role="list">
+        <li class="step">
+          <div class="step-copy">
+            <h3>Projects</h3>
+            <p>Open Atlas from the project tree. The workspace brings its main checkout and linked worktrees together.</p>
+            <p class="shortcut"><kbd>Alt</kbd> + <kbd>1</kbd></p>
+          </div>
+          <figure class="capture">
+            <div class="capture-bar"><span class="capture-label"><span class="dim">Atlas /</span> Projects</span><a href="assets/projects.webp" aria-label="View full-size Projects capture">Full size <span aria-hidden="true">↗</span></a></div>
+            <img src="assets/projects.webp" width="1089" height="687" loading="lazy" decoding="async" alt="Tracr’s Projects tree showing Atlas with its latency-panel and cache-metrics worktrees.">
+          </figure>
+        </li>
+
+        <li class="step">
+          <div class="step-copy">
+            <h3>Sessions</h3>
+            <p>Search conversation history in the Atlas workspace. Find the latency-panel session and check its worktree before you resume it.</p>
+            <p class="shortcut"><kbd>Alt</kbd> + <kbd>2</kbd></p>
+          </div>
+          <figure class="capture">
+            <div class="capture-bar"><span class="capture-label"><span class="dim">Atlas /</span> Sessions</span><a href="assets/sessions.webp" aria-label="View full-size Sessions capture">Full size <span aria-hidden="true">↗</span></a></div>
+            <img src="assets/sessions.webp" width="1089" height="687" loading="lazy" decoding="async" alt="Tracr’s Atlas session list showing Add a latency panel on the latency-panel worktree.">
+          </figure>
+        </li>
+
+        <li class="step">
+          <div class="step-copy">
+            <h3>Git</h3>
+            <p>See the open session beside its worktree and commit history. Open it from that context or inspect the checkout’s working changes.</p>
+            <p class="shortcut"><kbd>Alt</kbd> + <kbd>3</kbd></p>
+          </div>
+          <figure class="capture">
+            <div class="capture-bar"><span class="capture-label"><span class="dim">Atlas /</span> Git</span><a href="assets/git.webp" aria-label="View full-size Git capture">Full size <span aria-hidden="true">↗</span></a></div>
+            <img src="assets/git.webp" width="1089" height="687" loading="lazy" decoding="async" alt="Tracr’s Git view showing multiple Atlas worktrees and Add a latency panel beneath its checkout’s HEAD commit.">
+          </figure>
+        </li>
+      </ol>
+      <p class="workflow-tip">Jump between open sessions across projects with <strong>Activity</strong> <span class="shortcut"><kbd>Alt</kbd> + <kbd>&#96;</kbd></span></p>
     </section>
 
     <section class="compatibility" id="how-it-fits" aria-labelledby="compatibility-heading">
@@ -72,42 +118,19 @@
       </div>
     </section>
 
-    <section class="workflow" id="workflow" aria-labelledby="workflow-heading">
-      <h2 id="workflow-heading" class="workflow-heading">Follow one change</h2>
-      <ol class="steps">
-        <li class="step step-session">
-          <div class="step-copy">
-            <h3>Find or start a session</h3>
-            <p>Open a workspace in Projects. Use Sessions to start in a chosen checkout or resume where you left off. Activity lets you switch between open sessions across projects. Here, Codex has added a latency panel to Atlas.</p>
-          </div>
-          <figure class="capture">
-            <div class="capture-bar"><span><span class="dim">atlas /</span> session</span><a href="assets/session.webp" aria-label="View full-size session capture">Full size <span aria-hidden="true">↗</span></a></div>
-            <img src="assets/session.webp" width="1108" height="603" alt="Tracr’s active Codex session for the Atlas latency panel, with the F5 Preview shortcut in the footer.">
-          </figure>
-        </li>
-
-        <li class="step">
-          <div class="step-copy">
-            <h3>Run the checkout preview</h3>
-            <p>Press <kbd>F5</kbd> from the active session. Tracr runs the configured preview command from that session’s checkout, and the project’s launcher builds and opens the preview. If approval is needed, Tracr shows the checkout and command first.</p>
-          </div>
-          <figure class="capture">
-            <div class="capture-bar"><span><span class="dim">atlas /</span> launch</span><a href="assets/launch.webp" aria-label="View full-size launch capture">Full size <span aria-hidden="true">↗</span></a></div>
-            <img src="assets/launch.webp" width="1108" height="603" loading="lazy" decoding="async" alt="Tracr’s launch approval for the Atlas checkout, with the checkout path and exact preview command.">
-          </figure>
-        </li>
-
-        <li class="step">
-          <div class="step-copy">
-            <h3>Review what changed</h3>
-            <p>Try the latency panel in the running preview. Tracr shows the agent’s latest completed reply when available, so you can see what changed and what to check. Open Git to inspect the checkout’s file diffs.</p>
-          </div>
-          <figure class="capture">
-            <div class="capture-bar"><span><span class="dim">atlas /</span> review</span><a href="assets/review.webp" aria-label="View full-size review capture">Full size <span aria-hidden="true">↗</span></a></div>
-            <img src="assets/review.webp" width="1108" height="603" loading="lazy" decoding="async" alt="Tracr’s Preview running screen alongside Codex’s review notes for the Atlas latency panel.">
-          </figure>
-        </li>
-      </ol>
+    <section class="preview" id="preview" aria-labelledby="preview-heading">
+      <h2 id="preview-heading">Launch and review in the same checkout</h2>
+      <p>Press <kbd>F5</kbd> from an open session to run the configured preview command from that checkout. Tracr shows the checkout and command when approval is needed. When available, the agent’s latest completed reply appears alongside the running preview.</p>
+      <div class="preview-captures">
+        <figure class="capture">
+          <div class="capture-bar"><span class="capture-label">Launch preview</span><a href="assets/launch.webp" aria-label="View full-size launch capture">Full size <span aria-hidden="true">↗</span></a></div>
+          <img src="assets/launch.webp" width="1108" height="603" loading="lazy" decoding="async" alt="Tracr’s launch approval for the Atlas checkout, showing the checkout path and exact preview command.">
+        </figure>
+        <figure class="capture">
+          <div class="capture-bar"><span class="capture-label">Review the result</span><a href="assets/review.webp" aria-label="View full-size review capture">Full size <span aria-hidden="true">↗</span></a></div>
+          <img src="assets/review.webp" width="1108" height="603" loading="lazy" decoding="async" alt="Tracr’s running Atlas checkout preview with Codex’s review notes for the latency panel.">
+        </figure>
+      </div>
     </section>
 
     <section class="install" id="install" aria-labelledby="install-heading">

@@ -102,9 +102,9 @@ h1, h2, h3, p, figure { margin: 0; }
 
 .hero {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
   align-items: center;
-  gap: clamp(1.5rem, 3vw, 2.5rem);
+  gap: clamp(1.5rem, 4vw, 3rem);
   padding-block: clamp(2rem, 5vw, 4rem) 2rem;
 }
 
@@ -175,21 +175,11 @@ h1, h2, h3, p, figure { margin: 0; }
   color: var(--bg);
 }
 
-.hero-capture {
-  min-width: 0;
-}
-
-.hero-capture img {
-  display: block;
-  width: 100%;
-  height: auto;
-  border: 1px solid var(--line);
-}
-
 .hero-capture figcaption {
-  margin-block-start: .5rem;
+  padding: .65rem .8rem;
+  border-block-start: 1px solid var(--line);
   color: var(--dim);
-  font-size: .8125rem;
+  font-size: .875rem;
 }
 
 .compatibility {
@@ -206,7 +196,7 @@ h1, h2, h3, p, figure { margin: 0; }
   padding: clamp(1rem, 3vw, 2rem);
 }
 
-.compatibility h2, .workflow-heading {
+.compatibility h2, .workflow h2, .preview h2 {
   margin-block-end: .65rem;
   color: var(--bright);
   font-size: clamp(1.45rem, 3.5vw, 2.1rem);
@@ -295,10 +285,13 @@ h1, h2, h3, p, figure { margin: 0; }
 .harnesses dd { margin: 0; color: var(--dim); }
 .harnesses .available { color: var(--accent); }
 
+.workflow { margin-block: .75rem clamp(2rem, 5vw, 3.5rem); }
+
 .steps {
   list-style: none;
-  margin: 0;
+  margin: 1rem 0 0;
   padding: 0;
+  border-block-start: 1px solid var(--line);
 }
 
 .step {
@@ -306,14 +299,44 @@ h1, h2, h3, p, figure { margin: 0; }
   grid-template-columns: minmax(13rem, 1fr) minmax(0, 2.4fr);
   gap: 1rem 2.25rem;
   align-items: center;
-  padding-block: 2.35rem;
+  padding-block: clamp(1.5rem, 3vw, 2.5rem);
   border-block-end: 1px solid var(--line);
 }
 
-.step-session {
-  grid-template-columns: minmax(0, 1fr);
+.shortcut {
+  display: inline-flex;
+  align-items: baseline;
+  gap: .25rem;
+  color: var(--dim);
+  font-size: .875rem;
+}
+
+.step .shortcut { margin-block-start: .9rem; }
+
+.workflow-tip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: .2rem .55rem;
+  margin-block-start: .9rem;
+  color: var(--dim);
+  font-size: .875rem;
+}
+
+.workflow-tip strong { color: var(--bright); }
+
+.preview {
+  padding-block-end: clamp(2rem, 4vw, 3rem);
+  border-block-end: 1px solid var(--line);
+}
+
+.preview > p { max-width: 70ch; color: var(--dim); }
+
+.preview-captures {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 1rem;
-  padding-block-start: .5rem;
+  margin-block-start: 1rem;
 }
 
 .capture {
@@ -334,12 +357,15 @@ h1, h2, h3, p, figure { margin: 0; }
   font-size: .8125rem;
 }
 
+.capture-label { min-width: 0; }
+
 .capture-bar a {
   display: inline-flex;
   color: var(--bright);
   align-items: center;
   gap: .3rem;
   min-height: 2.75rem;
+  white-space: nowrap;
 }
 
 .capture-bar a:hover { text-decoration-thickness: .15em; }
@@ -415,6 +441,7 @@ kbd {
 .footer a { color: var(--dim); }
 
 @media (max-width: 54rem) {
+  .hero { grid-template-columns: minmax(0, 1fr); }
   .compatibility-support { grid-template-columns: 1fr; }
   .step, .install { gap: 1rem 1.35rem; }
 }
@@ -422,11 +449,10 @@ kbd {
 @media (max-width: 42rem) {
   .shell { width: calc(100% - 1.5rem); }
   .statusbar nav { gap: 0 .8rem; }
-  .hero { grid-template-columns: minmax(0, 1fr); padding-block: 1.75rem 1.5rem; }
+  .hero { padding-block: 1.75rem 1.5rem; }
   .actions { column-gap: .5rem; }
   .actions .action { padding-inline: .75rem; font-size: .8125rem; }
-  .compatibility-intro, .step, .install { grid-template-columns: minmax(0, 1fr); }
-  .step:not(.step-session) { padding-block: 1.75rem; }
+  .compatibility-intro, .step, .preview-captures, .install { grid-template-columns: minmax(0, 1fr); }
 }
 
 @media (max-width: 23rem) {
