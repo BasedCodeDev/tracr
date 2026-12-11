@@ -41,7 +41,7 @@
         <p class="lede">Spot sessions waiting for input or approval. Jump straight to the right one, across projects.</p>
         <p class="platform"><span aria-hidden="true">●</span> Linux and Windows preview · Codex supported</p>
         <div class="actions">
-          <a class="action primary" href="#install">Install Tracr</a>
+          <a class="action primary" id="install-action" href="#install">Install Tracr</a>
           <a class="action" href="#workflow">See how it works</a>
         </div>
       </div>
@@ -135,7 +135,15 @@
         <a class="install-docs" href="https://github.com/BasedCodeDev/tracr/#install">Installation docs <span aria-hidden="true">↗</span></a>
       </div>
       <div>
-        <section class="install-platform" aria-labelledby="install-linux">
+        <div class="platform-picker" hidden>
+          <label for="install-platform">Platform</label>
+          <select id="install-platform">
+            <option value="">Both platforms</option>
+            <option value="linux">Linux</option>
+            <option value="windows">Windows</option>
+          </select>
+        </div>
+        <section class="install-platform" data-install-platform="linux" aria-labelledby="install-linux">
           <h3 id="install-linux">Linux</h3>
           <p>x86_64 and ARM64</p>
           <div class="commands">
@@ -146,7 +154,7 @@
           <button class="action primary" data-copy-install type="button" hidden>Copy Linux command</button>
           <p class="copy-status" role="status"></p>
         </section>
-        <section class="install-platform" aria-labelledby="install-windows">
+        <section class="install-platform" data-install-platform="windows" aria-labelledby="install-windows">
           <h3 id="install-windows">Windows</h3>
           <p>Windows 10 (1809 or newer) or Windows 11, x64. The PowerShell installer requires the v0.8.1 preview release.</p>
           <div class="commands">

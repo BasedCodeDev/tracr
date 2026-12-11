@@ -375,7 +375,29 @@ kbd {
   margin-block-start: .85rem;
 }
 
-.install-platform + .install-platform {
+.platform-picker {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .5rem .8rem;
+  margin-block-end: 1rem;
+  color: var(--dim);
+  font-size: .875rem;
+}
+
+.platform-picker[hidden] { display: none; }
+
+.platform-picker select {
+  min-height: 2.75rem;
+  padding: .5rem .75rem;
+  border: 1px solid var(--control-border);
+  background: var(--panel);
+  color: var(--bright);
+  font: inherit;
+  cursor: pointer;
+}
+
+.install-platform:not([hidden]) + .install-platform:not([hidden]) {
   margin-block-start: 1.25rem;
   padding-block-start: 1.25rem;
   border-block-start: 1px solid var(--line);
