@@ -236,7 +236,7 @@ h1, h2, h3, p, figure { margin: 0; }
   display: grid;
   grid-template-columns: minmax(13rem, 1fr) minmax(0, 2.4fr);
   gap: 1rem 2.25rem;
-  align-items: center;
+  align-items: start;
   padding-block: clamp(1.5rem, 3vw, 2.5rem);
   border-block-end: 1px solid var(--line);
 }
