@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Tracr is a Linux terminal workspace for Codex. Start and resume sessions, launch Git checkout previews, and review your agent's work.">
+  <meta name="theme-color" content="#15161e">
+  <title>Tracr — A terminal workspace for Codex</title>
+  <link rel="stylesheet" href="styles.css">
+  <script src="site.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="statusbar" id="top">
+    <div class="shell statusbar-inner">
+      <a class="wordmark" href="#top" aria-label="Tracr, top of page"><span class="prompt" aria-hidden="true">❯</span> tracr<span class="cursor" aria-hidden="true"></span></a>
+      <nav aria-label="Main navigation">
+        <a href="#workflow">Workflow</a>
+        <a href="#install">Install</a>
+        <a href="https://github.com/BasedCodeDev/tracr/">GitHub <span aria-hidden="true">↗</span></a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="shell" tabindex="-1">
+    <section class="hero" aria-labelledby="hero-heading">
+      <div class="hero-content">
+        <p class="platform"><span aria-hidden="true">●</span> Open-source Linux preview</p>
+        <h1 id="hero-heading">Build with Codex.<br><span>Run it in Tracr.</span></h1>
+        <p class="lede">Tracr is an agentic development environment for your Linux terminal. Start or resume a Codex session, launch a preview from its Git checkout, and review the result with the agent’s notes.</p>
+        <div class="actions">
+          <a class="action primary" href="#install"><span aria-hidden="true">↓</span> Install on Linux</a>
+          <a class="action" href="https://github.com/BasedCodeDev/tracr/">View on GitHub <span aria-hidden="true">↗</span></a>
+        </div>
+      </div>
+      <div class="branch-graph" aria-hidden="true">
+        <div class="branch branch-main"><i></i><i></i><i></i><i></i></div>
+        <div class="branch branch-feature"><i></i><i></i><i></i></div>
+        <div class="branch branch-side"><i></i><i></i></div>
+      </div>
+    </section>
+
+    <section class="workflow" id="workflow" aria-labelledby="workflow-heading">
+      <h2 id="workflow-heading" class="workflow-heading">Follow one change</h2>
+      <ol class="steps">
+        <li class="step step-session">
+          <figure class="capture">
+            <div class="capture-bar"><span><span class="dim">atlas /</span> session</span><a href="assets/session.webp" aria-label="View full-size session capture">Full size <span aria-hidden="true">↗</span></a></div>
+            <img src="assets/session.webp" width="1344" height="682" alt="Tracr’s active Codex session for the Atlas latency panel, with the F5 Preview shortcut in the footer.">
+          </figure>
+          <div class="step-copy">
+            <h3>Open the session.</h3>
+            <p>Pick a Git checkout when starting a session, or resume an existing session in its own checkout. Here, Codex has just added a latency panel to Atlas.</p>
+          </div>
+        </li>
+
+        <li class="step">
+          <div class="step-copy">
+            <h3>Launch the checkout.</h3>
+            <p>Press <kbd>F5</kbd> from the active session. If the launcher needs approval, Tracr shows the checkout and exact command before running it.</p>
+          </div>
+          <figure class="capture">
+            <div class="capture-bar"><span><span class="dim">atlas /</span> launch</span><a href="assets/launch.webp" aria-label="View full-size launch capture">Full size <span aria-hidden="true">↗</span></a></div>
+            <img src="assets/launch.webp" width="1344" height="682" loading="lazy" decoding="async" alt="Tracr’s launch approval for the Atlas checkout, with the preview command and its approval scope.">
+          </figure>
+        </li>
+
+        <li class="step">
+          <div class="step-copy">
+            <h3>Review the result.</h3>
+            <p>Try the latency panel in the running preview. When available, Tracr shows Codex’s latest completed reply so you can see what changed and what to check. Use Git mode to inspect the diff.</p>
+          </div>
+          <figure class="capture">
+            <div class="capture-bar"><span><span class="dim">atlas /</span> review</span><a href="assets/review.webp" aria-label="View full-size review capture">Full size <span aria-hidden="true">↗</span></a></div>
+            <img src="assets/review.webp" width="1344" height="682" loading="lazy" decoding="async" alt="Tracr’s Preview running screen alongside Codex’s review notes for the Atlas latency panel.">
+          </figure>
+        </li>
+      </ol>
+    </section>
+
+    <section class="install" id="install" aria-labelledby="install-heading">
+      <div class="install-intro">
+        <h2 id="install-heading">Install on Linux</h2>
+        <p>The preview runs on Linux x86_64 and ARM64. Install Codex separately, then run the installer and open Tracr from your project directory.</p>
+      </div>
+      <div class="install-actions">
+        <div class="commands">
+          <div class="capture-bar"><span>shell</span></div>
+          <div class="command"><span class="prompt" aria-hidden="true">$</span><code id="install-command">curl -fsSL https://raw.githubusercontent.com/BasedCodeDev/tracr/main/install.sh | sh</code></div>
+          <div class="command"><span class="prompt" aria-hidden="true">$</span><code>tracr .</code></div>
+        </div>
+        <div class="install-links">
+          <button class="action primary" id="copy-install" type="button" hidden>Copy install command</button>
+          <a href="https://github.com/BasedCodeDev/tracr/#install">Installation docs <span aria-hidden="true">↗</span></a>
+        </div>
+        <p class="copy-status" id="copy-status" role="status"></p>
+      </div>
+    </section>
+  </main>
+
+  <footer class="statusbar footer">
+    <div class="shell statusbar-inner">
+      <span><span class="prompt" aria-hidden="true">❯</span> tracr / <a href="https://github.com/BasedCodeDev/tracr/blob/main/LICENSE">MIT license</a></span>
+      <a href="#top">Back to top <span aria-hidden="true">↑</span></a>
+    </div>
+  </footer>
+</body>
+</html>
