@@ -110,11 +110,6 @@ h1, h2, h3, p, figure { margin: 0; }
   padding-block: clamp(2rem, 5vw, 4rem) 2rem;
 }
 
-.hero-wake {
-  display: block;
-  margin-block-end: .65rem;
-}
-
 .category, .platform {
   color: var(--dim);
   font-size: .875rem;
