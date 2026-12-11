@@ -28,6 +28,8 @@ a:hover { color: var(--bright); }
   outline-offset: 4px;
 }
 
+#main:focus-visible { outline-offset: -2px; }
+
 a, button { -webkit-tap-highlight-color: transparent; }
 
 button { font: inherit; }
