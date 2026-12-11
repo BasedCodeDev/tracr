@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Tracr is an open-source agentic development environment with a terminal user interface (TUI) for Linux and Windows. See which Codex sessions need you and switch to the right worktree.">
+  <meta name="description" content="Tracr is an open-source terminal UI for agentic development on Linux and Windows. Find and switch Codex sessions across projects.">
   <meta name="theme-color" content="#121014">
   <title>Tracr — Agentic development environment</title>
   <link rel="icon" href="favicon.ico" sizes="16x16 32x32">
@@ -46,7 +46,7 @@
       <div class="hero-content">
         <p class="category">Agentic development environment</p>
         <h1 id="hero-heading">See which agents need you</h1>
-        <p class="lede">Use Tracr’s terminal user interface (TUI) to find sessions waiting for input or approval and jump straight to them across projects.</p>
+        <p class="lede">Find and switch to sessions waiting for input or approval in Tracr’s terminal UI (TUI).</p>
         <p class="platform"><span aria-hidden="true">●</span> Linux and Windows preview · Codex supported</p>
         <div class="actions">
           <a class="action primary" href="#install">
@@ -62,7 +62,7 @@
           <a href="assets/activity.webp" aria-label="View full-size Activity capture">Full size <span aria-hidden="true">↗</span></a>
         </div>
         <img src="assets/activity.webp" width="858" height="292" fetchpriority="high" alt="Tracr’s Activity panel groups open sessions by project. Project 1’s Add latency panel is selected and marked Approval. Project 2’s Fix export timeout is marked Running.">
-        <figcaption>Project 1 has a session waiting for approval. Project 2 has one running. Select a session and press <kbd>Enter</kbd> to switch.</figcaption>
+        <figcaption>Activity groups sessions by project. Press <kbd>Enter</kbd> to switch.</figcaption>
       </figure>
     </section>
 
@@ -72,7 +72,7 @@
         <li class="step">
           <div class="step-copy">
             <h3>Projects</h3>
-            <p>Open Project 1 from the tree. Its linked worktrees are separate checkouts of the same repository, each with its own sessions.</p>
+            <p>Open Project 1 to see its worktrees and their sessions.</p>
             <p class="shortcut"><kbd>Alt</kbd> + <kbd>1</kbd></p>
           </div>
           <figure class="capture">
@@ -84,7 +84,7 @@
         <li class="step">
           <div class="step-copy">
             <h3>Sessions</h3>
-            <p>Search open and older conversations in Project 1. Find “Add latency panel” on Worktree 1 and resume the session.</p>
+            <p>Search session history. Resume “Add latency panel” on Worktree 1.</p>
             <p class="shortcut"><kbd>Alt</kbd> + <kbd>2</kbd></p>
           </div>
           <figure class="capture">
@@ -96,7 +96,7 @@
         <li class="step">
           <div class="step-copy">
             <h3>Git</h3>
-            <p>Follow Project 1’s branches and commits in the Git graph. Inspect the files a commit changed or open the session beside Worktree 1’s working changes.</p>
+            <p>Browse branches, commits, and changed files. Open sessions from their worktrees.</p>
             <p class="shortcut"><kbd>Alt</kbd> + <kbd>3</kbd></p>
           </div>
           <figure class="capture">
@@ -105,13 +105,13 @@
           </figure>
         </li>
       </ol>
-      <p class="workflow-tip">Jump between open sessions across projects with <strong>Activity</strong> <span class="shortcut"><kbd>Alt</kbd> + <kbd>&#96;</kbd></span></p>
+      <p class="workflow-tip">Switch sessions across projects with <strong>Activity</strong> <span class="shortcut"><kbd>Alt</kbd> + <kbd>&#96;</kbd></span></p>
     </section>
 
     <section class="compatibility" id="how-it-fits" aria-labelledby="compatibility-heading">
       <div class="compatibility-intro">
         <h2 id="compatibility-heading">Keep your editor</h2>
-        <p>Open the same Git checkout in your usual editor or IDE. Your harness runs the coding session in Tracr. You can inspect or edit its changes in the same project files.</p>
+        <p>Your harness runs in Tracr. Open the same checkout in your editor or IDE.</p>
       </div>
 
       <div class="compatibility-support">
@@ -125,8 +125,8 @@
     </section>
 
     <section class="preview" id="preview" aria-labelledby="preview-heading">
-      <h2 id="preview-heading">Launch and review in the same checkout</h2>
-      <p>Press <kbd>F5</kbd> from an open session to run the configured preview command from that checkout. Tracr shows the checkout and command when approval is needed. When available, the agent’s latest completed reply appears alongside the running preview.</p>
+      <h2 id="preview-heading">Preview and review</h2>
+      <p>Press <kbd>F5</kbd> to run the checkout’s preview command. Approve if prompted. Review the preview alongside the agent’s latest completed reply, when available.</p>
       <div class="preview-captures">
         <figure class="capture">
           <div class="capture-bar"><span class="capture-label">Launch preview</span><a href="assets/launch.webp" aria-label="View full-size launch capture">Full size <span aria-hidden="true">↗</span></a></div>
@@ -142,7 +142,7 @@
     <section class="install" id="install" aria-labelledby="install-heading">
       <div class="install-intro">
         <h2 id="install-heading">Install Tracr</h2>
-        <p>Install Codex separately, then run the installer and open Tracr from your project directory.</p>
+        <p>Install Codex separately. Run the installer, then run <code>tracr .</code> in your project.</p>
         <a class="install-docs" href="https://github.com/BasedCodeDev/tracr/#install">Installation docs <span aria-hidden="true">↗</span></a>
       </div>
       <div>
