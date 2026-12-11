@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeSet, VecDeque},
-    os::unix::net::UnixStream,
+    os::{fd::AsRawFd, unix::net::UnixStream},
     path::Path,
     process::Stdio,
     sync::{Arc, Mutex as StdMutex},
@@ -1034,10 +1034,36 @@ fn attach_shared_daemon(args: &mut Vec<std::ffi::OsString>, source: &SourceConfi
 }
 
 fn daemon_ready(home: &Path) -> bool {
-    let control_socket = home.join("app-server-control/app-server-control.sock");
     // Codex skips implicit daemon attachment with config overrides.
-    // Resolve the socket alias before probing long home paths.
-    std::fs::canonicalize(control_socket).is_ok_and(|path| UnixStream::connect(path).is_ok())
+    daemon_pid(home).is_some()
+}
+
+pub(crate) fn daemon_pid(home: &Path) -> Option<u32> {
+    let directory = std::fs::File::open(home.join("app-server-control")).ok()?;
+    let stream = UnixStream::connect(format!(
+        "/proc/self/fd/{}/app-server-control.sock",
+        directory.as_raw_fd()
+    ))
+    .ok()?;
+    let mut credential = std::mem::MaybeUninit::<libc::ucred>::uninit();
+    let mut size = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: the live stream and correctly sized output buffer remain valid.
+    let result = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            credential.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    if result != 0 || size as usize != std::mem::size_of::<libc::ucred>() {
+        return None;
+    }
+    // SAFETY: the kernel initialized the complete credential above.
+    let credential = unsafe { credential.assume_init() };
+    (credential.pid > 0 && credential.uid == unsafe { libc::geteuid() })
+        .then_some(credential.pid as u32)
 }
 
 pub(crate) async fn ensure_worktree_daemon(

@@ -26,17 +26,26 @@ spec=importlib.util.spec_from_file_location('probe', ROOT/'scripts/probe_codex_r
 probe=importlib.util.module_from_spec(spec);spec.loader.exec_module(probe)
 
 class Owner:
-    def __init__(self, codex, env, *, standalone=False):
+    def __init__(self, codex, env, *, standalone=False, endpoint=None):
         self.sock = None
         if standalone:
             self.p = subprocess.Popen([codex, 'app-server', '--stdio'], env=env,
                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                       stderr=subprocess.DEVNULL)
         else:
-            self.sock=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
+            self.sock=socket.socket(socket.AF_INET if endpoint else socket.AF_UNIX,socket.SOCK_STREAM)
             self.sock.settimeout(8)
             control = Path(env['CODEX_HOME']) / 'app-server-control/app-server-control.sock'
-            self.sock.connect(str(control.resolve()))
+            # Checkout-local fixture homes can exceed sockaddr_un's path limit.
+            # A directory descriptor keeps the same endpoint without changing cwd.
+            if endpoint:
+                self.sock.connect(endpoint)
+            else:
+                directory = os.open(control.parent, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    self.sock.connect(f'/proc/self/fd/{directory}/{control.name}')
+                finally:
+                    os.close(directory)
             self.p=SimpleNamespace(stdin=self.sock.makefile('wb'),stdout=self.sock.makefile('rb'))
         self.q=queue.Queue();self.seq=0
         if self.sock:
@@ -68,6 +77,8 @@ class Owner:
         try:
             self.call('initialize',{'clientInfo':{'name':'tracr_status_owner','version':'0.2'},'capabilities':{'experimentalApi':True}})
             self.send({'method':'initialized'})
+            if self.sock:
+                self.sock.settimeout(None)  # RPC deadlines are enforced by the queue.
         except BaseException:
             self.close();raise
     def send(self, message):
@@ -116,6 +127,7 @@ def main():
     binary,codex=(str(Path(p).resolve()) for p in sys.argv[1:])
     home=Path(scratch_dir(prefix='tracr-real-status-'))
     env=probe.environment(home);env['PATH']='/usr/bin:/bin'
+    env['GIT_CEILING_DIRECTORIES'] = str(home)
     release=threading.Event()
     received=threading.Event()
     finish=threading.Event()
@@ -144,6 +156,8 @@ def main():
     config=home/'codex/config.toml'
     launch_project = home / 'new-session-project'
     launch_project.mkdir()
+    (launch_project / '.aiproj').mkdir()
+    (launch_project / '.aiproj/project').write_text('version = 1\n')
     config.write_text(
         config.read_text().replace('http://127.0.0.1:1/v1', f'http://127.0.0.1:{server.server_port}/v1')
         + f'\n[projects."{launch_project}"]\ntrust_level = "trusted"\n'
@@ -174,7 +188,10 @@ def main():
         owner.call('turn/interrupt',{'threadId':thread['id'],'turnId':turn['id']})
         terminal.wait(lambda:'Input' not in terminal.text() and 'Running' not in terminal.text());results.append('Idle')
         terminal.finish();assert daemon.poll() is None;
-        assert owner.call('thread/read', {'threadId':thread['id'],'includeTurns':False})['thread']['status']['type'] == 'Idle';results.append('shared daemon survives browser exit')
+        status = owner.call('thread/read', {'threadId':thread['id'],'includeTurns':False})['thread']['status']['type']
+        assert status == 'idle', status
+        results.append('shared daemon survives browser exit')
+        owner.call('thread/unsubscribe', {'threadId': thread['id']})
         terminal.close()
         terminal = None
 
@@ -199,7 +216,7 @@ def main():
         finish.set()
         standalone.send({'id':question['id'],'result':{'answers':{'choice':{'answers':['One']}}}})
         for window in (terminal, observer):
-            window.wait(lambda: 'Idle' in window.text() and 'Input' not in window.text())
+            window.wait(lambda: 'Finished' in window.text() and 'Input' not in window.text())
         standalone.close()
         standalone=None
         for window in (terminal, observer):
@@ -218,7 +235,13 @@ def main():
         terminal.expect_focus('Sessions')
         terminal.create_session()
         terminal.expect('OpenAI Codex')
-        terminal.send(b'Synthetic Tracr launch status test.\r')
+        terminal.expect('probe default')
+        terminal.send(b'Synthetic Tracr launch status test.')
+        terminal.expect('Synthetic Tracr launch status test.')
+        # Let Codex's paste-burst detector settle before submitting the text.
+        submit_after = time.monotonic() + .5
+        terminal.wait(lambda: time.monotonic() >= submit_after)
+        terminal.send(b'\r')
         terminal.wait(received.is_set)
         terminal.send(b'\x02')  # Background Codex and inspect the same browser's session list.
         terminal.expect('Running')
@@ -279,10 +302,15 @@ def main():
         results.append('first-prompt title, rename and activity match across windows')
 
         release.set()
-        expect_row(terminal, f'{name}', 'Idle')
+        expect_row(terminal, f'{name}', 'Finished')
+        # Release the inspecting owner's subscription before testing UI-owned Stop.
+        owner.call('thread/unsubscribe', {'threadId': launched['id']})
         stop_selected_session(terminal)
+        assert owner.call('thread/read', {'threadId': launched['id'], 'includeTurns': False})['thread']['status']['type'] == 'notLoaded'
         terminal.send(b'\x1b2')
         terminal.workspace_tab('Search')
+        terminal.action('Refresh sessions')
+        terminal.expect(name)
         terminal.inspect(f"ID: {launched['id']}")
         terminal.send(b'\r')
         terminal.expect('OpenAI Codex')
@@ -309,6 +337,8 @@ def main():
         release.clear()
         terminal.send(b'Switched Codex conversation.')
         terminal.expect('› Switched Codex conversation.')
+        submit_after = time.monotonic() + .5
+        terminal.wait(lambda: time.monotonic() >= submit_after)
         terminal.send(b'\r')
         terminal.wait(received.is_set)
         expect_row(observer, 'Switched Codex conversation.', None)

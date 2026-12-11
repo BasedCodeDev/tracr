@@ -1,12 +1,13 @@
-# tracr 0.7.0 — coding drawer, Git inspection, and session tools
+# tracr 0.8.0 — shared terminals, workspace navigation, and working changes
 
-- Keep coding sessions central with a responsive drawer, searchable actions, clearer shortcuts, and improved keyboard paging. Open sessions in multiple Tracr instances with independent terminal sizes.
-- Browse full-screen Git history with commit details beside it. Inspect changes and references, follow branch-grouped sessions and live terminal previews, and navigate without losing the previous preview while new data loads.
-- Search conversation contents with opt-in deep search, alongside the existing metadata search.
-- Query worktrees and live agent activity with `tracr worktrees [PATH]`, using JSON by default or `--text` for a table. Check `complete` before treating an empty result as authoritative.
-- Move a session's directory association with `tracr move-session SESSION_ID DESTINATION`. Tracr uses the shared daemon when it owns the session and otherwise acquires Codex's exclusive writer. Use `--dry-run` to validate the move and `--from` to guard the starting directory. The command reports results in JSON.
-- Delete an individual Codex conversation from Sessions while preserving its folder and other sessions. Discard linked feature worktrees with explicit confirmation and verified conversation deletion before filesystem cleanup. These are permanent operations; loaded clients and uncertain state can block them.
-- Improve startup responsiveness, folder navigation, live worktree labels, and terminal dialogs. New Codex sessions enable automatic approval review.
+- Keep coding sessions running across Tracr windows through a shared terminal host. Move to a session's existing window, swap sessions between views, or spectate without taking input control. Quitting a Tracr window keeps hosted sessions running; Stop session ends the selected session.
+- Navigate a redesigned Workspace menu with Projects, Sessions, Activity, Git history, and working changes. Use configurable keyboard shortcuts, direct panel actions, mouse navigation, and clearer feedback while operations run.
+- Inspect staged, modified, and untracked work alongside Git history. Select and copy branch names and commit hashes, browse checkout previews, and search or launch sessions with clearer project context.
+- See live activity, finished turns, folder session counts, and the session controlled by the current window. Archive sessions and use improved stop/release actions for conversations and their attached chats.
+- Move folders and conversation families with improved readiness checks, a redesigned destination picker, and support for compressed Codex history. Existing destination and ownership checks remain in force.
+- Reduce startup and navigation overhead and inotify usage. Improve window focusing on Hyprland and within a supported attached local Herdr client.
+- Render Codex image previews inside the coding terminal when running directly in Ghostty or Kitty.
+- Correct Stop for managed clients connected to the shared Codex daemon, while preserving unrelated external writers. Release checkout-settings locks explicitly so forked terminal processes cannot keep them held.
 
 Install or update:
 
@@ -19,13 +20,18 @@ This remains a preview; macOS and Windows binaries are not provided. Installatio
 verifies SHA-256 checksums and replaces the executable without migrating session
 history.
 
-Folder moves require the same filesystem and a destination that does not exist.
-Unsupported permission configurations, active sessions, and uncertain ownership
-can block moves. Session relocation changes the directory association, not
-historical conversation text; folder moves also rename project files.
+Verified with Codex CLI 0.177.0: legacy and paginated history, session creation and
+resume, live status, shared-terminal input and Stop, conversation-family and folder
+moves, idle release, search, and worktree discard.
 
-Acceptance was exercised with Codex 0.171.0 on Linux x86_64, including legacy
-and paginated history, live status, shared sessions, relocation, folder moves,
-deep search, and conversation/worktree deletion in disposable fixtures. Both
-Linux architectures receive native automated checks; real-Codex acceptance
-coverage is limited to x86_64.
+This version requires terminal host protocol 8. If Tracr reports a host version
+mismatch, finish sessions on the older host and close its windows, then reopen
+Tracr with the new build. Existing running processes do not upgrade in place.
+
+Window jumping supports Hyprland and one attached local Herdr client. Terminal
+emulator tabs, Omarchy scratchpads, named Herdr servers, multiple attached Herdr
+clients, and remote Herdr clients are outside this release's supported scope.
+
+Folder moves require the same filesystem and a destination that does not exist.
+Unsupported permission configurations, active work, and uncertain ownership can
+block moves. Permanent deletion remains an explicitly confirmed operation.

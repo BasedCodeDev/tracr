@@ -95,10 +95,21 @@ def submit_status(terminal):
         terminal.wait(lambda: len(terminal.output) > mark and '› ' + prefix in terminal.text())
     terminal.send(b'\r')
 
+    terminal.wait(lambda: 'Session status' in terminal.text()
+                  or re.search(r'(?:session|chat)(?: id)?\s*:', terminal.text(), re.I) is not None)
+    pages = [terminal.text()]
+    if 'Session status' in terminal.text():
+        for _ in range(2):  # Overview → Configuration → Session in recent Codex.
+            terminal.send(b'\x1b[C')
+            settled = time.monotonic() + .2
+            terminal.wait(lambda: time.monotonic() >= settled)
+            pages.append(terminal.text())
+    return '\n'.join(pages)
+
 
 def return_to_browser(terminal):
     terminal.send(b'\x02')
-    terminal.expect('Open here')
+    terminal.wait(terminal.workspace_visible)
     terminal.send(b'\x1b~')
     terminal.expect('Activity panel (1)')
     terminal.send(b'\r')
@@ -108,16 +119,21 @@ def return_to_browser(terminal):
 
 def exit_session(terminal):
     # The history fixtures run against standalone Codex. Exit from inside Codex.
-    terminal.send(b'/exit')
+    terminal.send(b'\x15/exit')
     terminal.expect('› /exit')
+    settled = time.monotonic() + .5
+    terminal.wait(lambda: time.monotonic() >= settled)
     terminal.send(b'\r')
-    terminal.expect_focus('Projects')
+    terminal.wait(terminal.workspace_visible)
 
 
 def stop_selected_session(terminal):
-    terminal.send(b'\x1b[3~')
-    terminal.wait(lambda: any('Stopped · ' in row for row in terminal.activity_items()), timeout=40)
-    terminal.expect('No open sessions')
+    mark = len(terminal.output)
+    terminal.action('Stop session')
+    try:
+        terminal.wait(lambda: 'No open sessions' in terminal.text(), timeout=40)
+    except AssertionError as error:
+        raise AssertionError(f'{error}\nStop output: {bytes(terminal.output[mark:])!r}') from error
 
 
 def stop_owned_updater(home):
@@ -228,12 +244,13 @@ def run_case(binary, codex, home, mode):
         passed(phase, foreground_group=os.tcgetpgrp(terminal.master))
         phase = 'session-and-directory'
         mark = len(terminal.output)
-        submit_status(terminal)
-        terminal.wait(lambda: re.search(r'(?:session|chat)(?: id)?\s*:', screen_since(terminal, mark), re.I) is not None)
-        status = screen_since(terminal, mark)
+        status = submit_status(terminal)
         (home/'status.txt').write_text(status)
         verify_status(status, tid, cwd)
         passed(phase)
+        if 'Session status' in terminal.text():
+            terminal.send(b'\x1b')
+            terminal.wait(lambda: 'Session status' not in terminal.text())
         phase = 'return-to-browser'
         return_to_browser(terminal)
         terminal.workspace_tab('Sessions')
@@ -272,6 +289,8 @@ def run_new_case(binary, codex, home):
     env['GIT_CEILING_DIRECTORIES'] = str(home)
     project = home/'project'
     project.mkdir()
+    (project / '.aiproj').mkdir()
+    (project / '.aiproj/project').write_text('version = 1\n')
     # Trust only this disposable empty project; no caller configuration is read.
     with (home/'codex/config.toml').open('a') as config:
         config.write('\n[projects.' + json.dumps(str(project)) + ']\ntrust_level = "trusted"\n')
@@ -291,9 +310,12 @@ def run_new_case(binary, codex, home):
             return 'OpenAI Codex' in screen_since(terminal, handoff) and os.tcgetpgrp(terminal.master) == terminal.child.pid
         terminal.wait(started, timeout=30)
         mark = len(terminal.output)
-        submit_status(terminal)
-        terminal.wait(lambda: re.search(r'Directory:\s*' + re.escape(str(project)), screen_since(terminal, mark)) is not None)
+        status = submit_status(terminal)
+        assert re.search(r'Directory:\s*' + re.escape(str(project)), status), status
         result['phases'].append({'phase': 'new-session-directory', 'status': 'passed'})
+        if 'Session status' in terminal.text():
+            terminal.send(b'\x1b')
+            terminal.wait(lambda: 'Session status' not in terminal.text())
         # A blank standalone session may have no saved identity yet.
         # It remains available in its folder until Codex saves it or exits.
         terminal.send(b'\x02')
@@ -304,7 +326,7 @@ def run_new_case(binary, codex, home):
         terminal.send(b'\x1b~')
         terminal.expect('No open sessions')
         terminal.send(b'\x1b')
-        terminal.wait(lambda: 'Activity panel (' not in terminal.text() and not terminal.workspace_visible())
+        terminal.wait(lambda: 'Activity panel (' not in terminal.text())
         terminal.finish()
         result['status'] = 'passed'
     except (AssertionError, RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:

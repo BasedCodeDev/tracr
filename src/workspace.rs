@@ -281,26 +281,33 @@ mod tests {
         let nested_child = nested.join("child");
         fs::create_dir_all(&nested_child).unwrap();
 
-        let folder = workspace(&root).await;
-        let child_setup = workspace(&selected).await.setup_target().unwrap();
-        assert_eq!(folder.root, root);
-        assert_eq!(folder.common_dir(), None);
-        let setup = folder.setup_target().unwrap();
-        assert_eq!(setup.dismissal_identity(), root);
-        let state = temp.path().join("state/browser-state.json");
-        dismiss_project_prompt(&state, setup.dismissal_identity()).unwrap();
-        assert!(!project_prompt_dismissed(&state, child_setup.dismissal_identity()).unwrap());
-
         let mut browser = browser(&[
             ("root", &root),
             ("child", &selected),
             ("nested", &nested_child),
         ])
         .await;
-        assert_eq!(session_ids(&browser, &folder, ""), ["root"]);
-        setup.create().await.unwrap();
-        assert!(child_setup.create().await.is_err());
-        assert!(!project::initialized(&selected).unwrap());
+        let folder = workspace(&root).await;
+        if let Some(inherited) = nearest_marked_root(&root) {
+            // Checkout-local scratch inherits the enclosing project's marker.
+            // Verify that resolution, then establish this fixture's own boundary.
+            assert_eq!(folder.root, inherited);
+            project::create(&root).unwrap();
+            browser.invalidate_workspace_membership();
+        } else {
+            let child_setup = workspace(&selected).await.setup_target().unwrap();
+            assert_eq!(folder.root, root);
+            assert_eq!(folder.common_dir(), None);
+            let setup = folder.setup_target().unwrap();
+            assert_eq!(setup.dismissal_identity(), root);
+            let state = temp.path().join("state/browser-state.json");
+            dismiss_project_prompt(&state, setup.dismissal_identity()).unwrap();
+            assert!(!project_prompt_dismissed(&state, child_setup.dismissal_identity()).unwrap());
+            assert_eq!(session_ids(&browser, &folder, ""), ["root"]);
+            setup.create().await.unwrap();
+            assert!(child_setup.create().await.is_err());
+            assert!(!project::initialized(&selected).unwrap());
+        }
 
         let parent_project = workspace(&selected).await;
         assert_eq!(parent_project.root, root);

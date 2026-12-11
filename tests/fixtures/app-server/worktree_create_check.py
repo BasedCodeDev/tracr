@@ -96,8 +96,16 @@ with tempfile.TemporaryDirectory(prefix='tracr-create-worktree-') as directory:
         # The old commit text remains visible during navigation. Wait
         # for the destination's HEAD label before interacting with its history.
         t.expect('[HEAD]');t.expect('[⑂ feature/from-folder]')
-        t.send(b'\x1b[B')
-        t.expect_selected_commit(git(project, 'show', '-s', '--format=%s', first))
+        first_title = git(project, 'show', '-s', '--format=%s', first)
+        for _ in range(6):
+            t.send(b'\x1b[B')
+            try:
+                t.expect_selected_commit(first_title, timeout=.5)
+                break
+            except AssertionError:
+                pass
+        else:
+            raise AssertionError('Could not navigate past branch rows to ' + first_title)
         open_worktree(t)
         t.expect(first[:8])
         t.send(b'from-history\r\r\r')

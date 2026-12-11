@@ -1,4 +1,5 @@
 import importlib.util
+import itertools
 from pathlib import Path
 import sys
 import tempfile
@@ -21,15 +22,16 @@ class AcceptanceTests(unittest.TestCase):
                     self.state = 'Projects'
                 else:
                     self.state = {b'\x02': 'Open here', b'\x1b~': 'Activity panel (1)',
-                                  b'\r': 'Coding session', b'/exit': '› /exit'}[data]
+                                  b'\r': 'Coding session', b'\x15/exit': '› /exit'}[data]
             def workspace_visible(self): return self.state in ('Open here', 'Projects')
             def expect_focus(self, tab): assert self.state == tab
             def expect(self, text): assert text in self.state
             def text(self): return self.state
             def wait(self, predicate, timeout=15): assert predicate()
         terminal = ExitTerminal()
-        live.return_to_browser(terminal)
-        self.assertEqual(terminal.sent, [b'\x02', b'\x1b~', b'\r', b'/exit', b'\r'])
+        with patch.object(live.time, 'monotonic', side_effect=itertools.count()):
+            live.return_to_browser(terminal)
+        self.assertEqual(terminal.sent, [b'\x02', b'\x1b~', b'\r', b'\x15/exit', b'\r'])
 
     def test_history_uses_fixture_messages_not_turn_completion_marker(self):
         expected = ['Remember the project.', 'The project is here.']
@@ -75,7 +77,7 @@ class AcceptanceTests(unittest.TestCase):
                     self.output.extend(data)
                     self.acknowledged = False
             def text(self):
-                return '› ' + self.prefix
+                return 'Session: abc Directory: /fixture' if self.submitted else '› ' + self.prefix
             def wait(self, predicate):
                 assert predicate()
                 self.acknowledged = True
@@ -220,7 +222,7 @@ class SimulatedFlowTests(unittest.TestCase):
                         self.output.extend(f' Session: {identity} Directory: {directory}'.encode())
                     elif data == b'\x02': self.state = browser + ' Open here'
                     elif data == b'\x1b~': self.state = 'Activity panel (1)'
-                    elif data == b'/exit': self.state = '› /exit'
+                    elif data == b'\x15/exit': self.state = '› /exit'
                 def action(self, label):
                     assert label == 'Refresh sessions'
                     self.output.extend(b'refreshing')
@@ -252,7 +254,11 @@ class SimulatedFlowTests(unittest.TestCase):
                 stack.enter_context(patch.object(live.subprocess, 'run', return_value=types.SimpleNamespace(returncode=0, stdout=json.dumps(listing), stderr='')))
                 stack.enter_context(patch.object(live, 'Terminal', FakeTerminal))
                 stack.enter_context(patch.object(live, 'screen_since', side_effect=screen))
-                stack.enter_context(patch.object(live, 'submit_status', side_effect=lambda terminal: terminal.send(b'/status\r')))
+                def status(terminal):
+                    terminal.send(b'/status\r')
+                    return screen(terminal, 0)
+                stack.enter_context(patch.object(live, 'submit_status', side_effect=status))
+                stack.enter_context(patch.object(live.time, 'monotonic', side_effect=itertools.count()))
                 stack.enter_context(patch.object(live.os, 'tcgetpgrp', return_value=50))
                 stack.enter_context(patch.object(live, 'stop_daemons', return_value={'observed_pids':[]}))
                 return live.run_case('/tracr', str(executable), home, 'legacy')

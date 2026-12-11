@@ -743,10 +743,14 @@ pub(super) async fn stop(
         if let Some(member) = reviewed.members.iter().find(|m| &m.session.key == key)
             && member.writer.as_ref().is_some_and(|writer| {
                 handles.iter().all(|h| {
-                    reviewed
-                        .groups
-                        .get(&h.id)
-                        .is_none_or(|group| group.leader.pid != writer.group)
+                    reviewed.groups.get(&h.id).is_none_or(|group| {
+                        // A verified managed client can own no local writers
+                        // when its conversation runs in the shared daemon.
+                        group.leader.pid != writer.group
+                            && (!group.conversations.is_empty()
+                                || crate::providers::codex::daemon_pid(&source.home)
+                                    != Some(writer.pid))
+                    })
                 })
             })
         {
@@ -848,8 +852,13 @@ pub(super) async fn stop(
         let reason = if let Some(reason) = blocked.get(&member.session.key) {
             Some(reason.clone())
         } else {
-            match reconcile_member(&session, attempted.contains(&member.session.key), terminals)
-                .await
+            match reconcile_member(
+                &session,
+                attempted.contains(&member.session.key)
+                    && !closed_members.contains(&member.session.key),
+                terminals,
+            )
+            .await
             {
                 Ok(Some(reason)) if closed_members.contains(&member.session.key) => {
                     Some(format!("Terminal closed · {reason}"))

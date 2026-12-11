@@ -1423,6 +1423,58 @@ mod tests {
     }
 
     #[test]
+    fn host_closes_a_verified_client_without_signaling_its_shared_daemon() {
+        use crate::providers::codex_standalone::{exact_writer, group_writers};
+        use std::os::fd::AsRawFd;
+        let mut manager = Manager::default();
+        let home = tempfile::tempdir().unwrap();
+        let control = home.path().join("app-server-control");
+        std::fs::create_dir(&control).unwrap();
+        let directory = std::fs::File::open(&control).unwrap();
+        let _daemon = std::os::unix::net::UnixListener::bind(format!(
+            "/proc/self/fd/{}/app-server-control.sock",
+            directory.as_raw_fd()
+        ))
+        .unwrap();
+        std::fs::create_dir(home.path().join("thread-writer-locks")).unwrap();
+        let lock =
+            std::fs::File::create(home.path().join("thread-writer-locks/selected.lock")).unwrap();
+        // SAFETY: this test owns the live descriptor throughout the check.
+        assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+        let selected = key("selected");
+        manager
+            .launch(
+                &LaunchCommand {
+                    executable: "/usr/bin/sleep".into(),
+                    args: vec!["30".into()],
+                    cwd: home.path().into(),
+                    env: vec![],
+                },
+                Some(selected.clone()),
+                "selected".into(),
+            )
+            .unwrap();
+        let handle = manager.session_terminals(&selected).remove(0);
+        let group = group_writers(home.path(), handle.group_pid.unwrap()).unwrap();
+        assert!(group.conversations.is_empty());
+        let proof = crate::terminal_host::ReviewedProcess {
+            terminal: handle,
+            observed_threads: Vec::new(),
+            writers: group,
+        };
+        let (changed, closed) = manager.host_close_verified(&selected, home.path(), &[proof]);
+        assert!(!changed);
+        assert_eq!(closed.len(), 1);
+        assert!(manager.open_terminals().next().unwrap().is_closing());
+        assert_eq!(
+            exact_writer(home.path(), "selected").unwrap().unwrap().pid,
+            std::process::id()
+        );
+        // SAFETY: release before concurrent child processes can retain the lock.
+        assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) }, 0);
+    }
+
+    #[test]
     fn host_leaves_the_reviewed_group_open_when_a_new_writer_joins() {
         use crate::providers::codex_standalone::{exact_writer, group_writers};
         let mut manager = Manager::default();
