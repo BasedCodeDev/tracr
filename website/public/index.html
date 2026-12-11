@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="See which agent sessions are waiting for input or approval, then switch to the right project and Git worktree. Tracr is an open-source Linux ADE with Codex support.">
+  <meta name="description" content="See which agent sessions are waiting for input or approval, then switch to the right project and Git worktree. Tracr is an open-source ADE for Linux and Windows with Codex support.">
   <meta name="theme-color" content="#121014">
   <title>Tracr — Agentic development environment</title>
   <link rel="stylesheet" href="styles.css">
@@ -39,9 +39,9 @@
         <p class="category">Agentic development environment</p>
         <h1 id="hero-heading">See which agents need you</h1>
         <p class="lede">Spot sessions waiting for input or approval. Jump straight to the right one, across projects.</p>
-        <p class="platform"><span aria-hidden="true">●</span> Linux preview · Codex supported</p>
+        <p class="platform"><span aria-hidden="true">●</span> Linux and Windows preview · Codex supported</p>
         <div class="actions">
-          <a class="action primary" href="#install">Install on Linux</a>
+          <a class="action primary" href="#install">Install Tracr</a>
           <a class="action" href="#workflow">See how it works</a>
         </div>
       </div>
@@ -130,20 +130,33 @@
 
     <section class="install" id="install" aria-labelledby="install-heading">
       <div class="install-intro">
-        <h2 id="install-heading">Install on Linux</h2>
-        <p>The preview runs on Linux x86_64 and ARM64. Install Codex separately, then run the installer and open Tracr from your project directory.</p>
+        <h2 id="install-heading">Install Tracr</h2>
+        <p>Install Codex separately, then run the installer and open Tracr from your project directory.</p>
+        <a class="install-docs" href="https://github.com/BasedCodeDev/tracr/#install">Installation docs <span aria-hidden="true">↗</span></a>
       </div>
-      <div class="install-actions">
-        <div class="commands">
-          <div class="capture-bar"><span>shell</span></div>
-          <div class="command"><span class="prompt" aria-hidden="true">$</span><code id="install-command">curl -fsSL https://raw.githubusercontent.com/BasedCodeDev/tracr/main/install.sh | sh</code></div>
-          <div class="command"><span class="prompt" aria-hidden="true">$</span><code>tracr .</code></div>
-        </div>
-        <div class="install-links">
-          <button class="action primary" id="copy-install" type="button" hidden>Copy install command</button>
-          <a href="https://github.com/BasedCodeDev/tracr/#install">Installation docs <span aria-hidden="true">↗</span></a>
-        </div>
-        <p class="copy-status" id="copy-status" role="status"></p>
+      <div>
+        <section class="install-platform" aria-labelledby="install-linux">
+          <h3 id="install-linux">Linux</h3>
+          <p>x86_64 and ARM64</p>
+          <div class="commands">
+            <div class="capture-bar"><span>Shell</span></div>
+            <div class="command"><span class="prompt" aria-hidden="true">$</span><code data-install-command>curl -fsSL https://raw.githubusercontent.com/BasedCodeDev/tracr/main/install.sh | sh</code></div>
+            <div class="command"><span class="prompt" aria-hidden="true">$</span><code>tracr .</code></div>
+          </div>
+          <button class="action primary" data-copy-install type="button" hidden>Copy Linux command</button>
+          <p class="copy-status" role="status"></p>
+        </section>
+        <section class="install-platform" aria-labelledby="install-windows">
+          <h3 id="install-windows">Windows</h3>
+          <p>Windows 10 (1809 or newer) or Windows 11, x64. The PowerShell installer requires the v0.8.1 preview release.</p>
+          <div class="commands">
+            <div class="capture-bar"><span>PowerShell</span></div>
+            <div class="command"><span class="prompt" aria-hidden="true">PS&gt;</span><code data-install-command>&amp; ([scriptblock]::Create((Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/BasedCodeDev/tracr/main/install.ps1').Content))</code></div>
+            <div class="command"><span class="prompt" aria-hidden="true">PS&gt;</span><code>tracr .</code></div>
+          </div>
+          <button class="action primary" data-copy-install type="button" hidden>Copy Windows command</button>
+          <p class="copy-status" role="status"></p>
+        </section>
       </div>
     </section>
   </main>

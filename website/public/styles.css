@@ -137,7 +137,7 @@ h1, h2, h3, p, figure { margin: 0; }
   line-height: 1.7;
 }
 
-.actions, .install-links {
+.actions {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -322,7 +322,7 @@ h1, h2, h3, p, figure { margin: 0; }
 
 .step-copy { max-width: 46rem; }
 
-.step h3, .install h2 {
+.step h3, .install h2, .install-platform h3 {
   margin-block-end: .35rem;
   color: var(--bright);
   font-size: clamp(1.18rem, 2.7vw, 1.65rem);
@@ -370,13 +370,24 @@ kbd {
   user-select: all;
 }
 
-.install-links { margin-block-start: .85rem; }
+.install-docs {
+  display: inline-block;
+  margin-block-start: .85rem;
+}
+
+.install-platform + .install-platform {
+  margin-block-start: 1.25rem;
+  padding-block-start: 1.25rem;
+  border-block-start: 1px solid var(--line);
+}
+
+.install-platform .commands, .install-platform .action { margin-block-start: .75rem; }
 
 .copy-status {
-  min-height: 1.6em;
-  margin-block-start: .35rem;
   font-size: .875rem;
 }
+
+.copy-status:not(:empty) { margin-block-start: .35rem; }
 
 .footer { border-block: 1px solid var(--line) 0; font-size: .8125rem; }
 
