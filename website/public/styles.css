@@ -225,13 +225,6 @@ h1, h2, h3, p, figure { margin: 0; }
 
 .workflow { margin-block: .75rem clamp(2rem, 5vw, 3.5rem); }
 
-.workflow-scroll-tip {
-  display: none;
-  margin-block-start: .5rem;
-  color: var(--dim);
-  font-size: .875rem;
-}
-
 .steps {
   list-style: none;
   margin: 1rem 0 0;
@@ -241,8 +234,9 @@ h1, h2, h3, p, figure { margin: 0; }
 
 .step {
   display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 1rem;
+  grid-template-columns: minmax(13rem, 1fr) minmax(0, 2.4fr);
+  gap: 1rem 2.25rem;
+  align-items: center;
   padding-block: clamp(1.5rem, 3vw, 2.5rem);
   border-block-end: 1px solid var(--line);
 }
@@ -255,7 +249,7 @@ h1, h2, h3, p, figure { margin: 0; }
   font-size: .875rem;
 }
 
-.step .shortcut { margin-block-start: .5rem; }
+.step .shortcut { margin-block-start: .9rem; }
 
 .workflow-tip {
   display: flex;
@@ -323,10 +317,6 @@ h1, h2, h3, p, figure { margin: 0; }
   width: 100%;
   height: auto;
 }
-
-.capture-scroll { overflow-x: auto; }
-.capture-scroll:focus-visible { outline-offset: -2px; }
-.capture-scroll img { min-width: 50rem; }
 
 .dim { color: var(--dim); }
 
@@ -405,11 +395,7 @@ kbd {
 
 @media (max-width: 54rem) {
   .hero { grid-template-columns: minmax(0, 1fr); }
-  .install { gap: 1rem 1.35rem; }
-}
-
-@media (max-width: 53rem) {
-  .workflow-scroll-tip { display: block; }
+  .step, .install { gap: 1rem 1.35rem; }
 }
 
 @media (max-width: 42rem) {
@@ -418,7 +404,7 @@ kbd {
   .hero { padding-block: 1.75rem 1.5rem; }
   .actions { column-gap: .5rem; }
   .actions .action { padding-inline: .75rem; font-size: .8125rem; }
-  .compatibility, .preview-captures, .install { grid-template-columns: minmax(0, 1fr); }
+  .compatibility, .step, .preview-captures, .install { grid-template-columns: minmax(0, 1fr); }
 }
 
 @media (max-width: 23rem) {
