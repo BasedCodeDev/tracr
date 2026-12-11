@@ -19,6 +19,12 @@
           .095 0 .87 0 -.016
           0 0 0 1 0"/>
       </filter>
+      <symbol id="platform-icon-linux" viewBox="0 0 24 24">
+        <path fill="currentColor" fill-rule="evenodd" d="M12 2a4.5 4.5 0 0 0-4.5 4.5v2.1c0 1.5-.8 2.8-1.8 4C4.4 14.1 3 16 3 18c0 1 .7 1.6 1.5 1.6.6 0 1.2-.4 1.8-1-.2.9-.8 1.3-1.3 1.6-.9.6-.5 1.8.6 1.8h3.1c1 0 2.2-.7 3.3-.7s2.3.7 3.3.7h3.1c1.1 0 1.5-1.2.6-1.8-.5-.3-1.1-.7-1.3-1.6.6.6 1.2 1 1.8 1 .8 0 1.5-.6 1.5-1.6 0-2-1.4-3.9-2.7-5.4-1-1.2-1.8-2.5-1.8-4V6.5A4.5 4.5 0 0 0 12 2Zm0 8.6c-2.5 0-4.5 2.5-4.5 5.6 0 2 1.8 3.7 4.5 3.7s4.5-1.7 4.5-3.7c0-3.1-2-5.6-4.5-5.6Zm-1.8-5.2a.9 1.3 0 1 0 0 2.6.9 1.3 0 0 0 0-2.6Zm3.6 0a.9 1.3 0 1 0 0 2.6.9 1.3 0 0 0 0-2.6ZM10.5 9 12 8.2l1.5.8L12 10Z"/>
+      </symbol>
+      <symbol id="platform-icon-windows" viewBox="0 0 24 24">
+        <path fill="currentColor" d="M2 2h9v9H2zm11 0h9v9h-9zM2 13h9v9H2zm11 0h9v9h-9z"/>
+      </symbol>
     </defs>
   </svg>
   <a class="skip-link" href="#main">Skip to content</a>
@@ -41,7 +47,10 @@
         <p class="lede">Spot sessions waiting for input or approval. Jump straight to the right one, across projects.</p>
         <p class="platform"><span aria-hidden="true">●</span> Linux and Windows preview · Codex supported</p>
         <div class="actions">
-          <a class="action primary" id="install-action" href="#install">Install Tracr</a>
+          <a class="action primary" href="#install">
+            <svg class="platform-icon" id="install-action-icon" aria-hidden="true" hidden><use></use></svg>
+            <span id="install-action-label">Install Tracr</span>
+          </a>
           <a class="action" href="#workflow">See how it works</a>
         </div>
       </div>
@@ -135,15 +144,17 @@
         <a class="install-docs" href="https://github.com/BasedCodeDev/tracr/#install">Installation docs <span aria-hidden="true">↗</span></a>
       </div>
       <div>
-        <div class="platform-picker" hidden>
-          <label for="install-platform">Platform</label>
-          <select id="install-platform">
-            <option value="">Both platforms</option>
-            <option value="linux">Linux</option>
-            <option value="windows">Windows</option>
-          </select>
+        <div class="platform-picker" role="group" aria-label="Installation platform" hidden>
+          <button class="action" type="button" data-select-platform="linux" aria-pressed="false" aria-controls="linux-installer">
+            <svg class="platform-icon" aria-hidden="true"><use href="#platform-icon-linux"></use></svg>
+            <span>Linux</span>
+          </button>
+          <button class="action" type="button" data-select-platform="windows" aria-pressed="false" aria-controls="windows-installer">
+            <svg class="platform-icon" aria-hidden="true"><use href="#platform-icon-windows"></use></svg>
+            <span>Windows</span>
+          </button>
         </div>
-        <section class="install-platform" data-install-platform="linux" aria-labelledby="install-linux">
+        <section class="install-platform" id="linux-installer" data-install-platform="linux" aria-labelledby="install-linux">
           <h3 id="install-linux">Linux</h3>
           <p>x86_64 and ARM64</p>
           <div class="commands">
@@ -154,7 +165,7 @@
           <button class="action primary" data-copy-install type="button" hidden>Copy Linux command</button>
           <p class="copy-status" role="status"></p>
         </section>
-        <section class="install-platform" data-install-platform="windows" aria-labelledby="install-windows">
+        <section class="install-platform" id="windows-installer" data-install-platform="windows" aria-labelledby="install-windows">
           <h3 id="install-windows">Windows</h3>
           <p>Windows 10 (1809 or newer) or Windows 11, x64. The PowerShell installer requires the v0.8.1 preview release.</p>
           <div class="commands">

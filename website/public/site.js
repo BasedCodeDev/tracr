@@ -1,28 +1,33 @@
 const platformPicker = document.querySelector(".platform-picker");
-const platformSelect = document.querySelector("#install-platform");
-const installAction = document.querySelector("#install-action");
+const platformButtons = platformPicker.querySelectorAll("[data-select-platform]");
+const installActionLabel = document.querySelector("#install-action-label");
+const installActionIcon = document.querySelector("#install-action-icon");
 const installers = document.querySelectorAll("[data-install-platform]");
+
+function selectPlatform(selected) {
+  for (const button of platformButtons) {
+    button.setAttribute("aria-pressed", button.dataset.selectPlatform === selected);
+  }
+  for (const installer of installers) {
+    installer.hidden = installer.dataset.installPlatform !== selected;
+  }
+  const activeButton = platformPicker.querySelector('[aria-pressed="true"]');
+  installActionLabel.textContent = `Install on ${activeButton.querySelector("span").textContent}`;
+  installActionIcon.querySelector("use").setAttribute("href", `#platform-icon-${selected}`);
+  installActionIcon.removeAttribute("hidden");
+}
 
 const browserPlatform = navigator.userAgentData?.platform || navigator.platform;
 if (/^Win/i.test(browserPlatform)) {
-  platformSelect.value = "windows";
+  selectPlatform("windows");
 } else if (/^Linux/i.test(browserPlatform) && !/Android|CrOS/i.test(navigator.userAgent)) {
-  platformSelect.value = "linux";
+  selectPlatform("linux");
 }
 
-function updateInstallPlatform() {
-  const selected = platformSelect.value;
-  for (const installer of installers) {
-    installer.hidden = selected !== "" && installer.dataset.installPlatform !== selected;
-  }
-  installAction.textContent = selected
-    ? `Install on ${platformSelect.selectedOptions[0].textContent}`
-    : "Install Tracr";
+for (const button of platformButtons) {
+  button.addEventListener("click", () => selectPlatform(button.dataset.selectPlatform));
 }
-
-updateInstallPlatform();
 platformPicker.hidden = false;
-platformSelect.addEventListener("change", updateInstallPlatform);
 
 if (navigator.clipboard?.writeText) {
   for (const platform of installers) {
