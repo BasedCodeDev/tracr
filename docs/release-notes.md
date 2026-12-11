@@ -1,4 +1,8 @@
-# tracr 0.8.0 — shared terminals, workspace navigation, and working changes
+# tracr 0.8.1 ? native Windows support
+
+- Install or update the Windows x64 preview with the PowerShell command in the README. It verifies the executable and license notices before replacing an existing binary.
+- Browse native Windows Codex sessions, launch hosted ConPTY terminals, and reconnect from another Tracr window.
+
 
 - Keep coding sessions running across Tracr windows through a shared terminal host. Move to a session's existing window, swap sessions between views, or spectate without taking input control. Quitting a Tracr window keeps hosted sessions running; Stop session ends the selected session.
 - Navigate a redesigned Workspace menu with Projects, Sessions, Activity, Git history, and working changes. Use configurable keyboard shortcuts, direct panel actions, mouse navigation, and clearer feedback while operations run.
@@ -15,8 +19,8 @@ Install or update:
 curl -fsSL https://raw.githubusercontent.com/BasedCodeDev/tracr/main/install.sh | sh
 ```
 
-Linux x86_64 and ARM64 static musl binaries are provided. Install Codex separately.
-This remains a preview; macOS and Windows binaries are not provided. Installation
+Release assets include a native Windows x64 executable and static Linux x86_64 and ARM64 musl binaries. Install Codex separately.
+This preview supports Windows and Linux. Installation
 verifies SHA-256 checksums and replaces the executable without migrating session
 history.
 

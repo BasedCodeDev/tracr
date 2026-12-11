@@ -13,15 +13,21 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs, io,
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     time::Duration,
 };
 
 type Result<T> = std::result::Result<T, String>;
+
+const FILE_TYPE_MASK: u32 = 0o170000;
+const SYMLINK_MODE: u32 = 0o120000;
+const DIRECTORY_MODE: u32 = 0o040000;
+const FILE_MODE: u32 = 0o100000;
 
 #[derive(Debug, thiserror::Error)]
 enum ChatError {
@@ -69,6 +75,7 @@ struct FileStamp {
     changed: (i64, i64),
 }
 
+#[cfg(unix)]
 impl From<fs::Metadata> for FileStamp {
     fn from(metadata: fs::Metadata) -> Self {
         Self {
@@ -596,7 +603,7 @@ fn check_mounts(root: &Path) -> Result<()> {
 fn scan_files(root: &Path) -> Result<BTreeMap<PathBuf, FileStamp>> {
     #[cfg(target_os = "linux")]
     check_mounts(root)?;
-    let device = fs::symlink_metadata(root).map_err(error)?.dev();
+    let device = crate::platform::path_identity(root).map_err(error)?.0;
     let mut files = BTreeMap::new();
     let mut directories = vec![root.to_path_buf()];
     while let Some(dir) = directories.pop() {
@@ -607,7 +614,11 @@ fn scan_files(root: &Path) -> Result<BTreeMap<PathBuf, FileStamp>> {
                 continue;
             }
             let metadata = fs::symlink_metadata(&path).map_err(error)?;
-            if metadata.dev() != device {
+            #[cfg(windows)]
+            let (entry_device, inode) = crate::platform::path_identity(&path).map_err(error)?;
+            #[cfg(unix)]
+            let entry_device = metadata.dev();
+            if entry_device != device {
                 return Err(format!(
                     "A mounted filesystem is inside the worktree at {}",
                     path.display()
@@ -618,7 +629,36 @@ fn scan_files(root: &Path) -> Result<BTreeMap<PathBuf, FileStamp>> {
             }
             let relative = path.strip_prefix(root).map_err(error)?;
             utf8(relative)?;
-            files.insert(relative.to_owned(), metadata.into());
+            #[cfg(unix)]
+            let stamp = metadata.into();
+            #[cfg(windows)]
+            let stamp = {
+                use std::os::windows::fs::MetadataExt;
+                use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+                // Junctions and other reparse points must never be traversed by discard.
+                if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    return Err(format!(
+                        "Worktree contains a reparse point at {}",
+                        path.display()
+                    ));
+                }
+                FileStamp {
+                    device,
+                    inode,
+                    size: metadata.len(),
+                    mode: if metadata.is_dir() {
+                        libc::S_IFDIR as u32
+                    } else {
+                        libc::S_IFREG as u32
+                    },
+                    modified: (metadata.last_write_time() as i64, 0),
+                    changed: (
+                        metadata.creation_time() as i64,
+                        metadata.file_attributes() as i64,
+                    ),
+                }
+            };
+            files.insert(relative.to_owned(), stamp);
         }
     }
     Ok(files)
@@ -630,7 +670,7 @@ async fn nested_repositories(
 ) -> Result<BTreeMap<PathBuf, NestedRepository>> {
     let mut repositories = BTreeMap::new();
     for (path, stamp) in files {
-        let directory = stamp.mode & libc::S_IFMT == libc::S_IFDIR;
+        let directory = stamp.mode & FILE_TYPE_MASK == DIRECTORY_MODE;
         if path.ends_with(".git") {
             if !directory {
                 return Err(format!(
@@ -642,15 +682,15 @@ async fn nested_repositories(
             repositories.insert(parent.to_path_buf(), NestedRepository::Checkout);
         } else if directory
             && [
-                ("HEAD", libc::S_IFREG),
-                ("objects", libc::S_IFDIR),
-                ("refs", libc::S_IFDIR),
+                ("HEAD", FILE_MODE),
+                ("objects", DIRECTORY_MODE),
+                ("refs", DIRECTORY_MODE),
             ]
             .iter()
             .all(|(name, kind)| {
                 files.get(&path.join(name)).is_some_and(|stamp| {
-                    let mode = stamp.mode & libc::S_IFMT;
-                    mode == *kind || mode == libc::S_IFLNK
+                    let mode = stamp.mode & FILE_TYPE_MASK;
+                    mode == *kind || mode == SYMLINK_MODE
                 })
             })
         {
@@ -684,7 +724,7 @@ async fn verify_nested_repository(
     let metadata = root.join(git_dir);
     // Inspect Git storage links before asking Git to resolve the repository.
     for (path, stamp) in files.iter().filter(|(path, _)| path.starts_with(git_dir)) {
-        if stamp.mode & libc::S_IFMT == libc::S_IFLNK {
+        if stamp.mode & FILE_TYPE_MASK == SYMLINK_MODE {
             let destination = fs::canonicalize(root.join(path))
                 .map_err(|e| format!("Cannot resolve Git storage link {}: {e}.", path.display()))?;
             if !destination.starts_with(directory) {
@@ -743,7 +783,7 @@ fn has_submodules(index: &[u8]) -> bool {
 }
 
 async fn checkout(target: &Target) -> Result<Checkout> {
-    let directory = fs::symlink_metadata(&target.path).map_err(error)?;
+    let directory = crate::platform::path_identity(&target.path).map_err(error)?;
     let git_dir = git::resolve_directory(&target.path).await?.git_dir;
     let index = String::from_utf8(git::read(&target.path, &["ls-files", "--stage", "-z"]).await?)
         .map_err(error)?;
@@ -785,7 +825,7 @@ async fn checkout(target: &Target) -> Result<Checkout> {
         .map_err(error)??;
     let nested_repositories = nested_repositories(&target.path, &files).await?;
     Ok(Checkout {
-        directory: (directory.dev(), directory.ino()),
+        directory,
         git_dir,
         status,
         index,
@@ -1218,7 +1258,7 @@ fn directory_identity(path: &Path) -> Result<(u64, u64)> {
     if !metadata.is_dir() {
         return Err(format!("Expected a directory at {}.", path.display()));
     }
-    Ok((metadata.dev(), metadata.ino()))
+    crate::platform::path_identity(path).map_err(error)
 }
 
 async fn conversations(

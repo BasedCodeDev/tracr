@@ -15,9 +15,10 @@ use ratatui::{
     text::Span,
     widgets::{Borders, Paragraph},
 };
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
 use std::{
     io::{self, Read, Write},
-    os::fd::AsRawFd,
     sync::mpsc,
     time::{Duration, Instant},
 };
@@ -29,6 +30,7 @@ use shared::host_size;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+#[cfg(unix)]
 fn io_ready(fd: std::os::fd::RawFd, events: i16) -> bool {
     let mut descriptor = libc::pollfd {
         fd,
@@ -126,6 +128,8 @@ enum Ownership {
 }
 
 struct Pty {
+    #[cfg(windows)]
+    _job: crate::platform::ChildJob,
     master: Box<dyn MasterPty + Send>,
     child: Box<dyn portable_pty::Child + Send + Sync>,
     writer: mpsc::SyncSender<Vec<u8>>,
@@ -188,6 +192,7 @@ pub(crate) struct Session {
     revision: u64,
     reset: u64,
 }
+#[cfg(unix)]
 fn signal_process_group(pid: Option<u32>, signal: i32) {
     if let Some(pid) = pid {
         // SAFETY: portable-pty starts the owned child in a new process group.
@@ -244,13 +249,20 @@ impl Session {
         Span::styled(label, Style::default().fg(color))
     }
 
+    #[cfg(unix)]
     fn signal(&self, signal: i32) {
         signal_process_group(self.pid, signal);
     }
     fn stop(&mut self) {
         if self.stopping.is_none() {
+            #[cfg(unix)]
             self.signal(libc::SIGTERM);
+            #[cfg(unix)]
             self.signal(libc::SIGCONT);
+            #[cfg(windows)]
+            if let Some(pty) = &mut self.pty {
+                let _ = pty.child.kill();
+            }
             self.stopping = Some(Instant::now());
         }
     }
@@ -404,6 +416,7 @@ impl Pty {
 impl Drop for Session {
     fn drop(&mut self) {
         if let Some(pty) = &mut self.pty {
+            #[cfg(unix)]
             signal_process_group(self.pid, libc::SIGKILL);
             pty.io_stop
                 .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -477,6 +490,7 @@ pub enum Input {
 }
 
 // CLOCK_MONOTONIC is shared by the UI and the terminal host.
+#[cfg(unix)]
 pub(crate) fn monotonic_ns() -> Option<u64> {
     let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
     // SAFETY: clock_gettime initializes the timespec on success.
@@ -485,6 +499,10 @@ pub(crate) fn monotonic_ns() -> Option<u64> {
     }
     let time = unsafe { time.assume_init() };
     Some(u64::try_from(time.tv_sec).ok()? * 1_000_000_000 + u64::try_from(time.tv_nsec).ok()?)
+}
+#[cfg(windows)]
+pub(crate) fn monotonic_ns() -> Option<u64> {
+    Some(unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() } * 1_000_000)
 }
 fn tick_selection(s: &mut Session, visible: bool, height: u16) -> bool {
     if let Some(selection) = s.selection.as_ref().filter(|selection| {
@@ -957,16 +975,20 @@ impl Manager {
             cmd.env(k, v);
         }
         cmd.env("TERM", "xterm-256color");
+        #[cfg(unix)]
         let fd = pair
             .master
             .as_raw_fd()
             .ok_or_else(|| io::Error::other("PTY has no file descriptor"))?;
         // SAFETY: master owns fd throughout duplication and fcntl. Nonblocking
         // master I/O lets workers notice shutdown even if a descendant keeps a slave.
+        #[cfg(unix)]
         let readiness = std::sync::Arc::new(
             unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?,
         );
+        #[cfg(unix)]
         let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        #[cfg(unix)]
         if flags == -1 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1
         {
             return Err(io::Error::last_os_error().into());
@@ -976,14 +998,39 @@ impl Manager {
         let mut writer = pair.master.take_writer()?;
         let child = pair.slave.spawn_command(cmd)?;
         drop(pair.slave);
+        #[cfg(windows)]
+        let job = {
+            let mut child = child;
+            let owned = child
+                .as_raw_handle()
+                .ok_or_else(|| io::Error::other("Missing ConPTY process handle"))
+                .and_then(|handle| {
+                    // The child owns this handle until after the job assignment.
+                    crate::platform::ChildJob::new(unsafe {
+                        std::os::windows::io::BorrowedHandle::borrow_raw(handle)
+                    })
+                });
+            match owned {
+                Ok(job) => (child, job),
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(error.into());
+                }
+            }
+        };
+        #[cfg(windows)]
+        let (child, job) = job;
         let pid = child.process_id();
         let (tx, output) = mpsc::sync_channel(32);
         let read_stop = io_stop.clone();
+        #[cfg(unix)]
         let read_ready = readiness.clone();
         let output_wake = self.output_wake.clone();
         std::thread::spawn(move || {
             let mut buffer = [0; 8192];
             while !read_stop.load(std::sync::atomic::Ordering::Relaxed) {
+                #[cfg(unix)]
                 if !io_ready(read_ready.as_raw_fd(), libc::POLLIN) {
                     continue;
                 }
@@ -1024,6 +1071,7 @@ impl Manager {
                     if write_stop.load(std::sync::atomic::Ordering::Relaxed) {
                         return;
                     }
+                    #[cfg(unix)]
                     if !io_ready(readiness.as_raw_fd(), libc::POLLOUT) {
                         continue;
                     }
@@ -1074,6 +1122,8 @@ impl Manager {
             switched_conversation: false,
             folder: command.cwd.clone(),
             pty: Some(Pty {
+                #[cfg(windows)]
+                _job: job,
                 master: pair.master,
                 child,
                 writer: input,
@@ -1251,14 +1301,17 @@ impl Manager {
                     s.selection = None;
                 }
             }
+            #[cfg(unix)]
             if s.stopping
                 .is_some_and(|at| at.elapsed() >= Duration::from_secs(5))
             {
+                #[cfg(unix)]
                 signal_process_group(s.pid, libc::SIGKILL);
             }
             match pty.child.try_wait() {
                 Ok(Some(status)) => {
                     if pty.exit.is_none() {
+                        #[cfg(unix)]
                         signal_process_group(s.pid, libc::SIGKILL);
                         s.pid = None;
                         pty.exit = Some(Instant::now());

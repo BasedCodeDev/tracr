@@ -4,7 +4,6 @@ use std::{
     collections::BTreeMap,
     fs,
     io::{self, Write},
-    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
 };
 
@@ -126,7 +125,7 @@ fn project_prompt_preference(
     let identity = fs::canonicalize(workspace_identity)?;
     let hash = identity
         .as_os_str()
-        .as_bytes()
+        .as_encoded_bytes()
         .iter()
         .fold(0x6c62272e07bb014262b821756295c58du128, |hash, byte| {
             (hash ^ u128::from(*byte)).wrapping_mul(0x0000000001000000000000000000013b)
@@ -139,7 +138,7 @@ fn project_prompt_preference(
 
 fn read_project_prompt_preference(path: &Path, identity: &Path) -> io::Result<bool> {
     match fs::read(path) {
-        Ok(contents) if contents == identity.as_os_str().as_bytes() => Ok(true),
+        Ok(contents) if contents == identity.as_os_str().as_encoded_bytes() => Ok(true),
         Ok(_) => Err(io::Error::other(
             "Project prompt preference has a different workspace identity",
         )),
@@ -169,7 +168,7 @@ pub(crate) fn dismiss_project_prompt(
         .ok_or_else(|| io::Error::other("Preference path has no parent"))?;
     fs::create_dir_all(directory)?;
     let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
-    temporary.write_all(identity.as_os_str().as_bytes())?;
+    temporary.write_all(identity.as_os_str().as_encoded_bytes())?;
     temporary.as_file().sync_all()?;
     match temporary.persist_noclobber(&path) {
         Ok(_) => Ok(()),

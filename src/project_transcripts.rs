@@ -290,9 +290,10 @@ pub(crate) mod tests {
         git_fixture(&clone, &["pull", "--ff-only"]);
         let clone_path = clone.join(".aiproj/transcripts/shared.md");
         fs::write(clone.join(".aiproj/transcripts/bad.md"), "invalid").unwrap();
+        #[cfg(unix)]
         std::os::unix::fs::symlink(&path, clone.join(".aiproj/transcripts/link.md")).unwrap();
         let refreshed = catalog(&repository);
-        assert_eq!(refreshed.skipped, 2);
+        assert_eq!(refreshed.skipped, if cfg!(unix) { 2 } else { 1 });
         let [record] = refreshed.rows.as_slice() else {
             panic!("expected one readable transcript")
         };

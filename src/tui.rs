@@ -1964,6 +1964,7 @@ impl ShutdownSignals {
         for (signal, flag) in [
             (signal_hook::consts::SIGTERM, guard.terminate.clone()),
             (signal_hook::consts::SIGINT, guard.interrupt.clone()),
+            #[cfg(unix)]
             (signal_hook::consts::SIGWINCH, guard.resize.clone()),
         ] {
             guard
@@ -1999,9 +2000,11 @@ impl TerminalGuard {
             EnterAlternateScreen,
             event::EnableMouseCapture,
             event::EnableBracketedPaste,
-            event::EnableFocusChange,
-            crossterm::style::Print("\x1b[?u\x1b[c")
-        )
+            event::EnableFocusChange
+        )?;
+        #[cfg(unix)]
+        execute!(io::stdout(), crossterm::style::Print("\x1b[?u\x1b[c"))?;
+        Ok(())
     }
     fn suspend(&mut self) -> io::Result<()> {
         reset_input();
@@ -11049,6 +11052,7 @@ pub async fn run_with_browser_settings(
     }));
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     let mut terminal_images = crate::inline_terminal::kitty::Window::default();
+    #[cfg(unix)]
     input_reader.query_activity_palette(io::stdout());
     terminal_setup.finish("ok", None);
     let mut content_search = crate::search::Search::default();

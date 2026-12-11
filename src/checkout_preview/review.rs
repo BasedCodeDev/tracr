@@ -457,7 +457,7 @@ mod tests {
         review.summary = Review::loaded(Some("# Ready\n\n**Bold** and `code`".into()));
         let temp = tempfile::tempdir().unwrap();
         let recipe = test_checkout(temp.path()).recipe(Scope::Local, vec!["**preview**".into()]);
-        let dialog = Dialog::Confirm(Confirmation::new(recipe));
+        let dialog = Dialog::Confirm(Box::new(Confirmation::new(recipe)));
         for running in [false, true] {
             let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
             let render = |terminal: &mut Terminal<TestBackend>, dialog: &Dialog| {
