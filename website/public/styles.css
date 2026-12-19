@@ -252,6 +252,8 @@ h1, h2, h3, p, figure { margin: 0; }
   color: var(--dim);
 }
 
+.activity .capture { max-width: 32rem; }
+
 .shortcut {
   display: inline-flex;
   align-items: baseline;
