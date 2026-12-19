@@ -53,20 +53,42 @@
             <svg class="platform-icon" id="install-action-icon" aria-hidden="true" hidden><use></use></svg>
             <span id="install-action-label">Install Tracr</span>
           </a>
-          <a class="action" href="#workflow">See how it works</a>
+          <a class="action" href="#activity">See how it works</a>
         </div>
       </div>
-      <figure class="capture hero-capture">
+      <figure class="capture hero-capture" id="omarchy">
+        <div class="capture-bar">
+          <span class="capture-label">Tracr Workspaces</span>
+          <button class="capture-playback" type="button" aria-label="Play Workspaces video" data-capture-playback hidden>Play</button>
+          <a href="assets/workspaces.mp4" aria-label="View full-size Workspaces video">Full size <span aria-hidden="true">↗</span></a>
+        </div>
+        <div class="capture-media">
+          <img src="assets/omarchy-desktop.webp" width="1920" height="1080" fetchpriority="high" alt="The Omarchy bar shows Add latency panel waiting for approval on workspace 4, in Project 1 on worktree-1.">
+          <video data-capture-video="workspaces" muted loop playsinline preload="none" aria-hidden="true" hidden></video>
+        </div>
+        <figcaption>
+          <span>Hover for session details. Click to switch workspaces.</span>
+          <a href="https://github.com/BasedCodeDev/tracr-pips#install-on-omarchy">Install on Omarchy <span aria-hidden="true">↗</span></a>
+        </figcaption>
+      </figure>
+    </section>
+
+    <section class="activity" id="activity" aria-labelledby="activity-heading">
+      <div>
+        <h2 id="activity-heading">Activity</h2>
+        <p>See open sessions grouped by project. Select one and press <kbd>Enter</kbd> to switch.</p>
+        <p class="shortcut">Open Activity <kbd>Alt</kbd> + <kbd>&#96;</kbd></p>
+      </div>
+      <figure class="capture">
         <div class="capture-bar">
           <span class="capture-label">Activity</span>
           <button class="capture-playback" type="button" aria-label="Play Activity video" data-capture-playback hidden>Play</button>
           <a href="assets/activity.webp" aria-label="View full-size Activity capture">Full size <span aria-hidden="true">↗</span></a>
         </div>
         <div class="capture-media">
-          <img src="assets/activity.webp" width="858" height="292" fetchpriority="high" alt="Tracr’s Activity panel groups open sessions by project. Project 1’s Add latency panel is selected and marked Approval. Project 2’s Fix export timeout is marked Running.">
+          <img src="assets/activity.webp" width="858" height="292" loading="lazy" alt="Tracr’s Activity panel groups open sessions by project. Project 1’s Add latency panel is selected and marked Approval. Project 2’s Fix export timeout is marked Running.">
           <video data-capture-video="activity" muted loop playsinline preload="none" aria-hidden="true" hidden></video>
         </div>
-        <figcaption>Activity groups sessions by project. Press <kbd>Enter</kbd> to switch.</figcaption>
       </figure>
     </section>
 
@@ -130,7 +152,21 @@
           </figure>
         </li>
       </ol>
-      <p class="workflow-tip">Switch sessions across projects with <strong>Activity</strong> <span class="shortcut"><kbd>Alt</kbd> + <kbd>&#96;</kbd></span></p>
+    </section>
+
+    <section class="preview" id="preview" aria-labelledby="preview-heading">
+      <h2 id="preview-heading">Preview and review</h2>
+      <p>Press <kbd>F5</kbd> to run the checkout’s preview command. Approve if prompted. Review the preview alongside the agent’s latest completed reply, when available.</p>
+      <div class="preview-captures">
+        <figure class="capture">
+          <div class="capture-bar"><span class="capture-label">Launch preview</span><a href="assets/launch.webp" aria-label="View full-size launch capture">Full size <span aria-hidden="true">↗</span></a></div>
+          <img src="assets/launch.webp" width="1114" height="656" loading="lazy" decoding="async" alt="Tracr’s launch approval shows the path to Project 1’s Worktree 1 and the exact preview command.">
+        </figure>
+        <figure class="capture">
+          <div class="capture-bar"><span class="capture-label">Review the result</span><a href="assets/review.webp" aria-label="View full-size review capture">Full size <span aria-hidden="true">↗</span></a></div>
+          <img src="assets/review.webp" width="1114" height="656" loading="lazy" decoding="async" alt="Tracr’s running preview shows output from Project 1’s Worktree 1 and Codex’s note to check that the 95th percentile reads 184 ms.">
+        </figure>
+      </div>
     </section>
 
     <section class="compatibility" id="how-it-fits" aria-labelledby="compatibility-heading">
@@ -146,21 +182,6 @@
           <div><dt>Claude Code</dt><dd>Coming soon</dd></div>
           <div><dt>Pi</dt><dd>Coming soon</dd></div>
         </dl>
-      </div>
-    </section>
-
-    <section class="preview" id="preview" aria-labelledby="preview-heading">
-      <h2 id="preview-heading">Preview and review</h2>
-      <p>Press <kbd>F5</kbd> to run the checkout’s preview command. Approve if prompted. Review the preview alongside the agent’s latest completed reply, when available.</p>
-      <div class="preview-captures">
-        <figure class="capture">
-          <div class="capture-bar"><span class="capture-label">Launch preview</span><a href="assets/launch.webp" aria-label="View full-size launch capture">Full size <span aria-hidden="true">↗</span></a></div>
-          <img src="assets/launch.webp" width="1114" height="656" loading="lazy" decoding="async" alt="Tracr’s launch approval shows the path to Project 1’s Worktree 1 and the exact preview command.">
-        </figure>
-        <figure class="capture">
-          <div class="capture-bar"><span class="capture-label">Review the result</span><a href="assets/review.webp" aria-label="View full-size review capture">Full size <span aria-hidden="true">↗</span></a></div>
-          <img src="assets/review.webp" width="1114" height="656" loading="lazy" decoding="async" alt="Tracr’s running preview shows output from Project 1’s Worktree 1 and Codex’s note to check that the 95th percentile reads 184 ms.">
-        </figure>
       </div>
     </section>
 
