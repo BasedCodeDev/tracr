@@ -17,6 +17,23 @@ use std::{
 };
 use tokio::time::{sleep, timeout};
 
+// Forked rollouts may embed a full parent header and older permissions.
+// Only settings explicitly attributed to the child establish its profile.
+async fn release_profile(
+    source: &SourceConfig,
+    thread: &Value,
+) -> Result<crate::relocation_profile::Profile, String> {
+    if !thread["forkedFromId"].is_null()
+        && (!thread["parentThreadId"].is_null() || !thread["attachedToThreadId"].is_null())
+    {
+        let settings = r::load_settings(source, thread, true).await?;
+        return crate::relocation_profile::Profile::from_native(
+            &settings.active_permission_profile,
+        );
+    }
+    r::recorded_profile(source, thread).await
+}
+
 /// Native release identity; independent of any proposed destination.
 struct ReleaseContext {
     key: crate::domain::SessionKey,
@@ -72,14 +89,33 @@ pub(crate) async fn release_session_idle(
     session: &SessionSummary,
     include_agents: bool,
 ) -> Result<ReleaseOutcome, String> {
-    if session.archived {
-        return Err("Codex must unload archived sessions when their client closes. Close the session in Codex.".into());
-    }
     let origin = if include_agents {
         ReleaseReview::SessionStop
     } else {
         ReleaseReview::Listing
     };
+    release_reviewed(binary, source, session, origin).await
+}
+
+pub(crate) async fn stop_release(
+    binary: &Path,
+    source: &SourceConfig,
+    session: &SessionSummary,
+    phase: StopPhase<'_>,
+) -> Result<ReleaseOutcome, String> {
+    release_reviewed(binary, source, session, ReleaseReview::Stop(phase)).await
+}
+
+async fn release_reviewed(
+    binary: &Path,
+    source: &SourceConfig,
+    session: &SessionSummary,
+    origin: ReleaseReview<'_>,
+) -> Result<ReleaseOutcome, String> {
+    if session.archived {
+        return Err("Codex must unload archived sessions when their client closes. Close the session in Codex.".into());
+    }
+    let include_agents = origin.is_stop();
     let result = release_idle_checked(binary, source, session, origin).await?;
     let (field, parent) = match result {
         ReleaseOutcome::SideChat(parent) => ("attachedToThreadId", parent),
@@ -105,9 +141,14 @@ pub(crate) async fn release_session_idle(
         if parent_id(&detail, field)? != Some(parent.as_str()) {
             return Err("Conversation parent changed before release.".into());
         }
-        let profile = match r::recorded_profile(source, &detail).await {
+        let profile = match release_profile(source, &detail).await {
             Ok(profile) if profile != crate::relocation_profile::Profile::Unknown => profile,
             _ if field == "attachedToThreadId" => return Ok(ReleaseOutcome::SideChat(parent)),
+            Err(reason) => {
+                return Err(format!(
+                    "Could not verify permissions for this conversation. {reason}"
+                ));
+            }
             _ => return Err("Could not verify permissions for this conversation.".into()),
         };
         let (thread, archived) =
@@ -163,17 +204,30 @@ pub(crate) async fn refresh_reviewed_session(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ReleaseReview {
+pub(crate) enum StopPhase<'a> {
+    Preflight,
+    Release(Option<&'a super::codex_standalone::Process>, &'a [Terminal]),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReleaseReview<'a> {
     Unreviewed,
     Listing,
     SessionStop,
+    Stop(StopPhase<'a>),
+}
+
+impl ReleaseReview<'_> {
+    fn is_stop(self) -> bool {
+        matches!(self, Self::SessionStop | Self::Stop(_))
+    }
 }
 
 async fn release_idle_checked(
     binary: &Path,
     source: &SourceConfig,
     session: &crate::domain::SessionSummary,
-    origin: ReleaseReview,
+    origin: ReleaseReview<'_>,
 ) -> Result<ReleaseOutcome, String> {
     timeout(Duration::from_secs(30), async {
         let mut rpc = Rpc::start(binary, &source.home)
@@ -196,7 +250,7 @@ async fn release_idle_checked(
         // Codex's indexed listing can have a later update timestamp than thread/read.
         // Compare timestamps within the representation used to build this review.
         let reviewed_timestamp = match origin {
-            ReleaseReview::SessionStop => &detail["updatedAt"],
+            ReleaseReview::SessionStop | ReleaseReview::Stop(_) => &detail["updatedAt"],
             _ => &thread["updatedAt"],
         };
         if thread["cwd"].as_str() != old.to_str()
@@ -214,7 +268,7 @@ async fn release_idle_checked(
             archived,
             created_at: session.created_at,
             fingerprint: r::fingerprint(&thread),
-            profile: r::recorded_profile(source, &detail).await?,
+            profile: release_profile(source, &detail).await?,
         };
         rpc.close().await;
         release_inner(binary, source, &context, origin).await
@@ -406,7 +460,7 @@ async fn release_inner(
     binary: &Path,
     source: &SourceConfig,
     p: &ReleaseContext,
-    review: ReleaseReview,
+    review: ReleaseReview<'_>,
 ) -> Result<ReleaseOutcome, String> {
     if p.key.source_id != source.id || p.key.provider.0 != "codex" {
         return Err("Release source does not match the session".into());
@@ -416,6 +470,10 @@ async fn release_inner(
         Err(_) => return Ok(ReleaseOutcome::Unavailable),
     };
     let verify_home = review != ReleaseReview::Unreviewed;
+    let writer = review
+        .is_stop()
+        .then(|| super::codex_standalone::exact_writer(&source.home, &p.key.native_id))
+        .transpose()?;
     if verify_home {
         client.validate_server_home(&source.home)?;
     }
@@ -475,7 +533,7 @@ async fn release_inner(
         return Err("Session changed before release".into());
     }
     if p.profile == crate::relocation_profile::Profile::Unknown
-        || r::recorded_profile(source, thread).await? != p.profile
+        || release_profile(source, thread).await? != p.profile
     {
         return Err("Permission profile changed before release".into());
     }
@@ -492,14 +550,50 @@ async fn release_inner(
             ));
         }
     }
-    // Codex replaces only a detached idle runtime. An attached or newly active runtime
-    // ignores these overrides. Disconnecting this client never disconnects other clients.
-    let resumed = client
-        .call(
-            "thread/resume",
-            json!({"threadId":id,"excludeTurns":true,"config":{"thread_unload_delay_secs":0}}),
+    if let Some(ref expected) = writer {
+        if &super::codex_standalone::exact_writer(&source.home, id)? != expected {
+            return Err("Conversation writer changed before release.".into());
+        }
+        let fresh = live_thread(&mut client, id).await?;
+        if !p.matches(&fresh)
+            || fresh["cwd"] != thread["cwd"]
+            || fresh["updatedAt"] != thread["updatedAt"]
+            || fresh["parentThreadId"] != thread["parentThreadId"]
+            || fresh["attachedToThreadId"] != thread["attachedToThreadId"]
+            || RuntimeStatus::from_codex(fresh.get("status")) != RuntimeStatus::Idle
+        {
+            return Err("Session or work changed before release.".into());
+        }
+    }
+    match review {
+        // This phase shares every guard with release, but cannot subscribe,
+        // change runtime settings or consume the one release attempt.
+        ReleaseReview::Stop(StopPhase::Preflight) => return Ok(ReleaseOutcome::StillLoaded),
+        ReleaseReview::Stop(StopPhase::Release(expected, _))
+            if writer.as_ref().map(Option::as_ref) != Some(expected) =>
+        {
+            return Err("Conversation writer changed since review.".into());
+        }
+        _ => {}
+    }
+    let mut params =
+        json!({"threadId":id,"excludeTurns":true,"config":{"thread_unload_delay_secs":0}});
+    if review.is_stop() && p.profile == crate::relocation_profile::Profile::Legacy {
+        // Without an explicit sandbox Codex converts unnamed workspace-write
+        // settings into a named profile during the transient resume.
+        let settings = r::load_settings(
+            source,
+            thread,
+            p.parent.is_some() && !thread["forkedFromId"].is_null(),
         )
         .await?;
+        if settings.standard_workspace(Path::new(cwd)) {
+            params["sandbox"] = json!("workspace-write");
+        }
+    }
+    // Codex replaces only a detached idle runtime. An attached or newly active runtime
+    // ignores these overrides. Disconnecting this client never disconnects other clients.
+    let resumed = client.call("thread/resume", params).await?;
     // Unsubscribe even if validation fails; dropping the connection also handles cancellation.
     let identity_matches = p.matches(&resumed["thread"]) && resumed["cwd"].as_str() == Some(cwd);
     client
@@ -510,7 +604,7 @@ async fn release_inner(
     }
     // A transient resume can report different effective permissions. Session Stop
     // rechecks runtime membership and the saved profile to determine the outcome.
-    if review != ReleaseReview::SessionStop {
+    if !review.is_stop() {
         r::simple_permissions(&resumed, Path::new(cwd), p.profile).map_err(|e| e.to_string())?;
     }
     let unloaded = timeout(Duration::from_secs(2), async {
@@ -527,13 +621,13 @@ async fn release_inner(
             result?;
             ReleaseOutcome::Released
         }
-        Err(_) if review == ReleaseReview::SessionStop => ReleaseOutcome::StillLoaded,
+        Err(_) if review.is_stop() => ReleaseOutcome::StillLoaded,
         Err(_) => return Ok(ReleaseOutcome::StillLoaded),
     };
     let (after, after_archived) =
         r::listed_with_parent(&mut metadata, id, p.parent_filter()).await?;
     let detail = r::read(&mut metadata, id).await?;
-    if review == ReleaseReview::SessionStop
+    if review.is_stop()
         && (!p.matches(&detail)
             || detail["cwd"] != thread["cwd"]
             || detail["path"] != thread["path"]
@@ -543,8 +637,35 @@ async fn release_inner(
     {
         return Err("Saved conversation identity or location changed during release.".into());
     }
+    // Codex can persist the reviewed command's exit only when unloading.
+    // Accept that timestamp advance only after release, never as permission
+    // for another action, and require the exact final command identity.
+    let mut expected = r::fingerprint(&before);
+    if let ReleaseReview::Stop(StopPhase::Release(_, commands)) = review
+        && !commands.is_empty()
+        && outcome == ReleaseOutcome::Released
+        && let (Some(old), Some(new)) = (before["updatedAt"].as_i64(), after["updatedAt"].as_i64())
+        && new > old
+    {
+        let page = metadata
+            .call(
+                "thread/items/list",
+                json!({"threadId":id,"limit":1,"sortDirection":"desc"}),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let item = &page["data"][0]["item"];
+        if item["type"] == "commandExecution"
+            && item["completedAtMs"].is_i64()
+            && commands.iter().any(|c| {
+                item["id"] == c.item_id && item["processId"] == c.process_id && item["cwd"] == c.cwd
+            })
+        {
+            expected["updatedAt"] = after["updatedAt"].clone();
+        }
+    }
     if after_archived != archived
-        || r::fingerprint(&before) != r::fingerprint(&after)
+        || expected != r::fingerprint(&after)
         || after["cwd"] != before["cwd"]
         || p.parent_filter().is_some_and(|(field, _)| {
             after[field] != before[field] || detail[field] != before[field]
@@ -552,7 +673,7 @@ async fn release_inner(
     {
         return Err("Session metadata changed during release; refresh and review again.".into());
     }
-    if r::recorded_profile(source, &detail).await? != p.profile {
+    if release_profile(source, &detail).await? != p.profile {
         return Err("Saved permission profile changed during release.".into());
     }
     metadata.close().await;
@@ -622,28 +743,90 @@ impl LiveFamily {
     }
 }
 
+async fn verify_moved_selection(
+    binary: &Path,
+    source: &SourceConfig,
+    row: &mut SessionSummary,
+    live: &Value,
+) -> Result<(), String> {
+    let moved = CodexProvider::summary(source, live.clone(), false).map_err(|e| e.to_string())?;
+    if row.archived
+        || row.key != moved.key
+        || row.created_at != moved.created_at
+        || row.parent_key() != moved.parent_key()
+        || row.attached_to_thread_id != moved.attached_to_thread_id
+        || !moved.cwd.as_ref().is_some_and(|p| p.is_absolute())
+        || !live["path"]
+            .as_str()
+            .is_some_and(|p| Path::new(p).starts_with(source.home.join("sessions")))
+    {
+        return Err("Session changed before release".into());
+    }
+    // A separate app-server reads persisted state without the daemon's live overlay.
+    let mut rpc = Rpc::start(binary, &source.home)
+        .await
+        .map_err(|e| e.to_string())?;
+    let saved = r::read(&mut rpc, &row.key.native_id).await?;
+    rpc.close().await;
+    verify_identity(&saved, &moved)?;
+    if ["path", "parentThreadId", "attachedToThreadId"]
+        .iter()
+        .any(|field| saved[field] != live[field])
+    {
+        return Err("Session changed before release".into());
+    }
+    *row = moved;
+    Ok(())
+}
+
+/// Only a newly selected Delete row can predate a completed live move.
+/// Folder operations and every subsequent check pin the reviewed directory.
+pub(crate) enum StopSelection<'a> {
+    Cached(&'a mut SessionSummary),
+    Pinned(&'a SessionSummary),
+}
+
 /// Read all loaded identities, including agents whose parent is no longer loaded.
 pub(crate) async fn stop_inventory(
     binary: &Path,
     source: &SourceConfig,
-    selected: &SessionSummary,
+    selection: StopSelection<'_>,
 ) -> Result<Vec<(SessionSummary, Option<String>)>, String> {
     timeout(Duration::from_secs(20), async {
+        let selected = match &selection {
+            StopSelection::Cached(s) => &**s,
+            StopSelection::Pinned(s) => *s,
+        };
         let mut client = checked_client(binary, source, selected).await?;
         let mut threads = LiveFamily::read(&mut client).await?.threads;
+        let selected = match selection {
+            StopSelection::Cached(row) => {
+                if let Some(live) = threads.get(&row.key.native_id)
+                    && live["cwd"].as_str() != row.cwd.as_deref().and_then(Path::to_str)
+                {
+                    verify_moved_selection(binary, source, row, live).await?;
+                }
+                &*row
+            }
+            StopSelection::Pinned(row) => row,
+        };
         let local = source.clone();
-        let standalone =
-            tokio::task::spawn_blocking(move || super::codex_standalone::snapshot(&local))
+        let mut locks =
+            tokio::task::spawn_blocking(move || super::codex_standalone::locked_ids(&local.home))
                 .await
-                .map_err(|e| e.to_string())?;
-        let mut missing: Vec<_> = standalone.into_keys().map(|key| key.native_id).collect();
+                .map_err(|e| e.to_string())??;
+        let mut ancestors = Vec::new();
         let mut sessions = Vec::new();
         let mut seen = HashSet::new();
         let mut metadata = None;
         loop {
             let (id, thread) = if let Some(entry) = threads.pop_first() {
                 entry
-            } else if let Some(id) = missing.pop() {
+            } else if let Some((id, required)) = ancestors
+                .pop()
+                .map(|id| (id, true))
+                .or_else(|| locks.pop().map(|id| (id, false)))
+            {
                 if seen.contains(&id) || id == selected.key.native_id {
                     continue;
                 }
@@ -654,7 +837,22 @@ pub(crate) async fn stop_inventory(
                             .map_err(|e| e.to_string())?,
                     );
                 }
-                let thread = r::read(metadata.as_mut().expect("metadata connection"), &id).await?;
+                let thread = metadata
+                    .as_mut()
+                    .expect("metadata connection")
+                    .read_if_present(&id)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let Some(thread) = thread else {
+                    // A new thread can hold a lock before its first saved turn.
+                    // An optional lock scan is not an ancestry lookup. Ignore
+                    // exact absence only outside the loaded set. Closing a
+                    // client still requires accounting for every group lock.
+                    if !required && !loaded(&mut client, &id).await? {
+                        continue;
+                    }
+                    return Err(format!("Could not verify the relationship of thread {id}. Check the owning Codex client."));
+                };
                 if thread["id"].as_str() != Some(&id) {
                     return Err("Could not verify a child agent’s ancestry.".into());
                 }
@@ -663,6 +861,9 @@ pub(crate) async fn stop_inventory(
                 break;
             };
             seen.insert(id.clone());
+            if super::codex::is_guardian(&thread) {
+                continue;
+            }
             if id == selected.key.native_id {
                 verify_identity(&thread, selected)?;
             }
@@ -673,7 +874,7 @@ pub(crate) async fn stop_inventory(
             let session =
                 CodexProvider::summary(source, thread, archived).map_err(|e| e.to_string())?;
             if let Some(parent) = session.parent_key() {
-                missing.push(parent.native_id);
+                ancestors.push(parent.native_id);
             }
             sessions.push((session, attached));
         }
@@ -1022,7 +1223,9 @@ pub(crate) async fn inspect_live_work(
         let thread = live_thread(&mut client, id).await?;
         verify_identity(&thread, session)?;
         match RuntimeStatus::from_codex(thread.get("status")) {
-            RuntimeStatus::Unloaded => Ok(LiveWork::Unloaded),
+            RuntimeStatus::Unloaded => {
+                Err("Codex still lists this session as loaded. Review Stop again.".into())
+            }
             RuntimeStatus::Idle => Ok(LiveWork::Idle(
                 codex_terminals::list(&mut client, id)
                     .await
@@ -1045,6 +1248,7 @@ pub(crate) async fn interrupt_reviewed(
     reviewed: &ActiveTurn,
 ) -> Result<bool, String> {
     timeout(Duration::from_secs(20), async {
+        let writer = super::codex_standalone::exact_writer(&source.home, &session.key.native_id)?;
         let mut client = checked_client(binary, source, session).await?;
         let id = &session.key.native_id;
         if !loaded(&mut client, id).await? {
@@ -1060,6 +1264,9 @@ pub(crate) async fn interrupt_reviewed(
         }
         if active_turn(&mut client, id, status).await?.id != reviewed.id {
             return Err("The active turn changed. Review it again.".into());
+        }
+        if super::codex_standalone::exact_writer(&source.home, id)? != writer {
+            return Err("Conversation writer changed before turn interruption.".into());
         }
         client
             .call(
@@ -1108,6 +1315,7 @@ pub(crate) async fn stop_reviewed_commands_with_progress(
     mut progress: impl FnMut(&Terminal, bool),
 ) -> Result<(), String> {
     timeout(Duration::from_secs(30), async {
+        let writer = super::codex_standalone::exact_writer(&source.home, &session.key.native_id)?;
         let mut client = checked_client(binary, source, session).await?;
         let id = &session.key.native_id;
         for command in reviewed {
@@ -1118,6 +1326,9 @@ pub(crate) async fn stop_reviewed_commands_with_progress(
             verify_identity(&thread, session)?;
             if RuntimeStatus::from_codex(thread.get("status")) != RuntimeStatus::Idle {
                 return Err("The session is no longer verified idle.".into());
+            }
+            if super::codex_standalone::exact_writer(&source.home, id)? != writer {
+                return Err("Conversation writer changed before stopping commands.".into());
             }
             progress(command, false);
             codex_terminals::stop_one_reviewed(&mut client, id, command, reviewed)
@@ -1145,3 +1356,6 @@ pub(crate) async fn stop_reviewed_commands_with_progress(
     .await
     .map_err(|_| "Stopping commands timed out.".to_owned())?
 }
+
+pub(crate) mod daemon_restart;
+pub(crate) mod retained;

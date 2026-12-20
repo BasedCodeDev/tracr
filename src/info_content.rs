@@ -14,7 +14,7 @@ pub struct Row {
     pub value: String,
     pub color: Option<Color>,
     pub note: Option<String>,
-    pub(crate) animated_activity: bool,
+    pub(crate) activity: Option<crate::domain::DisplayStatus>,
 }
 impl Row {
     pub fn new(label: &'static str, value: impl Into<String>) -> Self {
@@ -23,7 +23,7 @@ impl Row {
             value: value.into(),
             color: None,
             note: None,
-            animated_activity: false,
+            activity: None,
         }
     }
 }
@@ -76,7 +76,12 @@ impl Information {
                 Style::default().add_modifier(Modifier::BOLD),
             ));
             for row in &section.rows {
-                let color = if row.animated_activity && row.value == "Finished" {
+                let decorated = row
+                    .activity
+                    .zip(animation)
+                    .map(|(status, animation)| animation.status_label(status, &row.value));
+                let value = decorated.as_deref().unwrap_or(&row.value);
+                let color = if row.activity.is_some_and(|s| s.finished) {
                     Some(
                         animation
                             .map_or(crate::activity_animation::LAVENDER, |a| a.finished_color()),
@@ -89,18 +94,18 @@ impl Information {
                     for line in wrap(row.label, width) {
                         lines.push(Line::styled(line, muted));
                     }
-                    for line in wrap(&row.value, width) {
-                        if row.animated_activity {
+                    for line in wrap(value, width) {
+                        if row.activity.is_some() {
                             animated.push(lines.len());
                         }
                         lines.push(Line::styled(line, style));
                     }
                 } else {
-                    for (i, line) in wrap(&row.value, width.saturating_sub(16))
+                    for (i, line) in wrap(value, width.saturating_sub(16))
                         .into_iter()
                         .enumerate()
                     {
-                        if row.animated_activity {
+                        if row.activity.is_some() {
                             animated.push(lines.len());
                         }
                         let label = if i == 0 {

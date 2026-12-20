@@ -89,10 +89,13 @@ pub mod worktree_report;
 #[doc(hidden)]
 pub mod checkout_preview;
 pub mod family_child;
+mod move_processes;
 pub mod move_session;
 mod session_archive;
 pub(crate) mod session_focus;
+pub use session_focus::preview_focus;
 pub mod session_preview;
+pub mod skill;
 mod subagents;
 
 pub mod family_relink;

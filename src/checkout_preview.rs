@@ -73,6 +73,8 @@ pub struct Controller {
     approved: HashSet<Approval>,
     state: Option<State>,
     show_checkout_run: bool,
+    suspended: bool,
+    started: bool,
     completion: Option<Completion>,
     pending_review: Option<(Owner, Review)>,
 }
@@ -147,12 +149,33 @@ impl Controller {
     }
 
     pub(crate) fn show_running_checkout(&mut self) -> bool {
+        if !self.show_checkout_run
+            && !self.suspended
+            && let Some(State::Running { execution, .. }) = &self.state
+            && let Some(pid) = execution.running_pid()
+        {
+            tokio::task::spawn_blocking(move || crate::preview_focus::focus(pid));
+        }
         self.show_checkout_run = self.checkout_running();
         self.show_checkout_run
     }
 
+    /// A blocking prompt covers the review without ending the user's intent to review.
+    pub(crate) fn reviewing(&self) -> Option<(&SessionKey, u32)> {
+        let State::Running {
+            owner, execution, ..
+        } = self.state.as_ref()?
+        else {
+            return None;
+        };
+        self.show_checkout_run
+            .then_some((owner.key.as_ref()?, execution.running_pid()?))
+    }
+
     pub(crate) fn checkout_run_visible(&self) -> bool {
         self.show_checkout_run
+            && !self.suspended
+            && self.started
             && matches!(&self.state,
             Some(State::Running { execution, .. }) if execution.can_stop())
     }
@@ -251,7 +274,12 @@ impl Controller {
     }
 
     pub(crate) async fn poll_review(&mut self, browser: &crate::browser::Browser) -> bool {
-        match &mut self.state {
+        let status = self
+            .state_owner()
+            .and_then(|owner| owner.key.as_ref())
+            .map(|key| browser.runtime_status(key));
+        let changed = self.refresh_review(status);
+        let notes_changed = match &mut self.state {
             Some(State::Running {
                 owner,
                 execution,
@@ -262,7 +290,21 @@ impl Controller {
                 Some((owner, review)) => review.poll(browser, owner.key.as_ref()).await,
                 None => false,
             },
-        }
+        };
+        changed || notes_changed
+    }
+
+    fn refresh_review(&mut self, status: Option<crate::domain::RuntimeStatus>) -> bool {
+        use crate::domain::RuntimeStatus;
+        let started = matches!(&self.state, Some(State::Running { execution, .. }) if execution.running_pid().is_some());
+        let suspended = started
+            && matches!(
+                status,
+                Some(RuntimeStatus::Waiting { .. } | RuntimeStatus::Error)
+            );
+        let changed = (self.started, self.suspended) != (started, suspended);
+        (self.started, self.suspended) = (started, suspended);
+        changed
     }
 
     pub(crate) fn draw_dialog(&self, frame: &mut Frame<'_>, keys: &dyn Fn(&str) -> String) {
@@ -370,6 +412,8 @@ impl Controller {
     }
 
     fn launch(&mut self, owner: Owner, recipe: Recipe) {
+        self.started = false;
+        self.suspended = false;
         self.approved.insert(recipe.approval.clone());
         let recipe = recipe.into_execution();
         let root = recipe.root().to_owned();
@@ -554,6 +598,63 @@ mod tests {
         assert_eq!(controller.label(), "Preview complete · F5 Preview");
         assert!(controller.update_completion(true, focused_at + COMPLETION_TIME));
         assert!(controller.completion.is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reviewing_tracks_live_owner_across_interruptions_and_dismissal() {
+        use crate::domain::{ProviderId, RuntimeStatus, SourceId};
+        let temp = tempfile::tempdir().unwrap();
+        let checkout = settings::test_checkout(temp.path());
+        let key = SessionKey {
+            provider: ProviderId("codex".into()),
+            source_id: SourceId("local".into()),
+            native_id: "example".into(),
+        };
+        let owner = Owner {
+            key: Some(key.clone()),
+            folder: temp.path().to_owned(),
+        };
+        let mut controller = Controller {
+            show_checkout_run: true,
+            ..Default::default()
+        };
+        assert!(controller.reviewing().is_none());
+        controller.launch(
+            owner,
+            checkout.recipe(
+                settings::Scope::Shared,
+                vec!["/bin/sleep".into(), "60".into()],
+            ),
+        );
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while controller.reviewing().is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let pid = controller.reviewing().unwrap().1;
+        for status in [
+            RuntimeStatus::Waiting {
+                approval: false,
+                input: true,
+            },
+            RuntimeStatus::Error,
+        ] {
+            controller.refresh_review(Some(status));
+            assert!(!controller.checkout_run_visible());
+            assert_eq!(controller.reviewing(), Some((&key, pid)));
+            controller.refresh_review(Some(RuntimeStatus::Running));
+            assert!(controller.checkout_run_visible());
+        }
+        controller.review_input(Event::Key(KeyCode::Esc.into()));
+        assert!(controller.reviewing().is_none());
+        assert!(controller.show_running_checkout());
+        assert_eq!(controller.reviewing(), Some((&key, pid)));
+        controller.review_input(Event::Key(KeyCode::F(5).into()));
+        assert!(controller.reviewing().is_none());
+        controller.shutdown().await;
     }
 
     #[tokio::test]

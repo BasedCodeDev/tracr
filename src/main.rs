@@ -34,6 +34,16 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Inspect and resume interrupted session moves (JSON output).
+    Recover {
+        #[command(subcommand)]
+        command: tracr::move_session::recovery::Command,
+    },
+    /// Manage the bundled Codex skill (JSON output).
+    Skill {
+        #[command(subcommand)]
+        command: tracr::skill::Command,
+    },
     /// Resolve a session's verified controlling window (JSON output).
     SessionWindow { session_id: String },
     /// Print the folder displayed in a Hyprland window.
@@ -50,12 +60,21 @@ enum Command {
         /// Require the shared Codex daemon to own the session before starting a move.
         #[arg(long)]
         live: bool,
+        /// Move the conversation and its managed descendants together.
+        #[arg(long)]
+        family: bool,
         /// Require the session to start in this directory (or already be at destination).
         #[arg(long, value_parser = clap::builder::OsStringValueParser::new().try_map(parse_folder))]
         from: Option<PathBuf>,
         /// Validate selection and settings without changing the directory.
         #[arg(long)]
         dry_run: bool,
+        /// Close only the hosted clients matching this --dry-run token after a verified move.
+        #[arg(long, conflicts_with = "dry_run")]
+        end_clients: Option<String>,
+        /// Interrupt only the child work reviewed in a --family --dry-run preview.
+        #[arg(long, requires = "family", conflicts_with = "dry_run")]
+        stop_blockers: Option<String>,
     },
     /// Report worktrees and live agent activity as JSON.
     Worktrees {
@@ -152,6 +171,10 @@ async fn run(cli: Cli, launched: std::time::Instant) -> Result<u8, Box<dyn std::
     trace.mark("launch", None);
     let env = Environment::capture()?;
     let command = cli.command;
+    if let Some(Command::Skill { command }) = command {
+        println!("{}", tracr::skill::run(command, &env, &cli.codex_home)?);
+        return Ok(0);
+    }
     if let Some(Command::Preview {
         command: PreviewCommand::Set {
             worktree,
@@ -181,12 +204,31 @@ async fn run(cli: Cli, launched: std::time::Instant) -> Result<u8, Box<dyn std::
             None,
         )
     };
+    if let Some(Command::Recover { command }) = command {
+        let binary = if cli.codex_bin.components().count() > 1 {
+            config::absolute_path(&cli.codex_bin, &env.cwd)?
+        } else {
+            cli.codex_bin
+        };
+        let report = tracr::move_session::recovery::run(
+            &binary,
+            &config.codex_sources,
+            &config.state_dir,
+            command,
+        )
+        .await?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(0);
+    }
     if let Some(Command::MoveSession {
         session_id,
         destination,
         live,
+        family,
         from,
         dry_run,
+        end_clients,
+        stop_blockers,
     }) = &command
     {
         let binary = if cli.codex_bin.components().count() > 1 {
@@ -201,8 +243,11 @@ async fn run(cli: Cli, launched: std::time::Instant) -> Result<u8, Box<dyn std::
                 .as_deref()
                 .map(|p| config::absolute_path(p, &env.cwd))
                 .transpose()?,
+            family: *family,
             live: *live,
             dry_run: *dry_run,
+            end_clients: end_clients.clone(),
+            stop_blockers: stop_blockers.clone(),
         };
         let report =
             tracr::move_session::run(&binary, config.codex_sources, &config.state_dir, request)
@@ -314,7 +359,7 @@ async fn run(cli: Cli, launched: std::time::Instant) -> Result<u8, Box<dyn std::
                     .ok_or("discovery stopped unexpectedly")?;
                 browser.apply(update);
             }
-            let sources = browser.diagnostics();
+            let (sessions, sources) = browser.cli_inventory().await;
             let complete = sources.iter().all(|s| s.complete);
             let errors: Vec<_> = sources
                 .iter()
@@ -327,7 +372,6 @@ async fn run(cli: Cli, launched: std::time::Instant) -> Result<u8, Box<dyn std::
                     )
                 })
                 .collect();
-            let sessions = browser.visible();
             // CLI has no interactive input to block; classify each unique folder once.
             let mut folders = std::collections::BTreeMap::new();
             for session in &sessions {
@@ -480,6 +524,10 @@ async fn window_main() -> ExitCode {
         Some(Command::Worktrees { text, .. }) => Some(*text),
         _ => None,
     };
+    let json_command = matches!(
+        &cli.command,
+        Some(Command::Recover { .. } | Command::Skill { .. })
+    );
     let move_destination = match &cli.command {
         Some(Command::MoveSession { destination, .. }) => Some(destination.clone()),
         _ => None,
@@ -492,6 +540,11 @@ async fn window_main() -> ExitCode {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&report).expect("serialize report")
+                );
+            } else if json_command {
+                println!(
+                    "{}",
+                    serde_json::json!({"schema_version":1, "status":"error", "error":error.to_string()})
                 );
             } else if let Some(text) = worktree_text {
                 let _ = tracr::worktree_report::Report::failure(error.to_string()).print(text);

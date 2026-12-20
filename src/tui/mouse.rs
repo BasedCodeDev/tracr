@@ -32,6 +32,7 @@ pub(super) enum Target {
     Worktree(PathBuf),
     ProjectTranscript(PathBuf),
     OpenSession(SessionKey),
+    HistorySession(SessionKey),
     RecoverySession(SessionKey),
     Source(usize),
     Tab(usize),
@@ -76,6 +77,7 @@ pub(super) enum Surface {
     Search,
     Source,
     OpenSessions,
+    SessionHistory,
     SessionRecovery,
     Worktrees,
     ProjectTranscripts,
@@ -360,11 +362,12 @@ impl Router {
                     | Surface::Worktrees
                     | Surface::ProjectTranscripts
                     | Surface::OpenSessions
+                    | Surface::SessionHistory
                     | Surface::SessionRecovery
                     | Surface::Paths
                     | Surface::Source
             ) && !hits.regions.iter().any(|(_, id, _)| id == surface)
-                && !matches!(surface, Surface::OpenSessions if view.open_sessions.is_some())
+                && !matches!(surface, Surface::OpenSessions | Surface::SessionHistory if view.open_sessions.is_some())
                 && !matches!(surface, Surface::SessionRecovery if view.session_recovery.is_some())
                 && !matches!(surface, Surface::Search if view.editing)
                 && !matches!(surface, Surface::Worktrees if view.worktree_picker.is_some())
@@ -877,6 +880,7 @@ impl Target {
                 | Self::Session(_)
                 | Self::TerminalRow(_)
                 | Self::OpenSession(_)
+                | Self::HistorySession(_)
                 | Self::Git(..)
         )
     }
@@ -894,6 +898,7 @@ impl Target {
                     | Self::Worktree(_)
                     | Self::ProjectTranscript(_)
                     | Self::OpenSession(_)
+                    | Self::HistorySession(_)
                     | Self::RecoverySession(_)
                     | Self::Source(_)
                     | Self::Path(..)
@@ -1045,6 +1050,13 @@ fn select_target(target: &Target, browser: &mut Browser, view: &mut View) -> boo
             return presentation.select_mouse_key(key, *offset, &mut view.history);
         }
         Target::GitPane | Target::FolderPane => {}
+        Target::HistorySession(key) if view.terminals.borrow().session_history().contains(key) => {
+            let Some(p) = view.open_sessions.as_mut() else {
+                return false;
+            };
+            p.history.focused = true;
+            p.history.selected = Some(key.clone());
+        }
         Target::OpenSession(key)
             if super::activity::rows(browser, &view.stop_rows)
                 .iter()
@@ -1053,6 +1065,7 @@ fn select_target(target: &Target, browser: &mut Browser, view: &mut View) -> boo
             let Some(p) = view.open_sessions.as_mut() else {
                 return false;
             };
+            p.history.focused = false;
             p.selected = Some(key.clone());
         }
         Target::RecoverySession(key) => {

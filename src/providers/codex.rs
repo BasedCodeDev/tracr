@@ -53,7 +53,7 @@ pub(super) fn context_title(thread: &Value) -> Option<&str> {
 }
 
 pub(crate) fn subagent(thread: &Value) -> Option<Subagent> {
-    if !thread["forkedFromId"].is_null() || !thread["attachedToThreadId"].is_null() {
+    if !thread["attachedToThreadId"].is_null() {
         return None;
     }
     let source = &thread["source"];
@@ -74,6 +74,15 @@ pub(crate) fn subagent(thread: &Value) -> Option<Subagent> {
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
     };
+    // Native spawned agents can also be history forks. A plain fork is
+    // independent unless both explicit spawn records agree with the fork.
+    if !thread["forkedFromId"].is_null()
+        && !(parent.is_some()
+            && parent == thread["forkedFromId"].as_str()
+            && parent == spawn_field("parentThreadId", "parent_thread_id"))
+    {
+        return None;
+    }
     let task = spawn_field("agentPath", "agent_path")
         .and_then(|path| path.rsplit('/').next())
         .filter(|path| !path.trim().is_empty() && *path != "root")
@@ -122,8 +131,34 @@ fn spawned_metadata_names_children_and_excludes_forks() {
         assert_eq!(context_title(&thread), None);
         thread["name"] = json!("Explicit name");
         assert_eq!(context_title(&thread), Some("Explicit name"));
+        thread["parentThreadId"] = json!("parent");
+        thread["forkedFromId"] = json!("parent");
+        assert_eq!(
+            subagent(&thread).unwrap().parent_id.as_deref(),
+            Some("parent")
+        );
         thread["forkedFromId"] = json!("original");
         assert!(subagent(&thread).is_none());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn attached_forks_keep_their_title_and_display_parent_only() {
+    let source = SourceConfig {
+        id: SourceId("test".into()),
+        home: Path::new("/test").into(),
+    };
+    let mut thread = json!({"id":"icons","name":"Generate trap door action icons",
+        "forkedFromId":"crypts","attachedToThreadId":"crypts","createdAt":1,"updatedAt":2});
+    let chat = CodexProvider::summary(&source, thread.clone(), false).unwrap();
+    assert_eq!(chat.title, "Generate trap door action icons");
+    assert_eq!(chat.display_parent_key().unwrap().native_id, "crypts");
+    assert!(chat.subagent.is_none() && chat.parent_key().is_none());
+    for invalid in [Value::Null, json!("icons"), json!(" "), json!(false)] {
+        thread["attachedToThreadId"] = invalid;
+        let fork = CodexProvider::summary(&source, thread.clone(), false).unwrap();
+        assert!(fork.display_parent_key().is_none());
     }
 }
 
@@ -444,19 +479,28 @@ impl Rpc {
 
     /// An exact native not-found response is positive readback after hard deletion.
     pub(crate) async fn thread_is_absent(&mut self, id: &str) -> Result<bool, ProviderError> {
+        Ok(self.read_if_present(id).await?.is_none())
+    }
+
+    // An exact absence is a valid reply. Keep the connection usable for the
+    // remaining inventory, unlike a failed operational RPC.
+    pub(crate) async fn read_if_present(
+        &mut self,
+        id: &str,
+    ) -> Result<Option<Value>, ProviderError> {
         let result = timeout(
             DEADLINE,
             self.exchange("thread/read", json!({"threadId":id,"includeTurns":false})),
         )
         .await
-        .map_err(|_| ProviderError::Unavailable("Deletion readback timed out".into()))?;
+        .map_err(|_| ProviderError::Unavailable("Session readback timed out".into()))?;
         match result {
-            Ok(_) => Ok(false),
+            Ok(value) => Ok(Some(value["thread"].clone())),
             Err(ProviderError::CodexRpc { packet, .. })
                 if packet["code"].as_i64() == Some(-32600)
                     && packet["message"].as_str() == Some(&format!("thread not loaded: {id}")) =>
             {
-                Ok(true)
+                Ok(None)
             }
             Err(error) => Err(error),
         }
@@ -539,6 +583,10 @@ impl CodexProvider {
             git_info: Option<Value>,
             can_accept_direct_input: Option<bool>,
         }
+        let attached_to_thread_id = value["attachedToThreadId"]
+            .as_str()
+            .filter(|id| !id.trim().is_empty() && Some(*id) != value["id"].as_str())
+            .map(str::to_owned);
         let subagent = subagent(&value);
         let title = context_title(&value)
             .map(str::to_owned)
@@ -571,6 +619,7 @@ impl CodexProvider {
                     .map(str::to_owned)
                     .unwrap_or_else(|| v.to_string())
             }),
+            attached_to_thread_id,
             subagent,
             git,
         })

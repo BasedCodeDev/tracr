@@ -81,6 +81,7 @@ fn snapshots_are_source_and_generation_scoped() {
         archived: false,
         can_accept_direct_input: None,
         source_kind: Some("cli".into()),
+        attached_to_thread_id: None,
         subagent: None,
         git: None,
     };
@@ -179,6 +180,7 @@ fn standalone_status_survives_daemon_failure_and_yields_to_loaded_threads() {
         archived: false,
         can_accept_direct_input: None,
         source_kind: Some("cli".into()),
+        attached_to_thread_id: None,
         subagent: None,
         git: None,
     };
@@ -258,6 +260,7 @@ fn live_titles_override_inventory_and_survive_status_disconnect() {
         archived: false,
         can_accept_direct_input: None,
         source_kind: Some("cli".into()),
+        attached_to_thread_id: None,
         subagent: None,
         git: None,
     };
@@ -378,7 +381,7 @@ fn folder_activity_rolls_up_while_status_appears_in_sessions() {
         buffer
             .content
             .iter()
-            .any(|c| c.symbol() == "R" && c.fg == Color::Green)
+            .any(|c| c.symbol() == "R" && c.fg == Color::Rgb(86, 206, 128))
     );
     browser.open_folder("/work/app/child".into());
     view.workspace_sessions = true;
@@ -511,6 +514,8 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
         (row.count, row.status_counts)
     };
     let expected = FolderStatusCounts {
+        reviewing: 0,
+        finished: 0,
         running: 1,
         idle: 1,
         waiting: 3,
@@ -601,7 +606,7 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
     assert!(rows.iter().any(|row| has_folder_label(row, " work")));
     assert!(has_color(&browser, "app", orange));
     assert!(has_color(&browser, "work", orange));
-    assert!(has_color(&browser, "Unlinked folders", Color::Reset));
+    assert!(has_color(&browser, "Unlinked folders", Color::Red));
     assert!(!has_color(&browser, "quiet", orange));
     assert!(!rows.iter().any(|row| row.contains(" child ")));
     assert!(
@@ -694,7 +699,7 @@ fn folder_status_counts_roll_up_and_follow_live_updates() {
     let rows = render(&browser, 100, 54);
     assert!(rows.iter().any(|row| has_folder_label(row, " app")));
     assert!(rows.iter().any(|row| has_folder_label(row, " quiet")));
-    assert!(has_color(&browser, "app", Color::Green));
+    assert!(has_color(&browser, "app", Color::Rgb(86, 206, 128)));
     browser.include_archived = false;
     assert!(has_color(&browser, "app", pale_yellow));
     browser.apply(Update::Live {

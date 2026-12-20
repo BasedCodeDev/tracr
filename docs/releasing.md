@@ -64,7 +64,7 @@ python -X utf8 scripts/release.py build --target x86_64-pc-windows-msvc --output
 ```
 
 The Windows job verifies the PE architecture, version, fixture inventory, ConPTY launch and installer before assembly.
-Update each installer's preview pin when the corresponding asset is available. Linux currently selects v0.8.0.
+Update each installer's preview pin when the corresponding asset is available. Linux and Windows select v0.8.1.
 The first Windows preview targets v0.8.1.
 
 For ARM64 substitute `aarch64-unknown-linux-musl` and

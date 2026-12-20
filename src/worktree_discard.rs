@@ -895,7 +895,10 @@ async fn catalog(rpc: &mut Rpc, home: &Path) -> std::result::Result<Catalog, Cha
         .await
         .map_err(error)??;
     let mut saved_parents = BTreeMap::new();
-    for (id, Rollout { archived, parent }) in rollouts {
+    for (id, rollout) in rollouts {
+        let Rollout {
+            archived, parent, ..
+        } = rollout;
         if let Some(parent) = parent {
             saved_parents.insert(id.clone(), parent);
         }
@@ -1172,6 +1175,7 @@ async fn source_chats(
                     archived: false,
                     can_accept_direct_input: None,
                     source_kind: None,
+                    attached_to_thread_id: None,
                     subagent: None,
                     git: None,
                 });

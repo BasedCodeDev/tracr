@@ -39,6 +39,7 @@ impl Branch {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Annotation {
+    pub(crate) display: crate::domain::DisplayStatus,
     pub session: SessionSummary,
     pub status: RuntimeStatus,
     pub oid: String,
@@ -144,6 +145,7 @@ fn annotations_with_retained<'a>(
             }
         });
         result.push(Annotation {
+            display: browser.display_status(&session.key, status),
             session,
             status,
             oid: oid.clone(),
@@ -160,7 +162,7 @@ fn annotations_with_retained<'a>(
     result.sort_by(|a, b| {
         a.oid
             .cmp(&b.oid)
-            .then(a.status.open_priority().cmp(&b.status.open_priority()))
+            .then(a.display.open_priority().cmp(&b.display.open_priority()))
             .then(b.session.created_at.cmp(&a.session.created_at))
             .then(a.session.key.cmp(&b.session.key))
     });
@@ -675,9 +677,9 @@ impl Presentation {
             for annotation in &self.annotations {
                 if let (Some(branch), Some(color)) = (
                     annotation.branch.as_deref(),
-                    crate::tui::activity_color(annotation.status),
+                    crate::tui::aggregate_color(annotation.display),
                 ) {
-                    let rank = annotation.status.open_priority();
+                    let rank = annotation.display.open_priority();
                     let entry = branch_colors.entry(branch).or_insert((rank, color));
                     if rank < entry.0 {
                         *entry = (rank, color);
@@ -1120,6 +1122,7 @@ pub(crate) mod tests {
                 archived: false,
                 can_accept_direct_input: None,
                 source_kind: None,
+                attached_to_thread_id: None,
                 subagent: None,
                 git: None,
             }],
@@ -1656,7 +1659,10 @@ pub(crate) mod tests {
         };
         view.sync(&browser, &history);
         assert_eq!(color(&view, "[main]"), Some(Color::Rgb(255, 165, 0)));
-        assert_eq!(color(&view, "feature"), Some(Color::Green));
+        assert_eq!(
+            color(&view, "feature"),
+            Some(crate::activity_animation::RUNNING)
+        );
         assert_eq!(color(&view, "◇"), Some(crate::git_render::WORKTREE_COLOR));
         assert_eq!(
             color(&view, "[unattached]"),
@@ -1669,7 +1675,10 @@ pub(crate) mod tests {
             .live
             .insert(waiting, RuntimeStatus::Unloaded);
         view.sync(&browser, &history);
-        assert_eq!(color(&view, "[main]"), Some(Color::Green));
+        assert_eq!(
+            color(&view, "[main]"),
+            Some(crate::activity_animation::RUNNING)
+        );
         browser.sources[0]
             .live
             .insert(running.clone(), RuntimeStatus::Idle);

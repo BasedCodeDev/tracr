@@ -74,6 +74,17 @@ pub(crate) fn shell_with_right_title(
     height: u16,
     right_title: Option<(&str, Style)>,
 ) -> Rect {
+    shell_titles(frame, title, width, height, right_title, None)
+}
+
+pub(crate) fn shell_titles(
+    frame: &mut Frame<'_>,
+    title: &str,
+    width: u16,
+    height: u16,
+    right_title: Option<(&str, Style)>,
+    icon: Option<Span<'static>>,
+) -> Rect {
     let area = frame.area();
     let margin_x = if area.width > width + 4 { 2 } else { 0 };
     let margin_y = if area.height > height + 2 { 1 } else { 0 };
@@ -87,7 +98,10 @@ pub(crate) fn shell_with_right_title(
     );
     clear_popup(frame, popup);
     let padding = shell_padding(width, height);
-    let title = format!(" {} ", crate::browser::safe_text(title));
+    let mut title = Line::from(format!(" {} ", crate::browser::safe_text(title)));
+    if let Some(icon) = icon {
+        title.spans.insert(0, icon);
+    }
     // Leave both corners, padding around the right title, and a border cell between titles.
     let right_width = usize::from(width).saturating_sub(title.width() + 5);
     let mut block = Block::default()

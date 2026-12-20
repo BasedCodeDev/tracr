@@ -43,7 +43,7 @@ def agent_family(condition):
                       live_updated_at=index + 5, saved_updated_at=index + 35)
             for index, (tid, title) in enumerate([(side, 'First child'), (third, 'Second child')], 101)
         }
-        if condition == 'running':
+        if condition in ('running', 'direct-child'):
             members[third].update(status=active, active_turn='child-turn')
         elif condition == 'waiting':
             members[third].update(status=dict(type='active', activeFlags=['waitingOnUserInput']),
@@ -63,7 +63,7 @@ def agent_family(condition):
             else:
                 t.send(activity)
                 t.expect(f'Activity panel ({len(members)})')
-                t.select_open_session('Agent parent')
+                t.select_open_session('Second child' if condition == 'direct-child' else 'Agent parent')
             before = chats(home)
             assert len(before) == 1 + len(members)
             if workspace:
@@ -91,6 +91,12 @@ def agent_family(condition):
                     expect_stop_row(t, home.name, 'Stopped', activity=True)
                 t.expect('No open sessions')
                 assert not any(m['loaded'] for m in state(home)['members'].values())
+            elif condition == 'direct-child':
+                expect_stop_row(t, 'Second child', 'Stopped', activity=True)
+                assert ('turn/interrupt', third) in mutations(home)
+                assert not state(home)['members'][third]['loaded']
+                assert state(home)['members'][side]['loaded']
+                assert all(key == third for _, key in mutations(home))
             elif condition == 'disconnected':
                 expect_stop_row(t, 'Second child', 'Releasing', activity=True)
                 change_member(home, side, loaded=False)
@@ -104,30 +110,27 @@ def agent_family(condition):
                     change_member(home, last, status=active, active_turn='new-turn')
                 else:
                     change_member(home, last, created_at=201)
-                reason = 'needs attention' if condition == 'became-busy' else 'changed'
-                expect_stop_row(t, home.name, reason, activity=True)
+                reason = 'Still running' if condition == 'became-busy' else 'Unverified'
+                expect_stop_row(t, 'Third child', reason, activity=True)
+                expect_stop_row(t, 'Second child', 'Still running', activity=True)
+                expect_stop_row(t, home.name, 'Stopped', activity=True)
                 final = state(home)['members']
                 assert not final[side]['loaded'] and final[third]['loaded'] and final[last]['loaded']
                 assert ('thread/resume', last) not in mutations(home)
             elif condition == 'partial':
-                expect_stop_row(t, home.name, '2 stopped, 1 still loaded', activity=True)
-                expect_stop_row(t, 'First child', 'Still loaded', activity=True)
+                expect_stop_row(t, home.name, 'Stopped', activity=True)
+                expect_stop_row(t, 'First child', 'Still running', activity=True)
                 final = state(home)['members']
                 assert {key for key, member in final.items() if member['loaded']} == {side}
                 assert sorted(key for method, key in mutations(home) if method == 'thread/unsubscribe') == sorted(members)
             else:
-                t.wait(lambda: any(' · Agent parent' in row and 'Second child' in row
-                                   for row in t.activity_items()))
-                expect_stop_row(t, 'Second child', 'needs attention', activity=True)
-                assert state(home)['members'] == members and not mutations(home)
-                if condition == 'running':
-                    # The parent's reason also contains the child's title.
-                    t.select_open_session(' · Second child')
-                    t.send(delete)
-                    expect_stop_row(t, 'Second child', 'Stopped', activity=True)
+                expect_stop_row(t, home.name, 'Stopped', activity=True)
+                expect_stop_row(t, 'Second child', 'Stopped', activity=True)
+                assert not any(m['loaded'] for m in state(home)['members'].values())
+                if condition in ('running', 'waiting'):
                     assert ('turn/interrupt', third) in mutations(home)
-                    assert not state(home)['members'][third]['loaded']
-                    assert state(home)['members'][side]['loaded']
+                if condition == 'command':
+                    assert ('thread/backgroundTerminals/terminate', third) in mutations(home)
             assert chats(home) == before
         finally:
             t.close()
@@ -219,7 +222,8 @@ def terminal_family(case):
             assert (home / 'terminal-closed').exists() and not state(home)['loaded']
             if case == 'separate':
                 t.expect('Activity panel (1)')
-                t.wait(lambda: any('> ' in row and 'Build chat' in row for row in t.activity_items()))
+                # The stopped parent may remain as the open side chat’s ancestor.
+                t.select_open_session('Build chat')
                 assert state(home)['members'][side]['loaded']
                 assert not (home / ('terminal-closed-' + side)).exists()
             else:
@@ -267,7 +271,7 @@ def profile_release(case):
 
 
 profile_cases = ('profile-preserved', 'profile-changed', 'profile-retained')
-agent_cases = ('idle', 'running', 'waiting', 'command', 'partial', 'disconnected', 'became-busy', 'identity-changed', 'workspace-menu', 'workspace-to-activity')
+agent_cases = ('idle', 'running', 'direct-child', 'waiting', 'command', 'partial', 'disconnected', 'became-busy', 'identity-changed', 'workspace-menu', 'workspace-to-activity')
 terminal_cases = ('overlay', 'separate', 'two', 'three', 'work', 'membership', 'joining')
 for scenario in sys.argv[2:] or (*agent_cases, *terminal_cases, *profile_cases):
     if scenario in agent_cases:

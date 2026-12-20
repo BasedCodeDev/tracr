@@ -16,7 +16,10 @@ def check(binary, initial, *, cancel=False):
         native = home / 'native.json'
         original = {**initial, 'cwd': str(old), 'loaded': True}
         native.write_text(json.dumps(original))
-        env = {'HOME': str(root), 'XDG_STATE_HOME': str(root / 'state'), 'PATH': '/usr/bin:/bin'}
+        # A scratch directory under a checkout must not enroll this fake
+        # session for transcript capture between preview and confirmation.
+        env = {'HOME': str(root), 'XDG_STATE_HOME': str(root / 'state'),
+               'PATH': '/usr/bin:/bin', 'GIT_CEILING_DIRECTORIES': str(root)}
         command = [str(Path(binary).resolve()), '--codex-home', str(home), '--codex-bin', str(fake), str(old)]
         t = Terminal(command, env)
         try:

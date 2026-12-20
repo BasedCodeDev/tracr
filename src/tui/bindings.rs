@@ -472,6 +472,13 @@ fn catalog() -> Vec<Binding> {
     add(
         "Activity panel",
         OPEN,
+        "open.section",
+        "Switch between projects and session history",
+        "Tab|Shift+Tab",
+    );
+    add(
+        "Activity panel",
+        OPEN,
         "open.previous-folder",
         "Previous folder",
         "Ctrl+Up",
@@ -838,6 +845,7 @@ impl Bindings {
                         | "attention.queue"
                         | "git.local-zoom"
                         | "git.return"
+                        | "workspace.history"
                 ) {
                     continue;
                 }

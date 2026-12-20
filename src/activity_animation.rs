@@ -1,5 +1,5 @@
 //! Animate visible session activity after widgets have laid out their text.
-use crate::domain::RuntimeStatus;
+use crate::domain::{DisplayStatus, RuntimeStatus};
 use ratatui::{
     Frame,
     layout::{Position, Rect},
@@ -13,6 +13,28 @@ use std::{
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+pub(crate) const FRAMES: [&str; 10] = ["⠋ ", "⠙ ", "⠹ ", "⠸ ", "⠼ ", "⠴ ", "⠦ ", "⠧ ", "⠇ ", "⠏ "];
+pub(crate) const INTERVAL: Duration = Duration::from_millis(100);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Indicator {
+    Working,
+    Static(&'static str),
+}
+
+impl From<DisplayStatus> for Indicator {
+    fn from(status: DisplayStatus) -> Self {
+        match status.runtime {
+            _ if status.reviewing => Self::Static("▶ "),
+            RuntimeStatus::Running => Self::Working,
+            RuntimeStatus::Waiting { .. } => Self::Static("? "),
+            RuntimeStatus::Error => Self::Static("! "),
+            RuntimeStatus::Idle if status.finished => Self::Static("✓ "),
+            _ => Self::Static(""),
+        }
+    }
+}
+
 pub(crate) type Rgb = [u8; 3];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,6 +42,8 @@ pub(crate) struct Palette {
     pub green: Option<Rgb>,
 }
 
+pub(crate) const REVIEWING: Color = Color::Rgb(145, 245, 180);
+pub(crate) const RUNNING: Color = Color::Rgb(86, 206, 128);
 pub(crate) const LAVENDER: Color = Color::Rgb(190, 160, 255);
 pub(crate) const VIOLET: Color = Color::Rgb(112, 70, 173);
 const INDICATOR_PERIOD: Duration = Duration::from_millis(1040);
@@ -40,6 +64,9 @@ const FRAME: Duration = Duration::from_millis(32);
 #[derive(Default)]
 pub struct ActivityAnimation {
     palette: Cell<Option<Palette>>,
+    spinner_started: Cell<Option<Instant>>,
+    spinner_frame: Cell<usize>,
+    spinner_drawn: Cell<bool>,
     shimmer_started: Cell<Option<Instant>>,
     pulse_started: Cell<Option<Instant>>,
     waiting_started: Cell<Option<Instant>>,
@@ -63,6 +90,46 @@ enum Effect {
 }
 
 impl ActivityAnimation {
+    pub(crate) fn status_label(&self, status: DisplayStatus, label: &str) -> String {
+        if status.reviewing {
+            self.note_indicator();
+        }
+        let prefix = match Indicator::from(status) {
+            Indicator::Working => {
+                self.spinner_drawn.set(true);
+                FRAMES[self.spinner_frame.get()]
+            }
+            Indicator::Static("") if status.runtime == RuntimeStatus::Idle => "○ ",
+            Indicator::Static("") => "  ",
+            Indicator::Static(prefix) => prefix,
+        };
+        format!("{prefix}{label}")
+    }
+
+    fn spinner_deadline(&self, frame: &mut Frame<'_>, now: Instant) -> Option<Instant> {
+        // Lists also build rows outside the viewport. Only animate a visible spinner.
+        let symbol = FRAMES[self.spinner_frame.get()].trim_end();
+        if !self.spinner_drawn.replace(false)
+            || !frame
+                .buffer_mut()
+                .content
+                .iter()
+                .any(|cell| cell.fg == RUNNING && cell.symbol() == symbol)
+        {
+            self.spinner_started.set(None);
+            return None;
+        }
+        let start = self.spinner_started.get().unwrap_or(now);
+        self.spinner_started.set(Some(start));
+        Some(
+            now + INTERVAL
+                - Duration::from_millis(
+                    (now.saturating_duration_since(start).as_millis() % INTERVAL.as_millis())
+                        as u64,
+                ),
+        )
+    }
+
     pub(crate) fn set_palette(&self, palette: Option<Palette>) -> bool {
         self.palette.replace(palette) != palette
     }
@@ -95,8 +162,9 @@ impl ActivityAnimation {
             let foreground = line.style.patch(span.style).fg;
             let waiting = foreground == Some(WAITING_COLOR);
             let pulses = foreground == Some(IDLE_COLOR);
-            let shimmers = foreground == Some(Color::Green)
+            let shimmers = foreground == Some(RUNNING)
                 && palette.green.is_some()
+                && !span.content.starts_with(FRAMES[self.spinner_frame.get()])
                 && !bidi_sensitive(&span.content);
             if start + width <= offset || !(waiting || pulses || shimmers) {
                 column += width;
@@ -137,6 +205,12 @@ impl ActivityAnimation {
     }
 
     pub(crate) fn begin_frame(&self, now: Instant, base: Color) {
+        let ticks = self.spinner_started.get().map_or(0, |start| {
+            now.saturating_duration_since(start).as_millis() / INTERVAL.as_millis()
+        });
+        self.spinner_frame
+            .set((ticks % FRAMES.len() as u128) as usize);
+        self.spinner_drawn.set(false);
         let elapsed = self
             .finished_started
             .get()
@@ -176,7 +250,15 @@ impl ActivityAnimation {
             // Inspect the composed frame so clipped rows and covered indicators cannot
             // keep the redraw timer awake. Only change the indicator foreground.
             for cell in &mut frame.buffer_mut().content {
-                if matches!(cell.symbol(), "↪" | "⑂") && matches!(cell.fg, LAVENDER | VIOLET) {
+                if cell.symbol() == "▶" && cell.fg == REVIEWING {
+                    cell.fg = Color::Rgb(
+                        interpolate_channel(145, 200, intensity),
+                        interpolate_channel(245, 255, intensity),
+                        interpolate_channel(180, 220, intensity),
+                    );
+                    visible = true;
+                } else if matches!(cell.symbol(), "↪" | "⑂") && matches!(cell.fg, LAVENDER | VIOLET)
+                {
                     cell.fg = indicator_tint(cell.fg, intensity);
                     visible = true;
                 }
@@ -191,6 +273,7 @@ impl ActivityAnimation {
             .pulse_indicators(frame, now)
             .into_iter()
             .chain(self.finished_deadline(now))
+            .chain(self.spinner_deadline(frame, now))
             .min();
         let mut glyphs = self.glyphs.borrow_mut();
         let Some(palette) = self.palette.get().filter(|_| !glyphs.is_empty()) else {
@@ -222,7 +305,7 @@ impl ActivityAnimation {
                 continue;
             };
             match glyph.effect {
-                Effect::Shimmer { center, width } if cell.fg == Color::Green => {
+                Effect::Shimmer { center, width } if cell.fg == RUNNING => {
                     if let Some(green) = palette.green {
                         has_shimmer = true;
                         cell.fg = sweep_color(green, center, width, shimmer_phase);
@@ -340,9 +423,50 @@ mod tests {
     use ratatui::{Terminal, backend::TestBackend, style::Style, widgets::Paragraph};
 
     #[test]
+    fn visible_spinners_share_frames_without_palette_or_hidden_redraws() {
+        let animation = ActivityAnimation::default();
+        let mut terminal = Terminal::new(TestBackend::new(9, 2)).unwrap();
+        let start = Instant::now();
+        let status = DisplayStatus {
+            runtime: RuntimeStatus::Running,
+            finished: false,
+            reviewing: false,
+        };
+        for (ms, expected, next) in [
+            (0, "⠋", 100),
+            (99, "⠋", 100),
+            (100, "⠙", 200),
+            (1000, "⠋", 1100),
+            (1010, "", 0),
+        ] {
+            let now = start + Duration::from_millis(ms);
+            terminal
+                .draw(|frame| {
+                    animation.begin_frame(now, LAVENDER);
+                    for y in 0..2 {
+                        let label = animation.status_label(status, "Running");
+                        if !expected.is_empty() {
+                            frame.render_widget(
+                                Paragraph::new(Line::styled(label, Style::default().fg(RUNNING))),
+                                Rect::new(0, y, 9, 1),
+                            );
+                            assert_eq!(frame.buffer_mut()[(0, y)].symbol(), expected);
+                        }
+                    }
+                    assert_eq!(
+                        animation.finish(frame, now),
+                        (next != 0).then_some(start + Duration::from_millis(next))
+                    );
+                })
+                .unwrap();
+        }
+    }
+
+    #[test]
     fn indicator_pulse_preserves_the_glyph_and_stops_when_hidden() {
         let start = Instant::now();
         for (base, peak) in [
+            (REVIEWING, Color::Rgb(200, 255, 220)),
             (LAVENDER, Color::Rgb(211, 190, 255)),
             (VIOLET, Color::Rgb(76, 48, 118)),
         ] {
@@ -358,6 +482,11 @@ mod tests {
             ] {
                 terminal
                     .draw(|frame| {
+                        let symbol = if base == REVIEWING && scheduled {
+                            "▶"
+                        } else {
+                            symbol
+                        };
                         animation.note_indicator();
                         let row = frame.area();
                         frame.render_widget(
@@ -541,7 +670,7 @@ mod tests {
             terminal
                 .draw(|frame| {
                     for (visible, text, color, row) in [
-                        (running, "Running", Color::Green, Rect::new(0, 0, 7, 1)),
+                        (running, "Running", RUNNING, Rect::new(0, 0, 7, 1)),
                         (idle, "Idle", IDLE_COLOR, Rect::new(0, 1, 7, 1)),
                     ] {
                         if visible {
@@ -581,7 +710,7 @@ mod tests {
         let animation = ActivityAnimation::default();
         let mut terminal = Terminal::new(TestBackend::new(11, 1)).unwrap();
         let start = Instant::now();
-        let green = Style::default().fg(Color::Green);
+        let green = Style::default().fg(RUNNING);
         let label = Line::styled("e\u{0301}界", green);
         let rtl = Line::styled("שלום", green);
         let mut draw = |elapsed, offset, covered| {
@@ -607,11 +736,11 @@ mod tests {
                 })
                 .unwrap();
             let buffer = terminal.backend().buffer();
-            assert_eq!(buffer[(3, 0)].fg, Color::Green);
-            assert_eq!(buffer[(7, 0)].fg, Color::Green);
+            assert_eq!(buffer[(3, 0)].fg, RUNNING);
+            assert_eq!(buffer[(7, 0)].fg, RUNNING);
             (deadline, buffer[(0, 0)].clone(), buffer[(1, 0)].clone())
         };
-        assert_eq!(draw(0, 0, false).1.fg, Color::Green);
+        assert_eq!(draw(0, 0, false).1.fg, RUNNING);
         animation.set_palette(Some(Palette {
             green: Some([0, 200, 0]),
         }));

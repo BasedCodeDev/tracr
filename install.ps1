@@ -61,6 +61,16 @@ param([string]$ReleaseDirectory, [switch]$NoPathUpdate)
         }
         [IO.Directory]::Delete($stage)
     }
+    if ($env:TRACR_INSTALL_SKILL -ne '0') {
+        if ((& $destination --help) -match '^\s+skill\s') {
+            & $destination skill install
+            if ($LASTEXITCODE -ne 0) {
+                Write-Warning 'Tracr installed. Skill installation failed. Check tracr skill status.'
+            }
+        } else {
+            Write-Host 'This release does not bundle the Codex skill.'
+        }
+    }
     if (!$NoPathUpdate) {
         $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
         if (($userPath -split ';') -notcontains $installDir) {

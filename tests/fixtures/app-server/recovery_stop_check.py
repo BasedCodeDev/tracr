@@ -120,10 +120,11 @@ def check(scenario):
                     settings(home, unload_before_stop=True)
                 t.send(DELETE)
             if external is not None:
-                label = 'Terminal host update required' if legacy else 'External holder'
+                label = 'Terminal host update required' if legacy else 'Still running'
                 expect_stop_row(t, home.name, label, activity=case == 'different-holder')
                 if case == 'external':
                     t.inspect(f'PID {pid}')
+                    t.inspect('External holder')
                     assert provider_released(home)
                 assert pid == external.pid and external.poll() is None and writer_held(home, SESSION)
                 if case == 'different-holder':

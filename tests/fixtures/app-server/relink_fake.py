@@ -75,6 +75,8 @@ for line in sys.stdin:
                     rows = [row for row in rows if row.get(field) == params[field]]
             result={'data':rows,'nextCursor':None}
         elif method=='thread/read':
+            if params['threadId'] == state.get('absent_thread'):
+                raise RuntimeError(f"thread not loaded: {params['threadId']}")
             if params.get('threadId') == 'side-fixture':
                 thread = side_thread
             elif params.get('threadId') in members:

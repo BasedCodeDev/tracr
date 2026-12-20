@@ -64,7 +64,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-picker-stop-') as tmp:
         t.expect_focus('Sessions')
         t.expect('Unloaded')
         t.send(b'\x1b[B\x1b[3~')
-        expect_workspace_message(t, 'This session is already stopped.')
+        expect_workspace_message(t, 'Stopped')
         t.inspect('ID: session')
         assert all(not state(item)['loaded'] and resumes(item) == 1 for item in homes)
         verify_conversations(saved, {item: project for item in homes})

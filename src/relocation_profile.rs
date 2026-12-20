@@ -218,6 +218,37 @@ fn open_history(home: &Path, path: &Path) -> io::Result<fs::File> {
     Ok(file)
 }
 
+// A UUIDv7 allocation and the first rollout record can straddle a second.
+// Codex initially reports the former and on resume can report the latter.
+// Capture only the timestamp independently attested by this thread's header.
+pub(crate) fn resumed_creation(home: &Path, thread: &Value) -> Option<i64> {
+    let id = thread["id"].as_str()?;
+    if !crate::providers::codex::is_thread_id(id) || id.as_bytes()[14] != b'7' {
+        return None;
+    }
+    let allocated = i64::from_str_radix(&id[..13].replace('-', ""), 16).ok()?;
+    if thread["createdAt"].as_i64()? != allocated / 1000 {
+        return None;
+    }
+    let path = Path::new(thread["path"].as_str()?);
+    let file = open_history(&home.canonicalize().ok()?, path).ok()?;
+    let mut line = Vec::new();
+    BufReader::new(file.take(1024 * 1024))
+        .read_until(b'\n', &mut line)
+        .ok()?;
+    let record: Value = serde_json::from_slice(&line).ok()?;
+    if record["type"] != "session_meta" || record["payload"]["id"] != id {
+        return None;
+    }
+    let written =
+        crate::providers::codex_standalone::rollout_time(record["payload"]["timestamp"].as_str()?)?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_millis();
+    let written = i64::try_from(written).ok()?;
+    (written / 1000 == allocated / 1000 + 1 && written - allocated < 1000).then_some(written / 1000)
+}
+
 fn open_rollout(home: &Path, plain: &Path, compressed: &Path) -> io::Result<(fs::File, bool)> {
     match open_history(home, plain) {
         Ok(file) => Ok((file, false)),
@@ -308,6 +339,34 @@ mod tests {
             serde_json::json!({"type":"thread_settings_applied","thread_id":owner,"thread_settings":{"active_permission_profile":{"id":profile}}}),
         )
     }
+    #[test]
+    fn resume_time_requires_matching_header_and_uuid_allocation() {
+        let home = tempfile::tempdir().unwrap();
+        let sessions = home.path().join("sessions");
+        fs::create_dir(&sessions).unwrap();
+        let path = sessions.join("rollout.jsonl");
+        let id = "00000000-07ce-7000-8000-000000000000"; // 1998 ms
+        let mut row = serde_json::json!({"id":id,"path":path,"createdAt":1});
+        let write = |owner: &str, time: &str| {
+            fs::write(
+                &path,
+                record(
+                    "session_meta",
+                    serde_json::json!({"id":owner,"timestamp":time}),
+                ),
+            )
+            .unwrap()
+        };
+        write("other", "1970-01-01T00:00:02.003Z");
+        assert_eq!(resumed_creation(home.path(), &row), None);
+        write(id, "1970-01-01T00:00:03.003Z");
+        assert_eq!(resumed_creation(home.path(), &row), None);
+        write(id, "1970-01-01T00:00:02.003Z");
+        assert_eq!(resumed_creation(home.path(), &row), Some(2));
+        row["createdAt"] = Value::from(0);
+        assert_eq!(resumed_creation(home.path(), &row), None);
+    }
+
     #[test]
     fn reads_plain_and_compressed_rollouts_with_plain_precedence() {
         let home = tempfile::tempdir().unwrap();

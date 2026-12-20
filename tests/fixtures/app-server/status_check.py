@@ -1,5 +1,6 @@
 """Polling, transition and disconnect acceptance using a scripted WebSocket proxy."""
 import json
+import re
 from pathlib import Path
 import shutil
 import sys
@@ -23,9 +24,14 @@ with tempfile.TemporaryDirectory(prefix='tracr-status-') as tmp:
     settings({'type':'active','activeFlags':[]})
     t=Terminal([binary,'--config',str(home/'config.toml'),'--codex-home',tmp,'--codex-bin',str(fake),str(home/'listed')])
     try:
-        t.expect('Running')
+        def spinner():
+            match = re.search(r'([⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]) Running · Task first', t.text())
+            return match and match[1]
+        t.wait(spinner)
+        initial = spinner()
+        t.wait(lambda: spinner() and spinner() != initial)
         settings({'type':'active','activeFlags':['waitingOnApproval']})
-        t.expect('Approval')
+        t.expect('? Approval')
         t.send(b'first')
         t.expect_focus('Sessions')
         t.expect('Search:')
@@ -36,7 +42,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-status-') as tmp:
         settings({'type':'idle'})
         t.wait(lambda:'Approval' not in t.text() and 'Running' not in t.text())
         # A hidden running session retains its completion until viewed.
-        t.expect('Finished')
+        t.expect('✓ Finished')
         settings({'type':'notLoaded'})
         t.expect('Unloaded')
         settings({'type':'active','activeFlags':[]})
@@ -46,7 +52,7 @@ with tempfile.TemporaryDirectory(prefix='tracr-status-') as tmp:
         t.expect('Unknown')
         t.wait(lambda:'Running' not in t.text())
         settings({'type':'active','activeFlags':['waitingOnUserInput']})
-        t.expect('Input')
+        t.expect('? Input')
         t.finish()
         methods={json.loads(line)['method'] for line in (home/'live_requests.jsonl').read_text().splitlines()}
         assert methods == {'initialize','initialized','thread/loaded/list','thread/read'}, methods

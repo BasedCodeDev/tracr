@@ -135,7 +135,7 @@ pub(super) fn rows(
         .iter()
         .map(|row| {
             row.session
-                .parent_key()
+                .display_parent_key()
                 .and_then(|key| indices.get(&key).copied())
         })
         .collect();
@@ -234,6 +234,40 @@ mod tests {
     };
 
     #[tokio::test]
+    async fn live_attachment_survives_saved_overview_in_activity_and_catalog() {
+        let (mut browser, _) = fixture().await;
+        let mut add = |name| {
+            add_session(
+                &mut browser,
+                name,
+                "/repo",
+                "/repo",
+                "/repo/.git",
+                RuntimeStatus::Idle,
+                1,
+            )
+        };
+        let parent = add("Crypts");
+        let child = add("Generate trap door action icons");
+        let mut live = browser.saved_session(&child).unwrap();
+        live.attached_to_thread_id = Some(parent.native_id.clone());
+        browser.apply(Update::StandaloneLive {
+            generation: browser.generation,
+            source: 0,
+            poll_started: std::time::Instant::now(),
+            threads: [(child.clone(), (RuntimeStatus::Idle, Some(live)))].into(),
+            waiting: Default::default(),
+        });
+        let sessions = rows(&browser, &Default::default());
+        assert!(sessions.windows(2).any(|pair| pair[0].session.key == parent
+            && pair[1].session.key == child
+            && pair[1].depth == 1));
+        let catalog = browser.catalog();
+        let chat = catalog.iter().find(|row| row.key == child).unwrap();
+        assert_eq!(chat.display_parent_key(), Some(parent));
+    }
+
+    #[tokio::test]
     async fn activity_orders_project_families_by_descendant_input() {
         let (mut browser, _) = fixture().await;
         for (name, cwd, repo, parent, status) in [
@@ -296,10 +330,14 @@ mod tests {
             }
             if let Some(parent) = parent {
                 let mut session = browser.saved_session(&key).unwrap();
-                session.subagent = Some(Subagent {
-                    parent_id: Some(parent.into()),
-                    ..Subagent::default()
-                });
+                if name == "Child" {
+                    session.attached_to_thread_id = Some(parent.into());
+                } else {
+                    session.subagent = Some(Subagent {
+                        parent_id: Some(parent.into()),
+                        ..Subagent::default()
+                    });
+                }
                 session.updated_at += 1;
                 browser.apply(Update::Page {
                     source: 0,

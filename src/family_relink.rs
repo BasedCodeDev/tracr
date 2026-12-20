@@ -6,6 +6,7 @@ use crate::{
     family_child::{self, ChildPhase, ChildReview},
     family_inventory::{self, Member, Relation},
     move_session::{self, RootMove},
+    providers::codex_standalone::move_client,
     relocation::{self, TranscriptRelink},
 };
 use serde::{Deserialize, Serialize};
@@ -32,10 +33,35 @@ struct Entry {
     moved: bool,
     complete: bool,
     archive_open: bool,
+    // A recovery review can observe a move before its acknowledgement.
+    // Keep that observation separate from the durable checkpoint.
+    #[serde(skip)]
+    observed: Option<(PathBuf, bool)>,
+}
+
+impl Entry {
+    fn at_destination(&self) -> bool {
+        self.observed
+            .as_ref()
+            .is_some_and(|(cwd, _)| cwd == &self.member.target)
+    }
+
+    fn may_stop_child(&self) -> bool {
+        !self.complete && (self.member.session.archived || (!self.moved && !self.at_destination()))
+    }
+
+    fn matches_creation(&self, current: &SessionSummary) -> bool {
+        current.created_at == self.member.session.created_at
+            || matches!(&self.operation, Operation::Child{review,..}
+                if matches!(self.phase,ChildPhase::Resuming|ChildPhase::Verified|ChildPhase::RestoringArchive|ChildPhase::Complete)
+                && review.rollout_times.get(&current.key.native_id) == Some(&current.created_at))
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Plan {
+    #[serde(skip)]
+    pub(crate) processes: crate::move_processes::Review,
     format: u32,
     operation_id: String,
     home: PathBuf,
@@ -45,6 +71,32 @@ pub struct Plan {
 }
 
 impl Plan {
+    pub(crate) fn operation_id(&self) -> &str {
+        &self.operation_id
+    }
+
+    pub(crate) fn keep_read_only(&self) -> bool {
+        self.entries.iter().any(
+            |e| matches!(&e.operation, Operation::Child { review, .. } if review.keep_read_only),
+        )
+    }
+
+    pub(crate) fn progress(&self) -> serde_json::Value {
+        let members: Vec<_> = self.entries.iter().map(|e| serde_json::json!({
+            "key": e.member.session.key, "from": e.member.session.cwd, "destination": e.member.target,
+            "relation": e.member.relation, "archived": e.member.session.archived,
+            "phase": e.phase, "moved": e.moved, "complete": e.complete,
+            "restore_archive": e.archive_open,
+            "current_directory": e.observed.as_ref().map(|o| &o.0),
+            "currently_archived": e.observed.as_ref().map(|o| o.1),
+        })).collect();
+        serde_json::json!({
+            "id": self.operation_id, "kind": "family", "revision": self.revision,
+            "members": members, "moved": self.entries.iter().filter(|e| e.moved).count(),
+            "verified": self.entries.iter().filter(|e| e.complete).count(),
+        })
+    }
+
     pub fn selected(&self) -> &SessionSummary {
         &self.entries[0].member.session
     }
@@ -54,8 +106,104 @@ impl Plan {
     pub fn destination(&self) -> &Path {
         &self.entries[0].member.target
     }
+    pub(crate) fn check_cli(
+        &mut self,
+        live: bool,
+        family: bool,
+        preview: bool,
+        approval: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        let mut blocked = false;
+        self.selected().key.hash(&mut hash);
+        self.destination().hash(&mut hash);
+        if live
+            && !matches!(
+                self.entries[0].operation,
+                Operation::Root(RootMove::Live(_))
+            )
+        {
+            return Err("--live requires a root session owned by the shared Codex daemon.".into());
+        }
+        for entry in &mut self.entries {
+            if !entry.may_stop_child() {
+                continue;
+            }
+            let Operation::Child { review, .. } = &mut entry.operation else {
+                continue;
+            };
+            if !family && entry.member.depth > 0 {
+                return Err("Moving descendants requires --family.".into());
+            }
+            if review.turn.is_none() && review.commands.is_empty() {
+                continue;
+            }
+            let id = &review.child.key.native_id;
+            if !family || (!preview && approval.is_none()) {
+                return Err(format!(
+                    "Child {id} has active work. Review --family --dry-run before using --stop-blockers."
+                ));
+            }
+            if !preview && std::env::var("CODEX_THREAD_ID").as_ref() == Ok(id) {
+                return Err(
+                    "This child is requesting the move. Run from the parent or another terminal."
+                        .into(),
+                );
+            }
+            review.blocker_writer = Some(
+                crate::providers::codex_standalone::exact_writer(&self.home, id)?
+                    .ok_or("Cannot verify the blocking writer.")?,
+            );
+            review.check_writer(&self.home)?;
+            serde_json::to_vec(&review)
+                .map_err(|e| e.to_string())?
+                .hash(&mut hash);
+            blocked = true;
+        }
+        let token = blocked.then(|| format!("{:016x}", hash.finish()));
+        if !preview && token.as_deref() != approval {
+            return Err("Blocking work changed. Review --family --dry-run again.".into());
+        }
+        Ok(token)
+    }
+
+    fn review_processes(&mut self) {
+        let mut review = crate::move_processes::Review::default();
+        for entry in &self.entries {
+            if entry.moved
+                || entry.at_destination()
+                || matches!(&entry.operation, Operation::Child{review,..} if review.keep_read_only)
+            {
+                continue;
+            }
+            let member = &entry.member;
+            if let Some(old) = &member.session.cwd {
+                review.add(
+                    &member.session.key,
+                    member.session.created_at,
+                    old,
+                    &member.target,
+                );
+            }
+        }
+        review.refresh(&self.home);
+        self.processes = review;
+    }
+
     pub fn review_text(&self) -> String {
+        [self.session_review(), self.processes.description()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    pub(crate) fn session_review(&self) -> String {
         let mut rows = Vec::new();
+        if self.keep_read_only() {
+            rows.push("Keep read-only permissions? The parent and side chat are already at the destination. Resume relink verifies the move without restoring workspace write access.".into());
+        }
         if let Some(parent) = &self.entries[0].member.parent {
             rows.push(format!(
                 "Destination from parent {parent}: {}",
@@ -68,6 +216,9 @@ impl Plan {
                 Operation::Keep if m.target == self.destination() => "Already at destination",
                 Operation::Keep => "Keep in current checkout",
                 _ if entry.complete => "Verified",
+                Operation::Child { review, .. } if review.keep_read_only => "Verify at destination",
+                _ if entry.moved => "Already moved",
+                _ if entry.at_destination() => "Verify at destination",
                 _ => "Move",
             };
             let kind = match m.relation {
@@ -76,7 +227,7 @@ impl Plan {
                 Relation::Attached => "Side chat",
             };
             rows.push(format!(
-                "{}{} · {} · {}{}",
+                "{}{} · {} · {}{} ({})",
                 "  ".repeat(m.depth.min(12)),
                 m.session.title,
                 kind,
@@ -85,7 +236,8 @@ impl Plan {
                     " · archived"
                 } else {
                     ""
-                }
+                },
+                m.session.key.native_id
             ));
             let old = m.session.cwd.as_deref().unwrap_or(Path::new("?"));
             if old == m.target {
@@ -93,10 +245,19 @@ impl Plan {
             } else {
                 rows.push(format!("  {} → {}", old.display(), m.target.display()));
             }
+            if entry.complete || entry.moved && !entry.archive_open && !m.session.archived {
+                continue;
+            }
             match &entry.operation {
+                Operation::Root(_) if entry.archive_open => {
+                    rows.push("  Restore parent archive".into())
+                }
                 Operation::Root(review) => rows.push(review.description()),
                 Operation::Child { review, transcript } => {
-                    if !review.parent_loaded || m.depth == 0 {
+                    if !entry.at_destination()
+                        && !review.keep_read_only
+                        && (!review.parent_loaded || m.depth == 0)
+                    {
                         let action = if review.parent_loaded {
                             "Parent"
                         } else {
@@ -108,19 +269,25 @@ impl Plan {
                         ));
                     }
                     rows.push(format!("  Permissions · {}", review.profile.label()));
-                    if review.loaded {
+                    if entry.at_destination() && m.session.archived {
+                        rows.push("  Restore child archive".into());
+                    } else if !entry.at_destination() && review.loaded && !review.keep_read_only {
                         rows.push("  Temporarily archive and reopen this child.".into());
                     }
-                    if let Some(turn) = &review.turn {
-                        rows.push(format!("  Stop turn {turn}"));
+                    if entry.may_stop_child() {
+                        if let Some(turn) = &review.turn {
+                            rows.push(format!("  Stop turn {turn}"));
+                        }
+                        for command in &review.commands {
+                            rows.push(format!(
+                                "  Stop command {} · {} · {}",
+                                command.process_id, command.command, command.cwd
+                            ));
+                        }
                     }
-                    for command in &review.commands {
-                        rows.push(format!(
-                            "  Stop command {} · {} · {}",
-                            command.process_id, command.command, command.cwd
-                        ));
-                    }
-                    if let Some(effect) = transcript {
+                    if !entry.moved
+                        && let Some(effect) = transcript
+                    {
                         rows.push(effect.description());
                     }
                 }
@@ -131,7 +298,7 @@ impl Plan {
     }
 }
 
-fn path(state: &Path) -> PathBuf {
+pub(crate) fn path(state: &Path) -> PathBuf {
     state.join("family-relink.json")
 }
 pub(crate) fn pending(state: &Path) -> Result<Option<Plan>, String> {
@@ -163,6 +330,104 @@ fn check_other_operations(state: &Path) -> Result<(), String> {
     move_session::require_no_pending_live(state, |_| true)
 }
 
+// Spawned children resume with the parent's workspace. Reject a read-only
+// child before closing the standalone client or changing the parent directory.
+async fn check_workspace_inheritance(
+    binary: &Path,
+    source: &SourceConfig,
+    root: &relocation::Preview,
+    members: &[Member],
+) -> Result<(), String> {
+    if !root.unnamed_workspace && root.profile != crate::relocation_profile::Profile::Workspace {
+        return Ok(());
+    }
+    let children = members
+        .iter()
+        .filter(|m| {
+            m.relation == Relation::Spawned
+                && m.parent.as_ref() == Some(&root.key.native_id)
+                && m.session.cwd.as_ref() != Some(&m.target)
+        })
+        .collect::<Vec<_>>();
+    if children.is_empty() {
+        return Ok(());
+    }
+    let mut catalog = crate::providers::codex::Rpc::start(binary, &source.home)
+        .await
+        .map_err(|e| e.to_string())?;
+    for member in children {
+        let thread = relocation::read(&mut catalog, &member.session.key.native_id).await?;
+        let saved = relocation::load_settings(source, &thread, true).await?;
+        if !saved
+            .permission_profile
+            .pointer("/file_system/entries")
+            .and_then(|e| e.as_array())
+            .is_some_and(|rules| {
+                rules.iter().any(|e| {
+                    e["access"] == "write"
+                        && ((saved.cwd.is_string() && e["path"]["path"] == saved.cwd)
+                            || e["path"]["value"]["kind"] == "project_roots")
+                })
+            })
+        {
+            return Err(format!(
+                "Child {} has different workspace permissions. Moving it would risk granting write access.",
+                member.session.key.native_id
+            ));
+        }
+    }
+    catalog.close().await;
+    Ok(())
+}
+
+pub(crate) async fn review_client(
+    binary: &Path,
+    source: &SourceConfig,
+    state: &Path,
+    selected: &SessionSummary,
+    target: &Path,
+    approval: Option<&move_client::Review>,
+) -> Result<Option<move_client::Review>, String> {
+    let _lock = crate::folder_move::lock(state)?;
+    check_other_operations(state)?;
+    if selected.cwd.as_deref() == Some(target) {
+        return Ok(None);
+    }
+    let Some(client) = move_client::inspect(binary, source, selected)? else {
+        if approval.is_some() {
+            return Err("Client ownership changed. Review the move again.".into());
+        }
+        return Ok(None);
+    };
+    let current = family_inventory::current(binary, source, &selected.key.native_id).await?;
+    if current.key != selected.key
+        || current.created_at != selected.created_at
+        || current.cwd != selected.cwd
+        || current.archived != selected.archived
+        || current.updated_at != selected.updated_at
+        || fs::canonicalize(target).as_deref().ok() != Some(target)
+        || !target.is_dir()
+    {
+        return Err("Session or destination changed. Review the move again.".into());
+    }
+    let RootMove::Exclusive(root) =
+        move_session::review_root(binary, source, state, &current, target).await?
+    else {
+        return Err("Session ownership changed. Review the move again.".into());
+    };
+    let members = family_inventory::discover(binary, source, &current, target).await?;
+    let review = client.review(&members, target)?;
+    check_workspace_inheritance(binary, source, &root, &members).await?;
+    if let Some(approved) = approval {
+        if approved != &review {
+            return Err("Client or work changed. Review the move again.".into());
+        }
+        move_client::close(binary, source, &current, &approved.client).await?;
+        return Ok(None);
+    }
+    Ok(Some(review))
+}
+
 pub async fn preview(
     binary: &Path,
     source: &SourceConfig,
@@ -174,8 +439,11 @@ pub async fn preview(
     check_other_operations(state)?;
     let members = family_inventory::discover(binary, source, selected, target).await?;
     let mut entries: Vec<Entry> = Vec::new();
-    for member in members {
-        let entry = review_entry(binary, source, state, member, &entries).await?;
+    for member in &members {
+        let entry = review_entry(binary, source, state, member.clone(), &entries).await?;
+        if let Operation::Root(RootMove::Exclusive(root)) = &entry.operation {
+            check_workspace_inheritance(binary, source, root, &members).await?;
+        }
         entries.push(entry);
     }
     if entries
@@ -186,7 +454,8 @@ pub async fn preview(
             "The conversation and its family are already in their reviewed folders.".into(),
         );
     }
-    Ok(Plan {
+    let mut plan = Plan {
+        processes: Default::default(),
         format: 1,
         operation_id: format!(
             "{}-{}",
@@ -200,7 +469,9 @@ pub async fn preview(
         entries,
         revision: 0,
         finished: false,
-    })
+    };
+    plan.review_processes();
+    Ok(plan)
 }
 
 async fn review_entry(
@@ -261,6 +532,7 @@ async fn review_entry(
         moved: false,
         complete: false,
         archive_open: false,
+        observed: None,
     })
 }
 
@@ -281,9 +553,7 @@ async fn validate_family(binary: &Path, source: &SourceConfig, plan: &Plan) -> R
             .iter()
             .find(|now| now.session.key == m.session.key)
             .ok_or("Family membership changed. Review the move again.")?;
-        if now.parent != m.parent
-            || now.relation != m.relation
-            || now.session.created_at != m.session.created_at
+        if now.parent != m.parent || now.relation != m.relation || !e.matches_creation(&now.session)
         {
             return Err(format!(
                 "The parent or identity of {} changed.",
@@ -319,7 +589,7 @@ async fn set_parent_archive(
     let mut current =
         family_inventory::current(binary, source, &entry.member.session.key.native_id).await?;
     if current.key != entry.member.session.key
-        || current.created_at != entry.member.session.created_at
+        || !entry.matches_creation(&current)
         || current.cwd.as_ref() != Some(&entry.member.target)
     {
         return Err("Archived parent changed since review.".into());
@@ -355,7 +625,7 @@ async fn set_parent_archive(
     current =
         family_inventory::current(binary, source, &entry.member.session.key.native_id).await?;
     if current.archived != archive
-        || current.created_at != entry.member.session.created_at
+        || !entry.matches_creation(&current)
         || current.cwd.as_ref() != Some(&entry.member.target)
     {
         return Err("Parent archive transition could not be verified.".into());
@@ -377,7 +647,9 @@ pub async fn review_recovery(
             .iter()
             .position(|e| e.member.session.key == member.session.key)
         {
-            plan.entries.push(original.remove(index));
+            let mut entry = original.remove(index);
+            entry.observed = member.session.cwd.map(|cwd| (cwd, member.session.archived));
+            plan.entries.push(entry);
             continue;
         }
         let parent = plan
@@ -408,7 +680,8 @@ pub async fn review_recovery(
         }
         match &mut entry.operation {
             Operation::Child { review, .. } => {
-                **review = family_child::refresh_work(binary, source, review, entry.phase).await?;
+                (**review, entry.phase) =
+                    family_child::refresh_work(binary, source, review, entry.phase).await?;
             }
             Operation::Root(review) if !entry.moved && root.cwd == entry.member.session.cwd => {
                 // A crash can leave the family record before the root move starts.
@@ -417,7 +690,7 @@ pub async fn review_recovery(
                     .iter()
                     .any(|j| j.preview.key == root.key);
                 if !exclusive && !move_session::has_pending_live(state, &root.key)? {
-                    *review = move_session::review_root(
+                    let fresh = move_session::review_root(
                         binary,
                         source,
                         state,
@@ -425,11 +698,22 @@ pub async fn review_recovery(
                         &entry.member.target,
                     )
                     .await?;
+                    // Writer acquisition may have persisted a different default.
+                    // Recovery must not silently adopt it as the reviewed policy.
+                    if review.reviewed_profile() != fresh.reviewed_profile()
+                        && !(matches!(review, RootMove::Exclusive(old) if old.unnamed_workspace)
+                            && fresh.reviewed_profile()
+                                == crate::relocation_profile::Profile::Workspace)
+                    {
+                        return Err("The saved permission profile changed during relocation. Check the session permissions before continuing recovery.".into());
+                    }
+                    *review = fresh;
                 }
             }
             _ => {}
         }
     }
+    plan.review_processes();
     Ok(plan)
 }
 
@@ -437,10 +721,21 @@ pub async fn execute(
     binary: &Path,
     source: &SourceConfig,
     state: &Path,
-    mut plan: Plan,
+    plan: Plan,
     recovery: bool,
 ) -> Result<(), String> {
     let guard = crate::folder_move::lock_for_family(state)?;
+    execute_locked(binary, source, state, plan, recovery, &guard).await
+}
+
+pub(crate) async fn execute_locked(
+    binary: &Path,
+    source: &SourceConfig,
+    state: &Path,
+    mut plan: Plan,
+    recovery: bool,
+    guard: &crate::folder_move::CoordinationLock,
+) -> Result<(), String> {
     match (pending(state)?, recovery) {
         (Some(saved), true)
             if saved.operation_id == plan.operation_id
@@ -458,7 +753,8 @@ pub async fn execute(
             if !recovery {
                 family_child::recheck(binary, source, review).await?;
             } else {
-                let fresh = family_child::refresh_work(binary, source, review, e.phase).await?;
+                let (fresh, _) =
+                    family_child::refresh_work(binary, source, review, e.phase).await?;
                 if fresh.turn.is_some() && fresh.turn != review.turn
                     || fresh.commands.iter().any(|c| !review.commands.contains(c))
                 {
@@ -505,7 +801,7 @@ pub async fn execute(
             Operation::Keep => {}
             Operation::Root(review) => {
                 move_session::move_root(
-                    binary, source, state, &m.session, &m.target, &review, &guard,
+                    binary, source, state, &m.session, &m.target, &review, guard,
                 )
                 .await?
             }
@@ -573,4 +869,37 @@ pub async fn execute(
     validate_family(binary, source, &plan).await?;
     plan.finished = true;
     save(state, &mut plan)
+}
+
+/// Exercise the workspace preview without ever approving a close or a move.
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+#[ignore = "requires an existing standalone session and an explicit destination"]
+async fn standalone_preview_only() {
+    use crate::{config::source_id, domain::ProviderId};
+    let home = PathBuf::from(std::env::var_os("TRACR_TEST_HOME").unwrap());
+    let source = SourceConfig {
+        id: source_id(&ProviderId("codex".into()), &home),
+        home,
+    };
+    let binary = PathBuf::from(std::env::var_os("TRACR_TEST_CODEX").unwrap());
+    let target = PathBuf::from(std::env::var_os("TRACR_TEST_TARGET").unwrap());
+    let id = std::env::var("TRACR_TEST_SESSION").unwrap();
+    let session = family_inventory::current(&binary, &source, &id)
+        .await
+        .unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let review = review_client(&binary, &source, state.path(), &session, &target, None)
+        .await
+        .unwrap()
+        .unwrap();
+    println!("{}", review.description());
+    let rechecked = review_client(&binary, &source, state.path(), &session, &target, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        review == rechecked,
+        "Client or family changed between previews"
+    );
 }

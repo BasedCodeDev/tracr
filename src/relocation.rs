@@ -325,6 +325,14 @@ pub(crate) async fn recorded_profile(
     )
 }
 async fn recorded_settings(source: &SourceConfig, thread: &Value) -> Result<Settings, String> {
+    load_settings(source, thread, false).await
+}
+
+pub(crate) async fn load_settings(
+    source: &SourceConfig,
+    thread: &Value,
+    family: bool,
+) -> Result<Settings, String> {
     let path = thread["path"]
         .as_str()
         .ok_or("Codex did not provide a path for permission metadata verification.")?;
@@ -337,7 +345,7 @@ async fn recorded_settings(source: &SourceConfig, thread: &Value) -> Result<Sett
     tokio::time::timeout(
         std::time::Duration::from_secs(5),
         tokio::task::spawn_blocking(move || {
-            crate::relocation_profile::read_metadata(&home, &path, &id, false)
+            crate::relocation_profile::read_metadata(&home, &path, &id, family)
         }),
     )
     .await
@@ -504,15 +512,22 @@ fn verify_sandbox(response: &Value, cwd: &Path, expected: Profile) -> Result<(),
     }
 }
 pub(crate) async fn resume(rpc: &mut Rpc, id: &str) -> Result<Value, String> {
-    resume_with_parent_hint(rpc, id, None).await
+    resume_with_parent_hint(rpc, id, None, false).await
 }
 
 async fn resume_with_parent_hint(
     rpc: &mut Rpc,
     id: &str,
     parent: Option<String>,
+    name_workspace: bool,
 ) -> Result<Value, String> {
-    rpc.call("thread/resume", json!({"threadId":id,"excludeTurns":true}))
+    let mut params = json!({"threadId":id,"excludeTurns":true});
+    // A bare resume can replace an unnamed workspace with the directory's
+    // read-only default. Pin only a freshly verified canonical policy.
+    if name_workspace {
+        params["permissions"] = json!(":workspace");
+    }
+    rpc.call("thread/resume", params)
         .await
         .map_err(|error| {
             if error.is_active_writer(id) {
@@ -639,7 +654,7 @@ async fn execute_inner(
     .await
 }
 
-pub(crate) async fn execute_family_root(
+pub(crate) async fn execute_coordinated(
     binary: &Path,
     source: &SourceConfig,
     state: &Path,
@@ -806,7 +821,7 @@ async fn execute_locked(
         persist(&path, &j)?;
         // No cwd override here: competing writers are rejected BEFORE any directory mutation.
         let parent = crate::providers::codex::subagent(&detail).and_then(|agent| agent.parent_id);
-        let before = resume_with_parent_hint(&mut rpc, &p.key.native_id, parent).await?;
+        let before = resume_with_parent_hint(&mut rpc, &p.key.native_id, parent, can_name_workspace).await?;
         if !matches_thread(&before["thread"], &p) {
             return Err("Writer acquisition returned a different session identity".into());
         }

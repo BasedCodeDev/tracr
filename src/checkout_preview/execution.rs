@@ -102,7 +102,8 @@ impl ExecutionRecipe {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum ExecutionStatus {
-    Running,
+    Starting,
+    Running(u32),
     Stopping,
     Completed,
     Stopped,
@@ -139,7 +140,7 @@ impl Execution {
         environment: Option<Environment>,
     ) -> Self {
         let (stop, stopped) = mpsc::channel();
-        let (publish, status) = watch::channel(ExecutionStatus::Running);
+        let (publish, status) = watch::channel(ExecutionStatus::Starting);
         let output = Arc::new(Mutex::new(VecDeque::with_capacity(OUTPUT_LIMIT)));
         let worker_output = Arc::clone(&output);
         let worker_status = publish.clone();
@@ -170,6 +171,13 @@ impl Execution {
         ExecutionSnapshot {
             status,
             output: safe_output(&bytes),
+        }
+    }
+
+    pub(super) fn running_pid(&self) -> Option<u32> {
+        match self.status_value() {
+            ExecutionStatus::Running(pid) if self.can_stop() => Some(pid),
+            _ => None,
         }
     }
 
@@ -332,6 +340,7 @@ fn run(
                 recipe.command[0]
             )
         })?;
+    status.send_replace(ExecutionStatus::Running(child.id()));
     let mut process = Process(Some(child));
     let mut check_after = Duration::ZERO;
     let mut scan_checkout = Instant::now();
@@ -429,6 +438,7 @@ fn run(
                 return Err(e.to_string());
             }
         };
+    status.send_replace(ExecutionStatus::Running(child.id()));
     thread::scope(|scope| {
         scope.spawn(|| {
             let mut bytes = [0; 8192];
@@ -499,7 +509,10 @@ while :; do sleep 1; done
             tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
                     let snapshot = execution.snapshot();
-                    assert_eq!(snapshot.status, ExecutionStatus::Running);
+                    assert!(matches!(
+                        snapshot.status,
+                        ExecutionStatus::Starting | ExecutionStatus::Running(_)
+                    ));
                     if let Some(pid) = snapshot
                         .output
                         .lines()

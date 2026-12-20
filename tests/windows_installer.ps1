@@ -8,9 +8,14 @@ $oldDir = $env:TRACR_INSTALL_DIR
 $oldVersion = $env:TRACR_VERSION
 $oldRuntime = $env:XDG_RUNTIME_DIR
 $oldPath = $env:Path
+$oldCodexHome = $env:CODEX_HOME
+$oldSkill = $env:TRACR_INSTALL_SKILL
 try {
     $env:TRACR_INSTALL_DIR = Join-Path $root 'bin with spaces'
     $env:TRACR_VERSION = $null
+    $env:CODEX_HOME = Join-Path $root 'isolated codex'
+    $env:TRACR_INSTALL_SKILL = '0'
+    $skill = Join-Path $env:CODEX_HOME 'skills\tracr\SKILL.md'
     $downloads = [IO.Directory]::CreateDirectory((Join-Path $root 'release')).FullName
     $asset = 'tracr-windows-x86_64.exe'
     $destination = Join-Path $env:TRACR_INSTALL_DIR 'tracr.exe'
@@ -35,6 +40,14 @@ try {
     Push-Location $root
     try {
         & $command
+        if (Test-Path -LiteralPath $skill) { throw 'Skill opt-out failed' }
+        $env:TRACR_INSTALL_SKILL = $null
+        & $command
+        if (![IO.File]::Exists($skill)) { throw 'Skill installation failed' }
+        [IO.File]::WriteAllText($skill, 'local changes')
+        & $command
+        if ([IO.File]::ReadAllText($skill) -ne 'local changes') { throw 'Skill edits lost' }
+        $env:TRACR_INSTALL_SKILL = '0'
         $digest = (Get-FileHash -LiteralPath $binaryPath).Hash
         if ((Get-FileHash -LiteralPath $destination).Hash -ne $digest) { throw 'First installation failed' }
         $fixture = Join-Path $repo 'tests/fixtures/sessions/catalog.json'
@@ -79,6 +92,8 @@ try {
     $env:XDG_RUNTIME_DIR = $oldRuntime
     $env:TRACR_VERSION = $oldVersion
     $env:Path = $oldPath
+    $env:CODEX_HOME = $oldCodexHome
+    $env:TRACR_INSTALL_SKILL = $oldSkill
     $tempParent = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
     if ([IO.Path]::GetDirectoryName($root) -eq $tempParent -and [IO.Path]::GetFileName($root) -like 'tracr install *') {
         Remove-Item -Recurse -Force -LiteralPath $root

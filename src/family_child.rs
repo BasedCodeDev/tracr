@@ -15,6 +15,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
     time::Duration,
@@ -23,6 +24,12 @@ use tokio::time::{sleep, timeout};
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ChildReview {
+    #[serde(default)]
+    pub(crate) keep_read_only: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) rollout_times: BTreeMap<String, i64>,
+    #[serde(default)]
+    pub(crate) blocker_writer: Option<crate::providers::codex_standalone::Process>,
     pub child: SessionSummary,
     pub parent: SessionSummary,
     pub target: PathBuf,
@@ -32,6 +39,8 @@ pub struct ChildReview {
     pub commands: Vec<Terminal>,
     pub profile: Profile,
     attached: bool,
+    #[serde(default)]
+    standard_workspace: bool,
     settings: Value,
 }
 
@@ -82,9 +91,15 @@ fn context(
     Ok(())
 }
 
-fn identity(thread: &Value, session: &SessionSummary) -> Result<(), String> {
+fn identity(
+    thread: &Value,
+    session: &SessionSummary,
+    times: &BTreeMap<String, i64>,
+) -> Result<(), String> {
     if thread["id"].as_str() != Some(&session.key.native_id)
-        || thread["createdAt"].as_i64() != Some(session.created_at)
+        || !thread["createdAt"].as_i64().is_some_and(|time| {
+            time == session.created_at || times.get(&session.key.native_id) == Some(&time)
+        })
         || codex::is_guardian(thread)
     {
         return Err("Native conversation identity changed.".into());
@@ -201,7 +216,7 @@ async fn recorded(
     source: &SourceConfig,
     thread: &Value,
     path: &Path,
-) -> Result<(Profile, Value), String> {
+) -> Result<(Profile, Value, bool), String> {
     let file = PathBuf::from(
         thread["path"]
             .as_str()
@@ -216,22 +231,35 @@ async fn recorded(
         tokio::task::spawn_blocking(move || relocation_profile::child_settings(&home, &file, &id))
             .await
             .map_err(|e| e.to_string())??;
-    settings_snapshot(settings, path)
+    let standard = settings.standard_workspace(path);
+    let (profile, snapshot) = settings_snapshot(settings, path)?;
+    Ok((profile, snapshot, standard))
 }
 
 struct Native {
+    preview_home: Option<PathBuf>,
+    rollout_times: BTreeMap<String, i64>,
     owner: OperationalClient,
     catalog: Rpc,
 }
 
 impl Native {
-    async fn open(binary: &Path, source: &SourceConfig) -> Result<Self, String> {
+    async fn open(
+        binary: &Path,
+        source: &SourceConfig,
+        review: Option<&ChildReview>,
+    ) -> Result<Self, String> {
         let owner = OperationalClient::connect(binary, source.clone()).await?;
         owner.validate_server_home(&source.home)?;
         let catalog = Rpc::start(binary, &source.home)
             .await
             .map_err(|e| e.to_string())?;
-        Ok(Self { owner, catalog })
+        Ok(Self {
+            owner,
+            catalog,
+            preview_home: review.is_none().then(|| source.home.clone()),
+            rollout_times: review.map(|r| r.rollout_times.clone()).unwrap_or_default(),
+        })
     }
     async fn live(&mut self, session: &SessionSummary) -> Result<Value, String> {
         let response = self
@@ -242,13 +270,13 @@ impl Native {
             )
             .await?;
         let thread = &response["thread"];
-        identity(thread, session)?;
+        identity(thread, session, &self.rollout_times)?;
         Ok(thread.clone())
     }
     async fn saved(&mut self, session: &SessionSummary) -> Result<(Value, bool), String> {
         let id = &session.key.native_id;
         let detail = relocation::read(&mut self.catalog, id).await?;
-        identity(&detail, session)?;
+        identity(&detail, session, &self.rollout_times)?;
         // General archived listings can omit spawn lineage. Query this exact edge,
         // then check the detail and every relationship field returned by the index.
         let (listed, archive) = if let Some(parent) = detail["attachedToThreadId"].as_str() {
@@ -266,7 +294,7 @@ impl Native {
         } else {
             relocation::listed(&mut self.catalog, id).await?
         };
-        identity(&listed, session)?;
+        identity(&listed, session, &self.rollout_times)?;
         directory(
             &listed,
             Path::new(detail["cwd"].as_str().ok_or("Missing saved directory.")?),
@@ -278,6 +306,11 @@ impl Native {
                     listed[field], detail[field]
                 ));
             }
+        }
+        if let Some(home) = &self.preview_home
+            && let Some(time) = relocation_profile::resumed_creation(home, &detail)
+        {
+            self.rollout_times.insert(id.clone(), time);
         }
         Ok((detail, archive))
     }
@@ -350,8 +383,23 @@ impl Native {
         if path != cwd(&r.child)? && path != r.target {
             return Err("Child moved to another directory.".into());
         }
-        let (profile, settings) = recorded(source, &thread, &path).await?;
-        if profile != r.profile || settings != r.settings {
+        let (profile, settings, _) = recorded(source, &thread, &path).await?;
+        if r.keep_read_only {
+            let (parent, parent_archived) = self.saved(&r.parent).await?;
+            directory(&parent, &r.target)?;
+            let (parent_profile, parent_settings, _) = recorded(source, &parent, &r.target).await?;
+            if archived
+                || parent_archived
+                || path != r.target
+                || parent_profile != Profile::ReadOnly
+                || parent_settings["permission"] != read_only_rules()
+            {
+                return Err(
+                    "The parent and side chat must still be read-only at the destination.".into(),
+                );
+            }
+        }
+        if !r.matches_saved(&path, profile, settings) {
             return Err("The child's saved model or permissions changed.".into());
         }
         Ok((path, archived))
@@ -375,7 +423,83 @@ impl Native {
     }
 }
 
+fn read_only_rules() -> Value {
+    json!({"type":"managed","network":"restricted","file_system":{"type":"restricted",
+        "entries":[{"access":"read","path":{"type":"special","value":{"kind":"root"}}}]}})
+}
+
 impl ChildReview {
+    // Older builds could persist the untrusted directory default before the
+    // Resuming checkpoint was cleared. Construct the only permitted difference
+    // from the journal. Never adopt unrelated changes from the current thread.
+    fn read_only_recovery(&self, profile: Profile, settings: &Value) -> Option<Self> {
+        if !self.attached
+            || self.child.archived
+            || self.parent.archived
+            || self.profile != Profile::Legacy
+            || !self.standard_workspace
+            || profile != Profile::ReadOnly
+        {
+            return None;
+        }
+        let mut revised = self.clone();
+        revised.settings["permission"] = read_only_rules();
+        revised.settings["activePermissionProfile"] = settings["activePermissionProfile"].clone();
+        if revised.settings != *settings {
+            return None;
+        }
+        revised.keep_read_only = true;
+        revised.profile = Profile::ReadOnly;
+        revised.standard_workspace = false;
+        Some(revised)
+    }
+
+    pub(crate) fn check_writer(&self, home: &Path) -> Result<(), String> {
+        if let Some(writer) = &self.blocker_writer
+            && (codex::daemon_pid(home) != Some(writer.pid)
+                || crate::providers::codex_standalone::exact_writer(
+                    home,
+                    &self.child.key.native_id,
+                )?
+                .as_ref()
+                    != Some(writer))
+        {
+            return Err("Blocking session writer changed. Review the move again.".into());
+        }
+        Ok(())
+    }
+
+    // Codex can assign a built-in name on the first resume of a legacy
+    // child. Spawned agents can inherit the name from the relocated parent.
+    // Require canonical workspace rules and compare all saved grants again.
+    fn resumed_profile(&self, profile: Profile) -> Profile {
+        if (self.attached || self.standard_workspace)
+            && self.profile == Profile::Legacy
+            && profile == Profile::Workspace
+            && self.settings["permission"]["file_system"]["entries"]
+                .as_array()
+                .is_some_and(|entries| {
+                    entries.iter().any(|entry| {
+                        entry["access"] == "write" && entry["path"]["workspaceRelative"] == ""
+                    })
+                })
+        {
+            profile
+        } else {
+            self.profile
+        }
+    }
+
+    fn matches_saved(&self, path: &Path, profile: Profile, mut settings: Value) -> bool {
+        if profile != self.profile {
+            if path != self.target || self.resumed_profile(profile) != profile {
+                return false;
+            }
+            settings["activePermissionProfile"] = Value::Null;
+        }
+        settings == self.settings
+    }
+
     fn lineage(&self, thread: &Value) -> Result<(), String> {
         if attached(thread, &self.parent.key.native_id)? != self.attached {
             return Err("The kind of child relationship changed.".into());
@@ -401,15 +525,18 @@ pub async fn review(
 ) -> Result<ChildReview, String> {
     timeout(Duration::from_secs(45), async {
         context(source, child, parent, target)?;
-        let mut n = Native::open(binary, source).await?;
+        let mut n = Native::open(binary, source, None).await?;
         let (thread, archive) = n.saved(child).await?;
         let path = cwd(child)?;
         directory(&thread, path)?;
         if archive != child.archived {
             return Err("Child archive state changed.".into());
         }
-        let (profile, settings) = recorded(source, &thread, path).await?;
+        let (profile, settings, standard_workspace) = recorded(source, &thread, path).await?;
         let mut r = ChildReview {
+            keep_read_only: false,
+            rollout_times: BTreeMap::new(),
+            blocker_writer: None,
             child: child.clone(),
             parent: parent.clone(),
             target: target.into(),
@@ -419,6 +546,7 @@ pub async fn review(
             commands: vec![],
             profile,
             attached: attached(&thread, &parent.key.native_id)?,
+            standard_workspace,
             settings,
         };
         let (parent_loaded, parent_archived) = n.parent(source, &r, cwd(parent)?).await?;
@@ -426,6 +554,7 @@ pub async fn review(
             return Err("Parent archive state changed.".into());
         }
         r.parent_loaded = parent_loaded;
+        r.rollout_times = n.rollout_times.clone();
         (r.loaded, r.turn, r.commands) = n.work(source, &r, path).await?;
         if r.loaded && archive {
             return Err("Archived child still has a live writer.".into());
@@ -439,7 +568,9 @@ pub async fn review(
 pub async fn recheck(binary: &Path, source: &SourceConfig, r: &ChildReview) -> Result<(), String> {
     let fresh = review(binary, source, &r.child, &r.parent, &r.target).await?;
     r.permits(&fresh.turn, &fresh.commands)?;
+    r.check_writer(&source.home)?;
     let mut expected = r.clone();
+    expected.blocker_writer = None;
     expected.turn = fresh.turn.clone();
     expected.commands = fresh.commands.clone();
     if fresh != expected {
@@ -450,19 +581,29 @@ pub async fn recheck(binary: &Path, source: &SourceConfig, r: &ChildReview) -> R
     Ok(())
 }
 
-/// A recovery preview may renew only the work identities. Validate every other
-/// recorded invariant before offering even those identities for confirmation.
+/// Renew reviewed work identities. The only settings change eligible for
+/// confirmation is an already-relocated, read-only side chat from an older build.
 pub async fn refresh_work(
     binary: &Path,
     source: &SourceConfig,
     r: &ChildReview,
     phase: ChildPhase,
-) -> Result<ChildReview, String> {
+) -> Result<(ChildReview, ChildPhase), String> {
     timeout(Duration::from_secs(45), async {
         context(source, &r.child, &r.parent, &r.target)?;
-        let mut n = Native::open(binary, source).await?;
-        let (path, archive) = n.saved_child(source, r).await?;
-        phase.accepts(r, &path, archive)?;
+        let mut n = Native::open(binary, source, Some(r)).await?;
+        let mut fresh = r.clone();
+        if phase == ChildPhase::Resuming && r.attached && r.standard_workspace {
+            let (thread, archived) = n.saved(&r.child).await?;
+            if !archived && thread["cwd"].as_str() == r.target.to_str() {
+                let (profile, settings, _) = recorded(source, &thread, &r.target).await?;
+                if let Some(revised) = r.read_only_recovery(profile, &settings) {
+                    fresh = revised;
+                }
+            }
+        }
+        let (path, archive) = n.saved_child(source, &fresh).await?;
+        phase.accepts(&fresh, &path, archive)?;
         let (parent, _) = n.saved(&r.parent).await?;
         let parent_dir = Path::new(parent["cwd"].as_str().ok_or("Missing parent directory.")?);
         if parent_dir != cwd(&r.parent)? && parent_dir != r.target {
@@ -473,14 +614,35 @@ pub async fn refresh_work(
         if archive && loaded {
             return Err("Archived child still has a live writer.".into());
         }
-        let mut fresh = r.clone();
-        if matches!(phase, ChildPhase::Reviewed | ChildPhase::LoadingParent) {
+        if fresh.keep_read_only && (turn.is_some() || !commands.is_empty()) {
+            return Err("The relocated side chat has new work. Finish it before recovery.".into());
+        }
+        // A spawned agent can inherit the parent's old turn workspace. A side
+        // chat can also reopen at its original path before resume commits.
+        // Only a fresh review can restart an idle child at that path.
+        let phase = if phase == ChildPhase::Resuming
+            && !r.child.archived
+            && loaded
+            && path != r.target
+            && parent_dir == r.target
+        {
+            if turn.is_some() || !commands.is_empty() {
+                return Err("The resumed child has new work. Finish it before recovery.".into());
+            }
+            ChildPhase::Reviewed
+        } else {
+            phase
+        };
+        if matches!(
+            phase,
+            ChildPhase::Reviewed | ChildPhase::LoadingParent | ChildPhase::Resuming
+        ) {
             fresh.loaded = loaded;
             fresh.parent_loaded = parent_loaded;
         }
         fresh.turn = turn;
         fresh.commands = commands;
-        Ok(fresh)
+        Ok((fresh, phase))
     })
     .await
     .map_err(|_| "Child recovery review timed out.")?
@@ -538,7 +700,7 @@ impl Native {
                 json!({"threadId":r.parent.key.native_id,"excludeTurns":true}),
             )
             .await?;
-        identity(&response["thread"], &r.parent)?;
+        identity(&response["thread"], &r.parent, &self.rollout_times)?;
         environment(&response["thread"], &r.target)?;
         if response["cwd"].as_str() != r.target.to_str()
             || response["runtimeWorkspaceRoots"] != json!([r.target])
@@ -562,6 +724,7 @@ impl Native {
         r.permits(&turn, &commands)?;
         if let Some(turn) = turn {
             checkpoint(phase)?;
+            r.check_writer(&source.home)?;
             self.owner
                 .call("turn/interrupt", json!({"threadId":id,"turnId":turn}))
                 .await?;
@@ -582,6 +745,7 @@ impl Native {
             r.permits(&turn, &commands)?;
             if commands.contains(command) {
                 checkpoint(phase)?;
+                r.check_writer(&source.home)?;
                 codex_terminals::stop_one_reviewed(&mut self.owner, id, command, &r.commands)
                     .await
                     .map_err(|b| b.failure().detail)?;
@@ -638,17 +802,20 @@ impl Native {
 }
 
 fn resume_settings(response: &Value, r: &ChildReview) -> Result<(), String> {
-    identity(&response["thread"], &r.child)?;
+    identity(&response["thread"], &r.child, &r.rollout_times)?;
     r.lineage(&response["thread"])?;
     environment(&response["thread"], &r.target)?;
     directory(response, &r.target)?;
-    relocation::simple_permissions(response, &r.target, r.profile).map_err(|e| e.to_string())?;
+    // Compare the parsed profile once. Native responses can include
+    // extends: null where the saved record omits the field.
+    let profile = Profile::from_native(&response["activePermissionProfile"])?;
+    relocation::simple_permissions(response, &r.target, r.resumed_profile(profile))
+        .map_err(|e| e.to_string())?;
     for field in [
         "model",
         "modelProvider",
         "approvalPolicy",
         "approvalsReviewer",
-        "activePermissionProfile",
     ] {
         if response[field] != r.settings[field] {
             return Err(format!("The child's native {field} changed during resume."));
@@ -666,7 +833,17 @@ pub async fn execute(
 ) -> Result<(), String> {
     timeout(Duration::from_secs(90), async {
         context(source, &r.child, &r.parent, &r.target)?;
-        let mut n = Native::open(binary, source).await?;
+        let mut n = Native::open(binary, source, Some(r)).await?;
+        if r.keep_read_only {
+            if !matches!(
+                phase,
+                ChildPhase::Resuming | ChildPhase::Verified | ChildPhase::Complete
+            ) {
+                return Err("Unexpected checkpoint for read-only recovery.".into());
+            }
+            n.verify_child(source, r, false).await?;
+            return checkpoint(ChildPhase::Verified);
+        }
         let (path, mut archived) = n.saved_child(source, r).await?;
         phase.accepts(r, &path, archived)?;
         if matches!(
@@ -676,12 +853,30 @@ pub async fn execute(
             return n.verify_child(source, r, archived).await;
         }
         let id = &r.child.key.native_id;
-        let mut loaded = n.loaded(source, &r.child).await?;
+        let loaded = n.loaded(source, &r.child).await?;
         if matches!(phase, ChildPhase::Reviewed | ChildPhase::LoadingParent) && loaded != r.loaded {
             return Err("Child ownership changed after confirmation.".into());
         }
         if archived && loaded {
             return Err("Archived child still has a live writer.".into());
+        }
+        // The resume can commit before its acknowledgement. Verify the saved
+        // result in place. A nested parent may already have unloaded and cannot
+        // be resumed directly without its own parent.
+        if phase == ChildPhase::Resuming && path == r.target && !archived {
+            n.parent(source, r, &r.target).await?;
+            if loaded {
+                let response = n
+                    .owner
+                    .call(
+                        "thread/resume",
+                        json!({"threadId": id, "excludeTurns": true}),
+                    )
+                    .await?;
+                resume_settings(&response, r)?;
+            }
+            n.verify_child(source, r, false).await?;
+            return checkpoint(ChildPhase::Verified);
         }
         if phase == ChildPhase::Reviewed && path == r.target && !archived {
             n.verify_child(source, r, false).await?;
@@ -716,13 +911,13 @@ pub async fn execute(
             }
             if still_loaded {
                 checkpoint(ChildPhase::Archiving)?;
+                r.check_writer(&source.home)?;
                 n.owner
                     .call("thread/archive", json!({"threadId":id}))
                     .await?;
                 n.archived_unloaded(source, r, &path).await?;
                 archived = true;
             }
-            loaded = false;
         }
         if archived {
             n.archived_unloaded(source, r, &path).await?;
@@ -735,9 +930,7 @@ pub async fn execute(
                 return Err("Child unarchive could not be verified.".into());
             }
         }
-        if n.loaded(source, &r.child).await?
-            && !(phase == ChildPhase::Resuming && loaded && path == r.target)
-        {
+        if n.loaded(source, &r.child).await? {
             return Err("Another client loaded the child before resume.".into());
         }
         if n.parent(source, r, &r.target).await? != (true, false) {
@@ -747,7 +940,10 @@ pub async fn execute(
         let mut params = json!({"threadId":id,"excludeTurns":true});
         // Attached-only side chats retain their own workspace. Spawned agents
         // inherit the parent's workspace and reject explicit directory overrides.
-        if r.attached && !loaded {
+        if r.attached {
+            if r.standard_workspace && r.profile == Profile::Legacy {
+                params["permissions"] = json!(":workspace");
+            }
             params["cwd"] = json!(r.target);
             params["runtimeWorkspaceRoots"] = json!([r.target]);
         }
@@ -784,7 +980,7 @@ pub async fn restore_archive(
         ) {
             return Err("Child has not been verified at its destination.".into());
         }
-        let mut n = Native::open(binary, source).await?;
+        let mut n = Native::open(binary, source, Some(r)).await?;
         let (path, archived) = n.saved_child(source, r).await?;
         phase.accepts(r, &path, archived)?;
         if r.child.archived && !archived {
@@ -822,7 +1018,7 @@ pub async fn verify(
 ) -> Result<(), String> {
     timeout(Duration::from_secs(30), async {
         context(source, &r.child, &r.parent, &r.target)?;
-        let mut n = Native::open(binary, source).await?;
+        let mut n = Native::open(binary, source, Some(r)).await?;
         n.verify_child(source, r, expected_archived).await
     })
     .await
@@ -842,6 +1038,9 @@ mod tests {
             .unwrap()
         };
         ChildReview {
+            keep_read_only: false,
+            rollout_times: BTreeMap::new(),
+            blocker_writer: None,
             child: session("child", "/old"),
             parent: session("parent", "/new"),
             target: "/new".into(),
@@ -856,9 +1055,95 @@ mod tests {
             }],
             profile: Profile::Legacy,
             attached: false,
+            standard_workspace: false,
             settings: Value::Null,
         }
     }
+    #[test]
+    fn interrupted_side_recovery_only_accepts_the_read_only_default() {
+        let mut review = plan();
+        review.attached = true;
+        review.standard_workspace = true;
+        review.settings = json!({"model":"original","approvalPolicy":"on-request",
+            "permission":{},"activePermissionProfile":null});
+        let saved = json!({"model":"original","approvalPolicy":"on-request",
+            "permission":read_only_rules(),"activePermissionProfile":{"id":":read-only"}});
+        let approved = review
+            .read_only_recovery(Profile::ReadOnly, &saved)
+            .unwrap();
+        assert!(approved.keep_read_only);
+        assert_eq!(approved.settings, saved);
+        for field in [
+            "model",
+            "approvalPolicy",
+            "modelProvider",
+            "approvalsReviewer",
+        ] {
+            let mut other = saved.clone();
+            other[field] = json!("changed");
+            assert!(
+                review
+                    .read_only_recovery(Profile::ReadOnly, &other)
+                    .is_none()
+            );
+        }
+        let mut other = saved.clone();
+        other["permission"]["network"] = json!("enabled");
+        assert!(
+            review
+                .read_only_recovery(Profile::ReadOnly, &other)
+                .is_none()
+        );
+        review.standard_workspace = false;
+        assert!(
+            review
+                .read_only_recovery(Profile::ReadOnly, &saved)
+                .is_none()
+        );
+        review.standard_workspace = true;
+        review.attached = false;
+        assert!(
+            review
+                .read_only_recovery(Profile::ReadOnly, &saved)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn attached_resume_accepts_a_builtin_name_only_with_unchanged_saved_grants() {
+        let mut review = plan();
+        review.attached = true;
+        review.settings = json!({"activePermissionProfile":null,"permission":{"network":"restricted","file_system":{"entries":[{"access":"write","path":{"workspaceRelative":""}}]}}});
+        let mut saved = review.settings.clone();
+        saved["activePermissionProfile"] = json!({"id":":workspace"});
+        assert!(review.matches_saved(&review.target, Profile::Workspace, saved.clone()));
+        assert!(!review.matches_saved(Path::new("/old"), Profile::Workspace, saved.clone()));
+        let mut changed = saved.clone();
+        changed["permission"]["network"] = json!("enabled");
+        assert!(!review.matches_saved(&review.target, Profile::Workspace, changed));
+        review.attached = false;
+        assert!(!review.matches_saved(&review.target, Profile::Workspace, saved.clone()));
+        review.standard_workspace = true;
+        assert!(review.matches_saved(&review.target, Profile::Workspace, saved.clone()));
+        let mut changed = saved.clone();
+        changed["permission"]["file_system"]["entries"][0]["access"] = json!("read");
+        assert!(!review.matches_saved(&review.target, Profile::Workspace, changed));
+        review.attached = true;
+        review.profile = Profile::Workspace;
+        review.settings = saved;
+        let mut response = json!({
+            "thread":{"id":"child","createdAt":1,"attachedToThreadId":"parent","cwd":"/new",
+                      "environments":[{"environmentId":"local","cwd":"/new","runtimeWorkspaceRoots":["/new"]}]},
+            "cwd":"/new","runtimeWorkspaceRoots":["/new"],
+            "activePermissionProfile":{"id":":workspace","extends":null},
+            "sandbox":{"type":"workspaceWrite","networkAccess":false,"excludeTmpdirEnvVar":false,
+                       "excludeSlashTmp":false,"writableRoots":[]}
+        });
+        resume_settings(&response, &review).unwrap();
+        response["activePermissionProfile"]["extends"] = json!("custom");
+        assert!(resume_settings(&response, &review).is_err());
+    }
+
     #[test]
     fn recovery_allows_only_reviewed_work_even_when_process_ids_match() {
         let review = plan();

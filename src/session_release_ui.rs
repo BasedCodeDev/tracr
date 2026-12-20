@@ -153,6 +153,7 @@ struct CloseSnapshot {
 }
 
 struct CloseRequest {
+    expires: tokio::time::Instant,
     snapshot: Option<CloseSnapshot>,
     candidate: CloseCandidate,
     reply: oneshot::Sender<Result<(), String>>,
@@ -379,10 +380,47 @@ impl Modal {
         let (progress, receiver) = mpsc::unbounded_channel();
         self.progress = receiver;
         self.status = format!("Checking session activity… 1/{}", targets.len());
-        self.task = Some(tokio::spawn(async move {
+        self.task = Some(spawn_folder_stop(async move {
             let _lock = crate::folder_move::lock(&state)?;
             let mut attempts = Vec::new();
             let mut inventories = HashMap::new();
+            let mut targets = targets;
+            let mut seen: HashSet<_> = targets.iter().map(|t| t.session.key.clone()).collect();
+            let mut sources = HashSet::new();
+            for root in targets.clone() {
+                if !sources.insert(root.source.id.clone()) {
+                    continue;
+                }
+                match codex_release::stop_inventory(
+                    &root.source.binary,
+                    &root.source.config(),
+                    codex_release::StopSelection::Pinned(&root.session),
+                )
+                .await
+                {
+                    Ok(inventory) => loop {
+                        let count = seen.len();
+                        for (session, _) in &inventory {
+                            if session
+                                .parent_key()
+                                .is_some_and(|parent| seen.contains(&parent))
+                                && seen.insert(session.key.clone())
+                            {
+                                targets.push(SessionTarget {
+                                    source: root.source.clone(),
+                                    session: session.clone(),
+                                });
+                            }
+                        }
+                        if seen.len() == count {
+                            break;
+                        }
+                    },
+                    Err(error) => {
+                        inventories.insert(root.source.id.clone(), Err(error));
+                    }
+                }
+            }
             let total = targets.len();
             for (index, target) in targets.into_iter().enumerate() {
                 let _ = progress.send(format!("Checking session activity… {}/{total}", index + 1));
@@ -404,13 +442,10 @@ impl Modal {
                         let source = target.source.config();
                         let key = target.session.key.clone();
                         let tracked = managed.contains(&key);
-                        let writer = tokio::task::spawn_blocking(move || {
-                            crate::providers::codex_standalone::snapshot(&source).contains_key(&key)
-                        })
-                        .await;
-                        let result = match writer {
-                            Ok(true) if !tracked => Ok(ReleaseOutcome::StillLoaded),
-                            Ok(false) if !tracked => Ok(ReleaseOutcome::AlreadyUnloaded),
+                        let result = match crate::providers::codex_standalone::exact_writer(&source.home, &key.native_id) {
+                            Ok(Some(_)) if !tracked => Ok(ReleaseOutcome::StillLoaded),
+                            Ok(None) if !tracked => Ok(ReleaseOutcome::AlreadyUnloaded),
+                            Err(error) => Err(format!("Unverified · {error}")),
                             _ => Err("Codex could not verify the work in this open session. Exit from the session to stop it.".into()),
                         };
                         Attempt::new(target, result)
@@ -504,7 +539,7 @@ impl Modal {
         let (requests, receiver) = mpsc::unbounded_channel();
         self.closer.close_requests = receiver;
         self.status = "Checking the reviewed work…".into();
-        self.task = Some(tokio::spawn(async move {
+        self.task = Some(spawn_folder_stop(async move {
             let _lock = crate::folder_move::lock(&state)?;
             match next {
                 Next::Interrupt(turns) => {
@@ -650,6 +685,26 @@ impl Modal {
     }
 }
 
+fn spawn_folder_stop(
+    operation: impl std::future::Future<Output = Result<Vec<Attempt>, String>> + Send + 'static,
+) -> JoinHandle<Result<Vec<Attempt>, String>> {
+    tokio::spawn(async move {
+        tokio::time::timeout(Duration::from_secs(60), operation)
+            .await
+            .unwrap_or_else(|_| {
+                Err("Stop deadline reached. Review remaining sessions before retrying.".into())
+            })
+    })
+}
+
+impl Drop for Modal {
+    fn drop(&mut self) {
+        if let Some(task) = &self.task {
+            task.abort();
+        }
+    }
+}
+
 struct TerminalCloser {
     close_requests: mpsc::UnboundedReceiver<CloseRequest>,
     closing: Option<Closing>,
@@ -704,7 +759,11 @@ impl TerminalCloser {
             candidate: CloseCandidate { key, terminals },
             snapshot,
             reply,
+            expires,
         } = request;
+        if reply.is_closed() || tokio::time::Instant::now() >= expires {
+            return;
+        }
         let current = manager.session_terminals(&key);
         if current.len() != terminals.len()
             || !current.iter().all(|terminal| terminals.contains(terminal))
@@ -788,7 +847,16 @@ pub(crate) enum StopStatus {
 
 pub(crate) type StopUpdate = (SessionSummary, StopStatus);
 
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 pub struct SingleStop {
+    _cancel: AbortOnDrop,
     pub(crate) session: SessionSummary,
     progress: mpsc::UnboundedReceiver<StopUpdate>,
     pub(crate) released: Vec<SessionKey>,
@@ -816,18 +884,22 @@ impl SingleStop {
             let _lock = crate::folder_move::lock(&state)?;
             let mut completed = Vec::new();
             let mut reporter = family::Reporter::new(target.session.clone(), progress);
-            family::stop(
-                state,
-                target,
-                approved,
-                &live,
-                &requests,
-                &mut reporter,
-                &mut completed,
+            tokio::time::timeout(
+                Duration::from_secs(60),
+                family::stop(
+                    state,
+                    target,
+                    approved,
+                    &live,
+                    &requests,
+                    &mut reporter,
+                    &mut completed,
+                ),
             )
             .await
+            .unwrap_or_else(|_| Err("Stop deadline reached.".into()))
             .map_err(|reason| {
-                reporter.fail(&reason);
+                reporter.incomplete(&reason);
                 if completed.is_empty() {
                     reason
                 } else {
@@ -836,6 +908,7 @@ impl SingleStop {
             })
         });
         Self {
+            _cancel: AbortOnDrop(task.abort_handle()),
             session,
             terminals,
             progress: receiver,
@@ -884,13 +957,6 @@ impl SingleStop {
 
     pub(crate) async fn result(&mut self) -> Result<SingleOutcome, String> {
         (&mut self.task).await.map_err(|error| error.to_string())?
-    }
-}
-
-fn checked_outcome(result: Result<ReleaseOutcome, String>) -> Result<(), String> {
-    match result {
-        Ok(ReleaseOutcome::AlreadyUnloaded | ReleaseOutcome::Released) => Ok(()),
-        other => Err(result_text(&other)),
     }
 }
 
@@ -989,6 +1055,21 @@ async fn inspect(
         }
         Ok(LiveWork::Idle(_)) => Ok(ReleaseOutcome::StillLoaded),
         Err(error) => Err(error),
+    };
+    let result = if matches!(
+        result,
+        Ok(ReleaseOutcome::AlreadyUnloaded | ReleaseOutcome::Released)
+    ) {
+        if managed.contains(&target.session.key) {
+            Ok(ReleaseOutcome::StillLoaded)
+        } else {
+            match passive_release_result(&target).await {
+                Ok(ReleaseOutcome::AlreadyUnloaded) => result,
+                other => other,
+            }
+        }
+    } else {
+        result
     };
     let mut follow_up = None;
     let family = if matches!(
@@ -1245,6 +1326,7 @@ async fn request_close(
     let (reply, result) = oneshot::channel();
     requests
         .send(CloseRequest {
+            expires: tokio::time::Instant::now() + Duration::from_secs(8),
             candidate,
             snapshot,
             reply,
@@ -1305,6 +1387,15 @@ fn describe(target: &SessionTarget) -> String {
 }
 
 async fn release(target: &SessionTarget) -> Result<ReleaseOutcome, String> {
+    if target.session.parent_key().is_some() {
+        return codex_release::release_session_idle(
+            &target.source.binary,
+            &target.source.config(),
+            &target.session,
+            true,
+        )
+        .await;
+    }
     codex_release::release_standalone_idle(
         &target.source.binary,
         &target.source.config(),
@@ -1377,6 +1468,7 @@ mod tests {
         let (reply, mut result) = oneshot::channel();
         modal.close(
             CloseRequest {
+                expires: tokio::time::Instant::now() + Duration::from_secs(8),
                 snapshot: None,
                 candidate: CloseCandidate {
                     key: selected.clone(),
@@ -1404,9 +1496,29 @@ mod tests {
             terminals: manager.session_terminals(&selected),
             key: selected.clone(),
         };
+        for expired in [true, false] {
+            let (reply, mut receiver) = oneshot::channel();
+            let mut expires = tokio::time::Instant::now();
+            if !expired {
+                receiver.close();
+                expires += Duration::from_secs(8);
+            }
+            modal.close(
+                CloseRequest {
+                    expires,
+                    candidate: candidate.clone(),
+                    snapshot: None,
+                    reply,
+                },
+                &mut manager,
+            );
+            assert!(modal.closing.is_none());
+            assert!(manager.open_terminals().all(|t| !t.is_closing()));
+        }
         let (reply, _result) = oneshot::channel();
         modal.close(
             CloseRequest {
+                expires: tokio::time::Instant::now() + Duration::from_secs(8),
                 candidate,
                 snapshot: None,
                 reply,

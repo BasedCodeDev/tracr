@@ -47,12 +47,19 @@ impl PlatformDiscovery {
         terminals: &mut Manager,
         displayed: Option<u64>,
         workspace_open: bool,
+        title: &mut super::window_title::WindowTitle,
     ) -> io::Result<()> {
         self.register_with(
             terminals,
             displayed.is_some() || workspace_open,
             Instant::now,
-            session_focus::discover_current,
+            || {
+                let result = session_focus::discover_current();
+                // Some terminal multiplexers forward OSC 2 but ignore the
+                // title stack. Restore even after a timed-out probe.
+                let _ = title.restore_after_probe(&mut io::stdout().lock());
+                result
+            },
         )
     }
 
@@ -108,7 +115,8 @@ pub(super) fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
     let terminals = view.terminals.borrow();
     let id = if let Some(picker) = &view.open_sessions {
         let rows = super::activity::rows(browser, &view.stop_rows);
-        rows.get(picker.selection(&rows))
+        picker
+            .target(&rows)
             .and_then(|row| terminals.hosted_session_id(&row.session.key))
     } else {
         match view.context() {
@@ -680,7 +688,9 @@ pub(super) mod tests {
                                     .eq(["F", "i", "n", "i", "s", "h", "e", "d"])
                             })
                             .unwrap_or_else(|| panic!("missing Finished on {surface}"));
-                        let neighbors = [cells[index - 1].clone(), cells[index + 8].clone()];
+                        assert_eq!(cells[index - 2].symbol(), "✓");
+                        assert_eq!(cells[index - 2].fg, expected);
+                        let neighbors = [cells[index - 3].clone(), cells[index + 8].clone()];
                         assert_eq!(
                             adjacent.get_or_insert_with(|| neighbors.clone()),
                             &neighbors
@@ -777,7 +787,7 @@ pub(super) mod tests {
                     let title = line.find(&session.title).unwrap();
                     let info = if matches!(surface, "Projects" | "Activity") {
                         let before_status = line[..title].strip_suffix(" · ").unwrap();
-                        before_status.rfind(' ').unwrap() + 1
+                        before_status.rfind(' ').unwrap() - 1
                     } else {
                         title
                     };
@@ -799,6 +809,8 @@ pub(super) mod tests {
                     }
                 }
                 let annotation = crate::git_sessions::Annotation {
+                    display: browser
+                        .display_status(&session.key, crate::domain::RuntimeStatus::Idle),
                     session,
                     status: crate::domain::RuntimeStatus::Idle,
                     oid: "commit".into(),
@@ -821,7 +833,7 @@ pub(super) mod tests {
                 ));
                 assert!(
                     line.to_string()
-                        .contains(&format!("└─ {slot}Idle · {}", annotation.session.title))
+                        .contains(&format!("└─ {slot}○ Idle · {}", annotation.session.title))
                 );
                 assert_eq!(
                     line.spans
@@ -984,7 +996,7 @@ pub(super) mod tests {
                     let line: String = cells.iter().map(|c| c.symbol()).collect();
                     let prefix = line.split_once(title).unwrap().0;
                     let prefix = if surface == "Search" {
-                        prefix.strip_suffix("open · ").unwrap()
+                        prefix.strip_suffix("  open · ").unwrap()
                     } else {
                         prefix
                     };
@@ -1413,6 +1425,7 @@ pub(super) mod tests {
                 ).unwrap();
                 manager.active.unwrap()
             };
+            let first_key = sessions[0].key.clone();
             let a = launch(&mut first, "alpha", &sessions[0]);
             let b = launch(&mut second, "beta", &sessions[1]);
             let target = crate::worktree_discard::SessionTarget {
@@ -1441,6 +1454,7 @@ pub(super) mod tests {
             first
                 .spectate(NavigationTarget::new(b, Some(&stop_key)))
                 .unwrap();
+            assert!(first.session_history().is_empty());
             assert!(
                 first
                     .open_existing(NavigationTarget::new(a, None), false)
@@ -1505,6 +1519,14 @@ pub(super) mod tests {
             }
             assert!(requester.open_sessions.is_none());
             assert!(receiver.session_release.is_none());
+            assert_eq!(
+                requester.terminals.borrow().session_history(),
+                [stop_key.clone(), first_key.clone()]
+            );
+            assert_eq!(
+                receiver.terminals.borrow().session_history(),
+                [first_key, stop_key.clone()]
+            );
             let chosen = requester
                 .session_release
                 .as_ref()

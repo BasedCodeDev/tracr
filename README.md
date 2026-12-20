@@ -14,7 +14,7 @@ On Linux x86_64 or ARM64:
 curl -fsSL https://raw.githubusercontent.com/BasedCodeDev/tracr/main/install.sh | sh
 ```
 
-The current Linux preview is [v0.8.0](https://github.com/BasedCodeDev/tracr/releases/tag/v0.8.0).
+The current Linux preview is [v0.8.1](https://github.com/BasedCodeDev/tracr/releases/tag/v0.8.1).
 You can also [install from source](#install-from-source).
 
 The installer downloads the preview binary, verifies SHA-256 checksums, and
@@ -55,7 +55,7 @@ Hyprland window activation and inspection of standalone Linux process groups are
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/BasedCodeDev/tracr/main/install.sh | \
-  TRACR_INSTALL_DIR="$HOME/bin" TRACR_VERSION=v0.8.0 sh
+  TRACR_INSTALL_DIR="$HOME/bin" TRACR_VERSION=v0.8.1 sh
 ```
 
 Installation directories must be absolute. License notices are saved in
@@ -69,6 +69,27 @@ Manual binaries and checksums are available from GitHub Releases.
 
 </details>
 
+### Codex skill
+
+The Linux and Windows installers run `tracr skill install` by default when the
+verified binary bundles the skill. Set `TRACR_INSTALL_SKILL=0` to opt out.
+Older releases, including v0.8.0, skip this step. With a source build, run
+the command yourself. Use `tracr --help` to check for the `skill` command.
+
+```sh
+tracr skill status
+tracr skill install
+tracr skill uninstall
+```
+
+The skill lives at `$CODEX_HOME/skills/tracr/SKILL.md`, normally
+`~/.codex/skills/tracr/SKILL.md`. Select a different home with
+`tracr --codex-home PATH skill install`. Status reports `absent`, `current`,
+`outdated` or `modified`. Tracr updates or removes only unchanged copies it
+installed. If an existing skill has local edits, inspect and preserve them
+before replacing it. Run `tracr skill uninstall` before removing the binary
+if you also want to remove the managed copy.
+
 ### Install from source
 
 With Rust and Cargo installed:
@@ -79,6 +100,24 @@ cargo install --git https://github.com/BasedCodeDev/tracr.git --locked
 
 This installs to `~/.cargo/bin`; ensure that directory is on PATH. Developers can
 also use `cargo install --path . --locked` from a checkout.
+
+### Omarchy workspace indicators
+
+[Tracr Workspaces](https://github.com/BasedCodeDev/tracr-pips#install-on-omarchy)
+adds a status indicator beside the workspace of each session displayed in a Tracr window.
+Hover to see the session title and status, or click to focus its window.
+A pulsing light green ▶ means **Reviewing**. Click it to focus the preview
+application. If Tracr cannot identify a unique application window, the click
+takes you to Tracr. Update both Tracr and the plugin to see this status.
+Updated windows share reviews through the private runtime directory even
+with an older terminal host. The window launching the preview and the one
+displaying its status both need review support. Other windows can stay open.
+
+On x86-64 Omarchy with the Quickshell bar, install the optional plugin with this command.
+
+```sh
+omarchy plugin add https://github.com/BasedCodeDev/tracr-pips.git --enable
+```
 
 ## Build and run
 
@@ -310,8 +349,11 @@ overlap when a file has both staged and unstaged changes.
 
 Git branches, worktree rows and history update automatically for the active
 repository using native metadata notifications. Hidden history pauses graph reads;
-worktree rows continue updating. Manual graph navigation preserves your selected
-commit until you press `f` to follow HEAD again.
+worktree rows continue updating. Opening Git in a linked worktree follows that
+worktree’s HEAD. Tracr uses the active terminal’s checkout when it belongs to
+the workspace repository and falls back to the workspace folder otherwise.
+Manual navigation pauses following until you press `f` or reopen Git in a
+linked worktree.
 
 Tracr does not poll Git periodically or recursively watch project files. If native
 watching fails, the footer reports it; `r`, repository re-entry or reopening history
@@ -430,7 +472,7 @@ handles its own input.
 - Open sessions appear beneath their worktree's HEAD commit, including
   sessions in the main project folder and subfolders. Rows show the title and
   status, with worktree labels when several worktrees share a commit. Waiting
-  sessions appear first, followed by errors, running, and idle sessions. Newer
+  sessions appear first, followed by Error, Reviewing, Finished, Running and Idle. Newer
   sessions come first within each status. Activity updates without reloading Git.
 - Highlighting a Git session keeps the background terminal visible beneath the menu. Activate the row to switch sessions.
 
@@ -457,6 +499,9 @@ handles its own input.
   automatically. You can retry even if you already closed the client.
 - Choose **Inspect/recover relocation** from Actions to inspect or recover an unfinished relocation or folder move. Only shown and enabled
   when unfinished work exists. Recovery never recreates the old folder.
+  If an older move already placed both chats at the destination and saved them
+  as read-only, **Keep read-only permissions?** lets you verify the existing
+  move. **Resume relink** keeps both chats read-only. Cancel leaves recovery pending.
 - Sessions opens with search focused. Type in the field or the results to filter
   by title, ID, path, provider, or branch. Ctrl+U clears the query. Down from
   search selects the first result, and Up from the first result returns to search.
@@ -502,6 +547,12 @@ Live activity appears beside session titles. **Running** is green and
 **Approval** or **Input** is orange. Projects, Git, and the **Activity panel**
 show the same status for each open session.
 
+Each session status shows a spinner while the agent is working, `?` when it
+needs input or approval, and `!` on error. A `✓` marks an unseen reply and
+clears when you view it. A pulsing light green `▶` marks an active F5 review.
+Idle sessions show `○` in the UI. The window title
+follows the active session only and leaves off the idle circle.
+
 Tracr checks each configured Codex home for live activity every two seconds.
 It reads the shared daemon's status and checks active local writers for standalone
 turns and unanswered input requests. Tracr also tracks the sessions it opens
@@ -513,26 +564,55 @@ tracr tries to release detached idle sessions while the folder-move dialog is
 open and after you confirm an individual relink. Sessions still attached to another client remain protected;
 close that client and retry. Running or waiting sessions cannot be moved. Session details explain availability.
 
-With an open session selected in Sessions, Git, or the **Activity panel**, choose
+With a session selected in Sessions, Git, or the **Activity panel**, choose
 **Stop session** from Actions. Delete also works with the results list focused.
-Git and Activity also accept **x** and **Shift+U**. This action
+Git and Activity also accept **x** and **Shift+U**. In Projects, Delete on a
+folder with open sessions opens Activity. Select the session there and press
+Delete to stop it. This action
 authorizes Tracr to interrupt its active turn, stop its background commands, and close its
 Tracr-managed terminal as needed.
 
-In Activity and Workspace, the current Stop step replaces the status to the left of
-the session title. You can move to another session while the stop runs. Activity
-briefly shows **Stopped** on that row after a successful stop. When the row disappears,
-Activity keeps your selection or, if you were on that row, selects the session immediately
-above it. Removing the first row selects the session below it. This also works when
-Activity covers the session’s terminal.
+Each session row shows the current Stop step. Press **i** on a pending row, then
+**s** to cancel the remaining work. Activity briefly shows **Stopped** after
+verification. When that row disappears, Activity keeps your selection or selects
+the row above it, falling back to the row below if needed.
 
-Stopping a parent includes its idle child agents, even when the parent is already
-unloaded. The parent row names the child being stopped, and each child shows its own
-progress and outcome. If an idle child stays loaded, Stop continues with the other
-verified idle children and reports how many stopped. Each release is attempted once.
-If a child is running, waiting for input, or has background
-commands, Tracr names the child and leaves the family open. Select that child directly
-to authorize stopping its work. Saved conversations remain available after Stop.
+**Still running** means Tracr found remaining activity. **Unverified** means
+Tracr could not confirm the outcome. These results stay available in Activity,
+even if the session leaves the live list. Press **i** for details and **d** to
+dismiss the result. To retry, close the details and press **Delete** on the row.
+Each retry starts a fresh review. Refreshing the list never retries Stop.
+
+Stopping a parent includes its descendants across worktrees, even if the parent
+is unloaded. Stop interrupts their active turns, including approval waits, and
+ends reviewed background commands. Select a child to stop only its subtree.
+Each row reports its own outcome. Stop checks the runtime, terminals and writer
+before reporting **Stopped**. Saved conversations remain available to reopen.
+
+Tracr checks the session and permissions before closing a managed terminal.
+It then requests release once. If Codex retains a saved idle session, Tracr
+can temporarily archive and immediately restore that conversation. It first
+rechecks the runtime, writer, saved location, parent, permissions and work.
+Tracr records the recovery information before archiving. If interrupted,
+reopen Tracr with the same Codex home. Startup checks the record and restores
+an archived conversation without repeating Stop. If verification fails, check
+the archived conversation in Codex before trying again.
+
+On Linux, Delete and relocation use the same checks for standalone Codex
+clients. If an idle client holds a parent and side chat, Tracr lists both
+before requesting exit. Save any unsent input first. A shared process alone
+does not establish a family relationship. Tracr checks native links, helpers,
+activity and lock ownership again before sending one exit request. It then
+checks process exit and writer release, including internal guardian locks.
+A reconnect or changed owner requires a fresh review.
+No background retries run after Stop ends.
+
+If the shared Codex daemon retains a writer, Tracr can offer **Restart shared
+daemon** after checking support and listing affected sessions, active turns and
+commands. Review the list carefully. Restart can interrupt unrelated work.
+Cancel to leave the daemon running. Confirmation triggers a fresh check and
+any change invalidates approval. If verification fails, close the owning Codex
+clients and retry Stop.
 
 If closing a terminal also requires closing other chats, Tracr lists those chats and
 the work that would be interrupted. Choose **Stop both chats** or **Stop all N chats**
@@ -689,20 +769,31 @@ the folder’s history and keeps the session open. **Ctrl+C** still interrupts
 Codex. Keyboard input follows focus.
 
 Press **Alt+backtick** in the terminal or Workspace to open the **Activity panel**.
-Projects are ordered by their most recent sent user message. Subagents appear below their
+Projects are ordered by their most recent sent user message. Side chats and subagents appear one indent below their
 parent, even across projects, and their input counts toward the parent’s project.
 The Project and Worktree labels stay fixed while project names and their sessions scroll below. Linked
 worktrees share the main checkout’s folder name. Each session shows its branch when
 applicable and the age of its own last input at the far right. An em dash means the age is unknown.
-Use the arrow keys or **j/k** to select a running session and **Enter** to open it.
+Use **Up** and **Down** to select a running session and **Enter** to open it.
 Press **Esc** to leave Activity. If there is no session terminal to return to, Projects opens.
+
+**Session history** appears below the Activity list. The current session
+appears first with a ▣ marker, followed by previous sessions in recency order.
+Press **Tab** or **Shift+Tab** to switch sections. **Tab** followed by **Enter**
+returns to your previous session. Use **Up**, **Down**, **Home**, **End** or
+the page keys within either section. The history section shows up to three
+rows at a time, with the same actions available as in the project list.
+
+Each Tracr window or pane remembers its own previously controlled sessions
+across projects for this run, most recent first. A session stays in its project
+group and counts once. Stopped sessions disappear from history.
 
 Projects shows open sessions grouped by location. Git shows them below
 each displayed worktree’s HEAD. A new session joins these lists as soon as Tracr verifies its identity.
 
-Projects, Sessions, and Git Worktrees group Codex subagents under their parent
+Projects, Sessions, and Git Worktrees group Codex side chats and subagents under their parent
 conversation in the same checkout. Groups start expanded. Click the disclosure
-or use **Expand subagents** and **Collapse subagents** in Actions to set the
+or use **Expand child sessions** and **Collapse child sessions** in Actions to set the
 group state for this Tracr run.
 
 Select a Codex session and choose **Fork into worktree** from Actions. Choose an existing branch checkout and confirm its path to create
@@ -817,6 +908,52 @@ existing destination directory:
 tracr move-session SESSION_ID /path/to/main-checkout --from /path/to/worktree
 ```
 
+For a worktree closeout, use `tracr list --json --include-archived` to find
+saved side chats, including ones hidden from Codex’s ordinary list. Each side
+chat has an `attached_to_thread_id` in the same source. For a running parent,
+preview the family together before moving it.
+
+```sh
+tracr move-session PARENT_ID /path/to/main-checkout --from /path/to/worktree --family --live --dry-run
+```
+
+Check `family_review` for session IDs, destinations, transcript changes and any
+temporary archive actions. Repeat without `--dry-run` to move the parent first
+and then its descendants. Children in separate accessible checkouts stay there.
+If a side chat or agent has active work, review the listed turns and commands.
+To approve interrupting them, replace `--dry-run` with
+`--stop-blockers TOKEN` using the preview’s `stop_blockers_token`. Run the
+move from the parent or a separate terminal. Tracr refuses to interrupt the
+calling child identified by `CODEX_THREAD_ID`. Changed work or ownership
+requires a new review. Tracr verifies the child is idle and its old writer is
+gone before resuming it at the destination. Use the workspace or [CLI recovery](#recover-an-interrupted-session-move)
+for an interrupted family move.
+A directly selected side chat can follow its parent once the parent is at the
+destination. Omit `--live` for that child. After moving, verify each ID, folder
+and archive state with a fresh listing.
+
+### Review clients left in the old directory
+
+Check `process_review` in the JSON preview, including for `--family`. On Linux,
+Tracr checks the old directory and its descendants for processes owned by your
+user. A process can keep its old working directory even after Codex verifies the
+new session directory. Moving leaves these processes running by default.
+
+When Tracr can verify dedicated hosted clients against its terminal host and the
+shared Codex writer, the preview includes `end_clients_token`. To disconnect
+those clients, repeat the same move with `--end-clients TOKEN` in place of
+`--dry-run`. The workspace move review offers the same choice with **e**.
+Save unsent input first. Tracr verifies the move and rechecks each client before
+requesting exit. It never signals the shared daemon, unidentified helpers or
+the caller. A changed client requires a new review. Resume the session at its
+destination yourself so you can choose the controlling terminal.
+
+Read `process_result` separately from the saved move status. Check any remaining
+processes before removing a worktree. On systems without Linux process
+inspection, check the old directory manually.
+
+### Verify a branch closeout
+
 This is the interface for a branch-closing skill. Resolve the main checkout through Git. Move and verify associated conversations
 before merging. For the running closeout conversation, pass `--live`. Interactive
 worktree launches and resumes from Tracr start the local Codex daemon if needed. Use the current conversation's known ID; do not guess
@@ -863,13 +1000,82 @@ journal and `tracr list --json`. Retrying an unfinished live move with the same
 paths verifies the saved destination without sending another update. If readback
 still disagrees or the journal records a conflict, the move stays unresolved.
 Live journals are private files under the Tracr state directory's
-`live-relocations/`. Use the TUI's `u` action for exclusive-writer journal recovery.
+`live-relocations/`. The workspace also offers recovery with `u`.
+
+### Recover an interrupted session move
+
+A blocked `move-session` can return a `recovery` object with a command and
+operation IDs. Keep the original configuration, state directory and Codex
+homes. Use the operation ID from the list, which can differ from a session ID.
+
+```sh
+tracr recover list
+tracr recover preview ID
+tracr recover resume ID --review TOKEN
+```
+
+- `list` reads pending journals locally. A family owns its nested moves.
+- `preview` checks native state without changing the journal. Inspect the
+  source, destinations, members, archive state, transcript changes and active
+  work. A family member can already be at its destination when the last
+  acknowledgement was lost. The preview shows current directories alongside
+  recorded progress.
+- `resume` uses the preview's `review_token`. Tracr checks the operation again
+  under the move lock. A changed review requires another preview. Live recovery
+  verifies the saved update without repeating it. Exclusive recovery acquires
+  the native writer. Family recovery continues from recorded checkpoints.
+
+Confirm scope before resuming a move from a different project. If
+`stop_blockers_token` is present, wait for the work to finish and preview again,
+or explicitly approve interrupting those turns and commands with
+`--stop-blockers TOKEN`. Only pass `--keep-read-only` when
+`keep_read_only_required` is true and retaining the reviewed permissions is
+acceptable. Recovery never takes replacement paths or closes unrelated clients.
+
+Successful schema 1 JSON reports `listed`, `preview` or `recovered`.
+On failure, inspect the error and preserve the journal. Use the workspace for
+unfinished folder moves and worktree discards. After recovery, verify the ID
+is absent from `recover list` and check paths and archive states in a complete
+`tracr list --json --include-archived` result. Preview any previously blocked
+move again before retrying. Check for remaining writers before removing a checkout.
 
 Native acceptance (disposable homes, local scripted model, no credentials):
 
 ```sh
+python3 -B scripts/check_codex_stop.py --codex /absolute/path/to/codex --tracr target/debug/tracr
 python3 -B scripts/check_codex_live_move.py --codex /absolute/path/to/codex --tracr target/debug/tracr
 ```
+
+To reproduce the original failures on Linux, use the current test script
+with executables built from the revisions below. The checks use Codex CLI
+0.177.4, disposable homes, real PTYs and a loopback model. The baseline
+mode requires the specific failure and checks its effects independently.
+The normal run above requires successful release and retained history.
+
+```sh
+mkdir -p .tmp
+fixtures=$(mktemp -d .tmp/stop-baselines.XXXXXX)
+for rev in 9616533 aa34bfe 410118e; do
+    mkdir "$fixtures/$rev"
+    git archive "$rev" | tar -x -C "$fixtures/$rev"
+    cargo build --locked --manifest-path "$fixtures/$rev/Cargo.toml" --target-dir "$fixtures/$rev/target"
+done
+codex_bin=/usr/lib/openai-codex/bin/codex
+python3 -B scripts/check_codex_stop.py --codex "$codex_bin" --expect-regression --tracr "$fixtures/9616533/target/debug/tracr" --case unsaved
+python3 -B scripts/check_codex_stop.py --codex "$codex_bin" --expect-regression --tracr "$fixtures/aa34bfe/target/debug/tracr" --case legacy
+python3 -B scripts/check_codex_stop.py --codex "$codex_bin" --expect-regression --tracr "$fixtures/410118e/target/debug/tracr" --case delete-shared --case untrusted --case command --case boundary
+python3 -B scripts/check_codex_stop.py --codex "$codex_bin" --case untrusted --interrupted-by "$fixtures/410118e/target/debug/tracr"
+```
+
+The unsaved case keeps a second app-server's blank thread open. The legacy
+case checks for a daemon writer left behind after the terminal exits. The
+shared case checks the standalone CLI and both chats. The untrusted case
+recreates the home-to-project move and the subsequent recovery error. The
+command case checks that Codex appended the reviewed exit record, preserved
+all prior items and left a second active turn running. The boundary case
+creates a side chat whose ID and saved header straddle a second boundary.
+It checks that the original creation time and the exact saved timestamp
+identify the same conversation after resume.
 
 ## Relink or relocate a session
 
@@ -887,6 +1093,17 @@ folder when available, then its project, or the top of the tree.
   directory. Check the displayed path and press Enter to review it.
 - A missing or inaccessible destination leaves the picker open for correction.
   From the review, **Back** or Esc restores the selection, filter and path draft.
+
+On Linux, an idle standalone Codex client may hold the session open. Tracr
+offers **Close standalone client** when it can verify the client, its helpers
+and the conversations it holds open. The review lists any idle side chats or
+agents that share the client and will move to the same destination. Closing
+the client closes them too. Save any unsent input first.
+**Back** is selected by default. Tab to the close action and press Enter to
+approve one exit request. Tracr checks that the client exited and released the
+writer for each listed conversation before showing the separate move confirmation.
+New work or a change of ownership invalidates approval. A client holding
+unrelated conversations or unverified processes must be closed separately.
 
 The review shows the selected conversation and its saved descendants. Each row
 shows its relationship, current folder and destination. Children in the parent's
@@ -932,7 +1149,8 @@ and descendant sessions together.
 
 Tracr records family progress in `family-relink.json` in its state directory,
 which defaults to `~/.local/state/tracr`. After an interruption, press `u` to
-inspect the recorded progress and resume the move.
+inspect the recorded progress and resume the move, or use
+[CLI recovery](#recover-an-interrupted-session-move).
 Escape cannot abandon a running mutation; forced termination leaves a journal.
 
 See [relocation compatibility](docs/codex-relocation-compatibility.md) for the native
@@ -1007,7 +1225,12 @@ preview.
 
 While the preview is open, Tracr shows the checkout path and the latest
 completed Codex reply when available. Escape returns to the previous view
-and leaves the preview running. F5 reopens it. Inside the preview, press
+and leaves the preview running, clearing **Reviewing** for that session.
+F5 reopens the review and attempts to focus the application on Hyprland.
+Switching to another application leaves Reviewing active. If the agent needs
+input or approval, or reports an error, the review steps aside so you can
+respond. It returns automatically when the interruption clears, without
+changing desktop focus. Inside the preview, press
 F5 or select **Stop preview** to stop its process group. Removing the checkout
 or quitting Tracr also stops the preview.
 

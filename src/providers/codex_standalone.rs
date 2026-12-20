@@ -93,7 +93,7 @@ pub(crate) struct Process {
 }
 
 #[cfg(unix)]
-fn process(pid: u32) -> std::io::Result<Process> {
+pub(crate) fn process(pid: u32) -> std::io::Result<Process> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
     let fields: Vec<_> = stat
         .rsplit_once(") ")
@@ -118,14 +118,37 @@ fn process(pid: u32) -> std::io::Result<Process> {
 }
 
 #[cfg(unix)]
-fn has_lock(fd: &fs::DirEntry, lock: Writer) -> std::io::Result<bool> {
-    let info = fs::read_to_string(
-        PathBuf::from(format!("/proc/{}/fdinfo", lock.pid)).join(fd.file_name()),
-    )?;
+fn descriptor_writer(fd: &fs::DirEntry, pid: u32) -> std::io::Result<Option<Writer>> {
+    let info =
+        fs::read_to_string(PathBuf::from(format!("/proc/{pid}/fdinfo")).join(fd.file_name()))?;
     Ok(info
         .lines()
         .filter_map(|line| Writer::parse(line.strip_prefix("lock:")?))
-        .any(|held| held == lock))
+        .find(|held| held.pid == pid))
+}
+
+// A global lock listing can omit an entry during concurrent process exit.
+// Once the client is known, enumerate its own descriptors independently.
+#[cfg(unix)]
+fn client_writers(pid: u32) -> std::io::Result<HashSet<Writer>> {
+    let mut locks = HashSet::new();
+    for fd in fs::read_dir(format!("/proc/{pid}/fd"))? {
+        let fd = fd?;
+        let path = match fs::read_link(fd.path()) {
+            Ok(path) => path,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        if path
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name == "thread-writer-locks")
+            && let Some(lock) = descriptor_writer(&fd, pid)?
+        {
+            locks.insert(lock);
+        }
+    }
+    Ok(locks)
 }
 
 /// Resolve the exact lock inode, even when the writer has no rollout open.
@@ -164,20 +187,41 @@ pub(crate) fn exact_writer(home: &Path, id: &str) -> Result<Option<Process>, Str
         if error.kind() != std::io::ErrorKind::WouldBlock {
             return Err(error.to_string());
         }
-        // Btrfs reports a subvolume device in stat and a superblock device in
-        // /proc/locks. Match the kernel record to fdinfo and stat the two files.
-        for lock in writers().map_err(|e| e.to_string())? {
-            if lock.inode != metadata.ino() {
+        // System-wide lock enumeration is only a source of candidates.
+        // The kernel can change that list while a command is exiting. Verify
+        // the actual descriptor and lock, including for the daemon peer when
+        // its record is missing from the global scan.
+        let candidates = writers().map_err(|e| e.to_string())?;
+        let mut seen = HashSet::new();
+        for pid in candidates
+            .iter()
+            .filter(|w| w.inode == metadata.ino())
+            .map(|w| w.pid)
+            .chain(std::iter::once_with(|| super::codex::daemon_pid(home)).flatten())
+        {
+            if !seen.insert(pid) {
                 continue;
             }
-            let fds = fs::read_dir(format!("/proc/{}/fd", lock.pid)).map_err(|e| e.to_string())?;
-            for fd in fds {
-                let fd = fd.map_err(|e| e.to_string())?;
-                if fs::metadata(fd.path())
-                    .is_ok_and(|m| (m.dev(), m.ino()) == (metadata.dev(), metadata.ino()))
-                    && has_lock(&fd, lock).map_err(|e| e.to_string())?
+            let Ok(owner) = process(pid) else { continue };
+            let Ok(fds) = fs::read_dir(format!("/proc/{pid}/fd")) else {
+                continue;
+            };
+            for fd in fds.flatten() {
+                // Btrfs stat and /proc/locks report different device IDs.
+                // Compare both stat results, then check the lock on this fd.
+                let same_file = || {
+                    fs::metadata(fd.path())
+                        .is_ok_and(|m| (m.dev(), m.ino()) == (metadata.dev(), metadata.ino()))
+                };
+                if same_file()
+                    && descriptor_writer(&fd, pid)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|held| held.inode == metadata.ino())
+                    && process(pid).ok().as_ref() == Some(&owner)
+                    && same_file()
                 {
-                    return process(lock.pid).map(Some).map_err(|e| e.to_string());
+                    return Ok(Some(owner));
                 }
             }
         }
@@ -218,7 +262,9 @@ pub(crate) fn group_writers(home: &Path, pid: u32) -> Result<GroupWriters, Strin
         return Err("Terminal process group changed.".into());
     }
     let mut conversations = BTreeMap::new();
-    for lock in writers().map_err(|e| e.to_string())? {
+    let mut locks = writers().map_err(|e| e.to_string())?;
+    locks.extend(client_writers(pid).map_err(|e| e.to_string())?);
+    for lock in locks {
         let owner = match process(lock.pid) {
             Ok(owner) if owner.group == pid => owner,
             Ok(_) => continue,
@@ -236,7 +282,9 @@ pub(crate) fn group_writers(home: &Path, pid: u32) -> Result<GroupWriters, Strin
             let Ok(meta) = fs::metadata(fd.path()) else {
                 continue;
             };
-            if meta.ino() == lock.inode && has_lock(&fd, lock).map_err(|e| e.to_string())? {
+            if meta.ino() == lock.inode
+                && descriptor_writer(&fd, lock.pid).map_err(|e| e.to_string())? == Some(lock)
+            {
                 held = Some(path.clone());
             }
             if meta.is_file()
@@ -308,6 +356,19 @@ pub(crate) fn stop_legacy_writer(
     host: u32,
     expected: &GroupWriters,
 ) -> Result<(), String> {
+    signal_verified(expected, || {
+        if legacy_group(home, id, host)?.as_ref() != Some(expected) {
+            return Err("The managed terminal process or its conversation writers changed.".into());
+        }
+        Ok(())
+    })
+}
+
+#[cfg(unix)]
+fn signal_verified(
+    expected: &GroupWriters,
+    verify: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
     // Pin the process before rechecking its identity and writers. A reused PID
     // can neither pass the recheck nor receive a signal through an old pidfd.
     // SAFETY: pidfd_open takes a process ID and flags and returns an owned fd.
@@ -317,9 +378,7 @@ pub(crate) fn stop_legacy_writer(
     }
     // SAFETY: pidfd_open returned a fresh descriptor on success.
     let process = unsafe { OwnedFd::from_raw_fd(fd as _) };
-    if legacy_group(home, id, host)?.as_ref() != Some(expected) {
-        return Err("The managed terminal process or its conversation writers changed.".into());
-    }
+    verify()?;
     // SAFETY: the owned pidfd targets the rechecked process with no signal payload.
     let result = unsafe {
         libc::syscall(
@@ -337,14 +396,183 @@ pub(crate) fn stop_legacy_writer(
 }
 
 #[cfg(unix)]
+fn interactive_args(args: &[u8]) -> bool {
+    let mut args = args
+        .split(|b| *b == 0)
+        .skip(1)
+        .filter(|arg| !arg.is_empty());
+    while let Some(arg) = args.next() {
+        match arg {
+            b"-c"
+            | b"--config"
+            | b"--cd"
+            | b"-C"
+            | b"-m"
+            | b"--model"
+            | b"--profile"
+            | b"--sandbox"
+            | b"--ask-for-approval" => {
+                if args.next().is_none() {
+                    return false;
+                }
+            }
+            b"--" => return true,
+            b"--approve-for-me" | b"--no-daemon" | b"--no-alt-screen" | b"--full-auto" => {}
+            b"resume" | b"fork" => return !args.any(|arg| arg.starts_with(b"--remote")),
+            _ => return false,
+        }
+    }
+    true
+}
+
+#[cfg(unix)]
+fn no_children(proc: &Path) -> bool {
+    fs::read_dir(proc.join("task")).is_ok_and(|mut tasks| {
+        tasks.all(|entry| {
+            entry.is_ok_and(|entry| {
+                fs::read_to_string(entry.path().join("children"))
+                    .is_ok_and(|children| children.trim().is_empty())
+            })
+        })
+    })
+}
+
+#[cfg(unix)]
+fn zombie(proc: &Path) -> bool {
+    fs::read_to_string(proc.join("stat")).is_ok_and(|stat| {
+        stat.rsplit_once(") ")
+            .is_some_and(|(_, state)| state.starts_with("Z "))
+    })
+}
+
+pub(crate) fn exited(expected: &Process) -> bool {
+    #[cfg(unix)]
+    return match process(expected.pid) {
+        // A terminal owner may reap its child later. A zombie has already
+        // exited and cannot hold descriptors or resume work.
+        Ok(now) => {
+            now.started != expected.started || zombie(Path::new(&format!("/proc/{}", expected.pid)))
+        }
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    };
+    #[cfg(windows)]
+    {
+        let _ = expected;
+        false
+    }
+}
+
+#[cfg(unix)]
+fn interactive_client(binary: &Path, source: &SourceConfig, writer: &Process) -> Option<PathBuf> {
+    if writer.pid == std::process::id()
+        || writer.pid != writer.group
+        || super::codex::daemon_pid(&source.home) == Some(writer.pid)
+    {
+        return None;
+    }
+    let proc = PathBuf::from(format!("/proc/{}", writer.pid));
+    let configured = if binary.components().count() == 1 {
+        std::env::split_paths(&std::env::var_os("PATH")?)
+            .map(|dir| dir.join(binary))
+            .find(|path| path.is_file())?
+    } else {
+        binary.to_owned()
+    };
+    let executable = fs::read_link(proc.join("exe")).ok()?;
+    if (executable != configured.canonicalize().ok()?
+        && executable != Path::new("/usr/lib/openai-codex/bin/codex"))
+        || !fs::read_link(proc.join("fd/0"))
+            .ok()?
+            .starts_with("/dev/pts")
+    {
+        return None;
+    }
+    let args = fs::read(proc.join("cmdline")).ok()?;
+    if !interactive_args(&args) {
+        return None;
+    }
+    Some(proc)
+}
+
+/// A finished child may retain a lock with no open rollout. This is a Stop-only
+/// inventory. Do not infer runtime status from the presence of a lock.
+pub(crate) fn locked_ids(home: &Path) -> Result<Vec<String>, String> {
+    writer_ids(home, false)
+}
+
+pub(crate) fn writer_ids(home: &Path, include_guardians: bool) -> Result<Vec<String>, String> {
+    #[cfg(windows)]
+    let _ = include_guardians;
+    let entries = match std::fs::read_dir(home.join("thread-writer-locks")) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.to_string()),
+    };
+    let mut ids = Vec::new();
+    for entry in entries {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        let Some(id) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(".lock"))
+        else {
+            continue;
+        };
+        let file = match OpenOptions::new().read(true).no_follow().open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.to_string()),
+        };
+        match fs2::FileExt::try_lock_shared(&file) {
+            Ok(()) => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(error) => return Err(error.to_string()),
+        }
+        #[cfg(unix)]
+        if !include_guardians
+            && let Ok(Some(writer)) = exact_writer(home, id)
+            && let Ok(fds) = fs::read_dir(format!("/proc/{}/fd", writer.pid))
+        {
+            let sessions = home
+                .join("sessions")
+                .canonicalize()
+                .map_err(|e| e.to_string());
+            let paths: Vec<_> = fds
+                .flatten()
+                .filter_map(|fd| {
+                    let path = fs::read_link(fd.path()).ok()?;
+                    (sessions.as_ref().is_ok_and(|dir| path.starts_with(dir))
+                        && path.extension().is_some_and(|ext| ext == "jsonl")
+                        && fs::metadata(fd.path()).is_ok_and(|meta| meta.is_file()))
+                    .then(|| fd.path())
+                })
+                .collect();
+            if guardian_rollout(&paths, id) {
+                continue;
+            }
+        }
+        ids.push(id.to_owned());
+    }
+    Ok(ids)
+}
+
+#[cfg(unix)]
 pub(crate) fn snapshot(source: &SourceConfig) -> BTreeMap<SessionKey, Observation> {
+    observe_writers(source, writers)
+}
+
+#[cfg(unix)]
+fn observe_writers(
+    source: &SourceConfig,
+    scan: impl Fn() -> std::io::Result<HashSet<Writer>>,
+) -> BTreeMap<SessionKey, Observation> {
     let Ok(locks) = source.home.join("thread-writer-locks").canonicalize() else {
         return BTreeMap::new();
     };
     let Ok(sessions) = source.home.join("sessions").canonicalize() else {
         return BTreeMap::new();
     };
-    let Ok(writers_before) = writers() else {
+    let Ok(writers_before) = scan() else {
         return BTreeMap::new();
     };
 
@@ -402,7 +630,7 @@ pub(crate) fn snapshot(source: &SourceConfig) -> BTreeMap<SessionKey, Observatio
     }
 
     // A writer may close or move to another process while we read its rollout.
-    let Ok(writers_after) = writers() else {
+    let Ok(writers_after) = scan() else {
         return BTreeMap::new();
     };
     observed
@@ -441,7 +669,7 @@ pub(crate) fn stop_legacy_writer(
     Err("Close the standalone Codex session in its original window.".into())
 }
 #[cfg(windows)]
-fn rollout_time(timestamp: &str) -> Option<SystemTime> {
+pub(crate) fn rollout_time(timestamp: &str) -> Option<SystemTime> {
     chrono::DateTime::parse_from_rfc3339(timestamp)
         .ok()
         .map(SystemTime::from)
@@ -565,7 +793,7 @@ pub(crate) fn capture_starts(
 }
 
 #[cfg(unix)]
-fn rollout_time(timestamp: &str) -> Option<SystemTime> {
+pub(crate) fn rollout_time(timestamp: &str) -> Option<SystemTime> {
     // Codex serializes envelope timestamps in UTC to milliseconds.
     let (date, fractional) = timestamp.split_once('.')?;
     let millis = fractional.strip_suffix('Z')?;
@@ -686,6 +914,27 @@ mod tests {
         input: true,
     };
 
+    #[cfg(unix)]
+    #[test]
+    fn reviewed_cli_excludes_shared_or_noninteractive_services() {
+        assert!(interactive_args(b"codex\0-c\0check_for_update_on_startup=false\0--cd\0/work\0--no-daemon\0resume\0selected\0"));
+        assert!(interactive_args(
+            b"codex\0-c\0check_for_update_on_startup=false\0--approve-for-me\0--\0prompt\0"
+        ));
+        for mode in [
+            "daemon",
+            "app-server",
+            "exec",
+            "--remote",
+            "mcp-server",
+            "unknown",
+        ] {
+            assert!(!interactive_args(
+                format!("codex\0-c\0check=false\0{mode}\0").as_bytes()
+            ));
+        }
+    }
+
     #[test]
     fn active_turn_transitions_follow_verified_history() {
         let observe =
@@ -740,6 +989,9 @@ mod tests {
             exact_writer(home.path(), "selected").unwrap().unwrap().pid,
             std::process::id()
         );
+        let mut held = locked_ids(home.path()).unwrap();
+        held.sort();
+        assert_eq!(held, ["other", "selected"]);
         // Concurrent tests may fork while this descriptor is open. Release the
         // lock explicitly so an inherited descriptor cannot keep it held.
         // SAFETY: the descriptor is live and owned by this test.
@@ -794,3 +1046,5 @@ mod tests {
         drop(rollout);
     }
 }
+
+pub(crate) mod move_client;

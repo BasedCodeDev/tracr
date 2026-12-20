@@ -31,6 +31,7 @@ const TERMINAL_UPDATE_WARNING: &str =
 
 mod activity;
 mod open_highlight;
+mod session_history;
 mod stop_rows;
 use crate::session_release_ui::StopStatus;
 pub(crate) mod bindings;
@@ -51,6 +52,7 @@ pub struct CreationDestination {
 }
 
 pub struct RelinkModal {
+    pub standalone: Option<crate::providers::codex_standalone::move_client::Review>,
     pub session: crate::domain::SessionSummary,
     pub input: String,
     pub picker: Option<crate::path_picker::Picker>,
@@ -81,7 +83,10 @@ impl RelinkModal {
     }
 
     fn reviewing(&self) -> bool {
-        self.family.is_some() || self.preview.is_some() || (self.fork && self.picker.is_none())
+        self.standalone.is_some()
+            || self.family.is_some()
+            || self.preview.is_some()
+            || (self.fork && self.picker.is_none())
     }
 }
 pub fn relink_error(
@@ -942,8 +947,22 @@ impl Default for View {
 const RELINK_SUCCESS: &str = "Session relinked and verified.";
 
 impl View {
-    fn report_relinked(&mut self, key: &crate::domain::SessionKey, destination: &std::path::Path) {
-        let message = format!("{RELINK_SUCCESS} Destination: {}", destination.display());
+    fn report_relinked(
+        &mut self,
+        key: &crate::domain::SessionKey,
+        destination: &std::path::Path,
+        processes: crate::move_processes::Report,
+    ) {
+        let mut message = format!("{RELINK_SUCCESS} Destination: {}", destination.display());
+        if processes.needs_dialog {
+            self.error_dialog = Some(crate::error_dialog::ErrorDialog::information(
+                "Session moved · process report",
+                processes.text,
+            ));
+        } else if !processes.text.is_empty() {
+            message.push_str(" · ");
+            message.push_str(&processes.text);
+        }
         if let Some(picker) = &mut self.session_recovery {
             picker.relinked(key, message.clone());
         }
@@ -1217,8 +1236,17 @@ impl View {
         {
             return false;
         }
+        self.change_stop_rows(browser, |rows| rows.expire(now));
+        true
+    }
+
+    fn change_stop_rows(
+        &mut self,
+        browser: &Browser,
+        change: impl FnOnce(&mut stop_rows::StopRows),
+    ) {
         let before = activity::rows(browser, &self.stop_rows);
-        self.stop_rows.expire(now);
+        change(&mut self.stop_rows);
         let remaining: std::collections::HashSet<_> = activity::rows(browser, &self.stop_rows)
             .into_iter()
             .map(|row| row.session.key)
@@ -1245,14 +1273,12 @@ impl View {
                     .map(|row| row.session.key.clone());
             }
         }
-        true
     }
 
     fn stop_error(&mut self, browser: &Browser, reason: String) {
         let session = if let Some(picker) = &self.open_sessions {
             let rows = activity::rows(browser, &self.stop_rows);
-            rows.get(picker.selection(&rows))
-                .map(|row| row.session.clone())
+            picker.target(&rows).map(|row| row.session.clone())
         } else {
             panel_session_key(browser, self)
                 .ok()
@@ -1260,12 +1286,10 @@ impl View {
                 .and_then(|key| session_details(browser, &key))
         };
         if let Some(session) = session {
-            // Leave an existing progress or completion notice visible on repeated Delete.
-            if !self
-                .stop_rows
-                .get(&session.key)
-                .is_some_and(|r| r.in_progress() || r.stopped())
-            {
+            // A refused request must not erase earlier evidence.
+            if self.stop_rows.get(&session.key).is_some() {
+                self.stop_notice = Some((reason, None));
+            } else {
                 self.stop_rows.update((session, StopStatus::Failed(reason)));
             }
         } else {
@@ -1599,6 +1623,7 @@ impl View {
             Some(Modal::Search) => Surface::Search,
             Some(Modal::ChooseFolder(_)) => Surface::Paths,
             Some(Modal::Harness(_)) => Surface::Source,
+            Some(Modal::OpenSessions(p)) if p.history.focused => Surface::SessionHistory,
             Some(Modal::OpenSessions(_)) => Surface::OpenSessions,
             Some(Modal::SessionRecovery(_)) => Surface::SessionRecovery,
             Some(Modal::WorktreePicker(_)) => Surface::Worktrees,
@@ -1644,6 +1669,42 @@ impl View {
 
     fn review_captures_input(&self) -> bool {
         matches!(self.checkout_modal(), Some(Modal::CheckoutReview))
+    }
+
+    /// Local changes take effect immediately. Other views publish their own
+    /// sessions directly as well as via hosts that support review metadata.
+    fn sync_reviews(&mut self, browser: &mut Browser) -> bool {
+        use crate::{domain::RuntimeStatus, terminal_host::ActiveReview};
+        let terminals = self.terminals.get_mut();
+        let local = self.checkout_preview.reviewing().and_then(|(key, pid)| {
+            let blocked = matches!(
+                browser.runtime_status(key),
+                RuntimeStatus::Waiting { .. } | RuntimeStatus::Error
+            );
+            (!blocked).then(|| ActiveReview {
+                key: key.clone(),
+                pid,
+            })
+        });
+        let publish = terminals.local_review != local;
+        terminals.local_review = local;
+        let mut keys = terminals.remote_reviews.clone();
+        keys.extend(
+            terminals
+                .review_registry
+                .sync(terminals.local_review.as_ref())
+                .iter()
+                .cloned(),
+        );
+        if let Some(review) = &terminals.local_review {
+            keys.insert(review.key.clone());
+        }
+        if keys == browser.reviewing {
+            return publish;
+        }
+        browser.reviewing = keys;
+        browser.invalidate_views();
+        true
     }
 
     fn checkout_preview_owner(&self, browser: &Browser) -> Option<crate::checkout_preview::Owner> {
@@ -1759,6 +1820,65 @@ fn git_context_at<'a>(
         .ownership
         .get(path)
         .and_then(|record| record.effective())
+}
+
+#[derive(Default)]
+struct GitLocation {
+    folder: Option<PathBuf>,
+    open: bool,
+}
+
+impl GitLocation {
+    async fn sync(&mut self, browser: &Browser, view: &mut View, terminal: Option<&Path>) {
+        use crate::git_discovery::Outcome;
+
+        let workspace = view.workspace.active.as_ref();
+        let target = workspace.and_then(crate::workspace::Workspace::common_dir);
+        let opening = view.git_focus && !self.open;
+        self.open = view.git_focus;
+
+        // A terminal can belong to a different workspace. Only use its checkout
+        // once discovery has confirmed that it shares this repository.
+        let folder = terminal
+            .filter(|path| {
+                matches!(
+                    git_context_at(browser, path),
+                    Some(Outcome::Repository { repository, root: Some(_) })
+                        if Some(repository.common_dir.as_path()) == target
+                )
+            })
+            .or_else(|| workspace.map(|w| w.selected_path.as_path()));
+        if folder.is_some_and(|path| {
+            browser
+                .ownership
+                .get(path)
+                .is_none_or(|record| record.outcome.is_none() && record.previous.is_none())
+        }) {
+            self.open = false;
+            return;
+        }
+        let checkout = match folder.and_then(|path| git_context_at(browser, path)) {
+            Some(Outcome::Repository { root, .. }) => root.as_deref(),
+            _ => None,
+        };
+        let changed = folder != self.folder.as_deref();
+        let follow = checkout.is_some_and(|root| {
+            (changed && folder == Some(root))
+                || (opening && workspace.is_some_and(|w| root != w.root))
+        });
+        if changed || view.folder_navigation.pending() {
+            view.git_navigation_loading = target.is_some();
+            view.git_navigation_error = false;
+        }
+        if follow {
+            view.mouse_scroll.remove(mouse::Surface::Git);
+            view.git_sessions.borrow_mut().follow();
+        }
+        self.folder = folder.map(Path::to_owned);
+        view.history
+            .checkout(checkout.map(Path::to_owned), follow)
+            .await;
+    }
 }
 
 fn selected_git_repository(browser: &Browser) -> Option<&std::path::PathBuf> {
@@ -2470,17 +2590,24 @@ fn open_session_label(status: crate::domain::RuntimeStatus) -> &'static str {
 
 fn git_session_status_span(view: &View, status: crate::domain::DisplayStatus) -> Span<'static> {
     Span::styled(
-        if status.finished {
-            "Finished"
-        } else {
-            open_session_label(status.runtime)
-        },
+        view.activity_animation.status_label(
+            status,
+            if status.reviewing {
+                "Reviewing"
+            } else if status.finished {
+                "Finished"
+            } else {
+                open_session_label(status.runtime)
+            },
+        ),
         Style::default().fg(display_status_color(view, status)),
     )
 }
 
 fn display_status_color(view: &View, status: crate::domain::DisplayStatus) -> Color {
-    if status.finished {
+    if status.reviewing {
+        crate::activity_animation::REVIEWING
+    } else if status.finished {
         view.activity_animation.finished_color()
     } else {
         session_status_color(status.runtime)
@@ -3463,6 +3590,7 @@ fn draw_modal(
         }
         Modal::CheckoutReview => {
             if let Some(root) = view.checkout_preview.checkout_root() {
+                view.activity_animation.note_indicator();
                 view.checkout_preview.draw_review(
                     frame,
                     &root.display().to_string(),
@@ -3525,6 +3653,7 @@ const STOP_SESSION_SHORTCUT: &str = "Del / x / Shift+U";
 
 #[derive(Default)]
 pub struct OpenSessionPicker {
+    history: session_history::Section,
     feedback_heights: std::cell::RefCell<BTreeMap<crate::domain::SessionKey, usize>>,
     age_deadline: std::cell::Cell<Option<std::time::Instant>>,
     offset: std::cell::Cell<usize>,
@@ -3578,11 +3707,7 @@ impl OpenSessionPicker {
                 _ => {}
             }
         }
-        let code = match key.code {
-            KeyCode::Char('j') => KeyCode::Down,
-            KeyCode::Char('k') => KeyCode::Up,
-            code => code,
-        };
+        let code = key.code;
         if !matches!(code, KeyCode::PageUp | KeyCode::PageDown) || rows.is_empty() {
             return list_index(code, index, rows.len(), self.page.get());
         }
@@ -3619,6 +3744,8 @@ impl OpenSessionPicker {
     ) {
         let rows = activity::rows(browser, &view.stop_rows);
         let selected = self.selection(&rows);
+        let history = view.terminals.borrow().session_history();
+        let extra = self.history.height(history.len());
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -3632,7 +3759,7 @@ impl OpenSessionPicker {
         );
         let open_count = rows.iter().filter(|row| row.is_open).count();
         let depths: Vec<_> = rows.iter().map(|row| row.depth).collect();
-        let prefixes = crate::subagents::tree_prefixes(&depths);
+        let prefixes = crate::subagents::activity_tree_prefixes(&depths);
         let estimated_width = usize::from(frame.area().width.min(78).saturating_sub(8));
         let line_count = rows
             .iter()
@@ -3659,7 +3786,8 @@ impl OpenSessionPicker {
         let size = u16::try_from(line_count + usize::from(!rows.is_empty()))
             .unwrap_or(u16::MAX)
             .saturating_add(5)
-            .saturating_add(status_lines);
+            .saturating_add(status_lines)
+            .saturating_add(extra);
         let title = format!("Activity panel ({open_count})");
         let body = crate::modal::shell(frame, &title, 78, size.clamp(5, 100));
         let shortcut = view.bindings.hint("actions.open", "?");
@@ -3669,20 +3797,39 @@ impl OpenSessionPicker {
             format!("{shortcut} → Actions")
         })
         .wrap(Wrap { trim: true });
+        let reserved = if extra > 0 { 4 } else { 1 };
         let footer = hints
             .line_count(body.width)
-            .min(usize::from(body.height.saturating_sub(1))) as u16;
-        let actions = u16::from(body.height > footer + 1);
-        let status_height = status_lines.min(body.height.saturating_sub(footer + actions + 1));
+            .min(usize::from(body.height.saturating_sub(reserved))) as u16;
+        let actions = u16::from(body.height > footer + reserved);
+        let status_height =
+            status_lines.min(body.height.saturating_sub(footer + actions + reserved));
+        let available = body.height.saturating_sub(footer + actions + status_height);
+        // At four lines the divider replaces the project heading, keeping both rows visible.
+        let divider = u16::from(extra > 0 && available >= 4);
+        // When both sections cannot fit, give the focused one the entire list.
+        let history_height = if available < 4 {
+            if self.history.focused { available } else { 0 }
+        } else {
+            extra.min((available - 3).max(2))
+        };
         let list_area = Rect {
-            height: body.height.saturating_sub(footer + actions + status_height),
+            height: available - history_height - divider,
+            ..body
+        };
+        let history_area = Rect {
+            y: list_area.bottom() + divider,
+            height: history_height,
             ..body
         };
         if rows.is_empty() {
             frame.render_widget(Paragraph::new("No open sessions"), list_area);
-        } else {
-            let [heading, list_area] =
-                Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(list_area);
+        } else if !list_area.is_empty() {
+            let [heading, list_area] = Layout::vertical([
+                Constraint::Length(u16::from(list_area.height > 1)),
+                Constraint::Min(0),
+            ])
+            .areas(list_area);
             self.page.set(usize::from(list_area.height));
             let list_area = scrollbar::content_area(list_area, line_count);
             let width = usize::from(list_area.width.saturating_sub(2));
@@ -3717,7 +3864,8 @@ impl OpenSessionPicker {
                     selected_line = items.len();
                 }
                 let location = view.terminals.borrow().session_location(&row.session.key);
-                if location == SessionLocation::Here && index != selected {
+                if location == SessionLocation::Here && (index != selected || self.history.focused)
+                {
                     open_item = Some(items.len());
                 }
                 let indicator = session_indicator(view, location);
@@ -3740,12 +3888,15 @@ impl OpenSessionPicker {
             }
             let track = scrollbar::border_track(body, list_area);
             let lines = scrollbar::ListLines::new(&items);
+            let symbol = if self.history.focused { "  " } else { "> " };
+            let style = selection_style(!self.history.focused, view.terminal_background);
             if !hits.manual_list(
                 frame,
-                mouse::ListViewport::new(list_area, track, mouse::Surface::OpenSessions),
+                mouse::ListViewport::new(list_area, track, mouse::Surface::OpenSessions)
+                    .with_symbol(symbol),
                 &items,
                 Some(selected_line),
-                selection_style(true, view.terminal_background),
+                style,
                 |i| targets[i].cloned().map(mouse::Target::OpenSession),
             ) {
                 let offset = if rows[selected].first_in_project {
@@ -3758,8 +3909,8 @@ impl OpenSessionPicker {
                     .with_selected(Some(selected_line));
                 frame.render_stateful_widget(
                     List::new(items)
-                        .highlight_symbol("> ")
-                        .highlight_style(selection_style(true, view.terminal_background)),
+                        .highlight_symbol(symbol)
+                        .highlight_style(style),
                     list_area,
                     &mut state,
                 );
@@ -3795,22 +3946,41 @@ impl OpenSessionPicker {
                 view.open_highlight.list_item(i, &lines, top, list_area);
             }
         }
+        if divider > 0 {
+            frame.render_widget(
+                Block::default()
+                    .borders(Borders::TOP)
+                    .border_style(Color::Cyan),
+                Rect::new(body.x, list_area.bottom(), body.width, divider),
+            );
+        }
+        self.history
+            .draw(frame, browser, view, hits, (body, history_area), &history);
         if let Some(status) = status {
             frame.render_widget(
                 status,
-                Rect::new(body.x, list_area.bottom(), body.width, status_height),
+                Rect::new(body.x, history_area.bottom(), body.width, status_height),
             );
         }
         if actions > 0 {
             let row = Rect::new(body.x, body.bottom() - footer - 1, body.width, 1);
+            let stop = if self
+                .target(&rows)
+                .and_then(|row| view.stop_rows.get(&row.session.key))
+                .and_then(|row| row.failure())
+                .is_some()
+            {
+                "Retry"
+            } else {
+                "Stop"
+            };
             let actions =
-                ["Close", "Info", "Stop", "Actions", "Open"].map(|label| crate::modal::Button {
+                ["Close", "Info", stop, "Actions", "Open"].map(|label| crate::modal::Button {
                     action: (),
                     label,
                     enabled: match label {
                         "Close" | "Actions" => true,
-                        "Stop" => rows.get(selected).is_some(),
-                        _ => !rows.is_empty(),
+                        _ => self.target(&rows).is_some(),
                     },
                     primary: label == "Open",
                 });
@@ -3959,7 +4129,7 @@ fn open_session_line(
         0,
     );
     if !row.is_open && row.status == crate::domain::RuntimeStatus::Unknown {
-        status.content = row.status.compact_label().into();
+        status.content = "  Status unknown".into();
     }
     let [marker, gap] = indicator;
     let line = Line::from(vec![
@@ -4337,6 +4507,9 @@ fn draw_relink(
             safe_text(&modal.input)
         )
     };
+    if let Some(client) = &modal.standalone {
+        text.push_str(&client.description());
+    }
     if let Some(preview) = &modal.preview {
         text.push_str(&format!(
             "Permissions: {}\nOther session settings are preserved.\nOnly this session changes folders.{}\nDetached idle sessions are released automatically after confirmation.\nIdle describes agent activity; background commands may still block moving.\n\n",
@@ -4362,6 +4535,8 @@ fn draw_relink(
             .error
             .as_deref()
             .unwrap_or("Checking native state… Please wait.")
+    } else if modal.standalone.is_some() {
+        "Tab selects • Enter activates • Esc back"
     } else if modal.can_go_back() {
         "Enter confirms • Esc back"
     } else if modal.reviewing() {
@@ -4405,6 +4580,8 @@ fn draw_relink(
         },
         if modal.fork {
             "Fork session"
+        } else if modal.standalone.is_some() {
+            "Close standalone client"
         } else if modal.family.is_some() {
             if modal.recovery {
                 "Resume relink"
@@ -4983,7 +5160,9 @@ pub struct MenuEntry {
 fn open_help(browser: &Browser, view: &mut View) {
     view.project_filter = Default::default();
     view.help = false;
-    if let Some(picker) = &mut view.open_sessions {
+    if let Some(picker) = &mut view.open_sessions
+        && !picker.history.focused
+    {
         let rows = activity::rows(browser, &view.stop_rows);
         picker.selected = rows
             .get(picker.selection(&rows))
@@ -5030,13 +5209,8 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
                 "session.stop",
                 STOP_SESSION_SHORTCUT,
             ),
-            (KeyCode::Up.into(), "Previous session", "list.up", "Up / k"),
-            (
-                KeyCode::Down.into(),
-                "Next session",
-                "list.down",
-                "Down / j",
-            ),
+            (KeyCode::Up.into(), "Previous session", "list.up", "Up"),
+            (KeyCode::Down.into(), "Next session", "list.down", "Down"),
             (
                 KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL),
                 "Previous folder",
@@ -5084,6 +5258,16 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
             },
         })
         .collect();
+        if !view.terminals.borrow().session_history().is_empty() {
+            entries.push(MenuEntry {
+                command: ActivityKey(KeyCode::Tab.into()),
+                section: "Activity panel",
+                group: "Activity panel",
+                destination: None,
+                label: "Switch between projects and session history",
+                shortcut: view.bindings.hint("open.section", "Tab / Shift+Tab"),
+            });
+        }
         entries.extend(navigation_entries);
         return entries;
     }
@@ -5171,6 +5355,9 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
         )]);
         if folder_child.is_none() {
             entries.extend([(FolderRight, "Projects", "l", "Expand folder")]);
+        } else if matches!(folder_child, Some(FolderChild::Conversation(_))) {
+            entries.push((Info, "Projects", "i", "Session information"));
+            entries.push(stop_session("Projects"));
         }
     } else {
         let create_on_enter = view.session_create_selected(browser)
@@ -5498,9 +5685,9 @@ fn menu_entries(browser: &Browser, view: &View) -> Vec<MenuEntry> {
             section,
             "",
             if group.expanded {
-                "Collapse subagents"
+                "Collapse child sessions"
             } else {
-                "Expand subagents"
+                "Expand child sessions"
             },
         ));
     }
@@ -5740,13 +5927,13 @@ fn unavailable(command: Command, browser: &Browser, view: &View) -> Option<Strin
         return Some("Open a workspace first.".into());
     }
     if let Command::ActivityKey(key) = command {
-        if key.code == KeyCode::Esc {
+        if matches!(key.code, KeyCode::Esc | KeyCode::Tab) {
             return None;
         }
         let selected = view
             .open_sessions
             .as_ref()
-            .and_then(|picker| picker.selected.as_ref());
+            .and_then(OpenSessionPicker::focused_key);
         return match activity::rows(browser, &view.stop_rows)
             .iter()
             .find(|row| Some(&row.session.key) == selected)
@@ -5786,7 +5973,7 @@ fn unavailable(command: Command, browser: &Browser, view: &View) -> Option<Strin
         Command::WorktreeInfo if selected_checkout(browser).is_none() => {
             Some("Select a checkout folder first.".into())
         }
-        Command::Info => selected_session_details(browser, view).err(),
+        Command::Info => selected_or_retained_session(browser, view).err(),
         Command::Relink => relink_session(browser, view).err(),
         Command::ToggleSubagents if selected_subagent_group(browser, view).is_none() => {
             Some("Select a parent conversation.".into())
@@ -6104,18 +6291,27 @@ fn draw_help(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mut m
     );
 }
 
+pub(crate) fn aggregate_color(status: crate::domain::DisplayStatus) -> Option<Color> {
+    if status.reviewing {
+        Some(crate::activity_animation::REVIEWING)
+    } else if status.finished {
+        Some(crate::activity_animation::LAVENDER)
+    } else {
+        activity_color(status.runtime)
+    }
+}
 pub(crate) fn activity_color(status: crate::domain::RuntimeStatus) -> Option<Color> {
     use crate::domain::RuntimeStatus::*;
     match status {
-        Running | Idle | Waiting { .. } => Some(session_status_color(status)),
-        Unloaded | Unknown | Error => None,
+        Running | Idle | Error | Waiting { .. } => Some(session_status_color(status)),
+        Unloaded | Unknown => None,
     }
 }
 
 pub(crate) fn session_status_color(status: crate::domain::RuntimeStatus) -> Color {
     use crate::domain::RuntimeStatus::*;
     match status {
-        Running => Color::Green,
+        Running => crate::activity_animation::RUNNING,
         Idle => IDLE_COLOR,
         Waiting { .. } => WAITING_COLOR,
         Unloaded => Color::Cyan,
@@ -6160,8 +6356,9 @@ fn session_label(
             Span::styled(title, Style::default().add_modifier(Modifier::BOLD)),
         ]);
     };
-    let label = if usize::from(width) < label.width() + 12 {
+    let label = if usize::from(width) < label.width() + 14 {
         match status.runtime {
+            _ if status.reviewing => label,
             crate::domain::RuntimeStatus::Running => "Running",
             crate::domain::RuntimeStatus::Waiting { .. } => "Waiting",
             crate::domain::RuntimeStatus::Unknown if compact_status => "Unknown",
@@ -6170,6 +6367,9 @@ fn session_label(
     } else {
         label
     };
+    // Right-aligned labels already have leading padding. Reclaim it for long titles.
+    let decorated = view.activity_animation.status_label(status, label);
+    let label = decorated.trim_start().to_owned();
     let available = usize::from(width).saturating_sub(label.width() + 1);
     let mut clipped = String::new();
     let mut used = 0;
@@ -6744,10 +6944,11 @@ fn draw_search_body(
         let status = browser.display_status(&s.key, browser.runtime_status(&s.key));
         let mut status_span = git_session_status_span(view, status);
         if status.runtime == crate::domain::RuntimeStatus::Unknown
+            && !status.reviewing
             && !status.finished
             && location == SessionLocation::Unmarked
         {
-            status_span.content = "Unknown".into();
+            status_span.content = "  Unknown".into();
         }
         let [marker, gap] = session_indicator(view, location);
         let label = format!(
@@ -7068,6 +7269,12 @@ fn folder_name_style(row: &FolderRow) -> Style {
             approval: false,
             input: false,
         }
+    } else if counts.error > 0 {
+        RuntimeStatus::Error
+    } else if counts.reviewing > 0 {
+        return Style::default().fg(crate::activity_animation::REVIEWING);
+    } else if counts.finished > 0 {
+        return Style::default().fg(crate::activity_animation::LAVENDER);
     } else if counts.running > 0 {
         RuntimeStatus::Running
     } else if counts.idle > 0 {
@@ -8031,22 +8238,17 @@ fn session_information(
         notices.push(resume_hint(browser, s));
     }
     let runtime = browser.runtime_status(&s.key);
+    let display = browser.display_status(&s.key, runtime);
     let mut status = Row::new(
         "Status",
-        if runtime == RuntimeStatus::Unknown {
+        if runtime == RuntimeStatus::Unknown && !display.reviewing {
             "Unknown"
         } else {
-            browser
-                .display_status(&s.key, runtime)
-                .label()
-                .unwrap_or("Unknown")
+            display.label().unwrap_or("Unknown")
         },
     );
-    status.color = Some(session_status_color(runtime));
-    status.animated_activity = matches!(
-        runtime,
-        RuntimeStatus::Running | RuntimeStatus::Idle | RuntimeStatus::Waiting { .. }
-    );
+    status.color = Some(aggregate_color(display).unwrap_or_else(|| session_status_color(runtime)));
+    status.activity = Some(display);
     status.note = Some(
         match runtime {
             RuntimeStatus::Idle => "Cached by Codex; release is attempted when moving.",
@@ -8184,17 +8386,13 @@ impl InfoModal {
         {
             info.stop_notes.push("Managed terminal attached".into());
         }
-        if let Some(reason) = view
-            .stop_rows
-            .get(key)
-            .and_then(|feedback| feedback.failure())
-        {
-            info.stop_notes.push(reason.to_owned());
-        }
-        info.refresh(browser);
+        info.refresh_with_stop(browser, &view.stop_rows);
         info
     }
     pub fn refresh(&mut self, browser: &Browser) {
+        self.refresh_with_stop(browser, &Default::default());
+    }
+    fn refresh_with_stop(&mut self, browser: &Browser, rows: &stop_rows::StopRows) {
         let current = session_details(browser, &self.session.key);
         let missing = current.is_none() && !browser.loading();
         if let Some(current) = current {
@@ -8206,6 +8404,15 @@ impl InfoModal {
                 0,
                 "Session no longer available in the current inventory.".into(),
             );
+        }
+        if let Some(feedback) = rows.get(&self.session.key) {
+            if let Some(reason) = feedback.failure() {
+                body.notices.push(reason.to_owned());
+                body.notices.push("d dismisses this result. Close Info and press Delete to retry with a fresh review.".into());
+            } else if feedback.in_progress() {
+                body.notices
+                    .push("s cancels the current Stop for all remaining sessions.".into());
+            }
         }
         body.notices.extend(self.stop_notes.iter().cloned());
         if let Some(warning) = &self.warning {
@@ -8333,7 +8540,7 @@ fn reconcile_subagent_selection(browser: &mut Browser, view: &mut View, folders:
         && let Some(key) = browser.selected.as_ref()
         && browser
             .saved_session(key)
-            .is_some_and(|session| session.parent_key().is_some())
+            .is_some_and(|session| session.display_parent_key().is_some())
     {
         let rows = view.session_rows(browser);
         let sessions = &rows.visible;
@@ -8455,6 +8662,16 @@ fn selected_session_details(
         .ok_or_else(|| "Select a session first.".into())
 }
 
+fn selected_or_retained_session(
+    browser: &Browser,
+    view: &View,
+) -> Result<crate::domain::SessionSummary, String> {
+    let key = panel_session_key(browser, view)?.ok_or("Select a session first.")?;
+    session_details(browser, &key)
+        .or_else(|| view.stop_rows.get(&key).map(|row| row.session.clone()))
+        .ok_or_else(|| "Select a session first.".into())
+}
+
 fn release_targets(
     browser: &Browser,
     view: &View,
@@ -8464,36 +8681,14 @@ fn release_targets(
     }
     if let Some(picker) = &view.open_sessions {
         let rows = activity::rows(browser, &view.stop_rows);
-        let row = rows
-            .get(picker.selection(&rows))
+        let row = picker
+            .target(&rows)
             .ok_or("Select an open session first.")?;
-        if view
-            .stop_rows
-            .get(&row.session.key)
-            .is_some_and(|feedback| feedback.stopped())
-        {
-            return Err("This session is already stopped.".into());
-        }
         return Ok(vec![stop_target(browser, row.session.clone())?.1]);
     }
-    let key = panel_session_key(browser, view)?;
-    let session = browser
-        .activity_sessions()
-        .0
-        .into_iter()
-        .find(|(session, _)| Some(&session.key) == key.as_ref())
-        .map(|(session, _)| session)
-        .ok_or_else(|| {
-            if view.context() == 1
-                && key.as_ref().is_some_and(|key| {
-                    browser.runtime_status(key) == crate::domain::RuntimeStatus::Unloaded
-                })
-            {
-                "This session is already stopped."
-            } else {
-                "Select an open session first."
-            }
-        })?;
+    // An unloaded parent can still have live descendants. Retained feedback
+    // supplies identity only. The worker always reviews current ownership.
+    let session = selected_or_retained_session(browser, view)?;
     let (_, target) = stop_target(browser, session)?;
     Ok(vec![target])
 }
@@ -8623,12 +8818,13 @@ enum FolderMoveResult {
     Applied(crate::folder_move::Outcome),
 }
 enum RelinkResult {
+    Standalone(crate::providers::codex_standalone::move_client::Review),
     ChooseDestination,
     DestinationError(String),
     Forked(Result<crate::domain::SessionSummary, String>),
     Terminals(Result<Vec<crate::providers::codex_terminals::Terminal>, crate::relocation::Failure>),
     Preview(Result<crate::family_relink::Plan, crate::relocation::Failure>),
-    FamilyApplied(Result<(), String>),
+    FamilyApplied(Result<crate::move_processes::Report, String>),
     Applied(crate::relocation::Outcome),
 }
 fn creation_sources(browser: &Browser) -> Vec<usize> {
@@ -8706,7 +8902,7 @@ fn preview_shortcut(browser: &Browser, view: &mut View, edit: bool) -> Action {
             let key = view
                 .open_sessions
                 .as_ref()
-                .and_then(|picker| picker.selected.clone())
+                .and_then(|picker| picker.focused_key().cloned())
                 .or_else(|| browser.selected.clone())?;
             Some((browser.session_folder(&key)?.to_owned(), Some(key)))
         })
@@ -9725,6 +9921,27 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
         return Action::Continue;
     }
     if let Some(info) = view.info.as_mut() {
+        let session = info.session.key.clone();
+        if key.kind == KeyEventKind::Press
+            && key.modifiers.is_empty()
+            && let Some(row) = view.stop_rows.get(&session)
+        {
+            match key.code {
+                KeyCode::Char('d') if row.failure().is_some() => {
+                    view.change_stop_rows(browser, |rows| {
+                        rows.dismiss_failure(&session);
+                    });
+                    view.info = None;
+                    return Action::CloseInformation;
+                }
+                KeyCode::Char('s') if row.in_progress() => {
+                    drop(view.single_stop.take());
+                    view.stop_rows.fail_pending("Stop cancelled.");
+                    return Action::Continue;
+                }
+                _ => {}
+            }
+        }
         match info.dialog.key(key) {
             crate::error_dialog::Event::Copy => return Action::CopyInformation,
             crate::error_dialog::Event::Close => {
@@ -9746,13 +9963,32 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
         && let Some(mut picker) = view.open_sessions.take()
     {
         let rows = activity::rows(browser, &view.stop_rows);
+        let keys = view.terminals.borrow().session_history();
+        picker.history.reconcile(&keys);
         let index = picker.selection(&rows);
-        let selected = rows.get(index);
+        let selected = picker.target(&rows);
         match key.code {
+            KeyCode::Tab | KeyCode::BackTab => {
+                if key.kind == KeyEventKind::Press {
+                    picker.history.toggle(&keys, view);
+                }
+            }
             KeyCode::Esc => return Action::Continue,
             KeyCode::Enter if key.kind == KeyEventKind::Press => {
                 if let Some(row) = selected {
+                    let history = picker.history.focused;
                     view.open_sessions = Some(picker);
+                    if history {
+                        let id = view.terminals.borrow().hosted_session_id(&row.session.key);
+                        return id.map_or(Action::Continue, |id| {
+                            session_navigation::open_conversation_terminal(
+                                browser,
+                                view,
+                                id,
+                                row.session.key.clone(),
+                            )
+                        });
+                    }
                     return open_conversation(browser, view, row.session.key.clone());
                 }
             }
@@ -9763,15 +9999,24 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
             }
             _ if stop_session_key(key) => {
                 if let Some(row) = selected {
-                    picker.selected = Some(row.session.key.clone());
+                    if !picker.history.focused {
+                        picker.selected = Some(row.session.key.clone());
+                    }
                     view.open_sessions = Some(picker);
                     return Action::OpenSessionRelease;
                 }
             }
             KeyCode::Char('i') if key.kind == KeyEventKind::Press && key.modifiers.is_empty() => {
                 if let Some(row) = selected {
-                    picker.selected = Some(row.session.key.clone());
+                    if !picker.history.focused {
+                        picker.selected = Some(row.session.key.clone());
+                    }
                     view.info = Some(InfoModal::for_view(browser, view, row.session.clone()));
+                }
+            }
+            _ if picker.history.focused => {
+                if key.modifiers.is_empty() {
+                    picker.history.navigate(&keys, key.code);
                 }
             }
             _ => {
@@ -9832,6 +10077,7 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
             && (key.code == KeyCode::Esc
                 || (view.relink_back && matches!(key.code, KeyCode::Enter | KeyCode::Char(' '))))
         {
+            modal.standalone = None;
             modal.family = None;
             modal.preview = None;
             modal.error = None;
@@ -9857,6 +10103,11 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
         }
         match key.code {
             KeyCode::Esc => view.relink = None,
+            KeyCode::Char('e') if key.kind != KeyEventKind::Repeat && modal.family.is_some() => {
+                if let Some(plan) = modal.family.as_mut() {
+                    plan.processes.toggle();
+                }
+            }
             KeyCode::Char('u') if modal.recovery => return Action::RecoverRelink,
             KeyCode::Enter | KeyCode::Char(' ')
                 if key.kind != KeyEventKind::Repeat
@@ -10289,6 +10540,27 @@ fn handle_area_key(browser: &mut Browser, view: &mut View, key: KeyEvent) -> Act
         return Action::Continue;
     }
     if stop_session_key(key) {
+        if view.chooser_open() && key.code == KeyCode::Delete {
+            // Projects selects folders. Require an explicit session selection
+            // in Activity before allowing any shutdown.
+            let selected = view.folder_rows(browser).iter().find_map(|row| match row {
+                FolderPaneRow::Conversation { key, group, .. } if group == &browser.folder => {
+                    Some(key.clone())
+                }
+                _ => None,
+            });
+            if selected.is_some() {
+                view.open_sessions = Some(OpenSessionPicker {
+                    selected,
+                    ..Default::default()
+                });
+                view.stop_notice =
+                    Some(("Select a session and press Delete to stop it.".into(), None));
+            } else {
+                view.stop_notice = Some(("No open sessions in the selected folder.".into(), None));
+            }
+            return Action::Continue;
+        }
         let command = if view.context() == 0 && view.folder_child(browser).is_none() {
             match key.code {
                 KeyCode::Delete => Command::DiscardWorktree,
@@ -10703,7 +10975,7 @@ fn execute_command(command: Command, browser: &mut Browser, view: &mut View) -> 
                 view.message = Some("Select a visible Git commit first.".into());
             }
         }
-        Command::Info => match selected_session_details(browser, view) {
+        Command::Info => match selected_or_retained_session(browser, view) {
             Ok(session) => view.info = Some(InfoModal::for_view(browser, view, session)),
             Err(reason) => view.message = Some(reason),
         },
@@ -11153,6 +11425,33 @@ pub async fn run_with_browser_settings(
         None;
     let launch_dir = std::env::current_dir()?;
     let relocation_state = coordination_state_dir(&browser).map(Path::to_path_buf);
+    if let Some(state) = &relocation_state {
+        use crate::providers::codex_release::retained;
+        let recovery = async {
+            if let Some(session) = retained::pending(state)? {
+                let target = codex_target(&browser, session)
+                    .ok_or("Restore requires the original Codex source.")?;
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(15),
+                    retained::recover(state, &target.source.binary, &target.source.config()),
+                )
+                .await
+                .map_err(|_| "Restoration timed out.")??;
+                view.message = Some("Verified saved history after an interrupted Stop.".into());
+            }
+            Ok::<(), String>(())
+        }
+        .await;
+        if let Err(error) = recovery {
+            view.error_dialog = Some(crate::error_dialog::ErrorDialog::information(
+                "Check interrupted Stop",
+                format!(
+                    "{} Check archived sessions in Codex and reopen Tracr to verify restoration.",
+                    safe_text(&error)
+                ),
+            ));
+        }
+    }
     let mut transcript_capture = relocation_state
         .as_deref()
         .map(crate::capture::Capture::new);
@@ -11189,7 +11488,7 @@ pub async fn run_with_browser_settings(
     let mut activity_watches = activity::RepositoryWatches::default();
     let mut terminal_git_watch = crate::git_watch::Monitor::default();
     let mut terminal_folder = None;
-    let mut history_folder = None;
+    let mut git_location = GitLocation::default();
     let mut candidates_dirty = true;
     let mut candidate_context = None;
     let mut discovery_deferred_since = None;
@@ -11209,7 +11508,7 @@ pub async fn run_with_browser_settings(
             }
             // A snapshot must never survive discovery, scope, or tree changes.
             view.folder_rows_snapshot = None;
-            if view.activity_animation.set_palette(input_reader.activity_palette()) { idle.wake(); }
+            if view.activity_animation.set_palette(input_reader.activity_palette().map(|mut p| { p.green = p.green.map(|_| [86, 206, 128]); p })) { idle.wake(); }
             let background = input_reader.terminal_background();
             if view.terminal_background != background {
                 view.terminal_background = background;
@@ -11252,6 +11551,9 @@ pub async fn run_with_browser_settings(
             }
             if view.session_preview.borrow_mut().tick(None, &browser) { idle.wake(); }
             let (terminal_changed, terminal_exits) = view.terminals.borrow_mut().poll();
+            if let Some(picker) = &mut view.open_sessions && picker.history.focused {
+                picker.history.reconcile(&view.terminals.borrow().session_history());
+            }
             let swap = view.terminals.get_mut().take_swap();
             let swapped = swap.is_some();
             if let Some(swap) = swap {
@@ -11333,17 +11635,15 @@ pub async fn run_with_browser_settings(
                 match outcome {
                     Ok(crate::session_release_ui::SingleOutcome::Stopped(keys)) => {
                         view.stop_rows.clear_progress();
-                        view.stop_rows.update((stop.session, StopStatus::Stopped));
+                        view.stop_rows.update((stop.session.clone(), StopStatus::Stopped));
                         discovery.refresh_after_stop(&mut browser, &keys);
                     }
                     Ok(crate::session_release_ui::SingleOutcome::Partial { released, still_loaded, detail }) => {
-                        view.stop_rows.clear_progress();
-                        let summary = if released.is_empty() && still_loaded == 1 {
-                            detail.clone()
-                        } else {
-                            format!("{} stopped, {still_loaded} still loaded. {detail}", released.len())
-                        };
-                        view.stop_rows.update((stop.session, StopStatus::Failed(summary)));
+                        // Never replace a verified parent with its child's failure.
+                        view.stop_rows.fail_pending(&safe_text(&detail));
+                        if still_loaded > 0 {
+                            view.stop_notice = Some((format!("{} stopped, {still_loaded} unresolved. Select a session and press i for details.", released.len()), None));
+                        }
                         if !released.is_empty() { discovery.refresh_after_stop(&mut browser, &released); }
                     }
                     Ok(crate::session_release_ui::SingleOutcome::Review(state, target, plan)) => {
@@ -11354,7 +11654,6 @@ pub async fn run_with_browser_settings(
                     Err(reason) => {
                         let reason = safe_text(&reason);
                         view.stop_rows.fail_pending(&reason);
-                        view.stop_rows.update((stop.session, StopStatus::Failed(reason)));
                         if !stop.released.is_empty() { discovery.refresh_after_stop(&mut browser, &stop.released); }
                     }
                 }
@@ -11435,6 +11734,9 @@ pub async fn run_with_browser_settings(
                         }
                     }
                 }
+            }
+            if view.sync_reviews(&mut browser) {
+                idle.wake();
             }
             let search_active = (view.editing || view.workspace_search_visible()) && browser.deep_search && !view.search_query.trim().is_empty();
             let search_folder = workspace_folder(&browser, &view);
@@ -11553,22 +11855,8 @@ pub async fn run_with_browser_settings(
                 track_startup_wait(&trace, &mut git_discovery_wait, "git_discovery_wait", git_discovery.pending());
             }
             let git_preview = trace.span("ui_git_preview_poll");
-            let selected_folder = view.workspace.active.as_ref().map(|workspace| workspace.selected_path.clone());
-            let context = selected_folder.as_deref().and_then(|path| git_context_at(&browser, path));
-            let pending_context = selected_folder.as_deref().is_some_and(|path| {
-                browser.ownership.get(path).is_none_or(|record| record.outcome.is_none() && record.previous.is_none())
-            });
             let target = view.workspace.active.as_ref().and_then(crate::workspace::Workspace::common_dir).map(Path::to_owned);
-            let checkout = match context { Some(crate::git_discovery::Outcome::Repository { root, .. }) => root.clone(), _ => None };
-            let root_selected = selected_folder != history_folder && checkout.is_some() && selected_folder == checkout;
-            if !pending_context {
-                if selected_folder != history_folder || view.folder_navigation.pending() {
-                    view.git_navigation_loading = target.is_some();
-                    view.git_navigation_error = false;
-                }
-                history_folder = selected_folder;
-                view.history.checkout(checkout, root_selected).await;
-            }
+            git_location.sync(&browser, &mut view, terminal_folder.as_deref()).await;
             let size = terminal.size()?;
             let area = Rect::new(0, 0, size.width, size.height);
             view.layout_mode.set(LayoutMode::for_size(size.width, size.height));
@@ -11789,7 +12077,7 @@ pub async fn run_with_browser_settings(
             if let Some(info)=view.commit_info.as_mut(){info.tick().await;}
             if let Some(changes) = view.working_changes_dialog.as_mut() { changes.tick(&browser).await; }
             if let Some(dialog)=view.error_dialog.as_mut(){dialog.tick().await;}
-            if let Some(info)=view.info.as_mut(){info.refresh(&browser);info.dialog.tick().await;}
+            if let Some(info)=view.info.as_mut(){info.refresh_with_stop(&browser, &view.stop_rows);info.dialog.tick().await;}
             if relink_task[view.task_area()].as_ref().is_some_and(|t|t.is_finished()) {
                 let task=relink_task[view.task_area()].take().expect("finished relocation");
                 while view.dialog_area == view.drawer_open && input_reader.poll(Duration::ZERO)?{let _=input_reader.read()?;}
@@ -11822,22 +12110,31 @@ pub async fn run_with_browser_settings(
                         show_relink_failure(&mut view,failure,false);
                     }
                     Ok(RelinkResult::DestinationError(error)) => {
-                        if let Some(modal) = view.relink.as_mut() { modal.busy = false; modal.error = Some(error); }
+                        if let Some(modal) = view.relink.as_mut() { modal.busy = false; modal.executing = false; modal.error = Some(error); }
                     }
                     Ok(RelinkResult::ChooseDestination) => {
                         if let Some(modal) = view.relink.as_mut() { modal.busy=false; }
                     }
+                    Ok(RelinkResult::Standalone(review)) => {
+                        if let Some(modal) = view.relink.as_mut() {
+                            modal.busy = false;
+                            modal.input = review.target().display().to_string();
+                            modal.standalone = Some(review);
+                            view.relink_back = true;
+                            view.relink_scroll = 0;
+                        }
+                    }
                     Ok(RelinkResult::Preview(result))=>match result {
-                        Ok(p)=>if let Some(modal)=view.relink.as_mut(){modal.busy=false;if p.selected_has_parent(){modal.picker=None;}modal.family=Some(p);view.relink_back=false;view.relink_scroll=0;},
+                        Ok(p)=>if let Some(modal)=view.relink.as_mut(){modal.busy=false;modal.executing=false;if p.selected_has_parent(){modal.picker=None;}modal.family=Some(p);view.relink_back=false;view.relink_scroll=0;},
                         Err(e)=>{
                             let recovering=view.relink.as_ref().is_some_and(|m|m.recovery);
                             show_relink_failure(&mut view,e,recovering);
                         },
                     },
                     Ok(RelinkResult::FamilyApplied(result)) => match result {
-                        Ok(()) => {
+                        Ok(processes) => {
                             if let Some(modal) = view.relink.take() {
-                                view.report_relinked(&modal.session.key, &modal.destination());
+                                view.report_relinked(&modal.session.key, &modal.destination(), processes);
                             }
                             browser.invalidate_git();
                             discovery.refresh(&mut browser);
@@ -11852,7 +12149,7 @@ pub async fn run_with_browser_settings(
                     Ok(RelinkResult::Applied(crate::relocation::Outcome::Verified(p)))=>{
                         view.terminal_recovery = None;
                         view.relink = None;
-                        view.report_relinked(&p.key, &p.target);
+                        view.report_relinked(&p.key, &p.target, Default::default());
                         browser.invalidate_git();
                         discovery.refresh(&mut browser);
                     },
@@ -12009,7 +12306,7 @@ pub async fn run_with_browser_settings(
             let _ = window_title.update(&browser, &view);
             let displayed = session_navigation::manager_display(&view);
             if host.borrow().online() {
-                if let Err(error) = platform_discovery.register_after_draw(view.terminals.get_mut(), displayed, view.drawer_open) {
+                if let Err(error) = platform_discovery.register_after_draw(view.terminals.get_mut(), displayed, view.drawer_open, &mut window_title) {
                     view.message = Some(error.to_string());
                     idle.wake();
                 }
@@ -12046,11 +12343,14 @@ pub async fn run_with_browser_settings(
                 .chain(view.stop_notice.as_ref().and_then(|(_, deadline)| *deadline).filter(|until| *until > std::time::Instant::now()))
                 .chain(platform_discovery.retry_deadline().filter(|_| host.borrow().online())).min();
             }
+            // Title animation also runs between draws, including when unfocused.
+            let _ = window_title.tick(std::time::Instant::now());
             let busy = view.workspace.resolving() || view.session_preview.borrow().active() || clipboard_copy.is_some() || !view.terminals.borrow().is_empty() || browser.loading() || git_discovery.pending() || view.history.loading() || pending.iter().any(Option::is_some) || relink_task.iter().any(Option::is_some) || folder_task.iter().any(Option::is_some)
                 || view.relink.is_some() || view.folder_move.is_some() || view.worktree_create.is_some() || view.discard.is_some() || view.single_stop.is_some() || view.session_release.is_some()
                 || view.error_dialog.as_ref().is_some_and(|dialog| dialog.copy_task.is_some())
                 || view.info.as_ref().is_some_and(|info| info.dialog.copy_task.is_some());
             let mut wait = Duration::from_millis(if busy { 40 } else { 250 });
+            if let Some(deadline) = window_title.deadline() { wait = wait.min(deadline.saturating_duration_since(std::time::Instant::now())); }
             if let Some(deadline) = idle.deadline { wait = wait.min(deadline.saturating_duration_since(std::time::Instant::now())); }
             if let Some(deadline) = view.folder_navigation.deadline { wait = wait.min(deadline.saturating_duration_since(std::time::Instant::now())); }
             if !git_discovery.pending() && !view.history.loading() {
@@ -12105,6 +12405,7 @@ pub async fn run_with_browser_settings(
                     }
                     if matches!(incoming, Event::Key(key)
                         if !matches!(key.code, KeyCode::Enter | KeyCode::Char(' ' | '?'))
+                            && !(view.open_sessions.is_some() && matches!(key.code, KeyCode::Tab | KeyCode::BackTab))
                             && !open_sessions_shortcut(&view, key))
                     {
                         if let Some(surface) = view.list_surface() { view.mouse_scroll.remove(surface); }
@@ -12484,7 +12785,7 @@ pub async fn run_with_browser_settings(
                                     }
                                 }));
                             }
-                            view.relink = Some(RelinkModal { session, input, picker: Some(picker), preview: None, family: None, recovery: false, busy: !fork, executing: false, error: None, fork });
+                            view.relink = Some(RelinkModal { standalone: None, session, input, picker: Some(picker), preview: None, family: None, recovery: false, busy: !fork, executing: false, error: None, fork });
                         }
                         Action::RecoverRelink => {
                             refresh_recovery(relocation_state.as_deref(), &mut view);
@@ -12496,7 +12797,7 @@ pub async fn run_with_browser_settings(
                                     let input=plan.destination().display().to_string();
                                     let state=state.clone();
                                     let Some((binary,source))=browser.specs.iter().find_map(|s|match s{crate::browser::SourceSpec::Codex{binary,source} if source.id==session.key.source_id=>Some((binary.clone(),source.clone())),_=>None}) else {view.message=Some("Relink source is no longer configured.".into());continue};
-                                    view.relink=Some(RelinkModal{session,input,picker:None,preview:None,family:None,recovery:true,busy:true,executing:false,error:None,fork:false});
+                                    view.relink=Some(RelinkModal{standalone:None,session,input,picker:None,preview:None,family:None,recovery:true,busy:true,executing:false,error:None,fork:false});
                                     relink_task[task_area]=Some(tokio::spawn(async move {
                                         RelinkResult::Preview(crate::family_relink::review_recovery(&binary,&source,&state,plan).await.map_err(Into::into))
                                     }));
@@ -12517,8 +12818,8 @@ pub async fn run_with_browser_settings(
                             match crate::relocation::pending(state){
                                 Ok(journals)=>if let Some(j)=journals.get(index){
                                     let p=j.preview.clone();
-                                    let session=crate::domain::SessionSummary{key:p.key.clone(),title:"Unfinished relocation".into(),cwd:Some(p.old.clone()),created_at:p.created_at,updated_at:0,archived:p.archived,can_accept_direct_input:None,source_kind:None,subagent:None,git:None};
-                                    view.relink=Some(RelinkModal{session,input:p.target.display().to_string(),picker:None,preview:Some(p),family:None,recovery:true,busy:false,executing:false,error:Some(format!("Recorded phase: {}. Enter attempts guarded completion. u cycles through {} unfinished operation(s).",j.phase,journals.len())),fork:false});
+                                    let session=crate::domain::SessionSummary{key:p.key.clone(),title:"Unfinished relocation".into(),cwd:Some(p.old.clone()),created_at:p.created_at,updated_at:0,archived:p.archived,can_accept_direct_input:None,source_kind:None,attached_to_thread_id:None,subagent:None,git:None};
+                                    view.relink=Some(RelinkModal{standalone:None,session,input:p.target.display().to_string(),picker:None,preview:Some(p),family:None,recovery:true,busy:false,executing:false,error:Some(format!("Recorded phase: {}. Enter attempts guarded completion. u cycles through {} unfinished operation(s).",j.phase,journals.len())),fork:false});
                                 }else{view.message=Some("No unfinished relocations.".into());},
                                 Err(e)=>view.message=Some(e),
                             }
@@ -12566,7 +12867,7 @@ pub async fn run_with_browser_settings(
                                 }
                                 continue;
                             }
-                            if action==Action::PreviewRelink {
+                            if action==Action::PreviewRelink || modal.standalone.is_some() {
                                 let Some(picker) = modal.picker.as_ref() else { continue };
                                 let Some(attempt) = picker.session_target(&modal.input) else {
                                     modal.error = Some("Choose a destination or enter a directory.".into()); continue;
@@ -12576,12 +12877,19 @@ pub async fn run_with_browser_settings(
                                     modal.error = Some("The original checkout is unavailable.".into()); continue;
                                 }
                                 let Some(state)=relocation_state.clone() else{continue};
+                                let approval = modal.standalone.take();
+                                modal.executing = approval.is_some();
                                 let session=modal.session.clone();modal.busy=true;modal.error=None;
                                 relink_task[task_area]=Some(tokio::spawn(async move {
                                     let target = match crate::path_picker::validate_session_target(&attempt, branch_origin.as_deref()).await {
                                         Ok(target) => target,
                                         Err(error) => return RelinkResult::DestinationError(error),
                                     };
+                                    match crate::family_relink::review_client(&binary, &source, &state, &session, &target, approval.as_ref()).await {
+                                        Ok(Some(review)) => return RelinkResult::Standalone(review),
+                                        Ok(None) => {}
+                                        Err(error) => return RelinkResult::Preview(Err(error.into())),
+                                    }
                                     let result = crate::family_relink::preview(&binary, &source, &state, &session, &target).await;
                                     match crate::path_picker::validate_session_target(&attempt, branch_origin.as_deref()).await {
                                         Ok(current) if current == target => {}
@@ -12601,7 +12909,11 @@ pub async fn run_with_browser_settings(
                                         if let Some(origin)=origin && let Err(error)=crate::worktrees::validate_branch(&origin,plan.destination()).await {
                                             return RelinkResult::FamilyApplied(Err(error));
                                         }
-                                        RelinkResult::FamilyApplied(crate::family_relink::execute(&binary,&source,&state,plan,recovery).await)
+                                        let processes=plan.processes.clone();
+                                        RelinkResult::FamilyApplied(match crate::family_relink::execute(&binary,&source,&state,plan,recovery).await {
+                                            Ok(()) => Ok(processes.finish(&source.home).await),
+                                            Err(error) => Err(error),
+                                        })
                                     }));
                                     continue;
                                 }
@@ -12890,6 +13202,7 @@ mod cleanup_tests {
         let browser = entry_fixture(1, 1);
         let view = View {
             relink: Some(RelinkModal {
+                standalone: None,
                 family: None,
                 session: browser.visible()[0].clone(),
                 input: "/new".into(),
@@ -13091,9 +13404,9 @@ mod cleanup_tests {
             [Span::raw(" "), Span::raw(" ")],
         )
         .to_string();
-        assert!(root.starts_with("     Idle · "));
+        assert!(root.starts_with("     ○ Idle · "));
         let wide = render(&browser, &row, 60);
-        assert!(wide.starts_with("   └─   Idle · "));
+        assert!(wide.starts_with("   └─   ○ Idle · "));
         assert!(wide.ends_with("⑂ fix/界    —"));
         assert_eq!(wide.width(), 60);
         let project = "界".repeat(30);
@@ -13132,9 +13445,9 @@ mod cleanup_tests {
         assert!(render(&browser, &row, 60).ends_with(" ⑂ very-long-bra…    —"));
 
         row.status = RuntimeStatus::Unknown;
-        assert!(render(&browser, &row, 42).starts_with("   └─   Open · "));
+        assert!(render(&browser, &row, 42).starts_with("   └─     Open · "));
         row.is_open = false;
-        assert!(render(&browser, &row, 42).starts_with("   └─   Status unknown · "));
+        assert!(render(&browser, &row, 42).starts_with("   └─     Status unknown · "));
     }
 
     #[tokio::test]
@@ -13897,6 +14210,53 @@ mod cleanup_tests {
     }
 
     #[tokio::test]
+    async fn git_panel_follows_the_active_worktree_only_on_entry() {
+        let (mut browser, mut view) = navigation_fixture(&["main", "feature"]).await;
+        view.workspace.active = Some(crate::workspace::Workspace::for_test(
+            "/project".into(),
+            Some("/project/.git".into()),
+        ));
+        let linked = "/elsewhere/worktree-1";
+        let terminal = "/elsewhere/worktree-1/src";
+        for (folder, root, common) in [
+            ("/project", "/project", "/project/.git"),
+            (terminal, linked, "/project/.git"),
+            ("/other", "/other", "/other/.git"),
+        ] {
+            browser.apply_ownership(
+                browser.git_generation,
+                folder.into(),
+                crate::git_discovery::Outcome::Repository {
+                    repository: crate::git::Directory {
+                        common_dir: common.into(),
+                        git_dir: Path::new(root).join(".git"),
+                    },
+                    root: Some(root.into()),
+                },
+            );
+        }
+        let terminal = Path::new(terminal);
+        let mut location = GitLocation::default();
+        location.sync(&browser, &mut view, Some(terminal)).await;
+        assert_eq!(location.folder.as_deref(), Some(terminal));
+        assert!(view.history.following);
+
+        view.history.following = false;
+        location.sync(&browser, &mut view, Some(terminal)).await;
+        assert!(!view.history.following);
+        view.toggle_drawer();
+        location.sync(&browser, &mut view, Some(terminal)).await;
+        view.toggle_drawer();
+        location.sync(&browser, &mut view, Some(terminal)).await;
+        assert!(view.history.following);
+
+        location
+            .sync(&browser, &mut view, Some(Path::new("/other")))
+            .await;
+        assert_eq!(location.folder.as_deref(), Some(Path::new("/project")));
+    }
+
+    #[tokio::test]
     async fn git_panel_waits_for_selected_folder_ownership() {
         use crate::git_discovery::{Outcome, Ownership};
         for (width, height) in [(180, 40), (80, 24), (80, 10)] {
@@ -14518,6 +14878,45 @@ mod cleanup_tests {
             key(KeyCode::Char('x')),
             KeyEvent::new(KeyCode::Char('u'), KeyModifiers::SHIFT),
         ];
+        let mut chooser = folder_view();
+        assert!(chooser.chooser_open());
+        assert_eq!(
+            handle_key(&mut browser, &mut chooser, delete),
+            Action::Continue
+        );
+        assert!(chooser.single_stop.is_none());
+        assert!(chooser.open_sessions.is_some());
+        assert_eq!(
+            handle_key(&mut browser, &mut chooser, delete),
+            Action::OpenSessionRelease
+        );
+
+        let mut projects = View {
+            focus: 0,
+            ..Default::default()
+        };
+        let rows = projects.folder_rows(&browser);
+        let row = rows
+            .iter()
+            .find(|row| matches!(row, FolderPaneRow::Conversation { key, .. } if key == &selected))
+            .unwrap();
+        projects.select_folder_row(&mut browser, row);
+        assert_eq!(
+            handle_key(&mut browser, &mut projects, delete),
+            Action::OpenSessionRelease
+        );
+        assert_eq!(
+            release_targets(&browser, &projects).unwrap()[0].session.key,
+            selected
+        );
+        projects.stop_rows.update((
+            browser.saved_session(&selected).unwrap(),
+            StopStatus::Failed("Unverified · Provider unavailable".into()),
+        ));
+        press(&mut browser, &mut projects, KeyCode::Char('i'));
+        assert_eq!(projects.info.as_ref().unwrap().session.key, selected);
+        press(&mut browser, &mut projects, KeyCode::Char('d'));
+        assert!(projects.stop_rows.is_empty());
         let mut git = View {
             history,
             git_focus: true,
@@ -15186,6 +15585,91 @@ mod cleanup_tests {
     }
 
     #[test]
+    fn remote_review_updates_only_its_owner_and_invalidates_cached_views() {
+        let mut browser = entry_fixture(2, 1);
+        let owner = browser.visible()[0].key.clone();
+        let other = browser.visible()[1].key.clone();
+        let mut view = folder_view();
+        let revision = browser.view_revision;
+        view.terminals
+            .get_mut()
+            .remote_reviews
+            .insert(owner.clone());
+        assert!(view.sync_reviews(&mut browser));
+        assert_ne!(browser.view_revision, revision);
+        assert!(
+            browser
+                .display_status(&owner, RuntimeStatus::Idle)
+                .reviewing
+        );
+        assert!(
+            !browser
+                .display_status(&other, RuntimeStatus::Idle)
+                .reviewing
+        );
+        assert!(!view.sync_reviews(&mut browser));
+        view.terminals.get_mut().remote_reviews.clear();
+        assert!(view.sync_reviews(&mut browser));
+        assert!(
+            !browser
+                .display_status(&owner, RuntimeStatus::Idle)
+                .reviewing
+        );
+    }
+
+    #[test]
+    fn reviewing_yields_to_blockers_then_reveals_the_unseen_result() {
+        use crate::activity_animation::{Indicator, REVIEWING};
+        let mut browser = entry_fixture(1, 1);
+        let key = browser.visible()[0].key.clone();
+        browser.reviewing.insert(key.clone());
+        browser.unseen_completions.insert(key.clone());
+        let view = folder_view();
+        for (runtime, rank) in [
+            (
+                RuntimeStatus::Waiting {
+                    approval: true,
+                    input: false,
+                },
+                0,
+            ),
+            (RuntimeStatus::Error, 1),
+            (RuntimeStatus::Running, 2),
+            (RuntimeStatus::Idle, 2),
+        ] {
+            let display = browser.display_status(&key, runtime);
+            assert_eq!(display.open_priority(), rank);
+            assert_eq!(display.reviewing, rank == 2);
+            if display.reviewing {
+                assert!(matches!(Indicator::from(display), Indicator::Static("▶ ")));
+                let span = git_session_status_span(&view, display);
+                assert_eq!(span.content, "▶ Reviewing");
+                assert_eq!(span.style.fg, Some(REVIEWING));
+            }
+        }
+        browser.reviewing.clear();
+        assert_eq!(
+            browser
+                .display_status(&key, RuntimeStatus::Idle)
+                .open_priority(),
+            3
+        );
+        assert_eq!(
+            browser
+                .display_status(&key, RuntimeStatus::Running)
+                .open_priority(),
+            4
+        );
+        browser.unseen_completions.clear();
+        assert_eq!(
+            browser
+                .display_status(&key, RuntimeStatus::Idle)
+                .open_priority(),
+            5
+        );
+    }
+
+    #[test]
     fn session_list_activity_keeps_its_pulse_phase_when_scrolled() {
         let mut browser = entry_fixture(10, 1);
         let sessions = browser.visible();
@@ -15286,6 +15770,18 @@ mod cleanup_tests {
                     .collect::<String>();
                 assert!(steady.contains("Folder changed"), "{steady}");
             }
+            if status == RuntimeStatus::Running && surface != 0 {
+                assert!(!animated.contains("Running"));
+                let green = cells
+                    .iter()
+                    .filter(|c| c.fg == crate::activity_animation::RUNNING)
+                    .map(|c| c.symbol())
+                    .collect::<String>();
+                if green.contains("⠋ Running") {
+                    assert!(deadline.is_some());
+                    return ("Running".into(), deadline);
+                }
+            }
             (animated, deadline)
         };
         let elapsed = match status {
@@ -15295,7 +15791,9 @@ mod cleanup_tests {
         };
         let label = status.label().unwrap();
         let label = if waiting {
-            label.replace(' ', "")
+            format!("?{}", label.replace(' ', ""))
+        } else if status == RuntimeStatus::Idle {
+            format!("○{label}")
         } else {
             label.to_owned()
         };
@@ -15397,7 +15895,16 @@ mod cleanup_tests {
             .map(|c| c.symbol())
             .collect::<String>();
         assert!(animated.contains("[feature]"), "{animated}");
-        assert!(animated.contains(status.compact_label()), "{animated}");
+        if status == RuntimeStatus::Running {
+            let steady = cells
+                .iter()
+                .filter(|c| c.fg == crate::activity_animation::RUNNING)
+                .map(|c| c.symbol())
+                .collect::<String>();
+            assert!(steady.contains("⠋ Running"), "{steady}");
+        } else {
+            assert!(animated.contains(status.compact_label()), "{animated}");
+        }
         assert!(!animated.contains("unattached"), "{animated}");
         let steady = cells
             .iter()
@@ -16436,15 +16943,15 @@ mod cleanup_tests {
             let title_start = line.find(&annotation.session.title).unwrap();
             let column = line[..title_start].width();
             let expected = match status {
-                crate::domain::RuntimeStatus::Idle => "Idle",
-                crate::domain::RuntimeStatus::Running => "Running",
-                crate::domain::RuntimeStatus::Error => "Error",
+                crate::domain::RuntimeStatus::Idle => "○ Idle",
+                crate::domain::RuntimeStatus::Running => "⠋ Running",
+                crate::domain::RuntimeStatus::Error => "! Error",
                 crate::domain::RuntimeStatus::Waiting {
                     approval: true,
                     input: true,
-                } => "Waiting",
-                crate::domain::RuntimeStatus::Waiting { approval: true, .. } => "Approval",
-                _ => "Input",
+                } => "? Waiting",
+                crate::domain::RuntimeStatus::Waiting { approval: true, .. } => "? Approval",
+                _ => "? Input",
             };
             assert!(line[..title_start].ends_with(&format!("└─   {expected} · ")));
             assert_eq!(&line[title_start..], "Implement login 界  feature");
@@ -16477,7 +16984,9 @@ mod cleanup_tests {
                     .iter()
                     .map(|c| c.symbol())
                     .collect();
-                let (_, after_title) = text.split_once("└─   Input · Implement login 界").unwrap();
+                let (_, after_title) = text
+                    .split_once("└─   ? Input · Implement login 界")
+                    .unwrap();
                 assert!(after_title.trim_start().starts_with("feature"));
             }
         }
@@ -16818,10 +17327,14 @@ mod cleanup_tests {
             (&orphan, "missing-parent"),
         ] {
             let mut session = browser.saved_session(child).unwrap();
-            session.subagent = Some(Subagent {
-                parent_id: Some(parent_id.into()),
-                ..Subagent::default()
-            });
+            if child == &grandchild {
+                session.attached_to_thread_id = Some(parent_id.into());
+            } else {
+                session.subagent = Some(Subagent {
+                    parent_id: Some(parent_id.into()),
+                    ..Subagent::default()
+                });
+            }
             session.updated_at += 10;
             browser.apply(crate::browser::Update::Page {
                 generation: browser.generation,
@@ -16926,9 +17439,9 @@ mod cleanup_tests {
             let mut presentation = view.git_sessions.borrow_mut();
             presentation.sync(&browser, &view.history);
             for (key, expected) in [
-                (&parent, "▾└─   Unloaded · Parent conversation [1]"),
-                (&child, "▾   └─   Finished · Square spec [1]"),
-                (&grandchild, "       └─   Idle · Nested"),
+                (&parent, "▾└─     Unloaded · Parent conversation [1]"),
+                (&child, "▾   └─   ✓ Finished · Square spec [1]"),
+                (&grandchild, "       └─   ○ Idle · Nested"),
             ] {
                 let (index, annotation) = presentation
                     .annotations
@@ -16950,7 +17463,7 @@ mod cleanup_tests {
                     let finished = line
                         .spans
                         .iter()
-                        .find(|span| span.content == "Finished")
+                        .find(|span| span.content == "✓ Finished")
                         .unwrap();
                     assert_eq!(finished.style.fg, Some(crate::activity_animation::LAVENDER));
                 }
@@ -17010,6 +17523,28 @@ mod cleanup_tests {
         assert_eq!(selection(&picker_view), Some(grandchild));
         press(&mut browser, &mut picker_view, KeyCode::Up);
         assert_eq!(selection(&picker_view), Some(child.clone()));
+        for key in ['j', 'k', 'l'] {
+            press(&mut browser, &mut picker_view, KeyCode::Char(key));
+            assert_eq!(selection(&picker_view), Some(child.clone()));
+        }
+        let entries = menu_entries(&browser, &picker_view);
+        for (label, shortcut) in [("Previous session", "Up"), ("Next session", "Down")] {
+            assert!(
+                entries
+                    .iter()
+                    .any(|entry| entry.label == label && entry.shortcut == shortcut)
+            );
+        }
+        picker_view.bindings = bindings::Bindings::from_config(
+            "config.toml".into(),
+            r#"[keybindings]
+"list.down" = ["j"]"#,
+        )
+        .unwrap();
+        press(&mut browser, &mut picker_view, KeyCode::Char('j'));
+        assert_ne!(selection(&picker_view), Some(child.clone()));
+        press(&mut browser, &mut picker_view, KeyCode::Up);
+        assert_eq!(selection(&picker_view), Some(child.clone()));
         press(&mut browser, &mut picker_view, KeyCode::Char('i'));
         assert_eq!(picker_view.info.as_ref().unwrap().session.key, child);
         press(&mut browser, &mut picker_view, KeyCode::Esc);
@@ -17034,9 +17569,17 @@ mod cleanup_tests {
             .iter()
             .position(|line| line.contains("Unloaded · Parent conversation"))
             .unwrap();
-        assert!(rendered[parent_y + 1].contains("├─   Idle · Other checkout"));
-        assert!(rendered[parent_y + 2].contains("└─   Finished · Square spec"));
-        assert!(rendered[parent_y + 3].contains("   └─   Idle · Nested"));
+        let status_column = |offset: usize, status: &str| {
+            let (prefix, _) = rendered[parent_y + offset].split_once(status).unwrap();
+            unicode_width::UnicodeWidthStr::width(prefix)
+        };
+        let root = status_column(0, "Unloaded");
+        assert_eq!(status_column(1, "Idle"), root + 4);
+        assert_eq!(status_column(2, "Finished"), root + 4);
+        assert_eq!(status_column(3, "Idle"), root + 8);
+        assert!(rendered[parent_y + 1].contains("├─   ○ Idle · Other checkout"));
+        assert!(rendered[parent_y + 2].contains("└─   ✓ Finished · Square spec"));
+        assert!(rendered[parent_y + 3].contains("   └─   ○ Idle · Nested"));
 
         let mut pointer = mouse::Router::default();
         pointer.publish(hits, &mut picker_view);
@@ -18928,7 +19471,11 @@ mod cleanup_tests {
         });
         browser.selected = Some(session.key.clone());
         for (status, label, color) in [
-            (RuntimeStatus::Running, "Running", Color::Green),
+            (
+                RuntimeStatus::Running,
+                "Running",
+                crate::activity_animation::RUNNING,
+            ),
             (RuntimeStatus::Idle, "Idle", Color::Rgb(255, 255, 170)),
             (
                 RuntimeStatus::Waiting {
@@ -19064,6 +19611,8 @@ mod folder_viewport_tests {
             depth: 2,
             count: 15,
             status_counts: FolderStatusCounts {
+                reviewing: 0,
+                finished: 0,
                 running: 1,
                 idle: 2,
                 waiting: 3,

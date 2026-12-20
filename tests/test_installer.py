@@ -15,7 +15,7 @@ VERSION = re.search(r'version=\$\{TRACR_VERSION:-v([0-9.]+)\}', INSTALLER)[1]
 
 
 class InstallerTests(unittest.TestCase):
-    def exercise(self, architecture='x86_64', system='Linux', scenario='success', custom=False):
+    def exercise(self, architecture='x86_64', system='Linux', scenario='success', custom=False, skill='default'):
         with tempfile.TemporaryDirectory(prefix='tracr-installer-') as temp:
             root = Path(temp)
             home = root/'home'; home.mkdir()
@@ -24,7 +24,14 @@ class InstallerTests(unittest.TestCase):
             destination = bin_dir/'tracr'
             destination.write_text('existing installation')
             downloads = root/'downloads'; downloads.mkdir()
-            binary = f'#!/bin/sh\nprintf "tracr {VERSION}\\n"\n'.encode()
+            binary = f'''#!/bin/sh
+case "$*" in
+    --version) echo "tracr {VERSION}" ;;
+    --help) [ "$TEST_SKILL" = old ] || echo '  skill  Manage bundled skill' ;;
+    'skill install') echo "$CODEX_HOME" > "$HOME/skill-call"; [ "$TEST_SKILL" != collision ] ;;
+    *) exit 1 ;;
+esac
+'''.encode()
             if scenario == 'wrong-version': binary = binary.replace(VERSION.encode(), b'9.0.0')
             assets = {'tracr-linux-x86_64':binary, 'tracr-linux-aarch64':binary,
                       'LICENSE':b'MIT notice', 'THIRD_PARTY_NOTICES.txt':b'Dependency notices'}
@@ -53,6 +60,10 @@ shutil.copyfile(pathlib.Path(os.environ['TEST_DOWNLOADS'])/url.rsplit('/',1)[1],
                    'PATH':str(mocks)+':/usr/bin:/bin', 'TMPDIR':str(tmp),
                    'TEST_ARCH':architecture, 'TEST_OS':system, 'TEST_DOWNLOADS':str(downloads),
                    'TEST_LOG':str(root/'requests'), 'TEST_SCENARIO':scenario}
+            env['CODEX_HOME'] = str(home/'codex home')
+            env['TEST_SKILL'] = skill
+            env.pop('TRACR_INSTALL_SKILL', None)
+            if skill == 'skip': env['TRACR_INSTALL_SKILL'] = '0'
             env.pop('TRACR_VERSION', None); env.pop('TRACR_INSTALL_DIR', None)
             if custom: env['TRACR_INSTALL_DIR'] = str(bin_dir)
             if scenario == 'bad-version': env['TRACR_VERSION'] = '../../main'
@@ -70,6 +81,10 @@ shutil.copyfile(pathlib.Path(os.environ['TEST_DOWNLOADS'])/url.rsplit('/',1)[1],
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(destination.read_text(), 'existing installation')
                 self.assertFalse((home/'data/tracr').exists())
+            if result.returncode == 0 and skill in ('default', 'collision'):
+                self.assertEqual((home/'skill-call').read_text().strip(), env['CODEX_HOME'])
+            else:
+                self.assertFalse((home/'skill-call').exists())
             self.assertEqual(list(tmp.iterdir()), [])
             self.assertEqual(list(bin_dir.glob('.tracr-install.*')), [])
             return result
@@ -79,6 +94,11 @@ shutil.copyfile(pathlib.Path(os.environ['TEST_DOWNLOADS'])/url.rsplit('/',1)[1],
             with self.subTest(architecture=architecture):
                 self.exercise(architecture=architecture, custom=True)
         self.exercise()
+
+    def test_optional_skill_and_older_binaries(self):
+        self.exercise(skill='skip')
+        self.exercise(skill='old')
+        self.assertIn('Skill installation failed', self.exercise(skill='collision').stderr)
 
     def test_unsupported_platforms(self):
         self.exercise(system='Darwin')

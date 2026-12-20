@@ -3,13 +3,13 @@
 set -eu
 
 main() {
-    version=${TRACR_VERSION:-v0.8.0}
+    version=${TRACR_VERSION:-v0.8.1}
     install_dir=${TRACR_INSTALL_DIR:-${HOME:?HOME must be set}/.local/bin}
     data_dir=${XDG_DATA_HOME:-${HOME:?HOME must be set}/.local/share}/tracr
     case "$install_dir" in /*) ;; *) fail 'TRACR_INSTALL_DIR must be an absolute path' ;; esac
     case "$data_dir" in /*) ;; *) fail 'XDG_DATA_HOME must be an absolute path' ;; esac
     printf '%s\n' "$version" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || fail 'TRACR_VERSION must look like v0.8.0'
-    [ "$#" -eq 0 ] || fail 'Use TRACR_VERSION and TRACR_INSTALL_DIR to configure installation; no arguments are accepted'
+    [ "$#" -eq 0 ] || fail 'Use TRACR_VERSION, TRACR_INSTALL_DIR and TRACR_INSTALL_SKILL to configure installation; no arguments are accepted'
     [ "$(uname -s)" = Linux ] || fail 'install.sh requires Linux; use the PowerShell command in the README on Windows'
     case "$(uname -m)" in
         x86_64|amd64) asset=tracr-linux-x86_64 ;;
@@ -50,6 +50,16 @@ main() {
     mv -f "$staged" "$install_dir/tracr"
     staged=''
     printf 'Installed %s to %s/tracr\n' "$actual_version" "$install_dir"
+    # Older pinned releases do not bundle the skill. Use the verified binary,
+    # even if another tracr is earlier on PATH.
+    if [ "${TRACR_INSTALL_SKILL:-1}" != 0 ]; then
+        if "$install_dir/tracr" --help | grep -Eq '^[[:space:]]+skill[[:space:]]'; then
+            "$install_dir/tracr" skill install ||
+                printf '%s\n' 'Tracr installed. Skill installation failed. Check tracr skill status.' >&2
+        else
+            printf '%s\n' 'This release does not bundle the Codex skill.'
+        fi
+    fi
     case ":$PATH:" in
         *":$install_dir:"*) printf 'Run: tracr .\n' ;;
         *) printf '%s\n' "Add $install_dir to your PATH, then run: tracr ." ;;

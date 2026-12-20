@@ -21,6 +21,7 @@ impl Session {
             title_thread: terminal.title_thread,
             observed_threads: terminal.observed_threads,
             conversation_revision: 0,
+            history_visit: None,
             tracks_title: terminal.tracks_title,
             switched_conversation: terminal.switched_conversation,
             folder: terminal.folder.path(),
@@ -208,6 +209,7 @@ impl Manager {
         folder: Option<host::OsPath>,
     ) -> io::Result<bool> {
         let display = host::ViewDisplay {
+            review: self.local_review.clone(),
             swap_epoch: self.swap_epoch,
             terminal,
             stop,
@@ -517,6 +519,9 @@ impl Manager {
     fn adopt_remote(&mut self, client: host::Shared, terminal: host::Terminal, spectating: bool) {
         self.last_poll = None;
         let id = terminal.id;
+        if !self.preview && !spectating && terminal.control.is_some() {
+            self.record_control(Some(id));
+        }
         let folder = terminal.folder.path();
         if let Some(existing) = self.sessions.iter_mut().find(|session| session.id == id) {
             existing
@@ -594,6 +599,7 @@ impl Manager {
         let reply = client.borrow_mut().call(request);
         let (terminals, display, exits, exit_cursor, swap, workspace) = match reply {
             Ok(Reply::Poll {
+                reviews,
                 terminals,
                 focus_elsewhere,
                 display,
@@ -602,6 +608,11 @@ impl Manager {
                 swap,
                 workspace,
             }) => {
+                let keys = reviews.into_iter().map(|review| review.key).collect();
+                if self.remote_reviews != keys {
+                    self.remote_reviews = keys;
+                    changed = true;
+                }
                 changed |= self.refresh_focus_elsewhere(focus_elsewhere, &terminals);
                 (terminals, display, exits, exit_cursor, swap, workspace)
             }
@@ -621,6 +632,8 @@ impl Manager {
             self.active = None;
             if let Some(terminal) = swap.incoming.clone() {
                 self.adopt_remote(client.clone(), terminal, false);
+            } else {
+                self.record_control(None);
             }
             self.incoming_swap = Some(swap);
             changed = true;
@@ -641,6 +654,15 @@ impl Manager {
                 Session::from_host(client.clone(), terminal)
             };
             self.sessions.push(session);
+        }
+        // Control can also be taken by another window without a local action.
+        if self.last_controlled == active
+            && self
+                .sessions
+                .iter()
+                .any(|s| Some(s.id) == active && !s.writable())
+        {
+            self.record_control(None);
         }
         changed |= !previous.is_empty();
         self.folder_views
@@ -706,7 +728,9 @@ impl Manager {
     fn clear_remote(&mut self) -> bool {
         self.last_destination_lookup = None;
         let changed = !self.sessions.is_empty();
+        self.last_controlled = None;
         self.focus_elsewhere.clear();
+        self.remote_reviews.clear();
         self.sessions.clear();
         self.active = None;
         self.folder_views.clear();

@@ -1,4 +1,6 @@
 //! Scriptable relocation. Live moves update the owning daemon, never acquire a second writer.
+pub mod recovery;
+
 use crate::{
     browser::{Browser, Discovery, SourceSpec},
     config::SourceConfig,
@@ -28,6 +30,42 @@ struct LiveJournal {
     transcript: Option<relocation::TranscriptRelink>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     verification_error: Option<String>,
+}
+
+impl LiveJournal {
+    async fn verify(
+        &self,
+        binary: &Path,
+        source: &SourceConfig,
+        session: &SessionSummary,
+    ) -> Result<(), String> {
+        if self.schema_version != 1 || self.phase != "updating" {
+            return Err("Unsupported unfinished live relocation journal.".into());
+        }
+        if self.key != session.key
+            || self
+                .created_at
+                .is_some_and(|created| created != session.created_at)
+        {
+            return Err("The live session identity changed.".into());
+        }
+        if let Some(error) = &self.verification_error {
+            return Err(error.clone());
+        }
+        if !saved_at_destination(binary, source, session, &self.destination, false).await? {
+            return Err("The attempted live update has not been verified at the destination. Inspect the journal and saved session before cleanup.".into());
+        }
+        Ok(())
+    }
+
+    async fn complete(mut self, state: &Path, path: &Path) -> Result<(), String> {
+        if let Some(transcript) = &self.transcript {
+            let lock = crate::capture::Store::new(state).lock(&self.key)?;
+            transcript.apply(&lock, &self.destination).await?;
+        }
+        self.phase = "complete".into();
+        relocation::persist(path, &self)
+    }
 }
 
 fn unfinished_live_moves(state: &Path) -> Result<Vec<(PathBuf, LiveJournal)>, String> {
@@ -82,7 +120,19 @@ pub struct Report {
     pub destination: PathBuf,
     pub journal: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub transcript_change: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub family_review: Option<String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub process_review: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_clients_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop_blockers_token: Option<String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub process_result: String,
     pub error: Option<String>,
     #[serde(skip)]
     review: Option<LiveReview>,
@@ -95,7 +145,13 @@ impl Report {
             session: None,
             destination,
             journal: None,
+            recovery: None,
             transcript_change: None,
+            family_review: None,
+            process_review: String::new(),
+            end_clients_token: None,
+            stop_blockers_token: None,
+            process_result: String::new(),
             error: Some(error),
             review: None,
         }
@@ -110,7 +166,10 @@ pub struct Request {
     pub target: PathBuf,
     pub from: Option<PathBuf>,
     pub live: bool,
+    pub family: bool,
     pub dry_run: bool,
+    pub end_clients: Option<String>,
+    pub stop_blockers: Option<String>,
 }
 
 pub async fn run(
@@ -129,6 +188,9 @@ pub async fn run(
         Ok(Ok(())) => report.error = None,
         Ok(Err(error)) => report.error = Some(error),
         Err(_) => report.error = Some("Move timed out. Inspect the reported journal and native session directory before retrying.".into()),
+    }
+    if report.error.is_some() {
+        report.recovery = recovery::hint(state);
     }
     report
 }
@@ -158,9 +220,8 @@ async fn select(
             .ok_or("Session discovery stopped")?;
         browser.apply(update);
     }
-    let diagnostics = browser.diagnostics();
-    let sessions: Vec<_> = browser
-        .all()
+    let (inventory, diagnostics) = browser.cli_inventory().await;
+    let sessions: Vec<_> = inventory
         .into_iter()
         .filter(|s| s.key.native_id == id)
         .collect();
@@ -196,46 +257,75 @@ async fn perform(
         .find(|s| s.id == session.key.source_id)
         .ok_or("Session source disappeared")?;
     let old = session.cwd.as_deref().ok_or("Session has no directory")?;
+    if request.stop_blockers.is_some() && (!request.family || request.dry_run || old == target) {
+        return Err("Blocker approval requires a pending family move.".into());
+    }
+    if request.family || session.attached_to_thread_id.is_some() {
+        return move_family(binary, source, state, request, report, &session).await;
+    }
+    let mut processes = crate::move_processes::Review::default();
+    let original = if old == target {
+        request.from.as_deref().unwrap_or(old)
+    } else {
+        old
+    };
+    processes.add(&session.key, session.created_at, original, &target);
+    processes.refresh(&source.home);
+    review_processes(request, report, &mut processes)?;
+    move_single(binary, source, state, request, report, session, target).await?;
+    if !request.dry_run {
+        report.process_result = processes.finish(&source.home).await.text;
+    }
+    Ok(())
+}
+
+fn review_processes(
+    request: &Request,
+    report: &mut Report,
+    review: &mut crate::move_processes::Review,
+) -> Result<(), String> {
+    let approval = review.approve(request.end_clients.as_deref());
+    report.process_review = review.cli_description();
+    if request.dry_run {
+        report.end_clients_token = review.token();
+    }
+    approval
+}
+
+async fn move_single(
+    binary: &Path,
+    source: &SourceConfig,
+    state: &Path,
+    request: &Request,
+    report: &mut Report,
+    session: SessionSummary,
+    target: PathBuf,
+) -> Result<(), String> {
+    let old = session.cwd.as_deref().ok_or("Session has no directory")?;
     let coordination = crate::folder_move::lock(state)?;
     let mut pending = unfinished_live_moves(state)?
         .into_iter()
         .filter(|(_, journal)| journal.key == session.key);
-    if let Some((path, mut journal)) = pending.next() {
+    if let Some((path, journal)) = pending.next() {
         report.journal = Some(path.clone());
         report.status = "unresolved".into();
         if pending.next().is_some() {
             return Err("Multiple unfinished live moves for this session. Inspect the live relocation journals.".into());
-        }
-        if journal.schema_version != 1 || journal.phase != "updating" {
-            return Err("Unsupported unfinished live relocation journal.".into());
         }
         if journal.destination != target
             || request
                 .from
                 .as_ref()
                 .is_some_and(|from| !same_path(from, &journal.old))
-            || journal
-                .created_at
-                .is_some_and(|created| created != session.created_at)
         {
             return Err(
                 "Retry the original live move with the journal's source and destination.".into(),
             );
         }
-        if let Some(error) = journal.verification_error {
-            return Err(error);
-        }
-        if !saved_at_destination(binary, source, &session, &target, false).await? {
-            return Err("The attempted live update has not been verified at the destination. Inspect the journal and saved session before cleanup.".into());
-        }
+        journal.verify(binary, source, &session).await?;
         report.transcript_change = journal.transcript.as_ref().map(|plan| plan.description());
         if !request.dry_run {
-            if let Some(transcript) = &journal.transcript {
-                let lock = crate::capture::Store::new(state).lock(&session.key)?;
-                transcript.apply(&lock, &target).await?;
-            }
-            journal.phase = "complete".into();
-            relocation::persist(&path, &journal)?;
+            journal.complete(state, &path).await?;
         }
         report.status = "already_at_destination".into();
         return Ok(());
@@ -313,6 +403,117 @@ async fn perform(
         .await
         .map_err(|e| e.to_string())?;
     finish_exclusive(binary, source, state, request, report, preview, false).await
+}
+
+async fn move_family(
+    binary: &Path,
+    source: &SourceConfig,
+    state: &Path,
+    request: &Request,
+    report: &mut Report,
+    session: &SessionSummary,
+) -> Result<(), String> {
+    use crate::family_relink;
+    let old = session.cwd.as_deref().ok_or("Missing session directory")?;
+    let target = &report.destination;
+    if request
+        .from
+        .as_ref()
+        .is_some_and(|from| !same_path(from, old))
+        && old != target
+    {
+        return Err("Session is no longer in --from; refusing to move it.".into());
+    }
+    if family_relink::pending(state)?.is_some() {
+        report.status = "unresolved".into();
+        report.journal = Some(family_relink::path(state));
+        return Err("Inspect the unfinished family relink with tracr recover list.".into());
+    }
+    if request.live && (session.archived || session.attached_to_thread_id.is_some()) {
+        return Err("--live requires an unarchived root session.".into());
+    }
+    if old == target {
+        let _guard = crate::folder_move::lock(state)?;
+        if request.live {
+            let mut client = OperationalClient::connect(binary, source.clone()).await?;
+            client.validate_server_home(&source.home)?;
+            if !client.is_loaded(&request.id).await? {
+                return Err("The shared daemon does not own this session.".into());
+            }
+        }
+        let current = crate::family_inventory::current(binary, source, &request.id).await?;
+        if current.key != session.key
+            || current.created_at != session.created_at
+            || current.cwd != session.cwd
+            || current.archived != session.archived
+            || current.attached_to_thread_id != session.attached_to_thread_id
+        {
+            return Err("Native session readback disagrees on the destination.".into());
+        }
+        if request.family {
+            let members =
+                crate::family_inventory::discover(binary, source, session, target).await?;
+            for member in members.iter().skip(1) {
+                if member.session.cwd.as_ref() != Some(&member.target)
+                    || (member.target != *target
+                        && request
+                            .from
+                            .as_ref()
+                            .is_some_and(|from| same_path(from, &member.target)))
+                {
+                    return Err(format!(
+                        "Child {} still needs relocation. Review it in the workspace.",
+                        member.session.key.native_id
+                    ));
+                }
+            }
+        }
+        let mut processes = crate::move_processes::Review::default();
+        if let Some(from) = &request.from {
+            processes.add(&session.key, session.created_at, from, target);
+            processes.refresh(&source.home);
+        }
+        review_processes(request, report, &mut processes)?;
+        report.status = "already_at_destination".into();
+        if !request.dry_run {
+            report.process_result = processes.finish(&source.home).await.text;
+        }
+        return Ok(());
+    }
+    if let Some(parent) = &session.attached_to_thread_id {
+        let owner = crate::family_inventory::current(binary, source, parent).await?;
+        if owner.cwd.as_deref() != Some(target) {
+            return Err(format!(
+                "Side chat belongs to {parent}. Move the parent with --family to this destination first."
+            ));
+        }
+    }
+    let mut plan = family_relink::preview(binary, source, state, session, target).await?;
+    report.family_review = Some(plan.session_review());
+    if plan.destination() != target {
+        return Err("The managed conversation must follow its parent’s directory.".into());
+    }
+    let token = plan.check_cli(
+        request.live,
+        request.family,
+        request.dry_run,
+        request.stop_blockers.as_deref(),
+    )?;
+    if request.dry_run {
+        report.stop_blockers_token = token;
+    }
+    review_processes(request, report, &mut plan.processes)?;
+    let processes = plan.processes.clone();
+    if request.dry_run {
+        report.status = "preview".into();
+        return Ok(());
+    }
+    report.status = "unresolved".into();
+    report.journal = Some(family_relink::path(state));
+    family_relink::execute(binary, source, state, plan, false).await?;
+    report.status = "moved".into();
+    report.process_result = processes.finish(&source.home).await.text;
+    Ok(())
 }
 
 async fn finish_exclusive(
@@ -584,6 +785,13 @@ pub(crate) enum RootMove {
 }
 
 impl RootMove {
+    pub(crate) fn reviewed_profile(&self) -> crate::relocation_profile::Profile {
+        match self {
+            Self::Live(r) => r.profile,
+            Self::Exclusive(r) => r.profile,
+        }
+    }
+
     pub(crate) fn description(&self) -> String {
         let (mode, profile, effect) = match self {
             Self::Live(review) => (
@@ -621,7 +829,10 @@ pub(crate) async fn review_root(
             target: target.into(),
             from: session.cwd.clone(),
             live: true,
+            family: false,
             dry_run: true,
+            end_clients: None,
+            stop_blockers: None,
         };
         let mut report = Report::failure(target.into(), String::new());
         live(
@@ -673,7 +884,7 @@ pub(crate) async fn move_root(
             {
                 return Ok(());
             }
-            relocation::execute_family_root(
+            relocation::execute_coordinated(
                 binary,
                 source,
                 state,
@@ -755,7 +966,10 @@ pub(crate) async fn move_root(
                 target: target.into(),
                 from: session.cwd.clone(),
                 live: true,
+                family: false,
                 dry_run: false,
+                end_clients: None,
+                stop_blockers: None,
             };
             let mut report = Report::failure(target.into(), String::new());
             live(

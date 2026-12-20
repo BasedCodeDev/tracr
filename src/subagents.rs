@@ -57,7 +57,10 @@ fn layout_with<'a, T>(
     related_roots: impl Fn(Option<&Path>, Option<&Path>) -> bool,
 ) -> Vec<Row> {
     let items: Vec<_> = items.iter().map(describe).collect();
-    if !items.iter().any(|(session, _)| session.subagent.is_some()) {
+    if !items
+        .iter()
+        .any(|(session, _)| session.subagent.is_some() || session.attached_to_thread_id.is_some())
+    {
         return (0..items.len())
             .map(|index| Row {
                 index,
@@ -74,7 +77,7 @@ fn layout_with<'a, T>(
         .iter()
         .enumerate()
         .map(|(i, (session, root))| {
-            let parent = *indices.get(&session.parent_key()?)?;
+            let parent = *indices.get(&session.display_parent_key()?)?;
             (parent != i && related_roots(*root, items[parent].1)).then_some(parent)
         })
         .collect();
@@ -126,6 +129,15 @@ fn layout_with<'a, T>(
 }
 
 pub(crate) fn tree_prefixes(depths: &[usize]) -> Vec<String> {
+    tree_prefixes_with_padding(depths, "")
+}
+
+pub(crate) fn activity_tree_prefixes(depths: &[usize]) -> Vec<String> {
+    // Allow four cells per level, matching the Sessions list.
+    tree_prefixes_with_padding(depths, " ")
+}
+
+fn tree_prefixes_with_padding(depths: &[usize], padding: &str) -> Vec<String> {
     let mut later_sibling = vec![false; depths.len()];
     let mut sibling_depths = Vec::new();
     for (index, &depth) in depths.iter().enumerate().rev() {
@@ -150,8 +162,10 @@ pub(crate) fn tree_prefixes(depths: &[usize]) -> Vec<String> {
             let mut prefix = String::new();
             if depth > 0 {
                 for &continues in ancestors.iter().take(depth.min(20)).skip(1) {
+                    prefix.push_str(padding);
                     prefix.push_str(if continues { "│  " } else { "   " });
                 }
+                prefix.push_str(padding);
                 prefix.push_str(if later_sibling[index] {
                     "├─ "
                 } else {

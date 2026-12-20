@@ -119,6 +119,9 @@ impl LiveClient {
         let id = self.sequence;
         self.send(json!({"id":id,"method":method,"params":params}))
             .await?;
+        self.response(id, method).await
+    }
+    async fn response(&mut self, id: u64, method: &str) -> Result<Value, String> {
         while let Some(frame) = self.socket.next().await {
             let frame = frame.map_err(|e| e.to_string())?;
             match frame {
@@ -274,6 +277,27 @@ impl OperationalClient {
         .await
         .map_err(|_| "release connection timed out".to_owned())?
         .map(Self)
+    }
+    /// Send the approved operation here. Once sent, cancellation must not
+    /// prevent restoration. The bounded continuation can only unarchive,
+    /// never start another termination or repeat either request.
+    pub(crate) async fn archive_and_restore(mut self, thread: &str) -> Result<Value, String> {
+        self.0.sequence += 1;
+        let id = self.0.sequence;
+        let params = json!({"threadId":thread});
+        self.0
+            .send(json!({"id":id, "method":"thread/archive", "params":params}))
+            .await?;
+        tokio::spawn(async move {
+            timeout(Duration::from_secs(15), async {
+                self.0.response(id, "thread/archive").await?;
+                self.call("thread/unarchive", params).await
+            })
+            .await
+            .map_err(|_| "Archive restoration timed out".to_owned())?
+        })
+        .await
+        .map_err(|error| error.to_string())?
     }
     pub(crate) async fn is_loaded(&mut self, id: &str) -> Result<bool, String> {
         timeout(Duration::from_secs(20), self.0.read_loaded_ids())

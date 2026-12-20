@@ -12,6 +12,14 @@ The tool that runs a coding agent’s conversation and actions. Codex is the fir
 
 A session is a coding-agent conversation that Tracr identifies by its provider, source, and provider-native ID. It remains the same session when closed and resumed, opened in another window, or moved to another worktree.
 
+## Session history
+
+The current session in this Tracr view, followed by the other still-open sessions it controlled during this run, listed once each with the most recent first. Switching focus to another view or spectating a session leaves this history unchanged.
+
+## Stopped
+
+A session is stopped when its runtime has ended, its turns and commands have ended, and its terminal attachments and conversation writer have been released. Its saved history remains available to resume.
+
 ## Agent project
 
 An initialized project identified by a valid `.aiproj/project` marker. Git identifies the workspace independently of setup, and outside Git the nearest marked directory supplies the project root.
@@ -47,3 +55,7 @@ The Tracr view that holds input control for a session and displays it, including
 ## Finished
 
 The attention status of a session whose observed run ended while its terminal was hidden or unfocused. Viewing the terminal acknowledges completion across Tracr windows. The underlying session is idle.
+
+## Reviewing
+
+The display status of the session that launched a running checkout preview while its review is open. Waiting and Error temporarily take priority. Escape dismisses Reviewing while the preview continues running.

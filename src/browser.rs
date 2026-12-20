@@ -265,6 +265,28 @@ impl SourceState {
             .or_else(|| self.standalone.get(key)?.1.as_ref())
     }
 
+    fn display_summary(&self, session: &SessionSummary) -> SessionSummary {
+        let mut row = session.clone();
+        if let Some(title) = self.live_titles.get(&row.key) {
+            row.title.clone_from(title);
+        }
+        // The saved overview can lack the attachment returned by thread/read.
+        if row.attached_to_thread_id.is_none() {
+            row.attached_to_thread_id = self
+                .live_sessions
+                .get(&row.key)
+                .into_iter()
+                .chain(self.unsaved_live_sessions.get(&row.key))
+                .chain(
+                    self.standalone
+                        .get(&row.key)
+                        .and_then(|(_, summary)| summary.as_ref()),
+                )
+                .find_map(|live| live.attached_to_thread_id.clone());
+        }
+        row
+    }
+
     pub(crate) fn contains(&self, key: &SessionKey) -> bool {
         self.summary(key).is_some()
     }
@@ -314,6 +336,8 @@ pub struct FolderRow {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FolderStatusCounts {
+    pub reviewing: usize,
+    pub finished: usize,
     pub running: usize,
     pub idle: usize,
     pub waiting: usize,
@@ -323,8 +347,10 @@ pub struct FolderStatusCounts {
 }
 
 impl FolderStatusCounts {
-    fn record(&mut self, status: RuntimeStatus) {
-        let count = match status {
+    fn record(&mut self, status: crate::domain::DisplayStatus) {
+        let count = match status.runtime {
+            _ if status.reviewing => &mut self.reviewing,
+            _ if status.finished => &mut self.finished,
             RuntimeStatus::Running => &mut self.running,
             RuntimeStatus::Idle => &mut self.idle,
             RuntimeStatus::Waiting { .. } => &mut self.waiting,
@@ -336,6 +362,8 @@ impl FolderStatusCounts {
     }
 
     fn add(&mut self, other: &Self) {
+        self.reviewing += other.reviewing;
+        self.finished += other.finished;
         self.running += other.running;
         self.idle += other.idle;
         self.waiting += other.waiting;
@@ -345,7 +373,14 @@ impl FolderStatusCounts {
     }
 
     fn total(&self) -> usize {
-        self.running + self.idle + self.waiting + self.unloaded + self.unknown + self.error
+        self.finished
+            + self.reviewing
+            + self.running
+            + self.idle
+            + self.waiting
+            + self.unloaded
+            + self.unknown
+            + self.error
     }
 }
 #[derive(Serialize)]
@@ -422,6 +457,7 @@ impl FolderParents {
 }
 
 pub struct Browser {
+    pub(crate) reviewing: BTreeSet<SessionKey>,
     pub(crate) unseen_completions: BTreeSet<SessionKey>,
     pub(crate) input_times: BTreeMap<SessionKey, i64>,
     cache: Option<RefCell<BrowserCache>>,
@@ -474,6 +510,7 @@ impl Browser {
     pub fn new(specs: Vec<SourceSpec>) -> Self {
         Self {
             cache: None,
+            reviewing: BTreeSet::new(),
             unseen_completions: BTreeSet::new(),
             input_times: BTreeMap::new(),
             view_revision: 0,
@@ -853,7 +890,7 @@ impl Browser {
         while let Some((child, _)) = rows.get(cursor) {
             cursor += 1;
             let Some(parent) = child
-                .parent_key()
+                .display_parent_key()
                 .filter(|key| !seen.contains(key))
                 .and_then(|key| self.saved_session(&key))
             else {
@@ -878,7 +915,7 @@ impl Browser {
                 .cloned()
         }) {
             let Some(parent) = session
-                .parent_key()
+                .display_parent_key()
                 .filter(|parent| seen.insert(parent.clone()))
             else {
                 break;
@@ -1075,6 +1112,56 @@ impl Browser {
     pub fn loading(&self) -> bool {
         self.sources.iter().any(|s| s.loading)
     }
+    /// Complete CLI discovery without extending the interactive startup path.
+    pub async fn cli_inventory(&self) -> (Vec<SessionSummary>, Vec<SourceDiagnostic>) {
+        let mut diagnostics = self.diagnostics();
+        let mut sessions = self.visible();
+        let mut positions: BTreeMap<_, _> = sessions
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.key.clone(), i))
+            .collect();
+        for (spec, diagnostic) in self.specs.iter().zip(&mut diagnostics) {
+            let SourceSpec::Codex { binary, source } = spec else {
+                continue;
+            };
+            if !diagnostic.complete {
+                continue;
+            }
+            match crate::providers::codex_inventory::side_chats(binary, source).await {
+                Ok(chats) => {
+                    for chat in chats {
+                        if let Some(&index) = positions.get(&chat.key) {
+                            let row = &mut sessions[index];
+                            if row.created_at != chat.created_at
+                                || row.cwd != chat.cwd
+                                || row.archived != chat.archived
+                                || (row.attached_to_thread_id.is_some()
+                                    && row.attached_to_thread_id != chat.attached_to_thread_id)
+                            {
+                                diagnostic.complete = false;
+                                diagnostic.error = Some(format!(
+                                    "Conflicting side chat records for {}",
+                                    chat.key.native_id
+                                ));
+                                break;
+                            }
+                            row.attached_to_thread_id = chat.attached_to_thread_id;
+                        } else if self.include_archived || !chat.archived {
+                            positions.insert(chat.key.clone(), sessions.len());
+                            sessions.push(chat);
+                        }
+                    }
+                }
+                Err(e) => {
+                    diagnostic.complete = false;
+                    diagnostic.error = Some(format!("Side chat inventory: {e}"));
+                }
+            }
+        }
+        (sessions, diagnostics)
+    }
+
     pub fn diagnostics(&self) -> Vec<SourceDiagnostic> {
         self.sources
             .iter()
@@ -1104,9 +1191,17 @@ impl Browser {
         key: &SessionKey,
         runtime: RuntimeStatus,
     ) -> crate::domain::DisplayStatus {
+        let reviewing = self.reviewing.contains(key)
+            && !matches!(
+                runtime,
+                RuntimeStatus::Waiting { .. } | RuntimeStatus::Error
+            );
         crate::domain::DisplayStatus {
             runtime,
-            finished: runtime == RuntimeStatus::Idle && self.unseen_completions.contains(key),
+            reviewing,
+            finished: !reviewing
+                && runtime == RuntimeStatus::Idle
+                && self.unseen_completions.contains(key),
         }
     }
 
@@ -1147,13 +1242,10 @@ impl Browser {
     }
 
     pub(crate) fn saved_session(&self, key: &SessionKey) -> Option<SessionSummary> {
-        self.sources.iter().rev().find_map(|source| {
-            let mut session = source.summary(key)?.clone();
-            if let Some(title) = source.live_titles.get(key) {
-                session.title.clone_from(title);
-            }
-            Some(session)
-        })
+        self.sources
+            .iter()
+            .rev()
+            .find_map(|source| Some(source.display_summary(source.summary(key)?)))
     }
 
     pub(crate) fn set_hosted_sessions(
@@ -1172,6 +1264,7 @@ impl Browser {
         let keys: BTreeSet<_> = self
             .hosted_sessions
             .keys()
+            .chain(self.reviewing.iter())
             .chain(self.sources.iter().flat_map(|source| {
                 source
                     .live
@@ -1194,6 +1287,7 @@ impl Browser {
                             .filter(|status| *status != RuntimeStatus::Unloaded))
                         .or_else(|| {
                             (hosted.is_some()
+                                || self.reviewing.contains(key)
                                 || (status == RuntimeStatus::Unknown
                                     && self.is_unsaved_live_session(key)))
                             .then_some(RuntimeStatus::Unknown)
@@ -1217,6 +1311,7 @@ impl Browser {
                             archived: false,
                             can_accept_direct_input: None,
                             source_kind: None,
+                            attached_to_thread_id: None,
                             subagent: None,
                             git: None,
                         })
@@ -1233,9 +1328,9 @@ impl Browser {
             })
             .collect();
         rows.sort_by(|(a, a_status), (b, b_status)| {
-            a_status
+            self.display_status(&a.key, *a_status)
                 .open_priority()
-                .cmp(&b_status.open_priority())
+                .cmp(&self.display_status(&b.key, *b_status).open_priority())
                 .then(b.created_at.cmp(&a.created_at))
                 .then(a.key.cmp(&b.key))
         });
@@ -1293,11 +1388,7 @@ impl Browser {
                 .chain(source.committed.values())
                 .chain(source.staging.values())
             {
-                let mut session = session.clone();
-                if let Some(title) = source.live_titles.get(&session.key) {
-                    session.title.clone_from(title);
-                }
-                records.insert(session.key.clone(), session);
+                records.insert(session.key.clone(), source.display_summary(session));
             }
         }
         records.into_values().collect()
@@ -1769,7 +1860,7 @@ impl Browser {
         let mut unlinked = FolderStatusCounts::default();
         let mut unknown = FolderStatusCounts::default();
         for session in sessions() {
-            let status = self.runtime_status(&session.key);
+            let status = self.display_status(&session.key, self.runtime_status(&session.key));
             if self.matches_folder(session, &FolderFilter::Unlinked) {
                 unlinked.record(status);
             }

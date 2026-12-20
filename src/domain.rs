@@ -42,6 +42,8 @@ pub struct SessionSummary {
     pub can_accept_direct_input: Option<bool>,
     pub source_kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attached_to_thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subagent: Option<Subagent>,
     pub git: Option<GitMetadata>,
 }
@@ -60,6 +62,17 @@ impl SessionSummary {
             && self.title != "Untitled session"
             && !self.title.chars().eq(self.key.native_id.chars().take(12)))
         .then_some(self.title.as_str())
+    }
+
+    // Side chats share the display tree but have different lifecycle rules from agents.
+    pub(crate) fn display_parent_key(&self) -> Option<SessionKey> {
+        match &self.attached_to_thread_id {
+            Some(id) => Some(SessionKey {
+                native_id: id.clone(),
+                ..self.key.clone()
+            }),
+            None => self.parent_key(),
+        }
     }
 
     pub(crate) fn parent_key(&self) -> Option<SessionKey> {
@@ -192,33 +205,38 @@ pub enum RuntimeStatus {
     },
     Error,
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DisplayStatus {
     pub runtime: RuntimeStatus,
     pub finished: bool,
+    pub reviewing: bool,
 }
 
 impl DisplayStatus {
     pub fn label(self) -> Option<&'static str> {
-        if self.finished {
+        if self.reviewing {
+            Some("Reviewing")
+        } else if self.finished {
             Some("Finished")
         } else {
             self.runtime.label()
         }
     }
+
+    pub(crate) fn open_priority(self) -> u8 {
+        match self.runtime {
+            RuntimeStatus::Waiting { .. } => 0,
+            RuntimeStatus::Error => 1,
+            _ if self.reviewing => 2,
+            _ if self.finished => 3,
+            RuntimeStatus::Running => 4,
+            RuntimeStatus::Idle => 5,
+            _ => 6,
+        }
+    }
 }
 
 impl RuntimeStatus {
-    pub(crate) fn open_priority(self) -> u8 {
-        match self {
-            Self::Waiting { .. } => 0,
-            Self::Error => 1,
-            Self::Running => 2,
-            Self::Idle => 3,
-            _ => 4,
-        }
-    }
-
     pub(crate) fn compact_label(self) -> &'static str {
         match self {
             Self::Waiting {

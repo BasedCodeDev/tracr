@@ -169,6 +169,7 @@ pub(crate) struct Session {
     title_thread: Option<titles::Thread>,
     observed_threads: Vec<titles::Thread>,
     conversation_revision: u64,
+    history_visit: Option<(u64, Option<SessionKey>)>,
     tracks_title: bool,
     switched_conversation: bool,
     pub(crate) folder: std::path::PathBuf,
@@ -439,6 +440,8 @@ pub struct Manager {
     folder_views: std::collections::BTreeMap<std::path::PathBuf, u64>,
     next_id: u64,
     pub active: Option<u64>,
+    last_controlled: Option<u64>,
+    history_sequence: u64,
     pub area: Rect,
     pub visible: bool,
     pub copy_request: Option<String>,
@@ -446,6 +449,9 @@ pub struct Manager {
     remote: Option<host::Shared>,
     known: std::collections::BTreeSet<u64>,
     focus_elsewhere: std::collections::BTreeSet<u64>,
+    pub(crate) remote_reviews: std::collections::BTreeSet<SessionKey>,
+    pub(crate) review_registry: host::ReviewRegistry,
+    pub(crate) local_review: Option<host::ActiveReview>,
     preview: bool,
     last_poll: Option<Instant>,
     last_destination_lookup: Option<Instant>,
@@ -538,6 +544,55 @@ impl Manager {
                 .or_else(|| session.resume_key().filter(|key| thread.matches_key(key))),
             None => session.resume_key(),
         }
+    }
+
+    // The displayed terminal can be a preview or spectator. Only a successful
+    // change of control commits a visit. Storing it on the view's own Session
+    // makes it expire automatically when the terminal leaves the catalog.
+    fn record_control(&mut self, next: Option<u64>) {
+        if next == self.last_controlled {
+            return;
+        }
+        if let Some(previous) = self.last_controlled
+            && let Some(index) = self.sessions.iter().position(|s| s.id == previous)
+        {
+            self.history_sequence += 1;
+            let key = self.conversation_key(&self.sessions[index]).cloned();
+            self.sessions[index].history_visit = Some((self.history_sequence, key));
+        }
+        self.last_controlled = next;
+    }
+
+    pub(crate) fn session_history(&self) -> Vec<SessionKey> {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut current = None;
+        let mut visits = Vec::new();
+        for session in &self.sessions {
+            if session.ownership != Ownership::Owned || session.is_closing() {
+                continue;
+            }
+            let Some(key) = self.conversation_key(session) else {
+                continue;
+            };
+            if Some(session.id) == self.last_controlled {
+                seen.insert(key);
+                if self.terminal_location(session.id) == SessionLocation::Here {
+                    current = Some(key);
+                }
+            } else if let Some((order, previous)) = &session.history_visit
+                // A new conversation may only acquire its identity after the
+                // switch. Never substitute a different known conversation.
+                && previous.as_ref().is_none_or(|saved| saved == key)
+            {
+                visits.push((*order, key));
+            }
+        }
+        visits.sort_unstable_by_key(|(order, _)| std::cmp::Reverse(*order));
+        let previous = visits
+            .into_iter()
+            .map(|(_, key)| key)
+            .filter(|key| seen.insert(*key));
+        current.into_iter().chain(previous).cloned().collect()
     }
 
     pub(crate) fn hosted_sessions(
@@ -639,17 +694,37 @@ impl Manager {
         browser: &crate::browser::Browser,
         animation: &crate::activity_animation::ActivityAnimation,
     ) -> Span<'static> {
-        let runtime = self.conversation_status(session, browser);
-        let mut span = session.status_span(runtime);
-        if !session.is_closing()
-            && self
-                .context_key(session, browser)
-                .is_some_and(|key| browser.display_status(key, runtime).finished)
-        {
+        let status = self.conversation_display_status(session, browser);
+        let mut span = session.status_span(status.runtime);
+        if status.reviewing && !session.is_closing() {
+            span.content = "Reviewing".into();
+            span.style.fg = Some(crate::activity_animation::REVIEWING);
+        } else if status.finished {
             span.content = "Finished".into();
             span.style.fg = Some(animation.finished_color());
         }
+        span.content = animation.status_label(status, &span.content).into();
         span
+    }
+
+    pub(crate) fn conversation_display_status(
+        &self,
+        session: &Session,
+        browser: &Browser,
+    ) -> crate::domain::DisplayStatus {
+        let runtime = if session.is_closing() {
+            RuntimeStatus::Unknown
+        } else {
+            self.conversation_status(session, browser)
+        };
+        self.context_key(session, browser).map_or(
+            crate::domain::DisplayStatus {
+                runtime,
+                finished: false,
+                reviewing: false,
+            },
+            |key| browser.display_status(key, runtime),
+        )
     }
 
     pub(crate) fn conversation_status(
@@ -712,6 +787,7 @@ impl Manager {
 
     /// Return the displayed folder to its session list without stopping its process.
     pub fn background(&mut self) {
+        self.record_control(None);
         if let Some(folder) = self.active_folder() {
             self.folder_views.remove(&folder);
         }
@@ -882,6 +958,7 @@ impl Manager {
         owned
             .folder_views
             .insert(session.folder.clone(), session.id);
+        owned.record_control(Some(session.id));
         owned.active = Some(session.id);
         owned.sessions.push(session);
         self.active = None;
@@ -923,6 +1000,7 @@ impl Manager {
             self.last_poll = None;
             self.folder_views.insert(s.folder.clone(), id);
             self.active = Some(id);
+            self.record_control(Some(id));
             Ok(true)
         } else {
             Ok(false)
@@ -948,7 +1026,9 @@ impl Manager {
                 .launch_remote(command, key, title, false)
                 .map_err(Into::into);
         }
-        self.launch_local(command, key, title, false)
+        self.launch_local(command, key, title, false)?;
+        self.record_control(self.active);
+        Ok(())
     }
 
     fn launch_local(
@@ -1118,6 +1198,7 @@ impl Manager {
             title_thread: None,
             observed_threads: Vec::new(),
             conversation_revision: 0,
+            history_visit: None,
             tracks_title: title_source.is_some(),
             switched_conversation: false,
             folder: command.cwd.clone(),
@@ -2272,7 +2353,7 @@ os.read(0, 1)
                 manager
                     .display_status(other, browser, &Default::default())
                     .content,
-                "open"
+                "  open"
             );
         };
         wait(&mut manager, |manager| {
@@ -2281,7 +2362,7 @@ os.read(0, 1)
         });
         manager.tick_titles(&browser).await;
         assert!(manager.owns(&original));
-        assert_row(&manager, &browser, "Original live title", "working");
+        assert_row(&manager, &browser, "Original live title", "⠋ working");
 
         manager.sessions[0]
             .pty
@@ -2301,11 +2382,11 @@ os.read(0, 1)
                 .unwrap()
                 .is_none()
         );
-        assert_row(&manager, &browser, "Switched live title", "idle");
+        assert_row(&manager, &browser, "Switched live title", "○ idle");
 
         update(&mut browser, &[], Some("proxy disconnected".into()));
         manager.tick_titles(&browser).await;
-        assert_row(&manager, &browser, "Switched live title", "open");
+        assert_row(&manager, &browser, "Switched live title", "  open");
         update(
             &mut browser,
             &[
@@ -2315,7 +2396,7 @@ os.read(0, 1)
             None,
         );
         manager.tick_titles(&browser).await;
-        assert_row(&manager, &browser, "Renamed after reconnect", "working");
+        assert_row(&manager, &browser, "Renamed after reconnect", "⠋ working");
 
         update(
             &mut browser,
@@ -2326,7 +2407,7 @@ os.read(0, 1)
             None,
         );
         manager.tick_titles(&browser).await;
-        assert_row(&manager, &browser, &titles::untitled(&launch.cwd), "open");
+        assert_row(&manager, &browser, &titles::untitled(&launch.cwd), "  open");
         manager.shutdown().await;
     }
 
@@ -2678,6 +2759,39 @@ os.read(0, 1)
         assert_eq!(manager.sessions[0].title, "Outside");
         assert!(manager.sessions[0].stopping.is_none());
         manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn session_history_tracks_control_until_each_terminal_stops() {
+        let mut manager = Manager::default();
+        let launch = command("import time; time.sleep(60)");
+        let key = |name: &str| SessionKey {
+            provider: crate::domain::ProviderId("test".into()),
+            source_id: crate::domain::SourceId("local".into()),
+            native_id: name.into(),
+        };
+        // First launch identifies itself only after we have switched away.
+        manager.launch(&launch, None, "A".into()).unwrap();
+        manager.launch(&launch, None, "B".into()).unwrap();
+        manager.sessions[0].key = Some(key("A"));
+        manager.sessions[1].key = Some(key("B"));
+        assert_eq!(manager.session_history(), [key("A")]);
+        assert!(manager.attach(&key("A")));
+        assert_eq!(manager.session_history(), [key("B")]);
+        manager.launch(&launch, None, "C".into()).unwrap();
+        manager.sessions[2].key = Some(key("C"));
+        assert!(manager.attach(&key("C")));
+        assert!(!manager.attach(&key("missing")));
+        manager.sync_preview(None, Some(&key("B")));
+        assert_eq!(manager.session_history(), [key("A"), key("B")]);
+        assert!(Manager::default().session_history().is_empty());
+
+        manager.sessions[0].stop();
+        assert_eq!(manager.session_history(), [key("B")]);
+        wait(&mut manager, |manager| manager.sessions.len() == 2);
+        assert_eq!(manager.session_history(), [key("B")]);
+        manager.shutdown().await;
+        assert!(manager.session_history().is_empty());
     }
 
     #[test]

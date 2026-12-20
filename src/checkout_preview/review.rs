@@ -165,7 +165,19 @@ impl Review {
         branch: Option<&str>,
         dismissible: bool,
     ) {
-        let heading = "Preview running";
+        let shell = |frame: &mut Frame<'_>, width, height| {
+            modal::shell_titles(
+                frame,
+                "Preview running",
+                width,
+                height,
+                None,
+                Some(Span::styled(
+                    " ▶",
+                    Style::default().fg(crate::activity_animation::REVIEWING),
+                )),
+            )
+        };
         self.stop_area.set(Rect::default());
         self.summary_area.set(Rect::default());
         self.scroll_limit.set(0);
@@ -175,7 +187,7 @@ impl Review {
         let max_height = viewport.height.saturating_sub(2).clamp(1, 28);
         let compact_width = shell_content_width(width, 0);
         if compact_width < STOP_WIDTH || max_height < 4 {
-            let inner = modal::shell(frame, heading, width, max_height.min(3));
+            let inner = shell(frame, width, max_height.min(3));
             modal::static_body(
                 frame,
                 inner,
@@ -219,7 +231,7 @@ impl Review {
             } else {
                 height_at(compact_height)
             };
-        let inner = modal::shell(frame, heading, width, height);
+        let inner = shell(frame, width, height);
         let title_top_pad = title_pad.saturating_sub(modal::shell_padding(width, height).top);
         let [_, title_area, _, reply, footer] = Layout::vertical([
             Constraint::Length(title_top_pad),
@@ -383,7 +395,10 @@ mod tests {
             let buffer = terminal.backend().buffer();
             let lines = rows(buffer);
             let row = |value| lines.iter().position(|line| line.contains(value)).unwrap();
-            let heading = row("Preview running");
+            let heading = row("▶ Preview running");
+            assert!(buffer.content().iter().any(
+                |cell| cell.symbol() == "▶" && cell.fg == crate::activity_animation::REVIEWING
+            ));
             let session_title = row("Update review flow");
             let reply_title = row("What to review");
             let reply_text = row("First review line");

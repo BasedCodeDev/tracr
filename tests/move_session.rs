@@ -14,6 +14,7 @@ fn run_binary(
     let mut command = Command::new(env!("CARGO_BIN_EXE_tracr"));
     command
         .current_dir(root)
+        .env("XDG_RUNTIME_DIR", root)
         .env("XDG_CONFIG_HOME", root.join("config"))
         .env("XDG_STATE_HOME", root.join("state"))
         .arg("--codex-bin")
@@ -456,4 +457,221 @@ async fn live_transcript_removal_waits_for_confirmed_native_destination() {
     assert!(!file.exists());
     assert!(store.lock(&key).unwrap().read().unwrap().is_none());
     assert_eq!(git(&["ls-files", "--stage"]), original_index);
+}
+
+#[test]
+fn hidden_side_chat_is_listed_and_requires_its_parent_destination() {
+    let temp = setup();
+    let root = temp.path();
+    let home = home(root, "codex", json!({"managed":true}));
+    let db = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE threads (id TEXT, attached_thread_parent_id TEXT);
+        INSERT INTO threads VALUES ('side-fixture','session');",
+    )
+    .unwrap();
+    let list = Command::new(env!("CARGO_BIN_EXE_tracr"))
+        .current_dir(root)
+        .env("XDG_RUNTIME_DIR", root)
+        .arg("--codex-home")
+        .arg(&home)
+        .arg("--codex-bin")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/app-server/relink_fake.py"))
+        .args(["list", "--json", "--include-archived"])
+        .output()
+        .unwrap();
+    assert!(list.status.success(), "{list:?}");
+    let data: Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(data["sessions"].as_array().unwrap().len(), 2);
+    let chat = data["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["key"]["native_id"] == "side-fixture")
+        .unwrap();
+    assert_eq!(chat["attached_to_thread_id"], "session");
+    let (code, report) = run(root, &[&home], "side-fixture", &["--dry-run"]);
+    assert_eq!(code, 1);
+    assert_eq!(report["session"]["key"]["native_id"], "side-fixture");
+    assert!(
+        report["error"].as_str().unwrap().contains("--family"),
+        "{report}"
+    );
+    let (_, report) = run(
+        root,
+        &[&home],
+        "session",
+        &["--family", "--from", "incorrect"],
+    );
+    assert!(report["error"].as_str().unwrap().contains("--from"));
+    assert!(
+        !std::fs::read_to_string(home.join("requests.jsonl"))
+            .unwrap()
+            .contains("thread/settings/update")
+    );
+    db.execute("INSERT INTO threads VALUES ('missing','session')", [])
+        .unwrap();
+    let (code, report) = run(root, &[&home], "session", &["--dry-run"]);
+    assert_eq!(code, 1);
+    assert!(
+        report["error"]
+            .as_str()
+            .unwrap()
+            .contains("Incomplete session inventory")
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn live_move_from_the_caller_directory_leaves_it_running_and_rejects_stale_consent() {
+    let temp = setup();
+    let root = temp.path();
+    let home = home(root, "codex", json!({"cwd":root}));
+    let run = |args: &[&str]| run_binary(root, &[&home], "session", args, "live_move_fake.py");
+    let (code, preview) = run(&["--dry-run"]);
+    assert_eq!(code, 0, "{preview}");
+    assert!(
+        preview["process_review"]
+            .as_str()
+            .unwrap()
+            .contains("caller or ancestor")
+    );
+    assert!(preview.get("end_clients_token").is_none());
+    let (code, report) = run(&["--end-clients", "stale"]);
+    assert_eq!(code, 1, "{report}");
+    assert_eq!(
+        read_json(&home.join("native.json"))["cwd"],
+        root.to_str().unwrap()
+    );
+    let (code, report) = run(&[]);
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["status"], "moved");
+    assert!(
+        report["process_result"]
+            .as_str()
+            .unwrap()
+            .contains("caller or ancestor")
+    );
+    assert_eq!(
+        read_json(&home.join("native.json"))["cwd"],
+        root.join("new").to_str().unwrap()
+    );
+}
+
+fn recover(root: &Path, home: &Path, args: &[&str]) -> (i32, Value) {
+    let output = Command::new(env!("CARGO_BIN_EXE_tracr"))
+        .current_dir(root)
+        .env("XDG_CONFIG_HOME", root.join("config"))
+        .env("XDG_STATE_HOME", root.join("state"))
+        .arg("--codex-home")
+        .arg(home)
+        .arg("--codex-bin")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/app-server/relink_fake.py"))
+        .arg("recover")
+        .args(args)
+        .output()
+        .unwrap();
+    (
+        output.status.code().unwrap(),
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("{output:?}")),
+    )
+}
+
+#[test]
+fn recover_verifies_live_acknowledgement_once_and_rejects_stale_reviews() {
+    let tmp = setup();
+    let root = tmp.path();
+    let home = home(root, "codex", json!({"scenario":"lost-ack"}));
+    let (code, failure) = run_binary(root, &[&home], "session", &["--live"], "live_move_fake.py");
+    assert_eq!(code, 1, "{failure}");
+    let id = failure["recovery"]["operation_ids"][0].as_str().unwrap();
+    let journal = Path::new(failure["journal"].as_str().unwrap());
+    let before = std::fs::read(journal).unwrap();
+    let (_, list) = recover(root, &home, &["list"]);
+    assert_eq!(list["operations"][0]["id"], id);
+    assert_eq!(list["operations"][0]["kind"], "live");
+    let (code, preview) = recover(root, &home, &["preview", id]);
+    assert_eq!(code, 0, "{preview}");
+    assert_eq!(std::fs::read(journal).unwrap(), before);
+    let token = preview["review_token"].as_str().unwrap();
+    let resume = ["resume", id, "--review", token];
+    assert_eq!(recover(root, &root.join("other"), &resume).0, 1);
+    let mut changed = read_json(journal);
+    changed["settings"]["model"] = json!("changed");
+    std::fs::write(journal, changed.to_string()).unwrap();
+    let (code, report) = recover(root, &home, &resume);
+    assert_eq!(code, 1);
+    assert!(
+        report["error"].as_str().unwrap().contains("review changed"),
+        "{report}"
+    );
+    assert_eq!(read_json(journal), changed);
+    std::fs::write(journal, before).unwrap();
+    let (code, done) = recover(root, &home, &resume);
+    assert_eq!(code, 0, "{done}");
+    assert_eq!(done["status"], "recovered");
+    assert_eq!(read_json(journal)["phase"], "complete");
+    assert_eq!(recover(root, &home, &["list"]).1["operations"], json!([]));
+    assert_eq!(recover(root, &home, &resume).0, 1);
+    assert_eq!(
+        std::fs::read_to_string(home.join("live_requests.jsonl"))
+            .unwrap()
+            .matches("thread/settings/update")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn recover_exclusive_move_keeps_the_archive_and_obeys_the_lock() {
+    let tmp = setup();
+    let root = tmp.path();
+    let home = home(root, "codex", json!({"archived":true}));
+    let (code, report) = run(root, &[&home], "session", &[]);
+    assert_eq!(code, 0, "{report}");
+    let journal = Path::new(report["journal"].as_str().unwrap());
+    let mut saved = read_json(journal);
+    // Simulate losing the final checkpoint after archive restoration.
+    saved["phase"] = json!("verifying");
+    std::fs::write(journal, saved.to_string()).unwrap();
+    let list = recover(root, &home, &["list"]).1;
+    let op = &list["operations"][0];
+    assert_eq!(op["kind"], "exclusive");
+    let id = op["id"].as_str().unwrap();
+    let (code, preview) = recover(root, &home, &["preview", id]);
+    assert_eq!(code, 0, "{preview}");
+    let resume = [
+        "resume",
+        id,
+        "--review",
+        preview["review_token"].as_str().unwrap(),
+    ];
+    let lock = std::fs::File::open(root.join("state/tracr/relocation.lock")).unwrap();
+    fs2::FileExt::lock_exclusive(&lock).unwrap();
+    assert_eq!(recover(root, &home, &resume).0, 1);
+    drop(lock);
+    assert_eq!(read_json(journal), saved);
+    let (code, done) = recover(root, &home, &resume);
+    assert_eq!(code, 0, "{done}");
+    assert_eq!(read_json(journal)["phase"], "complete");
+    assert_eq!(read_json(&home.join("native.json"))["archived"], true);
+}
+
+#[test]
+fn recover_refuses_unverified_live_moves_and_corrupt_journals() {
+    for scenario in ["update-error", "settings-race"] {
+        let tmp = setup();
+        let root = tmp.path();
+        let home = home(root, "codex", json!({"scenario":scenario}));
+        let (_, failure) = run_binary(root, &[&home], "session", &["--live"], "live_move_fake.py");
+        let id = failure["recovery"]["operation_ids"][0].as_str().unwrap();
+        let journal = Path::new(failure["journal"].as_str().unwrap());
+        let before = std::fs::read(journal).unwrap();
+        let (code, err) = recover(root, &home, &["preview", id]);
+        assert_eq!(code, 1, "{err}");
+        assert!(err["review_token"].is_null());
+        assert_eq!(std::fs::read(journal).unwrap(), before);
+        std::fs::write(journal, "{").unwrap();
+        assert_eq!(recover(root, &home, &["list"]).0, 1);
+    }
 }

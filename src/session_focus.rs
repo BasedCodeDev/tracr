@@ -143,6 +143,22 @@ pub(crate) fn focus_if(
 #[cfg(test)]
 pub(crate) mod test_adapter;
 
+/// Best-effort focus for checkout preview process groups.
+pub mod preview_focus {
+    /// Focus the unique eligible preview window. Run outside the UI thread.
+    pub fn focus(pid: u32) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            super::linux::focus_preview(pid).is_ok()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = pid;
+            false
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use std::env;
@@ -216,7 +232,6 @@ mod linux {
         #[cfg(test)]
         #[serde(default)]
         address: Option<String>,
-        #[cfg(test)]
         #[serde(default)]
         pid: Option<u32>,
         mapped: bool,
@@ -705,6 +720,43 @@ mod linux {
         })
     }
 
+    fn preview_id(platform: &impl Platform, group: i32) -> Result<String, FocusError> {
+        // The preview process is the group leader. Exclude detached clients and
+        // require exactly one eligible window in the still-live group.
+        if group <= 1 || unsafe { libc::getpgid(group) } != group {
+            return Err(FocusError::Stale);
+        }
+        matching_preview(windows(platform)?, group)
+    }
+
+    fn matching_preview(clients: Vec<WindowInfo>, group: i32) -> Result<String, FocusError> {
+        unique(clients.into_iter().filter(|info| {
+            info.eligible()
+                && info
+                    .pid
+                    .and_then(|p| i32::try_from(p).ok())
+                    .is_some_and(|pid| pid > 1 && unsafe { libc::getpgid(pid) } == group)
+        }))?
+        .and_then(|w| w.stable_id)
+        .filter(|id| valid_id(id))
+        .ok_or(FocusError::Stale)
+    }
+
+    pub(super) fn focus_preview(pid: u32) -> Result<(), FocusError> {
+        let instance = environment("HYPRLAND_INSTANCE_SIGNATURE").ok_or(FocusError::Unsupported)?;
+        let group = i32::try_from(pid).map_err(|_| FocusError::Stale)?;
+        let window = Window {
+            instance,
+            stable_id: preview_id(&Local, group)?,
+        };
+        focus_window(&Local, &window, &mut || {
+            if preview_id(&Local, group)? != window.stable_id {
+                return Err(FocusError::Stale);
+            }
+            Ok(())
+        })
+    }
+
     fn focus_window(
         platform: &impl Platform,
         window: &Window,
@@ -867,6 +919,37 @@ mod linux {
                 assert!(self.commands.borrow().is_empty());
                 assert!(self.requests.borrow().is_empty());
             }
+        }
+
+        #[test]
+        fn preview_focus_requires_one_eligible_group_window() {
+            let pid = process::id();
+            let group = unsafe { libc::getpgrp() };
+            let client = |id: &str, pid, hidden| {
+                serde_json::from_value::<WindowInfo>(
+                json!({"stableId":id,"pid":pid,"mapped":true,"hidden":hidden,"workspace":{"name":"1"}})
+            ).unwrap()
+            };
+            assert_eq!(
+                matching_preview(
+                    vec![
+                        client("f1", pid, false),
+                        client("f2", 0, false),
+                        client("f3", pid, true)
+                    ],
+                    group
+                )
+                .unwrap(),
+                "f1"
+            );
+            assert!(matches!(
+                matching_preview(
+                    vec![client("f1", pid, false), client("f3", pid, false)],
+                    group
+                ),
+                Err(FocusError::Ambiguous)
+            ));
+            assert!(matching_preview(vec![client("invalid!", pid, false)], group).is_err());
         }
 
         impl Platform for Fixture {

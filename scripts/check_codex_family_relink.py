@@ -179,11 +179,12 @@ def followup(model, owner, parent, name, prompt):
     turn(owner, parent, prompt)
 
 
-def create_family(binary, env, model, old, archived, *, nested_side=False):
+def create_family(binary, env, model, old, archived, *, nested_side=False, workspace=False, extra_chats=0):
     with closing(Owner(binary, env, standalone=True)) as owner:
         parent = owner.call('thread/start', {
             'cwd': str(old), 'historyMode': 'paginated', 'modelProvider': 'probe', 'model': 'probe',
-            'approvalPolicy': 'never', 'sandbox': 'read-only',
+            **({'approvalPolicy': 'on-request', 'approvalsReviewer': 'auto_review', 'sandbox': 'workspace-write'}
+               if workspace else {'approvalPolicy': 'never', 'sandbox': 'read-only'}),
         })['thread']['id']
         children = {}
         for name in ('selected', 'sibling'):
@@ -200,9 +201,14 @@ def create_family(binary, env, model, old, archived, *, nested_side=False):
         turn(owner, side, 'Initial side chat turn')
         idle(owner, side)
         tids = {'parent': parent, 'child': children['selected'], 'sibling': children['sibling'], 'side': side}
+        for i in range(extra_chats):
+            tid = owner.call('thread/fork', {'threadId': parent, 'attachToSource': True})['thread']['id']
+            turn(owner, tid, f'Side chat {i}')
+            idle(owner, tid)
+            tids[f'extra{i}'] = tid
         settings = {key: resume(owner, tid) for key, tid in tids.items()}
-        history = {key: probe.history(owner, tids[key]) for key in ('child', 'side')}
-        assert all(history.values()), 'Expected nonempty original histories'
+        history = {key: wait_for(f'saved {key} history', lambda: probe.history(owner, tids[key]))
+                   for key in ('child', 'side')}
         if archived:
             for key in ('child', 'side'):
                 owner.call('thread/archive', {'threadId': tids[key]})
@@ -246,13 +252,13 @@ def app_relink(test, env, root, wrapper, tids, archived, mode):
     fixture_env = {'TRACR_TEST_FAMILY_' + key.upper(): str(value) for key, value in fixture.items()}
     result = subprocess.run([test, '--ignored', '--exact', 'native_family_relink', '--nocapture'],
                             env={**env, **fixture_env, 'TRACR_TEST_CODEX': str(wrapper)}, cwd=root,
-                            capture_output=True, text=True, timeout=150)
+                            capture_output=True, text=True, timeout=600 if mode == "cli-recovery" else 150)
     print(result.stdout + result.stderr, flush=True)
     assert result.returncode == 0 and '1 passed' in result.stdout, 'Tracr family acceptance failed'
 
 
 @contextmanager
-def fixture(root):
+def fixture(root, *, default_unload=False):
     root.mkdir()
     env = probe.environment(root)
     old, target, temp = root / 'old', root / 'target', root / 'tmp'
@@ -264,7 +270,13 @@ def fixture(root):
                GIT_ALLOW_PROTOCOL='file', GIT_TERMINAL_PROMPT='0')
     config = root / 'codex/config.toml'
     with Model() as model:
-        config.write_text(config.read_text().replace('127.0.0.1:1/v1', f'127.0.0.1:{model.server_port}/v1')
+        text = config.read_text()
+        if default_unload:
+            subprocess.run(["git", "init", "-q", old], env=env, check=True)
+            text = text.replace('thread_unload_delay_secs = 1\n', '') + (
+                '\n[projects.' + json.dumps(str(old)) + ']\ntrust_level = "trusted"\n'
+                '\n[tui]\nscreen_reader_detection_done = true\n')
+        config.write_text(text.replace('127.0.0.1:1/v1', f'127.0.0.1:{model.server_port}/v1')
                           + '\n[features]\nmulti_agent_v2=true\n')
         original_config = config.read_bytes()
         yield env, model, old, target
@@ -287,6 +299,8 @@ def check(binary, test, root, mode):
                 selected_turn = model.hold(child)
                 followup(model, owner, parent, 'selected', 'Run the selected turn')
                 assert selected_turn.started.wait(15)
+                if test and mode == 'active':
+                    app_relink(test, env, root, wrapper, tids, archived, 'busy-parent')
             owner.call('thread/settings/update', {'threadId': parent, 'cwd': str(target)})
             wait_for('parent moved', lambda: resume(owner, parent)['cwd'] == str(target))
             check_runtime(owner, parent, target, settings['parent'])
@@ -323,9 +337,12 @@ def check(binary, test, root, mode):
             if archived:
                 owner.call('thread/unarchive', {'threadId': side})
             check_runtime(owner, side, old, settings['side'])
-            owner.call('thread/archive', {'threadId': side})
-            owner.call('thread/unarchive', {'threadId': side})
-            resume(owner, side, cwd=str(target), runtimeWorkspaceRoots=[str(target)])
+            if test and mode == 'active':
+                app_relink(test, env, root, wrapper, tids, False, 'side-recovery')
+            else:
+                owner.call('thread/archive', {'threadId': side})
+                owner.call('thread/unarchive', {'threadId': side})
+                resume(owner, side, cwd=str(target), runtimeWorkspaceRoots=[str(target)])
             check_runtime(owner, side, target, settings['side'])
             with closing(Owner(binary, env, standalone=True)) as reader:
                 for key in ('child', 'side'):
@@ -358,9 +375,42 @@ def check(binary, test, root, mode):
             assert probe.read(fresh, sibling)['cwd'] == str(old)
 
 
+def check_parent_turn(binary, test, root):
+    with fixture(root, default_unload=True) as (env, model, old, target):
+        tids, _, history = create_family(binary, env, model, old, False)
+        parent, child = tids['parent'], tids['child']
+        with shared_owner(binary, root, env) as (owner, wrapper):
+            resume(owner, parent)
+            active = model.hold(parent)
+            turn(owner, parent, 'Hold the old workspace')
+            assert active.started.wait(15)
+            owner.call('thread/settings/update', {'threadId': parent, 'cwd': str(target)})
+            wait_for('parent moved', lambda: resume(owner, parent)['cwd'] == str(target))
+            app_relink(test, env, root, wrapper, tids, False, 'parent-turn')
+            assert child in owner.call('thread/loaded/list', {})['data']
+            assert probe.read(owner, child)['cwd'] == str(old)
+            assert probe.read(owner, parent)['status']['type'] == 'active'
+            active.release.set()
+            idle(owner, parent)
+            next_turn = model.hold(parent)
+            turn(owner, parent, 'New turn at destination')
+            assert next_turn.started.wait(15)
+            app_relink(test, env, root, wrapper, tids, False, 'parent-turn-recovery')
+            assert probe.read(owner, parent)['status']['type']=='active'
+            next_turn.release.set()
+            idle(owner, parent)
+            with closing(Owner(binary, env, standalone=True)) as reader:
+                check_persisted(reader, child, target)
+                assert probe.history(reader, child) == history['child']
+                assert probe.read(reader, tids['sibling'])['cwd'] == str(old)
+            verify_pwd(model, owner, child, target, parent)
+
+
 def check_entire_family(binary, test, root, mode):
     with fixture(root) as (env, model, old, target):
-        tids, settings, history = create_family(binary, env, model, old, False, nested_side=True)
+        tids, settings, history = create_family(
+            binary, env, model, old, False, nested_side=True,
+            extra_chats=12 if mode == 'cli-recovery' else 0)
         side = settings['side']['thread']
         assert side['parentThreadId'] is None and side['attachedToThreadId'] == tids['child']
         with shared_owner(binary, root, env) as (owner, wrapper):
@@ -395,7 +445,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--codex', type=Path, required=True, help='Path to the actual Codex binary')
     parser.add_argument('--test-binary', type=Path, help='Tracr integration test executable')
-    parser.add_argument('--case', action='append', choices=('active', 'archived', 'parent', 'recovery', 'child-recovery'))
+    parser.add_argument('--case', action='append', choices=('active', 'archived', 'parent', 'recovery', 'child-recovery', 'parent-turn-recovery', 'cli-recovery'))
     parser.add_argument('--keep-temp', action='store_true', help='Retain the disposable Codex home')
     args = parser.parse_args()
     binary = str(args.codex.resolve(strict=True))
@@ -405,10 +455,12 @@ def main():
     root = Path(scratch_dir(prefix='family-relink-', dir=scratch))
     print('Evidence', root, flush=True)
     results = {}
-    for case in args.case or (('active', 'archived', 'parent', 'recovery', 'child-recovery') if test else ('active', 'archived', 'parent')):
+    for case in args.case or (('active', 'archived', 'parent', 'recovery', 'child-recovery', 'parent-turn-recovery', 'cli-recovery') if test else ('active', 'archived', 'parent')):
         if case.endswith('recovery') and not test:
             parser.error('recovery requires --test-binary')
-        if case in ('parent', 'recovery'):
+        if case == 'parent-turn-recovery':
+            check_parent_turn(binary, test, root / case)
+        elif case in ('parent', 'recovery', 'cli-recovery'):
             check_entire_family(binary, test, root / case, case)
         else:
             check(binary, test, root / case, case)

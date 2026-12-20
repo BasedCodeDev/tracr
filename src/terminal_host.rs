@@ -42,6 +42,10 @@ use uds_windows::{UnixListener, UnixStream};
 #[cfg(windows)]
 use windows::{Runtime, is_socket};
 
+mod reviews;
+pub(crate) use reviews::ReviewRegistry;
+pub use reviews::active_reviews;
+
 pub(crate) use crate::session_focus::PlatformRegistration;
 
 pub(crate) const VERSION: u16 = 8;
@@ -334,6 +338,8 @@ pub(crate) struct StopConfirmation {
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) struct ViewDisplay {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<ActiveReview>,
     pub swap_epoch: u64,
     pub terminal: Option<u64>,
     #[serde(default)]
@@ -425,12 +431,22 @@ pub(crate) enum Request {
     Release,
 }
 
+/// Published by the view that owns the launcher. The process stays local to
+/// that view even when its terminal is transferred to another window.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ActiveReview {
+    pub key: SessionKey,
+    pub pid: u32,
+}
+
 #[derive(Deserialize, Serialize)]
 pub(crate) enum Reply {
     Ok,
     NotificationChannel(u64),
     Error(String),
     Poll {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        reviews: Vec<ActiveReview>,
         terminals: Vec<Terminal>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         focus_elsewhere: Option<BTreeSet<u64>>,
@@ -732,6 +748,36 @@ pub fn view_folder(window: &str) -> Option<PathBuf> {
             Some(folder.path()).filter(|path| path.is_absolute() && path.is_dir())
         }
         _ => None,
+    }
+}
+
+/// Read the existing host catalog without launching a host or attaching a view.
+#[cfg(target_os = "linux")]
+pub(crate) fn move_catalog() -> io::Result<(u32, Vec<Terminal>)> {
+    let mut stream = UnixStream::connect(Runtime::open_directory(false)?.socket())?;
+    let pid = verify_peer(&stream)?;
+    stream.set_read_timeout(Some(Duration::from_millis(500)))?;
+    stream.set_write_timeout(Some(Duration::from_millis(500)))?;
+    send(&mut stream, &Request::Hello(VERSION), MAX_REQUEST)?;
+    if !matches!(receive(&mut stream, MAX_REPLY)?, Reply::Ok) {
+        return Err(io::Error::other("Incompatible terminal host"));
+    }
+    send(
+        &mut stream,
+        &Request::Poll {
+            preview: false,
+            active: None,
+            cursor: None,
+            rows: vec![],
+            exits: 0,
+            swap_epoch: 0,
+            graphics: false,
+        },
+        MAX_REQUEST,
+    )?;
+    match receive(&mut stream, MAX_REPLY)? {
+        Reply::Poll { terminals, .. } => Ok((pid, terminals)),
+        _ => Err(io::Error::other("Unavailable terminal inventory")),
     }
 }
 
@@ -1680,9 +1726,20 @@ impl Host {
                 } else {
                     self.take_workspace_handoff(client, active)
                 };
+                let mut reviews = Vec::new();
                 let mut focus_elsewhere = BTreeSet::new();
                 if !preview {
                     for (&other, client_state) in &self.clients {
+                        // The publishing view uses its current local state, never a
+                        // delayed echo of its own previous frame.
+                        if other != client
+                            && let Some(review) = client_state
+                                .view
+                                .as_ref()
+                                .and_then(|view| view.display.review.as_ref())
+                        {
+                            reviews.push(review.clone());
+                        }
                         if other != client
                             && let Some(id) = client_state
                                 .view
@@ -1736,6 +1793,7 @@ impl Host {
                     }
                 }
                 Ok(Reply::Poll {
+                    reviews,
                     terminals: manager.host_catalog(client, preview),
                     focus_elsewhere: Some(focus_elsewhere),
                     display: active
@@ -2202,6 +2260,61 @@ pub(crate) mod tests {
             panic!("unexpected workspace handoff reply");
         };
         result
+    }
+
+    #[test]
+    fn review_follows_publishing_view_lifetime() {
+        let mut host = host_with_clients();
+        register(&mut host, 1, "{}");
+        let review = ActiveReview {
+            key: session_key("owner"),
+            pid: 42,
+        };
+        let poll = |host: &mut Host, client| {
+            let reply = host
+                .request(
+                    client,
+                    Request::Poll {
+                        preview: false,
+                        active: None,
+                        cursor: None,
+                        rows: Vec::new(),
+                        exits: 0,
+                        swap_epoch: 0,
+                        graphics: false,
+                    },
+                )
+                .unwrap();
+            let wire = serde_json::to_vec(&reply).unwrap();
+            let Reply::Poll { reviews, .. } = serde_json::from_slice(&wire).unwrap() else {
+                panic!("unexpected poll reply");
+            };
+            reviews
+        };
+        for _ in 0..2 {
+            host.request(
+                1,
+                Request::PublishDisplay(Box::new(ViewDisplay {
+                    review: Some(review.clone()),
+                    ..Default::default()
+                })),
+            )
+            .unwrap();
+            assert!(poll(&mut host, 1).is_empty());
+            assert_eq!(poll(&mut host, 2), std::slice::from_ref(&review));
+            publish(&mut host, 1, None);
+            assert!(poll(&mut host, 2).is_empty());
+        }
+        host.request(
+            1,
+            Request::PublishDisplay(Box::new(ViewDisplay {
+                review: Some(review),
+                ..Default::default()
+            })),
+        )
+        .unwrap();
+        host.event(Event::Disconnected(1));
+        assert!(poll(&mut host, 2).is_empty());
     }
 
     fn poll_workspace(

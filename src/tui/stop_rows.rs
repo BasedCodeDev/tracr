@@ -19,7 +19,7 @@ impl StopRows {
         let duration = match status {
             StopStatus::Progress(_) => None,
             StopStatus::Stopped => Some(Duration::from_secs(4)),
-            StopStatus::Failed(_) => Some(Duration::from_secs(20)),
+            StopStatus::Failed(_) => None,
         };
         self.0.insert(
             session.key.clone(),
@@ -47,15 +47,22 @@ impl StopRows {
     }
 
     pub(super) fn fail_pending(&mut self, reason: &str) {
-        let expires = Instant::now() + Duration::from_secs(20);
         for feedback in self.0.values_mut().filter(|row| row.in_progress()) {
-            feedback.status = StopStatus::Failed(format!("Stop incomplete. {reason}"));
-            feedback.expires = Some(expires);
+            feedback.status = StopStatus::Failed(format!(
+                "Unverified · {reason} Last step: {}. Check the session before retrying.",
+                feedback.label().0
+            ));
         }
     }
 
     pub(super) fn clear_progress(&mut self) {
-        self.0.retain(|_, row| row.expires.is_some());
+        self.0.retain(|_, row| !row.in_progress());
+    }
+
+    pub(super) fn dismiss_failure(&mut self, key: &SessionKey) {
+        if self.get(key).is_some_and(|row| row.failure().is_some()) {
+            self.0.remove(key);
+        }
     }
 
     pub(super) fn expire(&mut self, now: Instant) {
@@ -77,7 +84,7 @@ impl Feedback {
         }
     }
     pub(super) fn in_progress(&self) -> bool {
-        self.expires.is_none()
+        matches!(self.status, StopStatus::Progress(_))
     }
     pub(super) fn stopped(&self) -> bool {
         self.status == StopStatus::Stopped
@@ -93,6 +100,12 @@ impl Feedback {
     }
 
     fn failure_label(reason: &str) -> &str {
+        for prefix in ["Still running · ", "Unverified · "] {
+            if let Some(detail) = reason.strip_prefix(prefix) {
+                let summary = Self::failure_label(detail);
+                return &reason[..prefix.len() + summary.len()];
+            }
+        }
         for label in [
             "Terminal closed · session unverified",
             "Terminal closed · External holder",
@@ -184,6 +197,86 @@ mod tests {
         ] {
             assert_eq!(Feedback::failure_label(detail), label);
         }
+    }
+
+    #[tokio::test]
+    async fn unresolved_child_survives_refresh_and_reconnect_until_dismissed_or_retried() {
+        let (mut browser, _) = fixture().await;
+        browser.specs[0] = crate::browser::SourceSpec::Codex {
+            binary: "fixture".into(),
+            source: crate::config::SourceConfig {
+                id: crate::domain::SourceId("test".into()),
+                home: "/fixture".into(),
+            },
+        };
+        browser.state_path = Some("/state/browser-state.json".into());
+        let parent = add_session(
+            &mut browser,
+            "Parent",
+            "/repo",
+            "/repo",
+            "/repo/.git",
+            RuntimeStatus::Unloaded,
+            1,
+        );
+        let mut child = browser.saved_session(&parent).unwrap();
+        child.key.native_id = "disappeared".into();
+        child.title = "Child".into();
+        let key = child.key.clone();
+        let mut view = View {
+            focus: 1,
+            ..Default::default()
+        };
+        browser.selected = Some(parent.clone());
+        assert_eq!(
+            release_targets(&browser, &view).unwrap()[0].session.key,
+            parent
+        );
+        view.stop_rows
+            .update((browser.saved_session(&parent).unwrap(), StopStatus::Stopped));
+        view.stop_rows.update((
+            child.clone(),
+            StopStatus::Failed("Still running · Command remains".into()),
+        ));
+        view.stop_rows.clear_progress();
+        assert!(view.stop_rows.get(&parent).unwrap().stopped());
+        view.open_sessions = Some(OpenSessionPicker {
+            selected: Some(key.clone()),
+            ..Default::default()
+        });
+        view.expire_stop_rows(&browser, Instant::now() + Duration::from_secs(90));
+        assert!(view.stop_rows.deadline().is_none());
+        view.select_dialog_area(true);
+        browser.sources[0]
+            .live
+            .insert(key.clone(), RuntimeStatus::Running);
+        let _ = activity::rows(&browser, &view.stop_rows);
+        browser.sources[0].live.remove(&key);
+        view.select_dialog_area(false);
+        assert!(view.single_stop.is_none());
+        assert_eq!(
+            view.stop_rows.get(&key).unwrap().failure(),
+            Some("Still running · Command remains")
+        );
+        assert_eq!(
+            handle_key(&mut browser, &mut view, KeyCode::Delete.into()),
+            Action::OpenSessionRelease
+        );
+        assert_eq!(
+            release_targets(&browser, &view).unwrap()[0].session.key,
+            key
+        );
+        view.stop_rows
+            .update((child, StopStatus::Progress("Checking writer".into())));
+        for c in ['i', 's'] {
+            handle_key(&mut browser, &mut view, KeyCode::Char(c).into());
+        }
+        let reason = view.stop_rows.get(&key).unwrap().failure().unwrap();
+        assert!(reason.starts_with("Unverified · Stop cancelled."));
+        assert!(reason.contains("Checking writer"));
+        handle_key(&mut browser, &mut view, KeyCode::Char('d').into());
+        assert!(view.stop_rows.is_empty());
+        assert!(view.info.is_none());
     }
 
     #[tokio::test]

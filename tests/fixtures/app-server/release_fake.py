@@ -12,6 +12,21 @@ def save_settings(state):
     staging.write_text(json.dumps(state))
     staging.replace(home / 'native.json')
 
+if sys.argv[1:] == ['app-server', 'daemon', 'restart', '--help']:
+    if settings.get('restart_supported'):
+        print("Usage: codex app-server daemon restart [OPTIONS]")
+    raise SystemExit
+
+if sys.argv[1:] == ['app-server', 'daemon', 'restart']:
+    assert settings['restart_supported']
+    settings['loaded'] = False
+    for member in settings['members'].values():
+        member['loaded'] = False
+    save_settings(settings)
+    with (home / 'restart').open('a') as requests:
+        requests.write('restart\n')
+    raise SystemExit
+
 if sys.argv[1:2] == ['resume']:
     import signal
 
@@ -137,7 +152,7 @@ if sys.argv[1:]==['app-server','proxy']:
                                   updatedAt=member.get('live_updated_at', member['created_at']),
                                   cwd=settings['cwd'], path=str(home/'sessions'/(tid+'.jsonl')),
                                   name=member['title'], status=member.get('status', {'type':'idle'}))
-                    thread.update({k: member[k] for k in ('parentThreadId', 'attachedToThreadId') if k in member})
+                    thread.update({k: member[k] for k in ('parentThreadId', 'attachedToThreadId', 'source') if k in member})
                     result = {'thread':thread}
             elif method == 'thread/turns/list':
                 turn = target.get('active_turn')

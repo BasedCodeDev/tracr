@@ -290,7 +290,10 @@ impl Drop for CoordinationLock {
 pub(crate) fn lock(state: &Path) -> Result<CoordinationLock> {
     let guard = lock_for_family(state)?;
     if crate::family_relink::pending(state)?.is_some() {
-        return Err("Recover the unfinished family relink in the workspace first.".into());
+        return Err(
+            "Inspect the unfinished family relink with tracr recover list or in the workspace."
+                .into(),
+        );
     }
     Ok(guard)
 }

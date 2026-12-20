@@ -1,8 +1,10 @@
 //! Human-readable terminal titles. A title is never used as window identity.
 use super::{Browser, View};
+use crate::activity_animation::{FRAMES, INTERVAL, Indicator};
 use std::{
     io::{self, IsTerminal, Write},
     path::Path,
+    time::Instant,
 };
 
 fn clean(value: &str) -> String {
@@ -14,7 +16,7 @@ fn clean(value: &str) -> String {
         .to_owned()
 }
 
-fn title(browser: &Browser, view: &View) -> String {
+fn title(browser: &Browser, view: &View) -> (String, Indicator) {
     let terminals = view.terminals.borrow();
     let active = terminals
         .active
@@ -62,7 +64,12 @@ fn title(browser: &Browser, view: &View) -> String {
         .map(|s| clean(&s.to_string_lossy()))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "Tracr".into());
-    compose(project, branch, session, fallback)
+    let indicator = active
+        .filter(|s| !s.is_closing())
+        .map_or(Indicator::Static(""), |s| {
+            Indicator::from(terminals.conversation_display_status(s, browser))
+        });
+    (compose(project, branch, session, fallback), indicator)
 }
 
 fn compose(
@@ -184,6 +191,28 @@ mod allocation {
             assert_eq!(second.name, "branch · session [2]");
         }
         #[test]
+        fn spinner_preserves_the_reserved_suffix() {
+            use super::super::{FRAMES, Indicator, WindowTitle};
+            let dir = tempfile::tempdir().unwrap();
+            let _first = reserve_in(dir.path(), "topic", &[]).unwrap();
+            let mut title = WindowTitle::new();
+            title.reservation = Some(reserve_in(dir.path(), "topic", &[]).unwrap());
+            title.indicator = Indicator::Working;
+            let mut out = Vec::new();
+            for (frame, prefix) in FRAMES.iter().enumerate() {
+                title.frame = frame;
+                title.emit(&mut out).unwrap();
+                let push = if frame == 0 { "\x1b[22;2t" } else { "" };
+                assert_eq!(
+                    out,
+                    format!("{push}\x1b]2;{prefix}topic [1]\x1b\\").as_bytes()
+                );
+                out.clear();
+            }
+            title.pushed = false; // The push was captured in memory.
+        }
+
+        #[test]
         fn simultaneous_reservations_do_not_share_a_title() {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().to_owned();
@@ -221,7 +250,10 @@ mod allocation {
 }
 
 pub(super) struct WindowTitle {
-    previous: Option<String>,
+    base: Option<String>,
+    indicator: Indicator,
+    frame: usize,
+    deadline: Option<Instant>,
     #[cfg(target_os = "linux")]
     reservation: Option<allocation::Reservation>,
     pushed: bool,
@@ -229,7 +261,10 @@ pub(super) struct WindowTitle {
 impl WindowTitle {
     pub fn new() -> Self {
         Self {
-            previous: None,
+            base: None,
+            indicator: Indicator::Static(""),
+            frame: 0,
+            deadline: None,
             #[cfg(target_os = "linux")]
             reservation: None,
             pushed: false,
@@ -239,29 +274,63 @@ impl WindowTitle {
         if !io::stdout().is_terminal() {
             return Ok(());
         }
-        let base = title(browser, view);
-        if self.previous.as_deref() == Some(&base) {
+        let (base, indicator) = title(browser, view);
+        if self.base.as_ref() != Some(&base) {
+            // Reserve the stable name once, independent of activity and animation.
+            #[cfg(target_os = "linux")]
+            {
+                self.reservation = allocation::reserve(&base).ok();
+            }
+            self.base = Some(base);
+        } else if self.indicator == indicator {
             return Ok(());
         }
+        self.indicator = indicator;
+        self.frame = 0;
+        self.deadline = (indicator == Indicator::Working).then(|| Instant::now() + INTERVAL);
+        self.emit(&mut io::stdout().lock())
+    }
+
+    pub fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
+    pub fn tick(&mut self, now: Instant) -> io::Result<()> {
+        if self.deadline.is_some_and(|deadline| now >= deadline) {
+            self.frame = (self.frame + 1) % FRAMES.len();
+            self.deadline = Some(now + INTERVAL);
+            self.emit(&mut io::stdout().lock())?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn restore_after_probe(&mut self, out: &mut impl Write) -> io::Result<()> {
+        if self.pushed {
+            self.emit(out)?;
+        }
+        Ok(())
+    }
+
+    fn emit(&mut self, out: &mut impl Write) -> io::Result<()> {
+        let prefix = match self.indicator {
+            Indicator::Working => FRAMES[self.frame],
+            Indicator::Static(prefix) => prefix,
+        };
         #[cfg(target_os = "linux")]
-        let reservation = allocation::reserve(&base)?;
-        #[cfg(target_os = "linux")]
-        let name = reservation.name.as_str();
+        let name = self
+            .reservation
+            .as_ref()
+            .map(|r| &r.name)
+            .or(self.base.as_ref())
+            .expect("title prepared before emit");
         #[cfg(not(target_os = "linux"))]
-        let name = base.as_str();
-        let mut out = io::stdout().lock();
+        let name = self.base.as_ref().unwrap();
         if !self.pushed {
             out.write_all(b"\x1b[22;2t")?;
             self.pushed = true;
         }
-        write!(out, "\x1b]2;{name}\x1b\\")?;
-        out.flush()?;
-        self.previous = Some(base);
-        #[cfg(target_os = "linux")]
-        {
-            self.reservation = Some(reservation);
-        }
-        Ok(())
+        write!(out, "\x1b]2;{prefix}{name}\x1b\\")?;
+        out.flush()
     }
 }
 impl Drop for WindowTitle {
@@ -276,6 +345,58 @@ impl Drop for WindowTitle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn indicator_follows_only_the_active_terminal() {
+        use crate::domain::RuntimeStatus;
+        super::super::session_navigation::tests::paired_session(
+            |browser, view, owner, command, id, key| {
+                std::mem::swap(view.terminals.get_mut(), owner);
+                let base = title(browser, view).0;
+                for (runtime, expected) in [
+                    (RuntimeStatus::Unknown, Indicator::Static("")),
+                    (RuntimeStatus::Unloaded, Indicator::Static("")),
+                    (RuntimeStatus::Idle, Indicator::Static("")),
+                    (
+                        RuntimeStatus::Waiting {
+                            approval: false,
+                            input: true,
+                        },
+                        Indicator::Static("? "),
+                    ),
+                    (RuntimeStatus::Error, Indicator::Static("! ")),
+                    (RuntimeStatus::Running, Indicator::Working),
+                ] {
+                    browser.sources[0].live.insert(key.clone(), runtime);
+                    assert_eq!(title(browser, view), (base.clone(), expected));
+                }
+                view.terminals
+                    .get_mut()
+                    .launch(command, None, "Other".into())
+                    .unwrap();
+                assert_eq!(title(browser, view).1, Indicator::Static(""));
+                view.terminals.get_mut().active = Some(id);
+                assert_eq!(title(browser, view).1, Indicator::Working);
+                view.terminals.get_mut().background();
+                assert_eq!(title(browser, view).1, Indicator::Static(""));
+                std::mem::swap(view.terminals.get_mut(), owner);
+            },
+        );
+    }
+
+    #[test]
+    fn focus_probe_restores_an_unchanged_title_without_another_push() {
+        let mut title = WindowTitle::new();
+        let mut out = Vec::new();
+        title.restore_after_probe(&mut out).unwrap();
+        assert!(out.is_empty());
+        title.base = Some("Project · Aliases".into());
+        title.emit(&mut out).unwrap();
+        out.clear();
+        title.restore_after_probe(&mut out).unwrap();
+        title.pushed = false;
+        assert_eq!(out, "\x1b]2;Project · Aliases\x1b\\".as_bytes());
+    }
+
     #[test]
     fn title_places_branch_before_session_and_handles_missing_context() {
         assert_eq!(
