@@ -3,7 +3,7 @@
 set -eu
 
 main() {
-    version=${TRACR_VERSION:-v0.8.1}
+    version=${TRACR_VERSION:-v0.9.1}
     install_dir=${TRACR_INSTALL_DIR:-${HOME:?HOME must be set}/.local/bin}
     data_dir=${XDG_DATA_HOME:-${HOME:?HOME must be set}/.local/share}/tracr
     case "$install_dir" in /*) ;; *) fail 'TRACR_INSTALL_DIR must be an absolute path' ;; esac

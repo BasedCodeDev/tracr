@@ -4,7 +4,7 @@ param([string]$ReleaseDirectory, [switch]$NoPathUpdate)
 & {
     $ErrorActionPreference = 'Stop'
     $ProgressPreference = 'SilentlyContinue'
-    $version = if ($env:TRACR_VERSION) { $env:TRACR_VERSION } else { 'v0.8.1' }
+    $version = if ($env:TRACR_VERSION) { $env:TRACR_VERSION } else { 'v0.9.1' }
     if ($version -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Expected TRACR_VERSION in vMAJOR.MINOR.PATCH form.' }
 
     $arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }

@@ -64,8 +64,7 @@ python -X utf8 scripts/release.py build --target x86_64-pc-windows-msvc --output
 ```
 
 The Windows job verifies the PE architecture, version, fixture inventory, ConPTY launch and installer before assembly.
-Update each installer's preview pin when the corresponding asset is available. Linux and Windows select v0.8.1.
-The first Windows preview targets v0.8.1.
+Linux and Windows select v0.9.1. The first Windows preview was v0.8.1.
 
 For ARM64 substitute `aarch64-unknown-linux-musl` and
 `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER`. Use a fresh output directory;
@@ -83,7 +82,7 @@ checksums. Assembly verifies every target before producing the combined SHA256SU
 
 ## Draft workflow
 
-1. Update the Cargo version, lockfile and release notes. Each installer pins a specific preview tag. Advance a platform's default when its verified assets are available.
+1. Update the Cargo version, lockfile and release notes. Each installer pins a specific preview tag. Match both installer pins to the Cargo version in the release tag. Publish the installer changes to main after the verified assets are public.
 2. Build and test the Linux x86_64 and ARM64 musl binaries and the Windows x64 MSVC binary on their native runners.
 3. Commit the release changes, create an annotated `v0.1.0` tag for the first
    preview, and push that tag. The workflow also accepts manual dispatch with an

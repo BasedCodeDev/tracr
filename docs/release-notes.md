@@ -1,4 +1,4 @@
-# Tracr v0.9.0
+# Tracr v0.9.1
 
 - Scroll large Git histories and browse long session lists with less rendering work.
 - Run multiple Linux windows with fewer repeated Codex polls and filesystem watches. Matching windows share background monitoring and another window takes over when the owner exits.
