@@ -66,6 +66,7 @@ pub(crate) struct HitMap {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Surface {
     Dialog(super::DialogOwner),
+    PreviewOutput,
     Details,
     WorkingChanges,
     Bindings,
@@ -696,7 +697,7 @@ fn scroll(surface: Surface, top: usize, max: usize, view: &mut View) -> Option<A
     let value = top.min(u16::MAX as usize) as u16;
     match surface {
         Surface::Dialog(owner) if view.dialog_owner() == Some(owner) => match owner {
-            Preview | Review => view.checkout_preview.scroll_to(value),
+            Preview | Review => view.checkout_preview.scroll_to(value, false),
             TerminalRecovery => view.terminal_recovery.as_mut()?.scroll = value,
             Error => view.error_dialog.as_mut()?.scroll = value,
             SessionRelease => view.session_release.as_mut()?.mouse_scroll(value),
@@ -708,7 +709,10 @@ fn scroll(surface: Surface, top: usize, max: usize, view: &mut View) -> Option<A
             WorkingChanges => view.working_changes_dialog.as_mut()?.pane.scroll_to(top),
             _ => return None,
         },
-        Surface::Dialog(_) => return None,
+        Surface::PreviewOutput if view.dialog_owner() == Some(Review) => {
+            view.checkout_preview.scroll_to(value, true)
+        }
+        Surface::Dialog(_) | Surface::PreviewOutput => return None,
         Surface::Bindings => view.binding_editor.as_mut()?.mouse_top = Some(top),
         Surface::Details => view.git_details.as_mut()?.dialog.scroll = value,
         Surface::WorkingChanges => view.working_changes.as_mut()?.scroll_to(top),

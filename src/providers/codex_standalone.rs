@@ -556,16 +556,32 @@ pub(crate) fn writer_ids(home: &Path, include_guardians: bool) -> Result<Vec<Str
     Ok(ids)
 }
 
-#[cfg(unix)]
-pub(crate) fn snapshot(source: &SourceConfig) -> BTreeMap<SessionKey, Observation> {
-    observe_writers(source, writers)
+/// Per-source, append-only rollout cursors. Only keep currently observed writers.
+#[derive(Default)]
+pub(crate) struct Rollouts {
+    #[cfg(unix)]
+    cursors: BTreeMap<(Writer, String), Cursor>,
+}
+
+impl Rollouts {
+    #[cfg(unix)]
+    pub(crate) fn snapshot(&mut self, source: &SourceConfig) -> BTreeMap<SessionKey, Observation> {
+        observe_writers(source, writers, self)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn snapshot(&mut self, _: &SourceConfig) -> BTreeMap<SessionKey, Observation> {
+        BTreeMap::new()
+    }
 }
 
 #[cfg(unix)]
 fn observe_writers(
     source: &SourceConfig,
     scan: impl Fn() -> std::io::Result<HashSet<Writer>>,
+    rollouts: &mut Rollouts,
 ) -> BTreeMap<SessionKey, Observation> {
+    let mut previous = std::mem::take(&mut rollouts.cursors);
     let Ok(locks) = source.home.join("thread-writer-locks").canonicalize() else {
         return BTreeMap::new();
     };
@@ -615,17 +631,17 @@ fn observe_writers(
         }
         for (id, writer) in lock_files {
             let suffix = format!("-{id}");
-            let Some(status) = rollouts.iter().find_map(|(fd, path)| {
+            let Some((status, cursor)) = rollouts.iter().find_map(|(fd, path)| {
                 let name = path.file_stem()?.to_str()?;
                 let thread_name = name.split_once('_').map_or(name, |(thread, _)| thread);
                 if !name.starts_with("rollout-") || !thread_name.ends_with(&suffix) {
                     return None;
                 }
-                read_rollout(fd, path, &id)
+                read_rollout(fd, path, &id, previous.remove(&(writer, id.clone())))
             }) else {
                 continue;
             };
-            observed.push((writer, id, status));
+            observed.push((writer, id, status, cursor));
         }
     }
 
@@ -635,8 +651,9 @@ fn observe_writers(
     };
     observed
         .into_iter()
-        .filter(|(writer, _, _)| writers_after.contains(writer))
-        .map(|(_, native_id, status)| {
+        .filter(|(writer, _, _, _)| writers_after.contains(writer))
+        .map(|(writer, native_id, status, cursor)| {
+            rollouts.cursors.insert((writer, native_id.clone()), cursor);
             (
                 SessionKey {
                     provider: ProviderId("codex".into()),
@@ -651,10 +668,6 @@ fn observe_writers(
 
 // Linux attributes standalone writers to a process via /proc. Without that evidence
 // Windows can report app-server and hosted activity, but must not signal a guessed PID.
-#[cfg(windows)]
-pub(crate) fn snapshot(_: &SourceConfig) -> BTreeMap<SessionKey, Observation> {
-    BTreeMap::new()
-}
 #[cfg(windows)]
 pub(crate) fn group_writers(_: &Path, _: u32) -> Result<GroupWriters, String> {
     Err("Standalone process ownership cannot be verified on Windows.".into())
@@ -764,6 +777,19 @@ pub(crate) fn capture_starts(
             }
             continue;
         }
+        // Validate every record, but avoid materializing tool responses and
+        // other large JSON trees that cannot carry task-start evidence.
+        #[derive(serde::Deserialize)]
+        struct Envelope<'a> {
+            #[serde(borrow, rename = "type")]
+            kind: Option<&'a serde_json::value::RawValue>,
+        }
+        let envelope: Envelope<'_> = serde_json::from_slice(&line).ok()?;
+        let kind = envelope.kind.map(|k| k.get()).unwrap_or_default();
+        if kind != r#""event_msg""# && !kind.contains('\\') {
+            offset += count as u64;
+            continue;
+        }
         let event: Value = serde_json::from_slice(&line).ok()?;
         let payload = &event["payload"];
         if event["type"] == "event_msg"
@@ -816,7 +842,21 @@ pub(crate) fn rollout_time(timestamp: &str) -> Option<SystemTime> {
 }
 
 #[cfg(unix)]
-fn read_rollout(fd: &Path, path: &Path, id: &str) -> Option<Observation> {
+struct Cursor {
+    identity: (u64, u64),
+    modified: SystemTime,
+    len: u64,
+    offset: u64,
+    turn: Turn,
+}
+
+#[cfg(unix)]
+fn read_rollout(
+    fd: &Path,
+    path: &Path,
+    id: &str,
+    previous: Option<Cursor>,
+) -> Option<(Observation, Cursor)> {
     let mut file = OpenOptions::new().read(true).no_follow().open(path).ok()?;
     let metadata = file.metadata().ok()?;
     let held = fs::metadata(fd).ok()?;
@@ -836,65 +876,219 @@ fn read_rollout(fd: &Path, path: &Path, id: &str) -> Option<Observation> {
         return None;
     }
 
-    let start = metadata.len().saturating_sub(READ_LIMIT);
-    file.seek(SeekFrom::Start(start)).ok()?;
-    let mut tail = Vec::new();
-    file.take(READ_LIMIT).read_to_end(&mut tail).ok()?;
-    if start != 0 {
-        // The window can begin in the middle of a record.
-        let first_newline = tail.iter().position(|&byte| byte == b'\n')?;
-        rollout_status(&tail[first_newline + 1..])
+    let identity = (metadata.dev(), metadata.ino());
+    let len = metadata.len();
+    let modified = metadata.modified().ok()?;
+    let previous = previous.filter(|old| {
+        old.identity == identity && (len > old.len || (len == old.len && modified == old.modified))
+    });
+    let (mut turn, mut offset) = if let Some(old) = previous {
+        (old.turn, old.offset)
     } else {
-        rollout_status(&tail)
+        (Turn::default(), 0)
+    };
+
+    // On cold start, widen the tail only until we find a turn boundary.
+    // After that, resume at the last complete record, including after a partial write.
+    let mut window = READ_LIMIT;
+    loop {
+        let start = if offset == 0 {
+            len.saturating_sub(window)
+        } else {
+            offset
+        };
+        file.seek(SeekFrom::Start(start)).ok()?;
+        let mut reader = BufReader::new((&mut file).take(len - start));
+        let skipped = if offset == 0 && start > 0 {
+            reader.skip_until(b'\n').ok()? as u64
+        } else {
+            0
+        };
+        let consumed = turn.consume(reader)?;
+        if turn.known || start == 0 || offset != 0 {
+            offset = start + skipped + consumed;
+            break;
+        }
+        window = window.saturating_mul(2);
+    }
+    Some((
+        turn.observation()?,
+        Cursor {
+            identity,
+            modified,
+            len,
+            offset,
+            turn,
+        },
+    ))
+}
+
+#[cfg(any(unix, test))]
+const ASYNC_INPUT: &str = "request_user_input_async";
+
+#[cfg(any(unix, test))]
+fn collect_question_replies(payload: &Value, pending: &mut [Question]) {
+    for part in payload["content"].as_array().into_iter().flatten() {
+        if part["type"] != "input_text" {
+            continue;
+        }
+        let Some(body) = part["text"]
+            .as_str()
+            .and_then(|text| {
+                text.trim()
+                    .strip_prefix("<send_user_message_question_reply>")
+            })
+            .and_then(|text| text.strip_suffix("</send_user_message_question_reply>"))
+        else {
+            continue;
+        };
+        let Ok(items) = serde_json::from_str::<Vec<Value>>(body) else {
+            continue;
+        };
+        for item in items {
+            let Some(raw) = item["questionItemId"].as_str() else {
+                continue;
+            };
+            let Ok((tool, id, index)) = serde_json::from_str::<(String, String, usize)>(raw) else {
+                continue;
+            };
+            if tool == ASYNC_INPUT
+                && item["answer"].is_string()
+                && let Some(question) = pending.iter_mut().find(|q| q.id == id && q.asynchronous)
+            {
+                question.unanswered.remove(&index);
+            }
+        }
     }
 }
 
 #[cfg(any(unix, test))]
-fn rollout_status(tail: &[u8]) -> Option<Observation> {
-    // Ignore the final line while the writer is still appending it.
-    let last_newline = tail.iter().rposition(|&byte| byte == b'\n')?;
-    let mut resolved = HashSet::new();
-    let mut current = Observation::status(RuntimeStatus::Running);
-    for line in tail[..last_newline].rsplit(|&byte| byte == b'\n') {
-        let row: Value = serde_json::from_slice(line).ok()?;
-        let payload = &row["payload"];
-        let kind = payload["type"].as_str();
-        match (row["type"].as_str(), kind) {
-            (Some("event_msg"), Some("task_complete" | "turn_aborted")) => {
-                return Some(Observation::status(RuntimeStatus::Idle));
+struct Question {
+    id: String,
+    asynchronous: bool,
+    accepted: bool,
+    unanswered: HashSet<usize>,
+}
+
+#[cfg(any(unix, test))]
+#[derive(Default)]
+struct Turn {
+    known: bool,
+    active: bool,
+    pending: Vec<Question>,
+}
+
+#[cfg(any(unix, test))]
+impl Turn {
+    fn consume(&mut self, mut reader: impl BufRead) -> Option<u64> {
+        let mut line = Vec::new();
+        let mut consumed = 0;
+        loop {
+            line.clear();
+            reader.read_until(b'\n', &mut line).ok()?;
+            if line.last() != Some(&b'\n') {
+                return Some(consumed);
             }
-            (Some("event_msg"), Some("task_started")) => {
-                return Some(current);
-            }
-            (Some("retained_context"), Some("verified_answer"))
-            | (Some("response_item"), Some("function_call_output")) => {
-                if let Some(id) = payload["call_id"].as_str() {
-                    resolved.insert(id.to_owned());
+            consumed += line.len() as u64;
+            let Ok(row) = serde_json::from_slice::<Value>(&line) else {
+                // An incomplete history cannot establish a status until the next boundary.
+                *self = Self::default();
+                continue;
+            };
+            let payload = &row["payload"];
+            match (row["type"].as_str(), payload["type"].as_str()) {
+                (Some("session_meta"), _)
+                | (Some("event_msg"), Some("task_complete" | "turn_aborted" | "task_started")) => {
+                    self.known = true;
+                    self.active = payload["type"] == "task_started";
+                    self.pending.clear();
                 }
-            }
-            (Some("response_item"), Some("function_call"))
-                if payload["name"] == "request_user_input" =>
-            {
-                let id = payload["call_id"].as_str()?;
-                // The first unresolved request in this reverse scan is the newest.
-                if current.status == RuntimeStatus::Running && !resolved.contains(id) {
-                    current.status = RuntimeStatus::Waiting {
-                        approval: false,
-                        input: true,
+                _ if !self.active => {}
+                (Some("response_item"), Some("message")) if payload["role"] == "user" => {
+                    collect_question_replies(payload, &mut self.pending);
+                    self.pending.retain(|q| !q.unanswered.is_empty());
+                }
+                (Some("response_item"), Some("function_call"))
+                    if payload["name"] == "request_user_input"
+                        || payload["name"] == ASYNC_INPUT =>
+                {
+                    let id = payload["call_id"].as_str()?;
+                    let asynchronous = payload["name"] == ASYNC_INPUT;
+                    let count = if asynchronous {
+                        payload["arguments"]
+                            .as_str()
+                            .and_then(|args| serde_json::from_str::<Value>(args).ok())
+                            .and_then(|args| args["questions"].as_array().map(Vec::len))
+                            .unwrap_or_default()
+                    } else {
+                        1
                     };
-                    current.request_id = (!id.is_empty()
-                        && id.len() <= MAX_REQUEST_ID
-                        && id
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')))
-                    .then(|| id.to_owned());
+                    if count > 0 && !self.pending.iter().any(|q| q.id == id) {
+                        self.pending.push(Question {
+                            id: id.into(),
+                            asynchronous,
+                            accepted: !asynchronous,
+                            unanswered: (0..count).collect(),
+                        });
+                    }
                 }
+                (Some("retained_context"), Some("verified_answer"))
+                | (Some("response_item"), Some("function_call_output"))
+                    if !self.pending.is_empty() =>
+                {
+                    let Some(id) = payload["call_id"].as_str() else {
+                        continue;
+                    };
+                    self.pending.retain_mut(|q| {
+                        if q.id != id {
+                            return true;
+                        }
+                        // Async output confirms delivery. The user answers separately.
+                        q.accepted = q.asynchronous
+                            && payload["type"] == "function_call_output"
+                            && payload["output"]
+                                .as_str()
+                                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                                .is_some_and(|v| v["accepted"] == true);
+                        q.accepted
+                    });
+                }
+                _ => {}
             }
-            (Some("session_meta"), _) => return Some(Observation::status(RuntimeStatus::Idle)),
-            _ => {}
         }
     }
-    None
+
+    fn observation(&self) -> Option<Observation> {
+        if !self.known {
+            return None;
+        }
+        if !self.active {
+            return Some(Observation::status(RuntimeStatus::Idle));
+        }
+        let Some(question) = self.pending.iter().rev().find(|q| q.accepted) else {
+            return Some(Observation::status(RuntimeStatus::Running));
+        };
+        let id = &question.id;
+        Some(Observation {
+            status: RuntimeStatus::Waiting {
+                approval: false,
+                input: true,
+            },
+            request_id: (!id.is_empty()
+                && id.len() <= MAX_REQUEST_ID
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')))
+            .then(|| id.clone()),
+        })
+    }
+}
+
+#[cfg(test)]
+fn rollout_status(tail: &[u8]) -> Option<Observation> {
+    let mut turn = Turn::default();
+    turn.consume(tail)?;
+    turn.observation()
 }
 
 #[cfg(test)]
@@ -933,6 +1127,96 @@ mod tests {
                 format!("codex\0-c\0check=false\0{mode}\0").as_bytes()
             ));
         }
+    }
+
+    fn async_call() -> Value {
+        serde_json::json!({"type":"response_item","payload":{
+            "type":"function_call","name":"request_user_input_async","call_id":"ask",
+            "arguments":r#"{"questions":[{"title":"One?"},{"title":"Two?"}]}"#
+        }})
+    }
+
+    const ACCEPTED: &str = r#"{"type":"response_item","payload":{"type":"function_call_output","call_id":"ask","output":"{\"accepted\":true}"}}"#;
+
+    fn reply(id: &str, index: usize) -> Value {
+        let item = serde_json::json!(["request_user_input_async", id, index]);
+        let answers = serde_json::json!([{"questionItemId":item.to_string(),"answer":"Yes"}]);
+        serde_json::json!({"type":"response_item","payload":{
+            "type":"message","role":"user","content":[{"type":"input_text",
+            "text":format!("<send_user_message_question_reply>\n{answers}\n</send_user_message_question_reply>")}]
+        }})
+    }
+
+    #[test]
+    fn async_questions_wait_for_each_matching_reply() {
+        let call = async_call();
+        let accepted = ACCEPTED;
+        let observe =
+            |tail: &str| rollout_status(format!("{STARTED}\n{call}\n{tail}\n").as_bytes()).unwrap();
+        assert_eq!(observe(OUTPUT).status, RuntimeStatus::Running);
+        assert_eq!(observe(accepted).status, WAITING);
+        assert_eq!(
+            observe(&format!("{accepted}\n{ANSWER}")).status,
+            RuntimeStatus::Running
+        );
+        let partial = format!(
+            "{accepted}\n{}\n{}\n{}",
+            reply("ask", 1),
+            reply("ask", 1),
+            reply("other", 0)
+        );
+        assert_eq!(observe(&partial).request_id.as_deref(), Some("ask"));
+        assert_eq!(
+            observe(&format!("{partial}\n{}", reply("ask", 0))).status,
+            RuntimeStatus::Running
+        );
+        assert_eq!(
+            observe(&format!("{partial}\n{ABORTED}")).status,
+            RuntimeStatus::Idle
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn long_turn_survives_cold_start_partial_replies_and_file_replacement() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollout.jsonl");
+        let header = r#"{"type":"session_meta","payload":{"id":"one"}}"#;
+        let call = async_call();
+        let accepted = ACCEPTED;
+        let padding = serde_json::json!({"type":"response_item","payload":{"type":"message","role":"assistant","text":"x".repeat(READ_LIMIT as usize)}});
+        fs::write(
+            &path,
+            format!("{header}\n{STARTED}\n{call}\n{accepted}\n{padding}\n"),
+        )
+        .unwrap();
+        let read = |cursor| read_rollout(&path, &path, "one", cursor).unwrap();
+        let (waiting, cursor) = read(None);
+        assert_eq!(waiting.status, WAITING);
+        let offset = cursor.offset;
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        write!(file, "{}\n{}", reply("ask", 1), reply("ask", 0)).unwrap();
+        let (partial, cursor) = read(Some(cursor));
+        assert_eq!(partial, waiting);
+        assert_eq!(
+            cursor.offset,
+            offset + reply("ask", 1).to_string().len() as u64 + 1
+        );
+        writeln!(file).unwrap();
+        let (answered, cursor) = read(Some(cursor));
+        assert_eq!(answered.status, RuntimeStatus::Running);
+        assert_eq!(cursor.offset, file.metadata().unwrap().len());
+        writeln!(file, "{QUESTION}").unwrap();
+        let (again, cursor) = read(Some(cursor));
+        assert_eq!(again.status, WAITING);
+        fs::write(&path, format!("{header}\n{STARTED}\n")).unwrap();
+        let (truncated, cursor) = read(Some(cursor));
+        assert_eq!(truncated.status, RuntimeStatus::Running);
+        let replacement = dir.path().join("new.jsonl");
+        fs::write(&replacement, format!("{header}\n{STARTED}\n{QUESTION}\n")).unwrap();
+        fs::rename(replacement, &path).unwrap();
+        assert_eq!(read(Some(cursor)).0.status, WAITING);
     }
 
     #[test]
@@ -1020,6 +1304,8 @@ mod tests {
             let meta = serde_json::json!({"type":"session_meta","payload":{"id":id}});
             fs::write(&path, format!("{meta}\n{STARTED}\n{QUESTION}\n")).unwrap();
         };
+        let mut cache = Rollouts::default();
+        let mut snapshot = |source: &SourceConfig| cache.snapshot(source);
         write("one");
         assert!(snapshot(&source).is_empty());
         // SAFETY: the file descriptor remains open while the test holds the lock.

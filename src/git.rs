@@ -8,14 +8,14 @@ use tokio::process::Command;
 /// Display prefix shared by linked-worktree folders and local branch labels.
 pub const WORKTREE_MARKER: &str = "◇ ";
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum BranchStatus {
     Open,
     Default,
     Merged,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Worktree {
     pub path: PathBuf,
     pub head: Option<String>,
@@ -25,7 +25,7 @@ pub struct Worktree {
     pub locked: bool,
     pub prunable: bool,
 }
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct Repository {
     pub remote_name: Option<String>,
     pub common_dir: PathBuf,
@@ -492,7 +492,7 @@ pub fn parse_worktrees(bytes: &[u8]) -> Result<Vec<Worktree>, String> {
     Ok(result)
 }
 
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct Directory {
     pub common_dir: PathBuf,
     pub git_dir: PathBuf,

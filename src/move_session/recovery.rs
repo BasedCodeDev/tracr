@@ -87,20 +87,47 @@ impl Operation {
 fn pending(state: &Path) -> Result<Vec<Operation>, String> {
     // The parent owns any nested root journal. Replaying it separately would
     // skip family membership, archive and transcript reconciliation.
-    if let Some(plan) = family_relink::pending(state)? {
-        return Ok(vec![Operation::Family(plan)]);
-    }
+    let families = family_relink::pending(state)?;
     let mut ops = Vec::new();
     for (path, j) in unfinished_live_moves(state)? {
-        ops.push(Operation::Live(path, Box::new(j)));
+        if !families.iter().any(|p| p.owns(&j.key)) {
+            ops.push(Operation::Live(path, Box::new(j)))
+        }
     }
     for j in relocation::pending(state)? {
-        ops.push(Operation::Exclusive(Box::new(j)));
+        if !families.iter().any(|p| p.owns(&j.preview.key)) {
+            ops.push(Operation::Exclusive(Box::new(j)))
+        }
     }
+    ops.extend(families.into_iter().map(Operation::Family));
     Ok(ops)
 }
 
-pub(super) fn hint(state: &Path) -> Option<Value> {
+#[derive(Default)]
+pub(crate) struct Queue {
+    pub families: Vec<family_relink::Plan>,
+    pub singles: Vec<relocation::Journal>,
+    pub live: Vec<String>,
+}
+impl Queue {
+    pub fn len(&self) -> usize {
+        self.families.len() + self.singles.len() + self.live.len()
+    }
+}
+pub(crate) fn queue(state: &Path) -> Result<Queue, String> {
+    let mut queue = Queue::default();
+    for operation in pending(state)? {
+        match operation {
+            Operation::Family(plan) => queue.families.push(plan),
+            Operation::Exclusive(j) => queue.singles.push(*j),
+            Operation::Live(..) => queue.live.push(operation.id()?),
+        }
+    }
+    queue.live.sort();
+    Ok(queue)
+}
+
+pub(crate) fn hint(state: &Path) -> Option<Value> {
     match pending(state) {
         Ok(ops) if !ops.is_empty() => {
             let ids: Vec<_> = ops.iter().filter_map(|op| op.id().ok()).collect();
@@ -137,18 +164,19 @@ pub async fn run(
     };
 
     let guard = folder_move::lock_for_family(state)?;
-    if folder_move::pending(state)?.is_some() || crate::worktree_discard::pending(state)?.is_some()
-    {
-        return Err(
-            "Inspect the unfinished folder move or worktree discard in the workspace first.".into(),
-        );
-    }
     let mut ops = pending(state)?;
     let index = ops
         .iter()
         .position(|op| op.id().as_ref() == Ok(&id))
         .ok_or("No matching pending move. Refresh tracr recover list.")?;
     let op = ops.remove(index);
+    match &op {
+        Operation::Live(_, j) => family_relink::check_paths(state, &j.old, &j.destination)?,
+        Operation::Exclusive(j) => {
+            family_relink::check_paths(state, &j.preview.old, &j.preview.target)?
+        }
+        Operation::Family(_) => {}
+    }
     let key = op.key();
     if ops
         .iter()

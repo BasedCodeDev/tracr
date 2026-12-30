@@ -471,6 +471,61 @@ while True:
     finally:
         terminal.close()
 
+    # A background completion can enter preview without a second review
+    # for an approved command. First use still requires explicit approval.
+    config.write_text('')
+    command_path.write_text('command = ["python3", "./preview.py", "finished"]\n')
+    settings()
+    terminal = open_terminal()
+    try:
+        def finish_turn():
+            terminal.send(b'\x02')
+            terminal.expect_focus('Sessions')
+            settings('active')
+            terminal.expect('Running')
+            settings(review_turns=[turn('latest', 'completed', '**Last completed reply**')])
+            terminal.expect('✓ Finished')
+            terminal.send(b'\x1b')
+            terminal.expect('Esc Back to chat')
+            terminal.expect('F5 Run')
+            terminal.expect('Last completed reply')
+
+        def review_reads():
+            requests = (json.loads(line) for line in (home / 'requests.jsonl').read_text().splitlines())
+            return sum(r['method'] == 'thread/turns/list' and r['params'].get('itemsView') == 'full'
+                       for r in requests)
+
+        for approved in (False, True):
+            record.unlink(missing_ok=True)
+            reads = review_reads()
+            finish_turn()
+            assert not record.exists()
+            terminal.send(F5)
+            if not approved:
+                terminal.expect('Launch checkout preview?')
+                terminal.expect('Launch details')
+                assert not record.exists()
+                approve(terminal)
+            launched = preview_moment(terminal, 'finished')
+            terminal.expect('Preview running')
+            terminal.expect('Last completed reply')
+            assert review_reads() == reads + 1
+            terminal.send(F5)
+            stopped(terminal, launched)
+            terminal.wait(lambda: 'Stopping preview' not in terminal.text()
+                          and 'Preview running' not in terminal.text())
+        finish_turn()
+        terminal.send(EDIT)
+        terminal.expect('Edit preview')
+        terminal.send(b'\x1b')
+        terminal.wait(lambda: 'Edit preview' not in terminal.text())
+        command_path.unlink()
+        finish_turn()
+        terminal.send(F5)
+        terminal.expect('Set up preview')
+    finally:
+        terminal.close()
+
     config.write_text(f'# keep note\n[preview_overrides.{json.dumps(str(main))}]\ncommand = ["other"]\n')
     command_path.write_text('invalid shared TOML')
     terminal = open_terminal()

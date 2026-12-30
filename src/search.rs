@@ -158,7 +158,7 @@ fn record(turn: &Value, item: &Value, kind: ContentKind, text: String) -> Conten
 }
 
 pub fn excerpt(browser: &Browser, session: &SessionSummary, query: &str) -> Option<String> {
-    if !browser.deep_search {
+    if !browser.deep_search || query.trim().is_empty() {
         return None;
     }
     let cached = browser
@@ -202,7 +202,16 @@ struct Completion {
     epoch: u64,
     cached: CachedContent,
 }
+#[derive(PartialEq, Eq)]
+enum CandidateScope {
+    Focus(Option<std::path::PathBuf>),
+    Folder(Option<std::path::PathBuf>),
+    Group(crate::browser::FolderFilter),
+    Workspace(crate::workspace::Workspace),
+}
+
 pub struct Search {
+    scope: Option<(u64, bool, CandidateScope)>,
     generation: u64,
     epoch: u64,
     candidates: Vec<SessionSummary>,
@@ -214,6 +223,7 @@ impl Default for Search {
     fn default() -> Self {
         let (tx, rx) = mpsc::channel(16);
         Self {
+            scope: None,
             generation: 0,
             epoch: 0,
             candidates: Vec::new(),
@@ -234,7 +244,21 @@ impl Search {
         active: bool,
         scope: Scope<'_>,
     ) -> bool {
-        let mut candidates = if active && !browser.loading() {
+        let ready = active && !browser.loading();
+        let key = (ready && browser.view_cache_enabled()).then(|| {
+            let target = match scope {
+                Scope::BrowserFocus => CandidateScope::Focus(browser.focus_root.clone()),
+                Scope::Folder(path) => CandidateScope::Folder(path.map(Path::to_owned)),
+                Scope::Group(group) => CandidateScope::Group(group.clone()),
+                Scope::Workspace(workspace) => CandidateScope::Workspace(workspace.clone()),
+            };
+            (browser.view_revision, browser.include_archived, target)
+        });
+        if key.is_some() && self.scope == key && self.generation == browser.generation {
+            return self.drain(browser);
+        }
+        self.scope = key;
+        let mut candidates = if ready {
             browser.search_results_in("", scope)
         } else {
             Vec::new()
@@ -312,6 +336,11 @@ impl Search {
             }
             changed = true;
         }
+        self.drain(browser) || changed
+    }
+
+    fn drain(&mut self, browser: &mut Browser) -> bool {
+        let mut changed = false;
         while let Ok(update) = self.rx.try_recv() {
             if update.epoch == self.epoch {
                 browser

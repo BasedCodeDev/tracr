@@ -49,7 +49,7 @@ impl Profile {
 }
 
 /// Selected metadata only. In particular, never retain prompts or thread instructions.
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub(crate) struct Settings {
     pub active_permission_profile: Value,
@@ -128,28 +128,123 @@ fn decode<T: serde::de::DeserializeOwned>(
         .map_err(|_| "Session permission metadata is malformed.".into())
 }
 
+// Present exactly one JSONL record to serde. The normal path uses the
+// fast borrowed decoder. For long lines stream the rest, skipping content,
+// images and tool output with serde's IgnoredAny rather than a RawValue.
+struct Line<'a, R>(&'a mut R, bool);
+impl<R: BufRead> Read for Line<'_, R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.1 {
+            return Ok(0);
+        }
+        let buf = self.0.fill_buf()?;
+        let buf = &buf[..buf.len().min(out.len())];
+        let n = match buf.iter().position(|b| *b == b'\n') {
+            Some(pos) => {
+                self.1 = true;
+                pos + 1
+            }
+            None => buf.len(),
+        };
+        out[..n].copy_from_slice(&buf[..n]);
+        self.0.consume(n);
+        Ok(n)
+    }
+}
+
+#[derive(Deserialize)]
+struct LargeRecord {
+    #[serde(rename = "type")]
+    kind: String,
+    payload: LargePayload,
+}
+#[derive(Deserialize, Serialize)]
+struct HistoryBase {
+    thread_id: String,
+}
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct LargePayload {
+    id: Option<String>,
+    timestamp: Option<String>,
+    parent_thread_id: Option<String>,
+    attached_thread: Option<bool>,
+    forked_from_id: Option<String>,
+    history_base: Option<HistoryBase>,
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    thread_id: Option<String>,
+    thread_settings: Option<Settings>,
+    active_permission_profile: Value,
+    permission_profile: Value,
+    model: Value,
+    model_provider_id: Value,
+    approval_policy: Value,
+    approvals_reviewer: Value,
+    cwd: Value,
+    runtime_workspace_roots: Value,
+}
+fn project_large(reader: impl Read) -> Result<Vec<u8>, String> {
+    use serde_json::json;
+    let LargeRecord { kind, payload: p } = serde_json::from_reader(reader)
+        .map_err(|e| format!("Malformed large session record: {e}"))?;
+    let payload = match kind.as_str() {
+        "session_meta" => {
+            json!({"id":p.id,"timestamp":p.timestamp,"parent_thread_id":p.parent_thread_id,
+        "attached_thread":p.attached_thread,"forked_from_id":p.forked_from_id,"history_base":p.history_base})
+        }
+        "event_msg" => {
+            json!({"type":p.kind,"thread_id":p.thread_id,"thread_settings":p.thread_settings})
+        }
+        "turn_context" => json!({"active_permission_profile":p.active_permission_profile,
+            "permission_profile":p.permission_profile,"model":p.model,"model_provider_id":p.model_provider_id,
+            "approval_policy":p.approval_policy,"approvals_reviewer":p.approvals_reviewer,
+            "cwd":p.cwd,"runtime_workspace_roots":p.runtime_workspace_roots}),
+        _ => Value::Null,
+    };
+    serde_json::to_vec(&json!({"type":kind,"payload":payload})).map_err(|e| e.to_string())
+}
+
+fn read_record(
+    reader: &mut impl BufRead,
+    line: &mut Vec<u8>,
+    require_newline: bool,
+) -> Result<bool, String> {
+    const PREFIX: u64 = 1024 * 1024;
+    line.clear();
+    let size = reader
+        .by_ref()
+        .take(PREFIX)
+        .read_until(b'\n', line)
+        .map_err(|e| e.to_string())?;
+    if size == 0 {
+        return Ok(false);
+    }
+    let mut ended = line.last() == Some(&b'\n');
+    if size as u64 == PREFIX && !ended {
+        let mut rest = Line(reader, false);
+        *line = project_large(line.as_slice().chain(&mut rest))?;
+        ended = rest.1;
+    }
+    if require_newline && !ended {
+        return Err("Incomplete rollout header.".into());
+    }
+    Ok(true)
+}
+pub(crate) fn rollout_header(reader: impl Read) -> Result<Value, String> {
+    let mut line = Vec::new();
+    read_record(&mut BufReader::new(reader), &mut line, true)?;
+    serde_json::from_slice(&line).map_err(|e| format!("Invalid rollout metadata: {e}"))
+}
+
 fn parse_settings(reader: impl BufRead, id: &str, family: bool) -> Result<Settings, String> {
     let mut reader = reader;
     let mut owned = None;
     let mut owner_matches = false;
     let mut fallback = None;
     let mut identity = false;
-    let mut total = 0usize;
-    loop {
-        // Unknown payload fields (including messages) are discarded by serde.
-        let mut line = Vec::new();
-        let size = reader
-            .by_ref()
-            .take(8 * 1024 * 1024 + 1)
-            .read_until(b'\n', &mut line)
-            .map_err(|e| e.to_string())?;
-        if size == 0 {
-            break;
-        }
-        total += size;
-        if size > 8 * 1024 * 1024 || total > 256 * 1024 * 1024 {
-            return Err("Session metadata exceeds the supported verification size.".into());
-        }
+    let mut line = Vec::new();
+    while read_record(&mut reader, &mut line, false)? {
         let record: Record = serde_json::from_slice(&line).map_err(|_| {
             "Session metadata is malformed or still being written; refresh and retry.".to_owned()
         })?;
@@ -232,11 +327,7 @@ pub(crate) fn resumed_creation(home: &Path, thread: &Value) -> Option<i64> {
     }
     let path = Path::new(thread["path"].as_str()?);
     let file = open_history(&home.canonicalize().ok()?, path).ok()?;
-    let mut line = Vec::new();
-    BufReader::new(file.take(1024 * 1024))
-        .read_until(b'\n', &mut line)
-        .ok()?;
-    let record: Value = serde_json::from_slice(&line).ok()?;
+    let record = rollout_header(file).ok()?;
     if record["type"] != "session_meta" || record["payload"]["id"] != id {
         return None;
     }
@@ -306,13 +397,29 @@ pub(crate) fn read_metadata(
     }
     let (file, is_compressed) =
         rollout.map_err(|e| format!("Cannot read session permission metadata: {e}"))?;
-    if is_compressed {
-        let mut decoder = zstd::stream::read::Decoder::new(file).map_err(|e| e.to_string())?;
+    let fingerprint = |file: &fs::File| -> io::Result<_> {
+        let meta = file.metadata()?;
+        Ok((
+            crate::platform::file_identity(file)?,
+            meta.len(),
+            meta.modified()?,
+        ))
+    };
+    let before = fingerprint(&file).map_err(|e| e.to_string())?;
+    let parsed = if is_compressed {
+        let mut decoder = zstd::stream::read::Decoder::new(&file).map_err(|e| e.to_string())?;
         decoder.window_log_max(27).map_err(|e| e.to_string())?;
-        parse_settings(BufReader::new(decoder), id, family)
+        parse_settings(BufReader::new(decoder), id, family)?
     } else {
-        parse_settings(BufReader::new(file), id, family)
+        parse_settings(BufReader::new(&file), id, family)?
+    };
+    let (now, _) = open_rollout(&home, &plain, &compressed).map_err(|e| e.to_string())?;
+    if before != fingerprint(&now).map_err(|e| e.to_string())? {
+        return Err(
+            "Session history changed while checking permissions. Refresh and retry.".into(),
+        );
     }
+    Ok(parsed)
 }
 
 #[cfg(test)]
@@ -338,6 +445,57 @@ mod tests {
             "event_msg",
             serde_json::json!({"type":"thread_settings_applied","thread_id":owner,"thread_settings":{"active_permission_profile":{"id":profile}}}),
         )
+    }
+    #[test]
+    fn large_not_monsters_records_preserve_later_settings() {
+        let prefix = header() + r#"{"type":"response_item","payload":{"text":""#;
+        for mib in [10, 15] {
+            let input = prefix
+                .as_bytes()
+                .chain(io::repeat(b'x').take(mib * 1024 * 1024));
+            let tail = String::from("\"}}\n") + &context(":workspace");
+            assert_eq!(
+                parse(BufReader::new(input.chain(tail.as_bytes())), "mine").unwrap(),
+                Profile::Workspace
+            );
+        }
+        let broken = prefix
+            .as_bytes()
+            .chain(io::repeat(b'x').take(10 * 1024 * 1024));
+        assert!(parse(BufReader::new(broken), "mine").is_err());
+    }
+    #[test]
+    fn history_over_256_mib_and_large_header() {
+        let prefix = r#"{"type":"session_meta","payload":{"id":"mine","base_instructions":""#;
+        let reader = prefix
+            .as_bytes()
+            .chain(io::repeat(b'x').take(10 * 1024 * 1024))
+            .chain(&b"\"}}\n"[..]);
+        assert_eq!(rollout_header(reader).unwrap()["payload"]["id"], "mine");
+        let mut record = br#"{"type":"response_item","payload":{"text":""#.to_vec();
+        record.resize(512 * 1024, b'x');
+        record.extend_from_slice(b"\"}}\n");
+        let header = header();
+        let tail = context(":workspace");
+        struct Repeat<'a>(&'a [u8], usize);
+        impl Read for Repeat<'_> {
+            fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+                if self.1 == 514 * self.0.len() {
+                    return Ok(0);
+                }
+                let n = (&self.0[self.1 % self.0.len()..]).read(b)?;
+                self.1 += n;
+                Ok(n)
+            }
+        }
+        let reader = header
+            .as_bytes()
+            .chain(Repeat(&record, 0))
+            .chain(tail.as_bytes());
+        assert_eq!(
+            parse(BufReader::new(reader), "mine").unwrap(),
+            Profile::Workspace
+        );
     }
     #[test]
     fn resume_time_requires_matching_header_and_uuid_allocation() {

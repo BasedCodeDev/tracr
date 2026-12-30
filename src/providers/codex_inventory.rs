@@ -4,7 +4,6 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{BufRead, BufReader, Read},
     path::Path,
 };
 type Result<T> = std::result::Result<T, String>;
@@ -91,6 +90,17 @@ pub(crate) fn rollout_ids(home: &Path) -> Result<BTreeMap<String, Rollout>> {
                     continue;
                 }
                 let name = entry.file_name();
+                let compressed = name.as_encoded_bytes().ends_with(b".jsonl.zst");
+                let name = if compressed {
+                    entry
+                        .path()
+                        .with_extension("")
+                        .file_name()
+                        .unwrap()
+                        .to_owned()
+                } else {
+                    name
+                };
                 if !name.as_encoded_bytes().starts_with(b"rollout-")
                     || !name.as_encoded_bytes().ends_with(b".jsonl")
                 {
@@ -99,21 +109,26 @@ pub(crate) fn rollout_ids(home: &Path) -> Result<BTreeMap<String, Rollout>> {
                 if !file_type.is_file() {
                     return Err(format!("Invalid Codex rollout {}.", entry.path().display()));
                 }
-                let file = fs::File::open(entry.path()).map_err(error)?;
-                let mut line = Vec::new();
-                let length = BufReader::new(file)
-                    .take(8 * 1024 * 1024 + 1)
-                    .read_until(b'\n', &mut line)
-                    .map_err(error)?;
-                if length > 8 * 1024 * 1024 || line.last() != Some(&b'\n') {
-                    return Err(format!(
-                        "Cannot read Codex rollout metadata at {}.",
-                        entry.path().display()
-                    ));
+                if compressed
+                    && entry
+                        .path()
+                        .with_extension("")
+                        .try_exists()
+                        .map_err(error)?
+                {
+                    continue;
                 }
-                let row: Value = serde_json::from_slice(&line).map_err(|_| {
+                let file = fs::File::open(entry.path()).map_err(error)?;
+                let row = if compressed {
+                    let mut decoder = zstd::stream::read::Decoder::new(file).map_err(error)?;
+                    decoder.window_log_max(27).map_err(error)?;
+                    crate::relocation_profile::rollout_header(decoder)
+                } else {
+                    crate::relocation_profile::rollout_header(file)
+                }
+                .map_err(|e| {
                     format!(
-                        "Invalid Codex rollout metadata at {}.",
+                        "Cannot read Codex rollout metadata at {}: {e}",
                         entry.path().display()
                     )
                 })?;

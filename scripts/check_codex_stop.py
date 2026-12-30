@@ -580,7 +580,7 @@ def standalone(root, args, case):
                         assert probe.read(observer, tid)['cwd'] == str(target)
                         if args.interrupted_by:
                             assert probe.read(observer, side)['cwd'] == str(target)
-                            journal = root / 'state/tracr/family-relink.json'
+                            journal, = (root / 'state/tracr/family-relinks').glob('*.json')
                             pending = journal.read_bytes()
                             with closing(Terminal(command, env)) as recovery:
                                 recovery.expect('unfinished relocation')

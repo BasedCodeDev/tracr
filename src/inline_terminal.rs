@@ -454,6 +454,7 @@ pub struct Manager {
     pub(crate) local_review: Option<host::ActiveReview>,
     preview: bool,
     last_poll: Option<Instant>,
+    pub(crate) background: bool,
     last_destination_lookup: Option<Instant>,
     last_polled_active: Option<u64>,
     swap_epoch: u64,

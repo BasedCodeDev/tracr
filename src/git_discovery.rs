@@ -6,7 +6,7 @@ use std::{
 };
 use tokio::task::JoinHandle;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Outcome {
     Repository {
         repository: git::Directory,
@@ -53,13 +53,18 @@ pub trait Backend: Send + Sync {
 struct Native;
 impl Backend for Native {
     fn directory(&self, path: PathBuf) -> BackendFuture<Outcome> {
-        Box::pin(resolve(path))
+        Box::pin(
+            async move { crate::shared::coalesce("directory", &path, resolve(path.clone())).await },
+        )
     }
     fn inventory(&self, path: PathBuf) -> BackendFuture<Result<git::Repository, String>> {
         Box::pin(async move {
-            let mut repository = git::inventory(&path).await?;
-            git::classify_branches(&mut repository).await;
-            Ok(repository)
+            crate::shared::coalesce("inventory", &path, async {
+                let mut repository = git::inventory(&path).await?;
+                git::classify_branches(&mut repository).await;
+                Ok(repository)
+            })
+            .await
         })
     }
 }

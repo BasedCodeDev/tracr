@@ -115,14 +115,19 @@ pub(crate) fn accessible_destination(path: &Path) -> Result<PathBuf, String> {
     fs::canonicalize(path).map_err(err)
 }
 pub(crate) fn journal_path(state: &Path, key: &SessionKey) -> PathBuf {
+    hashed_path(
+        state,
+        &format!("{}\0{}\0{}", key.provider.0, key.source_id.0, key.native_id),
+    )
+}
+fn hashed_path(state: &Path, identity: &str) -> PathBuf {
     // Stable bounded filename; journals themselves retain and verify the full identity.
-    let hash =
-        key.source_id.0.as_bytes().iter().fold(
-            0x6c62272e07bb014262b821756295c58du128,
-            |hash, byte| {
-                (hash ^ u128::from(*byte)).wrapping_mul(0x0000000001000000000000000000013b)
-            },
-        );
+    let hash = identity
+        .as_bytes()
+        .iter()
+        .fold(0x6c62272e07bb014262b821756295c58du128, |hash, byte| {
+            (hash ^ u128::from(*byte)).wrapping_mul(0x0000000001000000000000000000013b)
+        });
     state.join("relocations").join(format!("{hash:032x}.json"))
 }
 pub(crate) fn persist<T: Serialize>(path: &Path, journal: &T) -> Result<(), String> {
@@ -343,7 +348,7 @@ pub(crate) async fn load_settings(
         .ok_or("Missing session identity")?
         .to_owned();
     tokio::time::timeout(
-        std::time::Duration::from_secs(5),
+        std::time::Duration::from_secs(30),
         tokio::task::spawn_blocking(move || {
             crate::relocation_profile::read_metadata(&home, &path, &id, family)
         }),
@@ -640,7 +645,8 @@ async fn execute_inner(
     progress: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     preparation: WriterPreparation,
 ) -> Result<(), Failure> {
-    let coordination = crate::folder_move::lock(state)?;
+    let coordination = crate::folder_move::lock_for_family(state)?;
+    crate::family_relink::check_key(state, &p.key)?;
     execute_locked(
         binary,
         source,
@@ -687,16 +693,17 @@ async fn execute_locked(
     _coordination: &crate::folder_move::CoordinationLock,
 ) -> Result<(), Failure> {
     crate::move_session::require_no_pending_live(state, |key| key == &p.key)?;
-    if crate::folder_move::pending(state)?.is_some() {
-        return Err("Recover the unfinished folder move first.".into());
-    }
+    crate::family_relink::check_paths(state, &p.old, &p.target)?;
     if p.key.provider.0 != "codex" || p.key.source_id != source.id {
         return Err("Journal source is not configured".into());
     }
     if classify_folder(Some(&p.target)) != FolderStatus::Available {
         return Err("Destination disappeared or became inaccessible".into());
     }
-    let path = journal_path(state, &p.key);
+    let mut path = journal_path(state, &p.key);
+    if recovery && !path.try_exists().map_err(err)? {
+        path = hashed_path(state, &p.key.source_id.0);
+    }
     fs::create_dir_all(path.parent().unwrap()).map_err(err)?;
     let lock = fs::OpenOptions::new()
         .write(true)
@@ -710,17 +717,13 @@ async fn execute_locked(
     if fs2::FileExt::try_lock_exclusive(&lock).is_err() {
         return Err("Another relocation is running for this source".into());
     }
-    if !recovery
-        && pending(state)?
-            .iter()
-            .any(|j| j.preview.key.source_id == p.key.source_id)
-    {
-        return Err("Recover the unfinished operation for this source first".into());
+    if !recovery && pending(state)?.iter().any(|j| j.preview.key == p.key) {
+        return Err("Recover the unfinished operation for this session first".into());
     }
     if path.exists() {
         let previous: Journal =
             serde_json::from_slice(&fs::read(&path).map_err(err)?).map_err(err)?;
-        if previous.preview.key.source_id != p.key.source_id {
+        if previous.preview.key != p.key {
             return Err("Journal identity collision; refusing to overwrite".into());
         }
     }

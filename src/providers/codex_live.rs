@@ -26,7 +26,7 @@ type Socket = WebSocketStream<Join<ChildStdout, ChildStdin>>;
 
 pub(crate) const UNSAVED_TITLE: &str = "Unsaved Codex conversation";
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct LiveSession {
     pub title: Option<String>,
     pub cwd: Option<PathBuf>,
@@ -257,6 +257,11 @@ impl LiveClient {
 /// Separate connection used only by confirmed relocation operations.
 pub(crate) struct OperationalClient(LiveClient);
 impl OperationalClient {
+    pub(crate) async fn closure_snapshot(
+        &mut self,
+    ) -> Result<BTreeMap<SessionKey, LiveSession>, String> {
+        self.0.session_snapshot().await
+    }
     pub(crate) fn validate_server_home(&self, home: &Path) -> Result<(), String> {
         let init = &self.0.initialization;
         let server_home = init["codexHome"]

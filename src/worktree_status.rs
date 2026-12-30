@@ -1,5 +1,7 @@
 //! Debounced, bounded status reads kept independent of history refreshes.
+mod shared;
 mod subscriptions;
+pub(crate) use shared::SharedMonitor;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -8,7 +10,7 @@ use std::{
 use subscriptions::{Mailbox, Targets, WatchSet};
 use tokio::{sync::oneshot, task::JoinHandle};
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Counts {
     pub files: usize,
     pub staged: usize,
@@ -115,18 +117,24 @@ pub struct Monitor {
     tasks: BTreeMap<PathBuf, JoinHandle<(Status, Option<String>)>>,
     generation: Option<u64>,
 }
+fn targets(browser: &crate::browser::Browser) -> Targets {
+    browser
+        .repositories
+        .iter()
+        .flat_map(|(common, repo)| {
+            repo.worktrees
+                .iter()
+                .filter(|w| !w.bare)
+                .map(move |w| (w.path.clone(), common.clone()))
+        })
+        .collect()
+}
+
 impl Monitor {
     pub fn sync(&mut self, browser: &mut crate::browser::Browser) {
-        let desired: Targets = browser
-            .repositories
-            .iter()
-            .flat_map(|(common, repo)| {
-                repo.worktrees
-                    .iter()
-                    .filter(|w| !w.bare)
-                    .map(move |w| (w.path.clone(), common.clone()))
-            })
-            .collect();
+        self.sync_for(browser, &targets(browser));
+    }
+    fn sync_for(&mut self, browser: &mut crate::browser::Browser, desired: &Targets) {
         let roots: BTreeSet<_> = desired.keys().cloned().collect();
         let now = Instant::now();
         for root in self.roots.difference(&roots) {
@@ -149,7 +157,9 @@ impl Monitor {
                 Ok((watches, dirty, complete)) => {
                     self.watch_update = None;
                     self.watches = watches;
-                    if !complete {
+                    if complete {
+                        self.fallback = None;
+                    } else {
                         self.fallback.get_or_insert(now + Duration::from_secs(5));
                     }
                     for root in dirty.intersection(&roots) {
@@ -167,15 +177,15 @@ impl Monitor {
         }
         if self.watch_update.is_none() {
             let events = std::mem::take(&mut *self.events.lock().unwrap());
-            let rebuild = self.rebuild
-                || desired != self.watch_target
-                || self.fallback.is_some_and(|due| now >= due);
-            if rebuild || !events.is_empty() {
+            let rebuild = self.rebuild || desired != &self.watch_target;
+            let retry = self.fallback.is_some_and(|due| now >= due);
+            if rebuild || retry || !events.is_empty() {
                 self.rebuild = false;
-                if rebuild {
+                if rebuild || retry {
                     self.fallback = None;
                 }
                 self.watch_target = desired.clone();
+                let desired = desired.clone();
                 let mut watches = std::mem::take(&mut self.watches);
                 let mailbox = self.events.clone();
                 let (tx, rx) = oneshot::channel();
@@ -189,7 +199,7 @@ impl Monitor {
                         let (dirty, complete) = runtime.block_on(async {
                             tokio::select! {
                                 _ = cancelled => (BTreeSet::new(), false),
-                                result = watches.update(&desired, events, rebuild, mailbox) => result,
+                                result = watches.update(&desired, events, rebuild, retry, mailbox) => result,
                             }
                         });
                         let _ = tx.send((watches, dirty, complete));
@@ -215,8 +225,11 @@ impl Monitor {
             .retain(|path, _| self.roots.contains(path));
     }
     pub async fn tick(&mut self, browser: &mut crate::browser::Browser) -> bool {
+        self.tick_for(browser, &targets(browser)).await
+    }
+    async fn tick_for(&mut self, browser: &mut crate::browser::Browser, desired: &Targets) -> bool {
         let previous_count = browser.worktree_status.len();
-        self.sync(browser);
+        self.sync_for(browser, desired);
         let now = Instant::now();
         let finished: Vec<_> = self
             .tasks
@@ -417,6 +430,7 @@ mod tests {
                 &watch_target,
                 subscriptions::Events::new(),
                 true,
+                false,
                 monitor.events.clone(),
             )
             .await;

@@ -9,6 +9,9 @@ for mode in ['error', 'panic']:
                         {**os.environ, 'TRACR_TEST_CLEANUP': mode},
                         start_tab=None, keep_project_prompt=True)
     try:
+        # Simulate release reports already in flight when keyboard reporting stops.
+        terminal.wait(lambda: b"\x1b[<u" in terminal.output)
+        terminal.send(b"\x1b[99;133:3u\x1b[57442;129:3u")
         terminal.wait(lambda: terminal.child.poll() is not None)
         assert terminal.child.returncode == 0, terminal.text()
         assert terminal.output.count(b"\x1b[>31u") == 2
@@ -21,5 +24,8 @@ for mode in ['error', 'panic']:
         assert terminal.output.index(release) < terminal.output.rindex(capture)
         assert terminal.output.rindex(capture) < terminal.output.rindex(release)
         assert termios.tcgetattr(terminal.slave) == terminal.original
+        # Stand in for the shell reading its next command.
+        terminal.send(b"next-command\n")
+        assert os.read(terminal.slave, 4096) == b"next-command\n"
     finally:
         terminal.close()

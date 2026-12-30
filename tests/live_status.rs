@@ -223,6 +223,11 @@ fn standalone_status_survives_daemon_failure_and_yields_to_loaded_threads() {
         error,
     };
     browser.apply(update_daemon(
+        BTreeMap::from([(key.clone(), RuntimeStatus::Running)]),
+        None,
+    ));
+    assert_eq!(browser.runtime_status(&key), waiting);
+    browser.apply(update_daemon(
         BTreeMap::from([(key.clone(), RuntimeStatus::Idle)]),
         None,
     ));

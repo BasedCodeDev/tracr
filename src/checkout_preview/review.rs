@@ -1,4 +1,4 @@
-//! The overlay owns input and history for one running preview.
+//! Shared reply panel for completed turns and running previews.
 use super::markdown::Markdown;
 use crate::{
     browser::{Browser, SourceSpec},
@@ -13,7 +13,7 @@ use ratatui::{
     text::{Line, Span, Text},
     widgets::{Block, BorderType, Borders, Padding, Paragraph},
 };
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use tokio::task::JoinHandle;
 
 const STOP: modal::Button<()> = modal::Button {
@@ -33,13 +33,45 @@ enum Summary {
 }
 
 #[derive(Default)]
-pub(super) struct Review {
+struct Pane {
+    area: Cell<Rect>,
+    top: u16,
+    limit: Cell<u16>,
+}
+
+impl Pane {
+    fn page(&self) -> i16 {
+        self.area.get().height.saturating_sub(1).max(1) as i16
+    }
+
+    fn scroll_by(&mut self, amount: i16) {
+        let limit = self.limit.get();
+        self.top = self.top.min(limit).saturating_add_signed(amount).min(limit);
+    }
+
+    fn draw(
+        &self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        top: u16,
+        text: impl Fn(u16) -> Paragraph<'static>,
+    ) {
+        self.area.set(area);
+        self.limit.set(crate::scrollbar::responsive_paragraph(
+            frame, area, top, text,
+        ));
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Review {
     summary: Summary,
     stop_area: Cell<Rect>,
-    summary_area: Cell<Rect>,
-    pub(super) scroll: u16,
+    notes: Pane,
+    console: Pane,
+    output_focused: bool,
+    paused_output: RefCell<Option<String>>,
     pub(super) output: String,
-    scroll_limit: Cell<u16>,
 }
 
 impl Review {
@@ -63,15 +95,38 @@ impl Review {
     fn paragraph(&self, width: u16) -> Paragraph<'static> {
         let mut lines = Vec::new();
         self.append_notes(&mut lines, width);
-        if !self.output.is_empty() {
-            lines.push(Line::default());
-            lines.push(Line::styled(
-                "Preview output",
-                Style::default().fg(Color::Gray),
-            ));
-            lines.extend(self.output.lines().map(|line| Line::raw(line.to_owned())));
-        }
         modal::wrap_text(Text::from(lines))
+    }
+
+    fn output_text(&self) -> Paragraph<'static> {
+        let snapshot = self.paused_output.borrow();
+        let output = snapshot.as_ref().unwrap_or(&self.output);
+        if output.is_empty() {
+            modal::wrap_text("Waiting for output…").style(Style::default().fg(Color::DarkGray))
+        } else {
+            modal::wrap_text(output.clone())
+        }
+    }
+
+    pub(super) fn is_output(&self, area: Rect) -> bool {
+        self.console.area.get() == area
+    }
+
+    pub(super) fn scroll_to(&mut self, output: bool, top: u16) {
+        self.output_focused = output;
+        if output {
+            self.console.top = top;
+            if top < self.console.limit.get() {
+                // Line offsets alone cannot anchor text when the capture buffer rolls over.
+                self.paused_output
+                    .get_mut()
+                    .get_or_insert_with(|| self.output.clone());
+            } else {
+                *self.paused_output.get_mut() = None;
+            }
+        } else {
+            self.notes.top = top;
+        }
     }
 
     pub async fn poll(&mut self, browser: &Browser, key: Option<&SessionKey>) -> bool {
@@ -122,6 +177,9 @@ impl Review {
                         && key.modifiers == KeyModifiers::NONE
                         && (key.code == KeyCode::F(5) || !self.stop_area.get().is_empty());
                 }
+                KeyCode::Tab | KeyCode::BackTab if !self.console.area.get().is_empty() => {
+                    self.output_focused = !self.output_focused;
+                }
                 KeyCode::Up => self.scroll_by(-1),
                 KeyCode::Down => self.scroll_by(1),
                 KeyCode::PageUp => self.scroll_by(-self.page()),
@@ -133,7 +191,14 @@ impl Review {
                 if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
                     return self.stop_area.get().contains(point);
                 }
-                if self.summary_area.get().contains(point) {
+                let output = self.console.area.get().contains(point);
+                if (output || self.notes.area.get().contains(point))
+                    && matches!(
+                        mouse.kind,
+                        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                    )
+                {
+                    self.output_focused = output;
                     match mouse.kind {
                         MouseEventKind::ScrollUp => self.scroll_by(-3),
                         MouseEventKind::ScrollDown => self.scroll_by(3),
@@ -147,15 +212,23 @@ impl Review {
     }
 
     fn page(&self) -> i16 {
-        self.summary_area.get().height.saturating_sub(1).max(1) as i16
+        if self.output_focused {
+            self.console.page()
+        } else {
+            self.notes.page()
+        }
     }
 
     fn scroll_by(&mut self, amount: i16) {
-        self.scroll = self
-            .scroll
-            .min(self.scroll_limit.get())
-            .saturating_add_signed(amount)
-            .min(self.scroll_limit.get());
+        if self.output_focused {
+            if self.paused_output.get_mut().is_none() {
+                self.console.top = self.console.limit.get();
+            }
+            self.console.scroll_by(amount);
+            self.scroll_to(true, self.console.top);
+        } else {
+            self.notes.scroll_by(amount);
+        }
     }
 
     pub fn draw(
@@ -165,42 +238,138 @@ impl Review {
         branch: Option<&str>,
         dismissible: bool,
     ) {
+        let Some(footer) = self.draw_panel(frame, title, branch, None, dismissible) else {
+            return;
+        };
+        modal::buttons(frame, footer, &[STOP], Some(0));
+        if dismissible && footer.width >= STOP_WIDTH + 10 {
+            frame.render_widget(
+                Paragraph::new(if footer.width >= STOP_WIDTH + 23 {
+                    "Esc hide · Tab switch"
+                } else {
+                    "Esc hide"
+                })
+                .style(Style::default().fg(Color::Gray)),
+                Rect {
+                    width: footer.width - STOP_WIDTH,
+                    ..footer
+                },
+            );
+        }
+        self.stop_area.set(Rect::new(
+            footer.right() - STOP_WIDTH,
+            footer.y,
+            STOP_WIDTH,
+            1,
+        ));
+    }
+
+    pub(crate) fn draw_panel(
+        &self,
+        frame: &mut Frame<'_>,
+        title: &str,
+        branch: Option<&str>,
+        finished: Option<Color>,
+        dismissible: bool,
+    ) -> Option<Rect> {
         let shell = |frame: &mut Frame<'_>, width, height| {
+            let (label, icon, color) = match finished {
+                Some(color) => ("Finished", " ✓", color),
+                None => (
+                    "Preview running",
+                    " ▶",
+                    crate::activity_animation::REVIEWING,
+                ),
+            };
             modal::shell_titles(
                 frame,
-                "Preview running",
+                label,
                 width,
                 height,
                 None,
-                Some(Span::styled(
-                    " ▶",
-                    Style::default().fg(crate::activity_animation::REVIEWING),
-                )),
+                Some(Span::styled(icon, Style::default().fg(color))),
             )
         };
         self.stop_area.set(Rect::default());
-        self.summary_area.set(Rect::default());
-        self.scroll_limit.set(0);
+        self.notes.area.set(Rect::default());
+        self.console.area.set(Rect::default());
 
         let viewport = frame.area();
         let width = viewport.width.saturating_sub(4).clamp(1, 84);
-        let max_height = viewport.height.saturating_sub(2).clamp(1, 28);
+        let max_height = if finished.is_none() && viewport.height <= 8 {
+            viewport.height.max(1)
+        } else {
+            viewport.height.saturating_sub(2).clamp(1, 28)
+        };
         let compact_width = shell_content_width(width, 0);
+        if finished.is_none()
+            && max_height >= 4
+            && viewport.width >= 16
+            && (max_height < 7 || compact_width < STOP_WIDTH)
+        {
+            let width = viewport.width.min(84);
+            let popup = Rect {
+                x: viewport.x + (viewport.width - width) / 2,
+                width,
+                y: viewport.y + (viewport.height - max_height) / 2,
+                height: max_height,
+            };
+            modal::clear_popup(frame, popup);
+            let [panes, footer] = Layout::vertical([
+                Constraint::Min(4),
+                Constraint::Length(u16::from(max_height > 4)),
+            ])
+            .areas(popup);
+            self.draw_panes(frame, panes);
+            if footer.width < STOP_WIDTH {
+                frame.render_widget(Paragraph::new("F5 stop"), footer);
+                return None;
+            }
+            return (!footer.is_empty()).then_some(footer);
+        }
         if compact_width < STOP_WIDTH || max_height < 4 {
             let inner = shell(frame, width, max_height.min(3));
             modal::static_body(
                 frame,
                 inner,
-                if dismissible {
+                if finished.is_some() {
+                    "Esc chat · F5 run"
+                } else if dismissible {
                     "Esc hide · F5 stop"
                 } else {
                     "F5 stop"
                 },
             );
-            return;
+            return None;
         }
 
         let title = title.trim();
+        if finished.is_none() && max_height >= 7 {
+            let inner = shell(frame, width, max_height);
+            let header = u16::from(max_height >= 8 && (!title.is_empty() || branch.is_some()));
+            let gap = header * u16::from(max_height >= 14);
+            let [_, heading, _, panes, footer] = Layout::vertical([
+                Constraint::Length(gap.saturating_sub(modal::shell_padding(width, max_height).top)),
+                Constraint::Length(header),
+                Constraint::Length(gap),
+                Constraint::Min(4),
+                Constraint::Length(1),
+            ])
+            .areas(inner);
+            draw_header(
+                frame,
+                Rect {
+                    x: heading.x + 1,
+                    width: heading.width.saturating_sub(1),
+                    ..heading
+                },
+                title,
+                branch,
+            );
+            self.draw_panes(frame, panes);
+            return Some(footer);
+        }
+
         let title_rows = u16::from((!title.is_empty() || branch.is_some()) && max_height >= 5);
         let title_pad = title_rows * u16::from(max_height >= 14);
         let bordered = compact_width >= 19 && max_height >= 5 + title_rows;
@@ -269,31 +438,78 @@ impl Review {
         } else {
             reply
         };
-        if matches!(self.summary, Summary::Ready(Some(_))) || !self.output.is_empty() {
-            self.summary_area.set(reply);
-            self.scroll_limit
-                .set(crate::scrollbar::responsive_paragraph(
-                    frame,
-                    reply,
-                    self.scroll,
-                    |width| self.paragraph(width),
-                ));
+        self.notes
+            .draw(frame, reply, self.notes.top, |width| self.paragraph(width));
+        Some(footer)
+    }
+
+    fn draw_panes(&self, frame: &mut Frame<'_>, area: Rect) {
+        let bordered = area.height >= 6 && area.width >= 23;
+        let padding = u16::from(area.height >= 14);
+        let overhead = if bordered { 2 + 2 * padding } else { 1 };
+        let width = if bordered {
+            area.width - 3 - panel_padding(area.width)
         } else {
-            frame.render_widget(self.paragraph(reply.width), reply);
+            area.width
+        };
+        let available = area.height - 2 * overhead;
+        let needed =
+            |text: Paragraph<'_>| text.line_count(width).clamp(1, available as usize) as u16;
+        let notes = needed(self.paragraph(width));
+        // Lend spare rows to the longer pane, keeping both bodies visible.
+        let half = available.div_ceil(2);
+        // A snapshot that now fits has no scrollbar to resume live output with.
+        // Recalculate the split using the live tail in this same frame.
+        let capacity = available - notes.min(half);
+        if self.paused_output.borrow().is_some()
+            && self.output_text().line_count(width) <= usize::from(capacity)
+        {
+            self.paused_output.take();
         }
-        modal::buttons(frame, footer, &[STOP], Some(0));
-        if dismissible && footer.width >= STOP_WIDTH + 10 {
-            frame.render_widget(
-                Paragraph::new("Esc hide").style(Style::default().fg(Color::Gray)),
-                Rect { width: 8, ..footer },
-            );
-        }
-        self.stop_area.set(Rect::new(
-            footer.right() - STOP_WIDTH,
-            footer.y,
-            STOP_WIDTH,
-            1,
-        ));
+        let paused = self.paused_output.borrow().is_some();
+        let output = needed(self.output_text());
+        let rows = if notes < half && output > available - half {
+            notes.max(available - output)
+        } else if output < available - half && notes > half {
+            notes.min(available - output)
+        } else {
+            half
+        };
+        let [upper, lower] =
+            Layout::vertical([Constraint::Length(rows + overhead), Constraint::Min(0)]).areas(area);
+        let mut panel = |rect: Rect, label: &'static str, focused: bool| {
+            let color = if focused {
+                Color::Cyan
+            } else {
+                Color::DarkGray
+            };
+            let mut block = Block::default().title(Span::styled(
+                label,
+                Style::default().fg(if focused { color } else { Color::Gray }),
+            ));
+            if bordered {
+                block = block
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(color))
+                    .padding(Padding::new(panel_padding(rect.width), 1, padding, padding));
+            }
+            let body = block.inner(rect);
+            frame.render_widget(block, rect);
+            body
+        };
+        let notes = panel(upper, " What to review ", !self.output_focused);
+        let label = if paused && lower.width >= 27 {
+            " Preview output · Paused "
+        } else {
+            " Preview output "
+        };
+        let output = panel(lower, label, self.output_focused);
+        self.notes
+            .draw(frame, notes, self.notes.top, |width| self.paragraph(width));
+        let top = if paused { self.console.top } else { u16::MAX };
+        self.console
+            .draw(frame, output, top, |_| self.output_text());
     }
 }
 
@@ -424,7 +640,7 @@ mod tests {
             assert_eq!(buffer[(panel_left + 1, session_title as u16)].symbol(), "U");
             assert!(lines[session_title - 1].trim_matches([' ', '│']).is_empty());
             assert!(lines[session_title + 1].trim_matches([' ', '│']).is_empty());
-            assert!(review.scroll_limit.get() > 0);
+            assert!(review.notes.limit.get() > 0);
             assert_eq!(buffer[(stop.x, stop.y)].symbol(), ">");
             assert_eq!(buffer[(stop.x, stop.y)].bg, Color::Cyan);
             for key in [
@@ -451,7 +667,7 @@ mod tests {
             assert!(!review.input(click(stop.x - 1, stop.y)));
             assert!(review.input(click(stop.x, stop.y)));
 
-            review.scroll = review.scroll_limit.get();
+            review.notes.top = review.notes.limit.get();
             draw(&mut terminal, &review, Some([32, 35, 38]));
             assert!(
                 rows(terminal.backend().buffer())
@@ -554,7 +770,119 @@ mod tests {
     }
 
     #[test]
-    fn short_notes_use_only_the_rows_they_need() {
+    fn running_panes_keep_output_visible_and_scroll_independently() {
+        for (width, height) in [
+            (80, 24),
+            (40, 16),
+            (28, 12),
+            (40, 7),
+            (40, 6),
+            (40, 5),
+            (40, 4),
+        ] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let mut review = Review::default();
+            review.summary = Review::loaded(Some("Reply line\n\n".repeat(40)));
+            let render = |terminal: &mut Terminal<TestBackend>, review: &Review| {
+                draw(terminal, review, None);
+                rows(terminal.backend().buffer()).join("\n")
+            };
+            let screen = render(&mut terminal, &review);
+            for text in [
+                "What to review",
+                "Reply line",
+                "Preview output",
+                "Waiting for output…",
+            ] {
+                assert!(screen.contains(text), "{screen}");
+            }
+            review.input(Event::Key(KeyCode::Down.into()));
+            review.output = "log\n".repeat(40) + "**tail**";
+            let screen = render(&mut terminal, &review);
+            assert!(screen.contains("**tail**") && !screen.contains("Waiting for output"));
+            assert_eq!(review.notes.top, 1);
+            assert!(review.notes.area.get().bottom() < review.console.area.get().y);
+            review.input(Event::Key(KeyCode::Tab.into()));
+            review.input(Event::Key(KeyCode::Up.into()));
+            review.output.push_str("\nlatest");
+            let screen = render(&mut terminal, &review);
+            assert!(!screen.contains("**tail**") && !screen.contains("latest"));
+            let area = review.console.area.get();
+            review.input(Event::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: area.x,
+                row: area.y,
+                modifiers: KeyModifiers::NONE,
+            }));
+            review.output.push_str("\nfollowing");
+            assert!(render(&mut terminal, &review).contains("following"));
+            assert_eq!(review.notes.top, 1);
+            review.input(Event::Key(KeyEvent::new(
+                KeyCode::BackTab,
+                KeyModifiers::SHIFT,
+            )));
+            review.input(Event::Key(KeyCode::Up.into()));
+            assert_eq!(review.notes.top, 0);
+        }
+    }
+
+    #[test]
+    fn growing_pane_resumes_live_output_when_the_snapshot_fits() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 7)).unwrap();
+        let mut review = Review::default();
+        review.output = "first\nsecond\nthird\nfourth".into();
+        draw(&mut terminal, &review, None);
+        review.scroll_to(true, 0);
+        review.output = "live\n".repeat(40) + "latest";
+        terminal.backend_mut().resize(80, 12);
+        draw(&mut terminal, &review, None);
+        let screen = rows(terminal.backend().buffer()).join("\n");
+        assert!(screen.contains("Paused") && screen.contains("first"));
+        terminal.backend_mut().resize(80, 28);
+        draw(&mut terminal, &review, None);
+        let screen = rows(terminal.backend().buffer()).join("\n");
+        assert!(screen.contains("latest") && !screen.contains("Paused"));
+        assert!(review.console.limit.get() > 0);
+    }
+
+    #[test]
+    fn narrow_preview_keeps_both_panes_across_shell_thresholds() {
+        let mut terminal = Terminal::new(TestBackend::new(20, 6)).unwrap();
+        let mut review = Review::default();
+        review.output = "live".into();
+        for (width, height) in [(20, 6), (20, 7), (20, 24), (16, 8), (40, 24)] {
+            terminal.backend_mut().resize(width, height);
+            draw(&mut terminal, &review, None);
+            let screen = rows(terminal.backend().buffer()).join("\n");
+            for label in ["What to review", "Preview output", "live"] {
+                assert!(screen.contains(label), "{screen}");
+            }
+        }
+    }
+
+    #[test]
+    fn paused_output_survives_capture_rollover_until_scrolled_to_bottom() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut review = Review::default();
+        review.output = "original line\n".repeat(40);
+        draw(&mut terminal, &review, None);
+        review.scroll_to(true, 3);
+        // Replace the entire captured tail while the user is reading older lines.
+        review.output = "replacement line\n".repeat(40);
+        review.input(Event::Key(KeyCode::Up.into()));
+        draw(&mut terminal, &review, None);
+        let screen = rows(terminal.backend().buffer()).join("\n");
+        assert!(screen.contains("original line") && screen.contains("Paused"));
+        assert!(!screen.contains("replacement line"));
+        review.scroll_to(true, review.console.limit.get());
+        draw(&mut terminal, &review, None);
+        let screen = rows(terminal.backend().buffer()).join("\n");
+        assert!(screen.contains("replacement line"));
+        assert!(!screen.contains("original line") && !screen.contains("Paused"));
+    }
+
+    #[test]
+    fn finished_short_notes_use_only_the_rows_they_need() {
         for (width, height, popup_rows) in [(120, 40, 11), (80, 24, 11), (40, 16, 11), (40, 12, 7)]
         {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
@@ -568,14 +896,18 @@ mod tests {
                 ),
             ] {
                 review.summary = summary;
-                draw(&mut terminal, &review, None);
+                terminal
+                    .draw(|frame| {
+                        review.draw_panel(frame, "Title", None, Some(Color::Green), true);
+                    })
+                    .unwrap();
                 let lines = rows(terminal.backend().buffer());
                 let title = lines
                     .iter()
-                    .position(|line| line.contains("Preview running"))
+                    .position(|line| line.contains("Finished"))
                     .unwrap();
                 assert_eq!(
-                    usize::from(review.stop_area.get().y) + 2 - title,
+                    lines.iter().rposition(|line| line.contains("╰")).unwrap() + 1 - title,
                     popup_rows
                 );
                 let note = lines.iter().position(|line| line.contains(text)).unwrap();
@@ -583,15 +915,19 @@ mod tests {
                     assert!(lines[note - 1].trim_matches([' ', '│']).is_empty());
                     assert!(lines[note + 1].trim_matches([' ', '│']).is_empty());
                 }
-                assert_eq!(review.scroll_limit.get(), 0);
+                assert_eq!(review.notes.limit.get(), 0);
             }
 
             review.summary = Review::loaded(Some(
                 "Check the Save button at the bottom of the preview. FINISH".into(),
             ));
-            draw(&mut terminal, &review, None);
+            terminal
+                .draw(|frame| {
+                    review.draw_panel(frame, "Title", None, Some(Color::Green), true);
+                })
+                .unwrap();
             assert_eq!(
-                review.summary_area.get().height,
+                review.notes.area.get().height,
                 if width == 40 { 3 } else { 1 }
             );
             assert!(
@@ -599,7 +935,7 @@ mod tests {
                     .iter()
                     .any(|line| line.contains("FINISH"))
             );
-            assert_eq!(review.scroll_limit.get(), 0);
+            assert_eq!(review.notes.limit.get(), 0);
         }
     }
 

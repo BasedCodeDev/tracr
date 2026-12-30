@@ -549,9 +549,25 @@ show the same status for each open session.
 
 Each session status shows a spinner while the agent is working, `?` when it
 needs input or approval, and `!` on error. A `✓` marks an unseen reply and
-clears when you view it. A pulsing light green `▶` marks an active F5 review.
-Idle sessions show `○` in the UI. The window title
-follows the active session only and leaves off the idle circle.
+stays **Finished** when you switch windows or sessions. When you return to
+the controlling terminal, **What to review** shows the latest completed reply
+when available. Scroll with the arrow keys, Page Up, Page Down or the wheel.
+Press **Esc** or **Return** to mark it read across all windows and go back to
+the chat. You can still switch windows or use the Workspace and Activity
+shortcuts without marking it read. Replies that finish while you're watching
+the conversation skip this menu.
+
+In a Git checkout, **F5** marks the reply read and runs an approved preview.
+If the command needs approval, Tracr shows the launch details first. If no
+command is configured, F5 opens setup. **Shift+F5** marks the reply read and
+opens the command editor. Opening the Finished menu alone never runs a command.
+
+A pulsing light green `▶` marks an active F5 review.
+Idle sessions show `○` in the UI. The window title omits the idle circle.
+The main chat and its attached side chats share a working spinner in the
+window title while any of them is running. The selected chat’s input,
+approval, error, review and unread reply indicators take priority.
+Spawned subagents keep their own status.
 
 Tracr checks each configured Codex home for live activity every two seconds.
 It reads the shared daemon's status and checks active local writers for standalone
@@ -899,6 +915,44 @@ stay above the buttons. In small terminals spacing is reduced; an explicit resiz
 message appears when controls cannot fit. Running file/session mutations retain
 their existing cancellation restrictions.
 
+## Move worktree sessions before closeout
+
+Run from the surviving checkout. Use the original configuration and all configured
+Codex homes. The destination must be an existing directory outside the source
+subtree. The source can already be missing.
+
+```sh
+tracr move-worktree-sessions --from /project/.worktrees/topic --to /project --dry-run --json
+tracr move-worktree-sessions --from /project/.worktrees/topic --to /project --json
+```
+
+Review the first command's `sessions`, `families`, process notes and transcript
+effects before running the second. Both commands return schema 1 JSON. Discovery
+checks active and archived listings, hidden rollout identities, the loaded
+session inventory and pending moves. It requires a reachable shared daemon for
+each configured source. An unsaved conversation under the source blocks closeout.
+A missing or inaccessible inventory produces an error.
+
+Tracr previews every family before the first move. It processes parents before
+children and the family containing `CODEX_THREAD_ID` last. Active child work
+requires separate review. The command never approves stopping work or closing
+clients. A child whose parent must move first cannot be sent independently to a
+different destination.
+
+Each family has a durable recovery record. If a later family fails, earlier
+verified moves stand. Inspect `reason`, `session`, `operation_id`, `completed`
+and `recovery` when present. Use [CLI recovery](#recover-an-interrupted-session-move)
+for the affected operation and repeat the preview. A retry discovers what remains.
+A preview operation ID only becomes recoverable once execution saves a checkpoint.
+
+Require exit zero, `complete: true`, no error and status `moved` or
+`already_at_destination` for execution. Tracr rechecks the original identities,
+destinations and archive states and rejects new references. An empty source
+returns `already_at_destination`. Immediately before removal, repeat the dry run
+and require `preview` with an empty `sessions` array. Check remaining processes
+and Git state separately. The command leaves Git refs and checkout files in place
+apart from reviewed transcript effects.
+
 ## Move a session from the CLI
 
 Use the exact native ID from `tracr list --json` (`session.key.native_id`) and an
@@ -908,7 +962,7 @@ existing destination directory:
 tracr move-session SESSION_ID /path/to/main-checkout --from /path/to/worktree
 ```
 
-For a worktree closeout, use `tracr list --json --include-archived` to find
+For individual moves, use `tracr list --json --include-archived` to find
 saved side chats, including ones hidden from Codex’s ordinary list. Each side
 chat has an `attached_to_thread_id` in the same source. For a running parent,
 preview the family together before moving it.
@@ -1147,9 +1201,11 @@ The original folder may still exist or be missing. Selecting the same directory
 also checks descendants for needed moves. Use **Move folder** below to move files
 and descendant sessions together.
 
-Tracr records family progress in `family-relink.json` in its state directory,
-which defaults to `~/.local/state/tracr`. After an interruption, press `u` to
-inspect the recorded progress and resume the move, or use
+Tracr stores each family under `family-relinks/OPERATION_ID.json` in its state
+directory, which defaults to `~/.local/state/tracr`. Existing `family-relink.json`
+journals resume in place. Pending operations reserve their members and overlapping
+folder mutations. Independent families can share a destination. The coordination
+lock serializes active writes. Press `u` to cycle through recoveries, or use
 [CLI recovery](#recover-an-interrupted-session-move).
 Escape cannot abandon a running mutation; forced termination leaves a journal.
 
@@ -1224,7 +1280,13 @@ same process group so Tracr can stop them. Each Tracr instance manages one
 preview.
 
 While the preview is open, Tracr shows the checkout path and the latest
-completed Codex reply when available. Escape returns to the previous view
+completed Codex reply when available. **Preview output** appears beneath
+**What to review** and shows **Waiting for output…** until the command prints
+text. Use **Tab** or **Shift+Tab** to switch panes, then the arrow or page keys
+to scroll. You can also scroll each pane with the mouse. Output follows the
+latest line until you scroll up. Scroll back to the bottom to resume following.
+
+Escape returns to the previous view
 and leaves the preview running, clearing **Reviewing** for that session.
 F5 reopens the review and attempts to focus the application on Hyprland.
 Switching to another application leaves Reviewing active. If the agent needs

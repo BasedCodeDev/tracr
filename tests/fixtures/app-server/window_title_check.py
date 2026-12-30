@@ -18,10 +18,15 @@ with tempfile.TemporaryDirectory(prefix='tracr-title-') as tmp:
     shutil.copyfile(Path(__file__).with_name('fake.py'), fake)
     fake.chmod(0o755)
 
-    def status(kind, *flags):
+    def status(kind, *flags, side=False):
         live = {'first': {'type': kind, 'activeFlags': flags}}
+        metadata = {}
+        if side:
+            live['side'] = {'type': 'active', 'activeFlags': []}
+            metadata['side'] = dict(attachedToThreadId='first', cwd=str(folder),
+                                    createdAt=1, updatedAt=2)
         staging = home / 'fake.tmp'
-        staging.write_text(json.dumps(dict(live_enabled=True, live_threads=live, read_cwd=str(folder))))
+        staging.write_text(json.dumps(dict(live_enabled=True, live_threads=live, live_metadata=metadata, read_cwd=str(folder))))
         staging.replace(home / 'fake.json')
 
     status('active')
@@ -43,15 +48,24 @@ with tempfile.TemporaryDirectory(prefix='tracr-title-') as tmp:
         base = frames[0][2:]
         assert len({f[0] for f in frames}) >= 4 and all(
             f[0] in '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏' and f[1:] == ' ' + base for f in frames), frames
-        status('active', 'waitingOnApproval')
+        status('active', 'waitingOnApproval', side=True)
         t.wait(lambda: titles()[-1] == '? ' + base)
-        status('systemError')
+        status('systemError', side=True)
         t.wait(lambda: titles()[-1] == '! ' + base)
         status('active')
         t.wait(lambda: titles()[-1].startswith('⠋ '))
-        status('idle')
+        status('idle', side=True)
         t.wait(lambda: titles()[-1] == '✓ ' + base)
         t.send(b'\x1b[I')  # Focus in
+        t.expect('Esc Back to chat')
+        assert titles()[-1] == '✓ ' + base
+        t.send(b'\r')
+        # The selected chat is idle but its unsaved side chat is still working.
+        start = len(titles())
+        t.wait(lambda: len(titles()) >= start + 3)
+        assert all(f[0] in '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏' and f[1:] == ' ' + base
+                   for f in titles()[-3:])
+        status('idle')
         t.wait(lambda: titles()[-1] == base)
         count = len(titles())
         until = time.monotonic() + .4

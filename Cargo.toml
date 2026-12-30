@@ -1,6 +1,6 @@
 [package]
 name = "tracr"
-version = "0.8.1"
+version = "0.9.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Browse coding-agent sessions by folder"
@@ -48,3 +48,6 @@ windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Stor
 
 [patch.crates-io]
 vt100 = { path = "vendor/vt100" }
+# notify 8.2.0 (CC0), with IN_OPEN removed from the Linux watch mask.
+# Both Tracr consumers discard access events. Avoid waking every window on reads.
+notify = { path = "vendor/notify" }

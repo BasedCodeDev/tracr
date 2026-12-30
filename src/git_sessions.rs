@@ -391,6 +391,7 @@ pub struct Presentation {
     geometry: (u64, usize, usize),
     pub width: Option<usize>,
     reference_layout: (Option<usize>, u64),
+    viewport: Option<(usize, usize)>,
     reference_offset: usize,
     height: usize,
     detached_roots: BTreeMap<String, Vec<PathBuf>>,
@@ -566,6 +567,35 @@ impl Presentation {
         sections
     }
 
+    /// Reuse the effective width until either the geometry or the layout inputs
+    /// change. Probing both widths on every frame rebuilds all graph indices twice.
+    pub(crate) fn fit<'a, I: Iterator<Item = &'a SessionSummary>>(
+        &mut self,
+        browser: &'a Browser,
+        history: &History,
+        retained: impl Fn() -> I,
+        width: usize,
+        height: usize,
+    ) -> (usize, std::ops::Range<usize>) {
+        let viewport = Some((width, height));
+        if self.viewport != viewport {
+            self.width = Some(width);
+        }
+        self.sync_with_retained(browser, history, retained());
+        if self.viewport != viewport {
+            if self.width != Some(width) {
+                self.width = Some(width);
+                self.sync_with_retained(browser, history, retained());
+            }
+            if self.rows.len() > height && width > 0 {
+                self.width = Some(width - 1);
+                self.sync_with_retained(browser, history, retained());
+            }
+            self.viewport = viewport;
+        }
+        (self.width.unwrap_or(width), self.range(height))
+    }
+
     pub fn sync(&mut self, browser: &Browser, history: &History) {
         self.sync_with_retained(browser, history, std::iter::empty());
     }
@@ -721,6 +751,7 @@ impl Presentation {
             }).collect();
             self.geometry = geometry;
             self.reference_layout = reference_layout;
+            self.viewport = None;
             self.repository = repository;
         }
         let locate = |key: &Selection| self.positions.get(key).copied();

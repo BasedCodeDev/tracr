@@ -2,7 +2,7 @@
 use crate::{
     capture::Store,
     config::SourceConfig,
-    domain::SessionSummary,
+    domain::{SessionKey, SessionSummary},
     family_child::{self, ChildPhase, ChildReview},
     family_inventory::{self, Member, Relation},
     move_session::{self, RootMove},
@@ -62,6 +62,8 @@ impl Entry {
 pub struct Plan {
     #[serde(skip)]
     pub(crate) processes: crate::move_processes::Review,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    subtree: Option<PathBuf>,
     format: u32,
     operation_id: String,
     home: PathBuf,
@@ -71,6 +73,9 @@ pub struct Plan {
 }
 
 impl Plan {
+    pub(crate) fn members(&self) -> impl Iterator<Item = &Member> {
+        self.entries.iter().map(|entry| &entry.member)
+    }
     pub(crate) fn operation_id(&self) -> &str {
         &self.operation_id
     }
@@ -298,36 +303,180 @@ impl Plan {
     }
 }
 
-pub(crate) fn path(state: &Path) -> PathBuf {
-    state.join("family-relink.json")
+impl Plan {
+    pub(crate) fn path(&self, state: &Path) -> PathBuf {
+        state
+            .join("family-relinks")
+            .join(format!("{}.json", self.operation_id))
+    }
+    pub(crate) fn owns(&self, key: &SessionKey) -> bool {
+        self.entries.iter().any(|e| &e.member.session.key == key)
+    }
+    fn touches(&self, key: &SessionKey) -> bool {
+        self.owns(key)
+            || self.entries.iter().any(|e| {
+                e.member.session.key.source_id == key.source_id
+                    && e.member.parent.as_ref() == Some(&key.native_id)
+            })
+    }
+    pub(crate) fn paths(&self) -> impl Iterator<Item = &Path> {
+        self.entries.iter().flat_map(|e| {
+            e.member
+                .session
+                .cwd
+                .as_deref()
+                .into_iter()
+                .chain([e.member.target.as_path()])
+        })
+    }
 }
-pub(crate) fn pending(state: &Path) -> Result<Option<Plan>, String> {
-    let bytes = match fs::read(path(state)) {
-        Ok(bytes) => bytes,
+
+fn read_plan(path: &Path) -> Result<Option<Plan>, String> {
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.to_string()),
     };
     let plan: Plan = serde_json::from_slice(&bytes)
-        .map_err(|e| format!("Cannot read family relink journal: {e}"))?;
-    if plan.format != 1 || plan.entries.is_empty() {
+        .map_err(|e| format!("Cannot read family relink journal {}: {e}", path.display()))?;
+    if plan.format != 1
+        || plan.entries.is_empty()
+        || plan.operation_id.is_empty()
+        || !plan
+            .operation_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
         return Err("Invalid family relink journal".into());
     }
-    Ok((!plan.finished).then_some(plan))
+    Ok(Some(plan))
+}
+
+pub(crate) fn pending(state: &Path) -> Result<Vec<Plan>, String> {
+    let mut plans = Vec::new();
+    if let Some(p) = read_plan(&state.join("family-relink.json"))?.filter(|p| !p.finished) {
+        plans.push(p);
+    }
+    let dir = state.join("family-relinks");
+    if dir.try_exists().map_err(|e| e.to_string())? {
+        for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
+            let path = entry.map_err(|e| e.to_string())?.path();
+            if path.extension().is_none_or(|ext| ext != "json") {
+                continue;
+            }
+            let plan = read_plan(&path)?.ok_or("Family journal disappeared.")?;
+            if plan.path(state) != path {
+                return Err("Family journal identity mismatch.".into());
+            }
+            if !plan.finished {
+                plans.push(plan);
+            }
+        }
+    }
+    plans.sort_by(|a, b| a.operation_id.cmp(&b.operation_id));
+    if plans
+        .windows(2)
+        .any(|pair| pair[0].operation_id == pair[1].operation_id)
+    {
+        return Err("Duplicate family recovery ID.".into());
+    }
+    Ok(plans)
 }
 
 fn save(state: &Path, plan: &mut Plan) -> Result<(), String> {
+    let legacy = state.join("family-relink.json");
+    let path = if read_plan(&legacy)?.is_some_and(|p| p.operation_id == plan.operation_id) {
+        legacy
+    } else {
+        plan.path(state)
+    };
     plan.revision += 1;
-    relocation::persist(&path(state), plan)
+    relocation::persist(&path, plan)
 }
 
-fn check_other_operations(state: &Path) -> Result<(), String> {
-    if crate::folder_move::pending(state)?.is_some()
-        || crate::worktree_discard::pending(state)?.is_some()
-        || !relocation::pending(state)?.is_empty()
-    {
-        return Err("Recover the unfinished move or discard first.".into());
+pub(crate) fn check_key(state: &Path, key: &SessionKey) -> Result<(), String> {
+    if let Some(p) = pending(state)?.iter().find(|p| p.touches(key)) {
+        return Err(format!(
+            "Session {} belongs to unfinished family {}. Run tracr recover preview {}.",
+            key.native_id, p.operation_id, p.operation_id
+        ));
     }
-    move_session::require_no_pending_live(state, |_| true)
+    Ok(())
+}
+
+// Directory mutations own their subtree. Two session moves can share a
+// destination, even when that destination is an ancestor of the source.
+pub(crate) fn check_tree(state: &Path, root: &Path) -> Result<(), String> {
+    for p in pending(state)? {
+        if p.paths().any(|path| path.starts_with(root)) {
+            return Err(format!(
+                "Folder is in use by family operation {}.",
+                p.operation_id
+            ));
+        }
+    }
+    if relocation::pending(state)?
+        .iter()
+        .any(|j| j.preview.old.starts_with(root) || j.preview.target.starts_with(root))
+        || move_session::live_in_tree(state, root)?
+    {
+        return Err("Recover the unfinished session move in this folder first.".into());
+    }
+    Ok(())
+}
+pub(crate) fn check_paths(state: &Path, old: &Path, target: &Path) -> Result<(), String> {
+    let hits = |root: &Path| old.starts_with(root) || target.starts_with(root);
+    if crate::folder_move::pending(state)?
+        .is_some_and(|j| hits(&j.plan.old) || hits(&j.plan.target))
+        || crate::worktree_discard::pending(state)?.is_some_and(|j| hits(j.root()))
+    {
+        return Err("Recover the overlapping folder move or discard first.".into());
+    }
+    Ok(())
+}
+fn check_members<'a>(
+    state: &Path,
+    members: impl Iterator<Item = &'a Member>,
+    recovering: Option<&Plan>,
+) -> Result<(), String> {
+    let families = pending(state)?;
+    let singles = relocation::pending(state)?;
+    for m in members {
+        let key = &m.session.key;
+        check_paths(
+            state,
+            m.session.cwd.as_deref().ok_or("Missing family directory")?,
+            &m.target,
+        )?;
+        for other in &families {
+            if recovering.is_some_and(|p| p.operation_id == other.operation_id) {
+                continue;
+            }
+            let parent = m.parent.as_ref().is_some_and(|id| {
+                other.entries.iter().any(|e| {
+                    e.member.session.key.source_id == key.source_id
+                        && &e.member.session.key.native_id == id
+                })
+            });
+            if other.touches(key) || parent {
+                return Err(format!(
+                    "Session {} conflicts with family {}. Run tracr recover preview {}.",
+                    key.native_id, other.operation_id, other.operation_id
+                ));
+            }
+        }
+        if recovering.is_some_and(|p| &p.selected().key == key) {
+            continue;
+        }
+        if singles.iter().any(|j| &j.preview.key == key) {
+            return Err(format!(
+                "Recover the unfinished move for {} first.",
+                key.native_id
+            ));
+        }
+        move_session::require_no_pending_live(state, |k| k == key)?;
+    }
+    Ok(())
 }
 
 // Spawned children resume with the parent's workspace. Reject a read-only
@@ -388,8 +537,8 @@ pub(crate) async fn review_client(
     target: &Path,
     approval: Option<&move_client::Review>,
 ) -> Result<Option<move_client::Review>, String> {
-    let _lock = crate::folder_move::lock(state)?;
-    check_other_operations(state)?;
+    let _lock = crate::folder_move::lock_for_family(state)?;
+    check_key(state, &selected.key)?;
     if selected.cwd.as_deref() == Some(target) {
         return Ok(None);
     }
@@ -416,6 +565,7 @@ pub(crate) async fn review_client(
         return Err("Session ownership changed. Review the move again.".into());
     };
     let members = family_inventory::discover(binary, source, &current, target).await?;
+    check_members(state, members.iter(), None)?;
     let review = client.review(&members, target)?;
     check_workspace_inheritance(binary, source, &root, &members).await?;
     if let Some(approved) = approval {
@@ -435,9 +585,55 @@ pub async fn preview(
     selected: &SessionSummary,
     target: &Path,
 ) -> Result<Plan, String> {
-    let _lock = crate::folder_move::lock(state)?;
-    check_other_operations(state)?;
-    let members = family_inventory::discover(binary, source, selected, target).await?;
+    preview_scoped(binary, source, state, selected, target, None).await
+}
+
+// Unlike an individual relink, closeout also includes sessions in subdirectories.
+// Never change a managed child's destination independently of its parent.
+fn scope_members(members: &mut [Member], root: &Path, target: &Path) -> Result<(), String> {
+    let mut destinations = std::collections::BTreeMap::new();
+    for m in members {
+        let old = m.session.cwd.as_deref().ok_or("Unknown family directory")?;
+        if crate::move_worktree::contains(root, old)? {
+            let parent_target = m
+                .parent
+                .as_ref()
+                .and_then(|id| destinations.get(id))
+                .unwrap_or(&m.target);
+            if parent_target != target {
+                return Err(format!(
+                    "Session {} must follow its parent at {}.",
+                    m.session.key.native_id,
+                    parent_target.display()
+                ));
+            }
+            m.target = target.to_owned();
+        } else if old != m.target {
+            return Err(format!(
+                "Moving {} would affect a conversation outside the source subtree.",
+                m.session.key.native_id
+            ));
+        }
+        destinations.insert(m.session.key.native_id.clone(), m.target.clone());
+    }
+    Ok(())
+}
+
+pub(crate) async fn preview_scoped(
+    binary: &Path,
+    source: &SourceConfig,
+    state: &Path,
+    selected: &SessionSummary,
+    target: &Path,
+    subtree: Option<&Path>,
+) -> Result<Plan, String> {
+    let _lock = crate::folder_move::lock_for_family(state)?;
+    check_key(state, &selected.key)?;
+    let mut members = family_inventory::discover(binary, source, selected, target).await?;
+    if let Some(root) = subtree {
+        scope_members(&mut members, root, target)?;
+    }
+    check_members(state, members.iter(), None)?;
     let mut entries: Vec<Entry> = Vec::new();
     for member in &members {
         let entry = review_entry(binary, source, state, member.clone(), &entries).await?;
@@ -456,6 +652,7 @@ pub async fn preview(
     }
     let mut plan = Plan {
         processes: Default::default(),
+        subtree: subtree.map(Path::to_owned),
         format: 1,
         operation_id: format!(
             "{}-{}",
@@ -543,7 +740,12 @@ async fn validate_family(binary: &Path, source: &SourceConfig, plan: &Plan) -> R
         return Err("The selected Codex source changed.".into());
     }
     let root = family_inventory::current(binary, source, &plan.selected().key.native_id).await?;
-    let current = family_inventory::discover(binary, source, &root, plan.destination()).await?;
+    let mut current = family_inventory::discover(binary, source, &root, plan.destination()).await?;
+    if plan.revision == 0
+        && let Some(tree) = &plan.subtree
+    {
+        scope_members(&mut current, tree, plan.destination())?;
+    }
     if current.len() != plan.entries.len() {
         return Err("The conversation family changed. Review its members again.".into());
     }
@@ -662,7 +864,18 @@ pub async fn review_recovery(
             .cwd
             .as_ref()
             .ok_or("New family member has an unknown folder.")?;
-        if parent.member.session.cwd.as_ref() == Some(folder)
+        if let Some(tree) = &plan.subtree {
+            if crate::move_worktree::contains(tree, folder)? {
+                if parent.member.target != plan.destination() {
+                    return Err("New child has a parent outside the worktree move.".into());
+                }
+                member.target = parent.member.target.clone();
+            } else if folder != &member.target {
+                return Err(
+                    "Recovery would move a new conversation outside the reviewed subtree.".into(),
+                );
+            }
+        } else if parent.member.session.cwd.as_ref() == Some(folder)
             || !folder.try_exists().map_err(|e| e.to_string())?
         {
             member.target = parent.member.target.clone();
@@ -670,6 +883,7 @@ pub async fn review_recovery(
         let entry = review_entry(binary, source, state, member, &plan.entries).await?;
         plan.entries.push(entry);
     }
+    check_members(state, plan.entries.iter().map(|e| &e.member), Some(&plan))?;
     if !original.is_empty() {
         return Err("A reviewed conversation left the family. Its saved identity must be resolved before recovery.".into());
     }
@@ -736,12 +950,22 @@ pub(crate) async fn execute_locked(
     recovery: bool,
     guard: &crate::folder_move::CoordinationLock,
 ) -> Result<(), String> {
-    match (pending(state)?, recovery) {
+    check_members(
+        state,
+        plan.entries.iter().map(|e| &e.member),
+        recovery.then_some(&plan),
+    )?;
+    match (
+        pending(state)?
+            .into_iter()
+            .find(|p| p.operation_id == plan.operation_id),
+        recovery,
+    ) {
         (Some(saved), true)
             if saved.operation_id == plan.operation_id
                 && saved.revision == plan.revision
                 && saved.selected().key == plan.selected().key => {}
-        (None, false) => check_other_operations(state)?,
+        (None, false) if !plan.path(state).try_exists().map_err(|e| e.to_string())? => {}
         _ => return Err("The family recovery record changed. Open the current review.".into()),
     }
     validate_family(binary, source, &plan).await?;
@@ -902,4 +1126,109 @@ async fn standalone_preview_only() {
         review == rechecked,
         "Client or family changed between previews"
     );
+}
+
+#[cfg(test)]
+mod journal_tests {
+    use super::*;
+    fn fixture(id: &str, count: usize) -> Plan {
+        let entries = (0..count)
+            .map(|n| {
+                let session = serde_json::from_value(serde_json::json!({
+                    "key":{"provider":"codex","source_id":"test","native_id":format!("{id}-{n}")},
+                    "title":id,"cwd":format!("/main/.worktrees/{id}"),"created_at":1,"updated_at":2
+                }))
+                .unwrap();
+                Entry {
+                    member: Member {
+                        session,
+                        parent: (n > 0).then(|| format!("{id}-0")),
+                        relation: if n == 0 {
+                            Relation::Root
+                        } else {
+                            Relation::Spawned
+                        },
+                        depth: usize::from(n > 0),
+                        target: "/main".into(),
+                    },
+                    operation: Operation::Keep,
+                    phase: if n == 6 {
+                        ChildPhase::Resuming
+                    } else {
+                        ChildPhase::Reviewed
+                    },
+                    moved: n < 6,
+                    complete: false,
+                    archive_open: false,
+                    observed: None,
+                }
+            })
+            .collect();
+        Plan {
+            subtree: None,
+            format: 1,
+            home: "/home".into(),
+            operation_id: id.into(),
+            revision: 1,
+            entries,
+            finished: false,
+            processes: Default::default(),
+        }
+    }
+    #[test]
+    fn simultaneous_writer_rejected_and_unrelated_live_journal_visible() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path();
+        let lock = crate::folder_move::lock_for_family(state).unwrap();
+        assert!(crate::folder_move::lock_for_family(state).is_err());
+        let mut town = fixture("town", 9);
+        save(state, &mut town).unwrap();
+        let mut decal = fixture("decal", 2);
+        save(state, &mut decal).unwrap();
+        let unrelated = fixture("other", 1);
+        for plan in [&town, &unrelated] {
+            relocation::persist(
+                &state
+                    .join("live-relocations")
+                    .join(format!("{}.json", plan.operation_id)),
+                &serde_json::json!({
+                    "schema_version":1,"key":plan.selected().key,"old":plan.selected().cwd,
+                    "destination":"/main","settings":{},"phase":"updating"
+                }),
+            )
+            .unwrap();
+        }
+        drop(lock);
+        let _next = crate::folder_move::lock_for_family(state).unwrap();
+        let q = crate::move_session::recovery::queue(state).unwrap();
+        assert_eq!(q.len(), 3);
+        assert_eq!(q.families.len(), 2);
+        assert_eq!(q.live.len(), 1);
+    }
+
+    #[test]
+    fn legacy_nine_member_recovery_coexists_with_new_family_and_shared_destination() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path();
+        let mut town = fixture("town-outskirts", 9);
+        relocation::persist(&state.join("family-relink.json"), &town).unwrap();
+        let mut decal = fixture("decal-faces", 3);
+        check_members(state, decal.entries.iter().map(|e| &e.member), None).unwrap();
+        let mut nested = decal.entries[0].member.clone();
+        nested.parent = Some("town-outskirts-6".into());
+        assert!(check_members(state, [&nested].into_iter(), None).is_err());
+        assert!(check_key(state, &town.entries[6].member.session.key).is_err());
+        check_tree(state, Path::new("/main/.worktrees/decal-faces")).unwrap();
+        assert!(check_tree(state, Path::new("/main/.worktrees/town-outskirts")).is_err());
+        save(state, &mut decal).unwrap();
+        assert_eq!(pending(state).unwrap().len(), 2);
+        assert!(check_key(state, &decal.selected().key).is_err());
+        town.finished = true;
+        save(state, &mut town).unwrap();
+        let remaining = pending(state).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].operation_id, "decal-faces");
+        assert_eq!(remaining[0].revision, 2);
+        assert!(!town.path(state).exists());
+    }
 }

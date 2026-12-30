@@ -219,7 +219,7 @@ def browser(args, directory, env):
         time.sleep(1.0)
         first = selected(0)
         if not first.search(window.text()):
-            key_latency(window, b'\x1b[H', confirms=first.search)
+            key_latency(window, b'\x1b[B', confirms=first.search)
         key_latency(window, b'\x1b[B', confirms=selected(1).search)
         key_latency(window, b'\x1b[A', confirms=first.search)
 

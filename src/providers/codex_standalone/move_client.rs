@@ -163,7 +163,11 @@ pub(crate) fn inspect(
     if group.leader != writer || !matches!(group.conversations.get(id), Some((_, _, false))) {
         return Err("The selected writer changed. Review the session again.".into());
     }
-    let observed = observe_writers(source, || client_writers(writer.pid));
+    let observed = observe_writers(
+        source,
+        || client_writers(writer.pid),
+        &mut Rollouts::default(),
+    );
     let caller = std::env::var("CODEX_THREAD_ID").ok();
     for (key, (_, owner, guardian)) in &group.conversations {
         if owner != &writer {

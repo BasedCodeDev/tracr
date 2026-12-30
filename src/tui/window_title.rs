@@ -67,7 +67,16 @@ fn title(browser: &Browser, view: &View) -> (String, Indicator) {
     let indicator = active
         .filter(|s| !s.is_closing())
         .map_or(Indicator::Static(""), |s| {
-            Indicator::from(terminals.conversation_display_status(s, browser))
+            let own = Indicator::from(terminals.conversation_display_status(s, browser));
+            if own == Indicator::Static("")
+                && terminals
+                    .context_key(s, browser)
+                    .is_some_and(|key| browser.linked_chat_running(key))
+            {
+                Indicator::Working
+            } else {
+                own
+            }
         });
     (compose(project, branch, session, fallback), indicator)
 }
@@ -346,7 +355,7 @@ impl Drop for WindowTitle {
 mod tests {
     use super::*;
     #[test]
-    fn indicator_follows_only_the_active_terminal() {
+    fn indicator_ignores_unrelated_terminals() {
         use crate::domain::RuntimeStatus;
         super::super::session_navigation::tests::paired_session(
             |browser, view, owner, command, id, key| {
@@ -378,6 +387,66 @@ mod tests {
                 assert_eq!(title(browser, view).1, Indicator::Working);
                 view.terminals.get_mut().background();
                 assert_eq!(title(browser, view).1, Indicator::Static(""));
+                std::mem::swap(view.terminals.get_mut(), owner);
+            },
+        );
+    }
+
+    #[test]
+    fn attached_chats_share_work_but_keep_their_own_status() {
+        use crate::{
+            browser::Update,
+            domain::{
+                RuntimeStatus::{Idle, Running},
+                Subagent,
+            },
+        };
+        super::super::session_navigation::tests::paired_session(
+            |browser, view, owner, command, main_id, main| {
+                std::mem::swap(view.terminals.get_mut(), owner);
+                let mut side = browser.saved_session(&main).unwrap();
+                side.key.native_id = "side".into();
+                side.attached_to_thread_id = Some(main.native_id.clone());
+                let mut sibling = side.clone();
+                sibling.key.native_id = "sibling".into();
+                let mut agent = side.clone();
+                agent.key.native_id = "agent".into();
+                agent.subagent = Some(Subagent {
+                    parent_id: agent.attached_to_thread_id.take(),
+                    ..Default::default()
+                });
+                browser.apply(Update::StandaloneLive {
+                    generation: browser.generation,
+                    source: 0,
+                    poll_started: Instant::now(),
+                    threads: [side.clone(), sibling.clone(), agent]
+                        .into_iter()
+                        .map(|row| (row.key.clone(), (Running, Some(row))))
+                        .collect(),
+                    waiting: Default::default(),
+                });
+                browser.sources[0].live.insert(main.clone(), Idle);
+                let base = title(browser, view).0;
+                assert_eq!(title(browser, view), (base.clone(), Indicator::Working));
+                assert_eq!(browser.runtime_status(&main), Idle);
+                browser.reviewing.insert(main.clone());
+                assert_eq!(title(browser, view).1, Indicator::Static("▶ "));
+                browser.reviewing.clear();
+
+                browser.sources[0].live.insert(side.key.clone(), Idle);
+                assert_eq!(title(browser, view).1, Indicator::Working);
+                view.terminals
+                    .get_mut()
+                    .launch(command, Some(side.key), "Side".into())
+                    .unwrap();
+                assert_eq!(title(browser, view).1, Indicator::Working);
+                browser.sources[0].live.insert(sibling.key, Idle);
+                assert_eq!(title(browser, view).1, Indicator::Static(""));
+                browser.sources[0].live.insert(main.clone(), Running);
+                assert_eq!(title(browser, view).1, Indicator::Working);
+                view.terminals.get_mut().active = Some(main_id);
+                browser.sources[0].live.insert(main, Idle);
+                assert_eq!(title(browser, view), (base, Indicator::Static("")));
                 std::mem::swap(view.terminals.get_mut(), owner);
             },
         );

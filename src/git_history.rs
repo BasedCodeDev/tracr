@@ -2808,6 +2808,34 @@ mod tests {
     }
 
     #[test]
+    fn graph_reuses_the_scrollbar_width_until_layout_changes() {
+        let mut history = History::default();
+        history.replace(rows(100), 101);
+        history.following = false;
+        let browser = crate::browser::Browser::new(vec![]);
+        let mut presentation = crate::git_sessions::Presentation::default();
+        let calls = Cell::new(0);
+        let retained = || {
+            calls.set(calls.get() + 1);
+            std::iter::empty()
+        };
+        assert_eq!(presentation.fit(&browser, &history, retained, 40, 20).0, 39);
+        history.selected = 50;
+        calls.set(0);
+        let (width, range) = presentation.fit(&browser, &history, retained, 40, 20);
+        assert_eq!(calls.get(), 1);
+        assert_eq!(width, 39);
+        assert!(range.contains(&50));
+        assert_eq!(
+            presentation.fit(&browser, &history, retained, 40, 110).0,
+            40
+        );
+        assert_eq!(presentation.fit(&browser, &history, retained, 50, 20).0, 49);
+        history.replace(rows(5), 6);
+        assert_eq!(presentation.fit(&browser, &history, retained, 50, 20).0, 50);
+    }
+
+    #[test]
     #[ignore = "manual cached scrolling performance comparison"]
     fn cached_scroll_render_cost() {
         use crate::tui::{View, draw};

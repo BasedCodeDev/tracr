@@ -1250,8 +1250,13 @@ async fn ensure_unloaded(rpc: &mut Rpc, chat: &Chat) -> std::result::Result<(), 
     Ok(())
 }
 
-fn relocation_clear(state: &Path) -> Result<()> {
-    if crate::folder_move::pending(state)?.is_some() || !relocation::pending(state)?.is_empty() {
+fn relocation_clear(state: &Path, root: &Path) -> Result<()> {
+    crate::family_relink::check_tree(state, root)?;
+    if crate::folder_move::pending(state)?.is_some_and(|j| {
+        [j.plan.old, j.plan.target]
+            .iter()
+            .any(|p| root.starts_with(p) || p.starts_with(root))
+    }) {
         return Err("Recover unfinished relocations before discarding a worktree.".into());
     }
     Ok(())
@@ -1308,7 +1313,7 @@ async fn inspect(
     previous: Option<&Journal>,
     reviewing: bool,
 ) -> Result<Preview> {
-    relocation_clear(state)?;
+    relocation_clear(state, &target.path)?;
     for location in [&target.common_dir, &target.main, state]
         .into_iter()
         .chain(sources.iter().map(|source| source.home.as_path()))
@@ -1503,6 +1508,7 @@ async fn inspect_session(
     rpc: &mut Rpc,
     home_identity: (u64, u64),
 ) -> Result<std::result::Result<SessionPlan, Blocker>> {
+    crate::family_relink::check_key(state, &target.session.key)?;
     session_operations_clear(state)?;
     let SessionTarget { source, session } = target;
     let id = &session.key.native_id;
@@ -1637,7 +1643,7 @@ pub(crate) async fn release_session(
     target: &SessionTarget,
     approved: &[Blocker],
 ) -> Result<(std::result::Result<SessionPlan, Blocker>, String)> {
-    let _lock = crate::folder_move::lock(state)?;
+    let _lock = crate::folder_move::lock_for_family(state)?;
     let fresh = preview_session(state, target).await?;
     let Err(blocker) = &fresh else {
         return Ok((fresh, String::new()));
@@ -1657,7 +1663,7 @@ pub(crate) async fn execute_session(
     target: &SessionTarget,
     reviewed: SessionPlan,
 ) -> Result<()> {
-    let _lock = crate::folder_move::lock(state)?;
+    let _lock = crate::folder_move::lock_for_family(state)?;
     let source = &target.source;
     if directory_identity(&source.home)? != reviewed.home_identity {
         return Err("The configured Codex home changed. Review the session again.".into());
@@ -1697,7 +1703,7 @@ pub(crate) async fn release_idle(
 ) -> Result<(Preview, String)> {
     use std::fmt::Write;
 
-    let _lock = crate::folder_move::lock(state)?;
+    let _lock = crate::folder_move::lock_for_family(state)?;
     let fresh = preview(state, sources, selected.clone(), previous).await?;
     let Preview::Blocked(blockers) = fresh else {
         return Ok((fresh, String::new()));
@@ -1830,7 +1836,7 @@ pub(crate) async fn execute(
     previous: Option<Box<Journal>>,
     retry: bool,
 ) -> Result<Execution> {
-    let _lock = crate::folder_move::lock(state)?;
+    let _lock = crate::folder_move::lock_for_family(state)?;
     let (plan, changed) = match preview(
         state,
         sources,

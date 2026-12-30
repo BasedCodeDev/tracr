@@ -7,6 +7,7 @@ pub mod config;
 pub mod domain;
 mod platform;
 pub mod providers;
+mod shared;
 
 pub mod browser;
 pub mod capture;
@@ -91,6 +92,7 @@ pub mod checkout_preview;
 pub mod family_child;
 mod move_processes;
 pub mod move_session;
+pub mod move_worktree;
 mod session_archive;
 pub(crate) mod session_focus;
 pub use session_focus::preview_focus;

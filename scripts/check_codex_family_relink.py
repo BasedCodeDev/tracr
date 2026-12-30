@@ -8,6 +8,7 @@ selection moves a closed family with a nested attached side chat.
 import argparse
 from collections import defaultdict, deque
 from contextlib import closing, contextmanager
+from datetime import datetime
 import http.server
 import itertools
 import json
@@ -221,8 +222,23 @@ def check_runtime(owner, tid, target, original):
     assert after['runtimeWorkspaceRoots'] == [str(target)], after
     for field in ('model', 'modelProvider', 'approvalPolicy', 'approvalsReviewer', 'sandbox', 'activePermissionProfile'):
         assert after.get(field) == original.get(field), field
-    for field in ('id', 'createdAt', 'source', 'parentThreadId', 'attachedToThreadId'):
+    for field in ('id', 'source', 'parentThreadId', 'attachedToThreadId'):
         assert after['thread'].get(field) == original['thread'].get(field), field
+    before = original['thread']['createdAt']
+    observed = after['thread']['createdAt']
+    if before != observed:
+        # Match resumed_creation: only a child whose UUID allocation and own
+        # first rollout header straddle one second can use the header time.
+        thread = after['thread']
+        assert thread.get('parentThreadId') or thread.get('attachedToThreadId'), thread['id']
+        assert thread['id'] == tid and tid[14] == '7'
+        allocated = int(tid[:13].replace('-', ''), 16)
+        with Path(thread['path']).open() as stream:
+            record = json.loads(stream.readline())
+        assert record['type'] == 'session_meta' and record['payload']['id'] == tid
+        written = round(datetime.fromisoformat(record['payload']['timestamp']).timestamp() * 1000)
+        assert before == allocated // 1000 and observed == before + 1 == written // 1000
+        assert 0 < written - allocated < 1000
 
 
 def check_persisted(owner, tid, target):

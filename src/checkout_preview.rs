@@ -7,12 +7,12 @@ pub(crate) mod settings;
 use self::{
     dialogs::{Action, Confirmation, Dialog, Editor, Failure},
     execution::{Execution, ExecutionRecipe, ExecutionStatus, Location},
-    review::Review,
     settings::{Change, Checkout, Settings},
 };
 use crate::domain::SessionKey;
 use crossterm::event::{Event, KeyCode, KeyEventKind};
 use ratatui::Frame;
+pub(crate) use review::Review;
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
@@ -113,19 +113,52 @@ impl Controller {
     }
 
     pub(crate) fn press_checkout(&mut self, folder: PathBuf, key: Option<SessionKey>, edit: bool) {
+        self.begin(
+            Owner { key, folder },
+            if edit { Start::Edit } else { Start::Review },
+            Review::default(),
+        );
+    }
+
+    pub(crate) fn can_preview_finished(&self, target: &Owner, edit: bool) -> bool {
+        match &self.state {
+            None => true,
+            Some(State::Running {
+                owner, execution, ..
+            }) => !edit && owner == target && execution.running_pid().is_some(),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn open_finished_preview(&mut self, owner: Owner, review: Review, edit: bool) {
+        if !edit && self.show_running_checkout() {
+            // The hidden preview may still be showing the previous turn's reply.
+            if let Some(State::Running {
+                review: current, ..
+            }) = &mut self.state
+            {
+                *current = review;
+            }
+            return;
+        }
+        self.begin(
+            owner,
+            if edit { Start::Edit } else { Start::Launch },
+            review,
+        );
+    }
+
+    fn begin(&mut self, owner: Owner, start: Start, review: Review) {
         if self.state.is_some() {
             return;
         }
-        let owner = Owner { key, folder };
         self.show_checkout_run = true;
         self.completion = None;
         self.clear_pending_review();
-        if edit {
-            self.resolve(owner, Start::Edit);
-        } else {
-            self.pending_review = Some((owner.clone(), Review::default()));
-            self.resolve(owner, Start::Review);
+        if start != Start::Edit {
+            self.pending_review = Some((owner.clone(), review));
         }
+        self.resolve(owner, start);
     }
 
     fn state_owner(&self) -> Option<&Owner> {
@@ -358,10 +391,14 @@ impl Controller {
         }
     }
 
-    pub(crate) fn scroll_to(&mut self, top: u16) {
+    pub(crate) fn is_output_area(&self, area: ratatui::layout::Rect) -> bool {
+        matches!(&self.state, Some(State::Running { review, .. }) if review.is_output(area))
+    }
+
+    pub(crate) fn scroll_to(&mut self, top: u16, output: bool) {
         match &mut self.state {
             Some(State::Dialog(_, dialog)) => dialog.scroll_to(top),
-            Some(State::Running { review, .. }) => review.scroll = top,
+            Some(State::Running { review, .. }) => review.scroll_to(output, top),
             _ => {}
         }
     }

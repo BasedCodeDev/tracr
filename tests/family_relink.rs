@@ -46,22 +46,75 @@ async fn native_family_relink() {
             cmd
         };
         let side = env::var("TRACR_TEST_FAMILY_SIDE").unwrap();
+        // Leave a separate interrupted nine-member family in this disposable
+        // home throughout preview, execution and readback. The two operations
+        // share a destination. No member of the older family may be touched.
+        let legacy = if mode == "parent" {
+            let state = PathBuf::from(env::var_os("XDG_STATE_HOME").unwrap()).join("tracr");
+            assert!(state.starts_with(&root));
+            fs::create_dir_all(&state).unwrap();
+            let path = state.join("family-relink.json");
+            let entries:Vec<_>=(0..9).map(|n|serde_json::json!({
+                "member":{"session":{"key":{"provider":"codex","source_id":tracr::config::source_id(&ProviderId("codex".into()),&source.home),"native_id":format!("unrelated-{n}")},
+                    "title":"unrelated","cwd":root.join("town-outskirts"),"created_at":1,"updated_at":2},
+                    "parent":if n==0{None}else{Some("unrelated-0")},"relation":if n==0{"Root"}else{"Spawned"},"target":target,"depth":usize::from(n>0)},
+                "operation":"Keep","phase":if n==6{"Resuming"}else{"Reviewed"},"moved":n<6,"complete":false,"archive_open":false
+            })).collect();
+            let bytes=serde_json::to_vec(&serde_json::json!({"format":1,"operation_id":"town-outskirts","home":source.home,"entries":entries,"revision":24,"finished":false})).unwrap();
+            fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&path)
+                .and_then(|mut f| std::io::Write::write_all(&mut f, &bytes))
+                .unwrap();
+            Some((path, bytes))
+        } else {
+            None
+        };
         for dry_run in [true, false] {
             let mut cmd = cli();
-            cmd.arg("move-session")
-                .arg(&key.native_id)
-                .arg(&target)
-                .arg("--family")
-                .arg("--from")
-                .arg(root.join("old"));
+            if mode == "parent" {
+                cmd.args(["move-worktree-sessions", "--json", "--from"])
+                    .arg(root.join("old"))
+                    .arg("--to")
+                    .arg(&target);
+            } else {
+                cmd.arg("move-session")
+                    .arg(&key.native_id)
+                    .arg(&target)
+                    .arg("--family")
+                    .arg("--from")
+                    .arg(root.join("old"));
+            }
             if dry_run {
                 cmd.arg("--dry-run");
             }
             let output = cmd.output().unwrap();
-            assert!(output.status.success(), "{output:?}");
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
             let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
             assert_eq!(report["status"], if dry_run { "preview" } else { "moved" });
-            assert!(report["family_review"].as_str().unwrap().contains(&side));
+            if mode == "parent" {
+                assert_eq!(report["complete"], true);
+                assert_eq!(report["sessions"].as_array().unwrap().len(), 4);
+                assert!(
+                    report["families"][0]["review"]
+                        .as_str()
+                        .unwrap()
+                        .contains(&side)
+                );
+                if !dry_run {
+                    let retry = cmd.output().unwrap();
+                    let repeated: serde_json::Value =
+                        serde_json::from_slice(&retry.stdout).unwrap();
+                    assert_eq!(repeated["status"], "already_at_destination", "{repeated}");
+                }
+            } else {
+                assert!(report["family_review"].as_str().unwrap().contains(&side));
+            }
             let list = cli()
                 .args(["list", "--json", "--include-archived"])
                 .output()
@@ -85,11 +138,20 @@ async fn native_family_relink() {
                 .unwrap()
             );
         }
+        if let Some((path, bytes)) = legacy {
+            assert_eq!(fs::read(path).unwrap(), bytes);
+        }
         if mode == "cli-recovery" {
             // Lose the last side chat resume acknowledgement in this disposable
             // home. No final archive restoration has been acknowledged yet.
-            let path = PathBuf::from(env::var_os("XDG_STATE_HOME").unwrap())
-                .join("tracr/family-relink.json");
+            let path = fs::read_dir(
+                PathBuf::from(env::var_os("XDG_STATE_HOME").unwrap()).join("tracr/family-relinks"),
+            )
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
             let mut journal: serde_json::Value =
                 serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
             assert_eq!(journal["finished"], true);
@@ -186,7 +248,15 @@ async fn native_family_relink() {
     selected.archived = env::var("TRACR_TEST_FAMILY_ARCHIVED").as_deref() == Ok("1");
     let state = root.join("tracr-family-state");
     if mode == "parent-turn-recovery" {
-        let journal = fs::read(state.join("family-relink.json")).unwrap();
+        let journal = fs::read(
+            fs::read_dir(state.join("family-relinks"))
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path(),
+        )
+        .unwrap();
         let plan = family_relink::review_recovery(
             &binary,
             &source,

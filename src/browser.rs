@@ -3,6 +3,7 @@ use crate::{
     config::SourceConfig,
     domain::*,
     providers::{SessionProvider, codex::CodexProvider, fixture::FixtureProvider},
+    shared::{Channel, Role},
     startup_trace::Trace,
 };
 use serde::Serialize;
@@ -11,7 +12,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio::{
     sync::{Semaphore, mpsc},
@@ -150,7 +151,7 @@ impl Provider {
 }
 
 /// A pending input request identified by verified Codex rollout history.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct NativeWaiting {
     pub call_id: String,
     /// CLOCK_MONOTONIC nanoseconds at the first poll that saw this call.
@@ -272,19 +273,22 @@ impl SourceState {
         }
         // The saved overview can lack the attachment returned by thread/read.
         if row.attached_to_thread_id.is_none() {
-            row.attached_to_thread_id = self
-                .live_sessions
-                .get(&row.key)
-                .into_iter()
-                .chain(self.unsaved_live_sessions.get(&row.key))
-                .chain(
-                    self.standalone
-                        .get(&row.key)
-                        .and_then(|(_, summary)| summary.as_ref()),
-                )
-                .find_map(|live| live.attached_to_thread_id.clone());
+            row.attached_to_thread_id = self.live_attachment(&row.key).map(str::to_owned);
         }
         row
+    }
+
+    fn live_attachment(&self, key: &SessionKey) -> Option<&str> {
+        self.live_sessions
+            .get(key)
+            .into_iter()
+            .chain(self.unsaved_live_sessions.get(key))
+            .chain(
+                self.standalone
+                    .get(key)
+                    .and_then(|(_, summary)| summary.as_ref()),
+            )
+            .find_map(|live| live.attached_to_thread_id.as_deref())
     }
 
     pub(crate) fn contains(&self, key: &SessionKey) -> bool {
@@ -458,7 +462,7 @@ impl FolderParents {
 
 pub struct Browser {
     pub(crate) reviewing: BTreeSet<SessionKey>,
-    pub(crate) unseen_completions: BTreeSet<SessionKey>,
+    pub(crate) unseen_completions: BTreeMap<SessionKey, i64>,
     pub(crate) input_times: BTreeMap<SessionKey, i64>,
     cache: Option<RefCell<BrowserCache>>,
     pub(crate) view_revision: u64,
@@ -511,7 +515,7 @@ impl Browser {
         Self {
             cache: None,
             reviewing: BTreeSet::new(),
-            unseen_completions: BTreeSet::new(),
+            unseen_completions: BTreeMap::new(),
             input_times: BTreeMap::new(),
             view_revision: 0,
             deep_search: false,
@@ -1174,16 +1178,50 @@ impl Browser {
             })
             .collect()
     }
+    fn observed_keys(&self) -> impl Iterator<Item = &SessionKey> {
+        self.hosted_sessions.keys().chain(
+            self.sources
+                .iter()
+                .flat_map(|source| source.live.keys().chain(source.standalone.keys())),
+        )
+    }
+
     pub(crate) fn observed_statuses(&self) -> BTreeMap<SessionKey, RuntimeStatus> {
-        self.hosted_sessions
-            .keys()
-            .chain(
-                self.sources
-                    .iter()
-                    .flat_map(|source| source.live.keys().chain(source.standalone.keys())),
-            )
+        self.observed_keys()
             .map(|key| (key.clone(), self.runtime_status(key)))
             .collect()
+    }
+
+    // Follow only explicit attachments. Spawned agents share the display tree
+    // but do not share the window's working indicator.
+    fn attachment_root(&self, key: &SessionKey) -> Option<SessionKey> {
+        let mut current = key.clone();
+        let mut seen = BTreeSet::new();
+        while let Some(parent) = self.sources.iter().rev().find_map(|source| {
+            source
+                .summary(&current)
+                .and_then(|row| row.attached_to_thread_id.as_deref())
+                .or_else(|| source.live_attachment(&current))
+        }) {
+            if !seen.insert(parent) {
+                return None;
+            }
+            current.native_id = parent.to_owned();
+        }
+        Some(current)
+    }
+
+    pub(crate) fn linked_chat_running(&self, active: &SessionKey) -> bool {
+        let Some(root) = self.attachment_root(active) else {
+            return false;
+        };
+        self.observed_keys().any(|key| {
+            key != active
+                && key.provider == active.provider
+                && key.source_id == active.source_id
+                && self.runtime_status(key) == RuntimeStatus::Running
+                && self.attachment_root(key).as_ref() == Some(&root)
+        })
     }
 
     pub(crate) fn display_status(
@@ -1201,19 +1239,28 @@ impl Browser {
             reviewing,
             finished: !reviewing
                 && runtime == RuntimeStatus::Idle
-                && self.unseen_completions.contains(key),
+                && self.unseen_completions.contains_key(key),
         }
     }
 
     pub fn runtime_status(&self, key: &SessionKey) -> RuntimeStatus {
-        if let Some(status) = self.sources.iter().find_map(|source| source.live.get(key)) {
-            return *status;
-        }
-        if let Some(status) = self
-            .hosted_sessions
-            .get(key)
-            .and_then(|session| session.status)
-        {
+        let primary = self
+            .sources
+            .iter()
+            .find_map(|source| source.live.get(key).copied())
+            .or_else(|| {
+                self.hosted_sessions
+                    .get(key)
+                    .and_then(|session| session.status)
+            });
+        if let Some(status) = primary {
+            // Codex can keep working while an async question awaits a reply.
+            if status == RuntimeStatus::Running
+                && self.standalone_waiting(key).is_some()
+                && let Some(waiting @ RuntimeStatus::Waiting { .. }) = self.standalone_status(key)
+            {
+                return waiting;
+            }
             return status;
         }
         if let Some(status) = self.standalone_status(key) {
@@ -1592,7 +1639,9 @@ impl Browser {
                                 })
                         }),
                     }
-                    && if searching {
+                    && if searching && terms.is_empty() {
+                        true
+                    } else if searching {
                         let text = format!(
                             "{} {} {} {} {}",
                             s.title,
@@ -2121,6 +2170,20 @@ impl Browser {
         if !self.update_changes(&update) {
             return;
         }
+        let mut pending = None;
+        self.apply_deferred(update, &mut pending);
+        self.finish_updates(&mut pending);
+    }
+
+    /// The UI drains a bounded batch. Capture the previous cursor once and
+    /// reconcile against the final rows, preserving live status boundaries.
+    pub(crate) fn finish_updates(&mut self, pending: &mut Option<usize>) {
+        if let Some(index) = pending.take() {
+            self.reconcile(index);
+        }
+    }
+
+    pub(crate) fn apply_deferred(&mut self, update: Update, pending: &mut Option<usize>) {
         let rebuild_catalog = matches!(
             &update,
             Update::Page { .. }
@@ -2129,11 +2192,12 @@ impl Browser {
                 | Update::StandaloneLive { .. }
         );
         let rebuild_views = rebuild_catalog || matches!(&update, Update::Folder { .. });
-        let old_index = self
-            .visible_rows()
-            .iter()
-            .position(|s| Some(&s.key) == self.selected.as_ref())
-            .unwrap_or(0);
+        pending.get_or_insert_with(|| {
+            self.visible_rows()
+                .iter()
+                .position(|s| Some(&s.key) == self.selected.as_ref())
+                .unwrap_or(0)
+        });
         match update {
             Update::StandaloneLive {
                 source,
@@ -2223,7 +2287,6 @@ impl Browser {
         } else if rebuild_views {
             self.invalidate_views();
         }
-        self.reconcile(old_index);
     }
 }
 
@@ -2296,84 +2359,9 @@ impl Discovery {
                         binary.clone(),
                         config.clone(),
                     )));
-                    self.tasks.push(tokio::spawn(async move {
-                        loop {
-                            let mut poll_started = Instant::now();
-                            let error = match crate::providers::codex_live::LiveClient::connect(
-                                &binary,
-                                config.clone(),
-                            )
-                            .await
-                            {
-                                Ok(mut client) => loop {
-                                    poll_started = Instant::now();
-                                    match client.session_snapshot().await {
-                                        Ok(snapshot) => {
-                                            let mut statuses = BTreeMap::new();
-                                            let mut folders = BTreeMap::new();
-                                            let mut sessions = BTreeMap::new();
-                                            let mut unsaved = BTreeMap::new();
-                                            let mut titles = BTreeMap::new();
-                                            for (key, thread) in snapshot {
-                                                if let Some(title) = thread.title {
-                                                    titles.insert(key.clone(), title);
-                                                }
-                                                if let Some(summary) = thread.summary {
-                                                    sessions.insert(key.clone(), summary);
-                                                }
-                                                if let Some(session) = thread.unsaved {
-                                                    unsaved.insert(key.clone(), session);
-                                                }
-                                                if let Some(folder) =
-                                                    thread.cwd.filter(|path| path.is_absolute())
-                                                {
-                                                    folders.insert(key.clone(), folder);
-                                                }
-                                                statuses.insert(key, thread.status);
-                                            }
-                                            if tx
-                                                .send(Update::Live {
-                                                    generation,
-                                                    source,
-                                                    poll_started,
-                                                    statuses,
-                                                    folders,
-                                                    sessions,
-                                                    unsaved,
-                                                    titles,
-                                                    error: None,
-                                                })
-                                                .is_err()
-                                            {
-                                                return;
-                                            }
-                                            tokio::time::sleep(std::time::Duration::from_secs(2))
-                                                .await;
-                                        }
-                                        Err(error) => break error,
-                                    }
-                                },
-                                Err(error) => error,
-                            };
-                            if tx
-                                .send(Update::Live {
-                                    generation,
-                                    source,
-                                    poll_started,
-                                    statuses: BTreeMap::new(),
-                                    folders: BTreeMap::new(),
-                                    sessions: BTreeMap::new(),
-                                    unsaved: BTreeMap::new(),
-                                    titles: BTreeMap::new(),
-                                    error: Some(error),
-                                })
-                                .is_err()
-                            {
-                                return;
-                            }
-                            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                        }
-                    }));
+                    self.tasks.push(tokio::spawn(poll_live(
+                        tx, generation, source, binary, config,
+                    )));
                 }
             }
             let tx = self.tx.clone();
@@ -2449,9 +2437,9 @@ impl Discovery {
     pub fn check_folders(&mut self, browser: &Browser) {
         self.tasks.retain(|t| !t.is_finished());
         for path in browser
-            .all()
-            .into_iter()
-            .filter_map(|s| s.cwd)
+            .catalog()
+            .iter()
+            .filter_map(|s| s.cwd.clone())
             .chain(
                 browser
                     .unsaved_live_sessions()
@@ -2535,6 +2523,102 @@ impl Discovery {
     }
 }
 
+async fn poll_live(
+    tx: mpsc::UnboundedSender<Update>,
+    generation: u64,
+    source: usize,
+    binary: PathBuf,
+    config: SourceConfig,
+) {
+    use crate::providers::codex_live::{LiveClient, LiveSession};
+    type Snapshot = Result<Vec<(SessionKey, LiveSession)>, String>;
+    let mut channel = Channel::new("live", (&binary, &config.home, &config.id));
+    let mut client = None;
+    loop {
+        let poll_started = Instant::now();
+        let result = match channel.poll::<Snapshot>(Duration::from_secs(8)) {
+            Role::Waiting => {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                continue;
+            }
+            Role::Snapshot(snapshot) => {
+                client = None;
+                snapshot
+            }
+            Role::Owner | Role::Local => {
+                let result: Snapshot = async {
+                    if client.is_none() {
+                        client = Some(LiveClient::connect(&binary, config.clone()).await?);
+                    }
+                    Ok(client
+                        .as_mut()
+                        .unwrap()
+                        .session_snapshot()
+                        .await?
+                        .into_iter()
+                        .collect())
+                }
+                .await;
+                channel.publish(&result);
+                result
+            }
+        };
+        let mut statuses = BTreeMap::new();
+        let mut folders = BTreeMap::new();
+        let mut sessions = BTreeMap::new();
+        let mut unsaved = BTreeMap::new();
+        let mut titles = BTreeMap::new();
+        let error = match result {
+            Ok(snapshot) => {
+                for (key, thread) in snapshot {
+                    if let Some(title) = thread.title {
+                        titles.insert(key.clone(), title);
+                    }
+                    if let Some(summary) = thread.summary {
+                        sessions.insert(key.clone(), summary);
+                    }
+                    if let Some(session) = thread.unsaved {
+                        unsaved.insert(key.clone(), session);
+                    }
+                    if let Some(folder) = thread.cwd.filter(|path| path.is_absolute()) {
+                        folders.insert(key.clone(), folder);
+                    }
+                    statuses.insert(key, thread.status);
+                }
+                None
+            }
+            Err(error) => {
+                client = None;
+                Some(error)
+            }
+        };
+        let delay = if error.is_some() { 5 } else { 2 };
+        if tx
+            .send(Update::Live {
+                generation,
+                source,
+                poll_started,
+                statuses,
+                folders,
+                sessions,
+                unsaved,
+                titles,
+                error,
+            })
+            .is_err()
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_secs(delay)).await;
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StandaloneSnapshot {
+    threads: Vec<(SessionKey, (RuntimeStatus, Option<SessionSummary>))>,
+    waiting: Vec<(SessionKey, NativeWaiting)>,
+}
+
 async fn poll_standalone(
     tx: mpsc::UnboundedSender<Update>,
     generation: u64,
@@ -2542,20 +2626,45 @@ async fn poll_standalone(
     binary: PathBuf,
     config: SourceConfig,
 ) {
+    let mut channel = Channel::new("standalone", (&binary, &config.home, &config.id));
     let mut metadata = BTreeMap::<SessionKey, SessionSummary>::new();
     let mut waiting = BTreeMap::<SessionKey, NativeWaiting>::new();
+    let mut rollouts = crate::providers::codex_standalone::Rollouts::default();
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         interval.tick().await;
         let poll_started = Instant::now();
+        match channel.poll::<StandaloneSnapshot>(Duration::from_secs(6)) {
+            Role::Waiting => {
+                interval.reset_after(Duration::from_millis(200));
+                continue;
+            }
+            Role::Snapshot(snapshot) => {
+                waiting = snapshot.waiting.into_iter().collect();
+                if tx
+                    .send(Update::StandaloneLive {
+                        generation,
+                        source,
+                        poll_started,
+                        threads: snapshot.threads.into_iter().collect(),
+                        waiting: waiting.clone(),
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+                continue;
+            }
+            Role::Owner | Role::Local => {}
+        }
         let first_observed_ns = crate::inline_terminal::monotonic_ns();
         let config_for_scan = config.clone();
-        let observations = tokio::task::spawn_blocking(move || {
-            crate::providers::codex_standalone::snapshot(&config_for_scan)
-        })
-        .await
-        .unwrap_or_default();
+        let (observations, next_rollouts) =
+            tokio::task::spawn_blocking(move || (rollouts.snapshot(&config_for_scan), rollouts))
+                .await
+                .unwrap_or_default();
+        rollouts = next_rollouts;
         metadata.retain(|key, _| observations.contains_key(key));
         let pending: Vec<_> = observations
             .keys()
@@ -2593,12 +2702,20 @@ async fn poll_standalone(
             })
             .collect();
         waiting = next_waiting;
+        let snapshot = StandaloneSnapshot {
+            threads,
+            waiting: waiting
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        };
+        channel.publish(&snapshot);
         if tx
             .send(Update::StandaloneLive {
                 generation,
                 source,
                 poll_started,
-                threads,
+                threads: snapshot.threads.into_iter().collect(),
                 waiting: waiting.clone(),
             })
             .is_err()

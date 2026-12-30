@@ -400,7 +400,11 @@ impl Native {
             }
         }
         if !r.matches_saved(&path, profile, settings) {
-            return Err("The child's saved model or permissions changed.".into());
+            return Err(format!(
+                "Child {} at {} no longer matches the reviewed model, approval policy or permission grants.",
+                r.child.key.native_id,
+                path.display()
+            ));
         }
         Ok((path, archived))
     }
@@ -492,7 +496,12 @@ impl ChildReview {
 
     fn matches_saved(&self, path: &Path, profile: Profile, mut settings: Value) -> bool {
         if profile != self.profile {
-            if path != self.target || self.resumed_profile(profile) != profile {
+            // A spawned agent can inherit the old workspace and the new
+            // built-in name together. Still compare the entire grant snapshot.
+            let inherited = !self.attached
+                && self.standard_workspace
+                && self.child.cwd.as_deref() == Some(path);
+            if (path != self.target && !inherited) || self.resumed_profile(profile) != profile {
                 return false;
             }
             settings["activePermissionProfile"] = Value::Null;
@@ -1107,6 +1116,20 @@ mod tests {
                 .read_only_recovery(Profile::ReadOnly, &saved)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn town_outskirts_interrupted_spawn_at_source() {
+        let mut r = plan();
+        r.attached = false;
+        r.standard_workspace = true;
+        r.settings = json!({"activePermissionProfile":null,"permission":{"network":"restricted","file_system":{"entries":[{"access":"write","path":{"workspaceRelative":""}}]}}});
+        let mut saved = r.settings.clone();
+        saved["activePermissionProfile"] = json!({"id":":workspace"});
+        assert!(r.matches_saved(Path::new("/old"), Profile::Workspace, saved.clone()));
+        assert!(!r.matches_saved(Path::new("/other"), Profile::Workspace, saved.clone()));
+        saved["permission"]["network"] = json!("enabled");
+        assert!(!r.matches_saved(Path::new("/old"), Profile::Workspace, saved));
     }
 
     #[test]

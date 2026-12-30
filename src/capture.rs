@@ -325,6 +325,7 @@ pub(crate) struct Observation {
     began: Instant,
     wall: SystemTime,
     cursor: Arc<Mutex<Option<(u64, RolloutCursor)>>>,
+    settled: Arc<Mutex<Option<(u64, Instant)>>>,
 }
 
 impl Observation {
@@ -333,6 +334,7 @@ impl Observation {
             began: Instant::now(),
             wall: SystemTime::now(),
             cursor: Arc::default(),
+            settled: Arc::default(),
         }
     }
 
@@ -415,6 +417,15 @@ async fn prepare(
         return Ok(None);
     }
     let directory = fs::canonicalize(&target.observed).map_err(|error| error.to_string())?;
+    // A checkout containing this canonical directory must be an ancestor.
+    // Skip Git discovery only on definite absence. Keep malformed project
+    // directories and permission errors subject to the normal checks below.
+    if directory.ancestors().all(|ancestor| {
+        fs::symlink_metadata(ancestor.join(PROJECT_DIR))
+            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+    }) {
+        return Ok(None);
+    }
     let Some(checkout) = Checkout::resolve(&directory).await? else {
         return Ok(None);
     };
@@ -542,6 +553,19 @@ async fn capture(
         return Ok(observation_intact);
     }
 
+    // A full history read pages through every turn, including tool output.
+    // New eligible starts advance the revision. Keep polling incomplete turns
+    // and periodically replay settled history to repair external changes.
+    if let Some(observation) = &target.observation
+        && observation
+            .settled
+            .lock()
+            .expect("settled history")
+            .is_some_and(|(saved, at)| saved == revision && at.elapsed() < Duration::from_secs(30))
+        && enrollment.path().is_file()
+    {
+        return Ok(observation_intact);
+    }
     let history = provider.visible_history(key).await?;
     let lock = store.lock(key)?;
     if lock.snapshot()?.revision != revision
@@ -551,7 +575,19 @@ async fn capture(
     {
         return Ok(false);
     }
+    let settled: BTreeSet<_> = history
+        .iter()
+        .filter(|turn| turn.settled)
+        .map(|turn| &turn.id)
+        .collect();
+    let complete = enrollment
+        .eligible_turns
+        .iter()
+        .all(|id| settled.contains(id));
     update_transcript(&enrollment, history)?;
+    if complete && let Some(observation) = &target.observation {
+        *observation.settled.lock().expect("settled history") = Some((revision, Instant::now()));
+    }
     Ok(observation_intact)
 }
 
@@ -565,6 +601,8 @@ pub(crate) struct Capture {
     fresh: BTreeMap<SessionKey, Target>,
     recent: BTreeMap<SessionKey, Target>,
     errors: BTreeMap<SessionKey, String>,
+    observers: BTreeMap<SessionKey, crate::shared::Channel>,
+    replay: Option<crate::shared::Channel>,
     next: Instant,
     next_catch_up: Instant,
     running: Option<tokio::task::JoinHandle<Vec<Outcome>>>,
@@ -579,6 +617,8 @@ impl Capture {
             fresh: BTreeMap::new(),
             recent: BTreeMap::new(),
             errors: BTreeMap::new(),
+            observers: BTreeMap::new(),
+            replay: None,
             next: Instant::now(),
             next_catch_up: Instant::now(),
             running: None,
@@ -720,15 +760,58 @@ impl Capture {
                     .is_some_and(|record| !record.archived)
         });
         self.errors.retain(|key, _| targets.contains_key(key));
-        let catch_up = Instant::now() >= self.next_catch_up;
+        // Every window retains its own observation boundary for takeover.
+        // Only one reads history for each active enrollment. A launching window
+        // also has unique parent/first-turn evidence and must deliver it.
+        use crate::shared::{Channel, Role};
+        self.observers.retain(|key, _| targets.contains_key(key));
+        let mut skipped = BTreeSet::new();
+        targets.retain(|key, _| {
+            let channel = self
+                .observers
+                .entry(key.clone())
+                .or_insert_with(|| Channel::new("capture", (&self.store.directory, key)));
+            match channel.poll::<()>(Duration::from_secs(30)) {
+                Role::Owner | Role::Local => {
+                    channel.publish(());
+                    true
+                }
+                _ if self.fresh.contains_key(key) => true,
+                _ => {
+                    skipped.insert(key.clone());
+                    false
+                }
+            }
+        });
+        let mut catch_up = Instant::now() >= self.next_catch_up;
         if catch_up {
             self.next_catch_up = Instant::now() + Duration::from_secs(30);
+            let replay = self.replay.get_or_insert_with(|| {
+                let sources: Vec<_> = browser
+                    .specs
+                    .iter()
+                    .filter_map(|spec| match spec {
+                        SourceSpec::Codex { binary, source } => {
+                            Some((binary, &source.home, &source.id))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                Channel::new("replay", (&self.store.directory, sources))
+            });
+            catch_up = matches!(
+                replay.poll::<()>(Duration::from_secs(90)),
+                Role::Owner | Role::Local
+            );
+            if catch_up {
+                replay.publish(());
+            }
         }
         if catch_up || !targets.is_empty() {
             let specs = browser.specs.clone();
             let store = self.store.clone();
             self.running = Some(tokio::spawn(async move {
-                run_batch(store, specs, targets, catch_up).await
+                run_owned_batch(store, specs, targets, catch_up, skipped).await
             }));
         }
         notice
@@ -743,11 +826,22 @@ impl Drop for Capture {
     }
 }
 
+#[cfg(test)]
 async fn run_batch(
     store: Store,
     specs: Vec<SourceSpec>,
     targets: BTreeMap<SessionKey, Target>,
     catch_up: bool,
+) -> Vec<Outcome> {
+    run_owned_batch(store, specs, targets, catch_up, BTreeSet::new()).await
+}
+
+async fn run_owned_batch(
+    store: Store,
+    specs: Vec<SourceSpec>,
+    targets: BTreeMap<SessionKey, Target>,
+    catch_up: bool,
+    skipped: BTreeSet<SessionKey>,
 ) -> Vec<Outcome> {
     let enrolled = if catch_up {
         store.enrolled()
@@ -756,7 +850,7 @@ async fn run_batch(
     };
     let backlog: Vec<_> = enrolled
         .into_iter()
-        .filter(|(key, _)| !targets.contains_key(key))
+        .filter(|(key, _)| !targets.contains_key(key) && !skipped.contains(key))
         .map(|(key, enrollment)| (key, None, Some(enrollment)))
         .collect();
     let active = targets
@@ -1179,6 +1273,38 @@ mod tests {
                 .git(&["status", "--porcelain", "--untracked-files=all"])
                 .contains(".aiproj/transcripts/")
         );
+    }
+
+    #[tokio::test]
+    async fn settled_capture_skips_repeat_history_until_another_turn_starts() {
+        let fixture = Fixture::new().await;
+        fixture.checkout.create().unwrap();
+        let SourceSpec::Codex { source, .. } = &fixture.spec else {
+            unreachable!()
+        };
+        let reads = || {
+            fs::read_to_string(source.home.join("requests.jsonl"))
+                .unwrap()
+                .matches("thread/turns/list")
+                .count()
+        };
+        fixture.start("first").await;
+        let first = turn("first", "completed", "One");
+        fixture.history(vec![first.clone()], &fixture.cwd);
+        fixture.poll(false).await;
+        let initial = reads();
+        assert!(initial > 0);
+        fixture.poll(false).await;
+        assert_eq!(reads(), initial);
+        fixture.start("second").await;
+        fixture.history(
+            vec![first, turn("second", "completed", "Two")],
+            &fixture.cwd,
+        );
+        fixture.poll(false).await;
+        assert!(reads() > initial);
+        let text = fs::read_to_string(fixture.enrollment().unwrap().path()).unwrap();
+        assert_eq!(Transcript::parse(&text).unwrap().entries.len(), 2);
     }
 
     #[tokio::test]

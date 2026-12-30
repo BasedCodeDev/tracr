@@ -44,9 +44,19 @@ fn enqueue(events: &mut Events, event: notify::Result<Event>) {
 }
 
 #[derive(Default)]
+struct Coverage {
+    paths: BTreeSet<PathBuf>,
+    modules: Targets,
+    incomplete: bool,
+}
+
+#[derive(Default)]
 pub(super) struct WatchSet {
     watcher: Option<RecommendedWatcher>,
     paths: BTreeSet<PathBuf>,
+    // Keep successful checkout walks across retries and local directory changes.
+    coverage: BTreeMap<PathBuf, Coverage>,
+    failed: BTreeSet<PathBuf>,
     // A submodule uses its own ignore rules and contributes to its parent status.
     parents: BTreeMap<PathBuf, PathBuf>,
     repositories: Targets,
@@ -121,7 +131,12 @@ impl WatchSet {
         Ok(modules)
     }
 
-    async fn reconcile(&mut self, targets: &Targets, mailbox: Mailbox) -> bool {
+    async fn reconcile(
+        &mut self,
+        targets: &Targets,
+        mailbox: Mailbox,
+        refresh: &BTreeSet<PathBuf>,
+    ) -> bool {
         if targets.is_empty() {
             *self = Self::default();
             return true;
@@ -136,30 +151,51 @@ impl WatchSet {
             return false;
         }
         let mut wanted = BTreeSet::new();
-        let mut complete = true;
         self.parents.clear();
+        self.failed.clear();
         self.repositories = targets.clone();
         let mut scopes: Vec<_> = targets.keys().cloned().collect();
         while let Some(scope) = scopes.pop() {
-            match self.checkout(&scope, targets, &mut wanted).await {
-                Ok(modules) => {
-                    for module in modules {
-                        self.parents.insert(module.clone(), scope.clone());
-                        if !self.repositories.contains_key(&module) {
-                            match crate::git::resolve_directory(&module).await {
-                                Ok(directory) => {
-                                    self.repositories
-                                        .insert(module.clone(), directory.common_dir);
-                                    scopes.push(module);
-                                }
-                                Err(_) => complete = false,
-                            }
+            if refresh.contains(&scope) || !self.coverage.contains_key(&scope) {
+                let mut coverage = Coverage::default();
+                match self.checkout(&scope, targets, &mut coverage.paths).await {
+                    Ok(modules) => {
+                        for module in modules {
+                            let common = if let Some(common) = targets.get(&module) {
+                                common.clone()
+                            } else if let Ok(directory) =
+                                crate::git::resolve_directory(&module).await
+                            {
+                                directory.common_dir
+                            } else {
+                                coverage.incomplete = true;
+                                continue;
+                            };
+                            coverage.modules.insert(module, common);
                         }
                     }
+                    Err(_) => coverage.incomplete = true,
                 }
-                Err(_) => complete = false,
+                self.coverage.insert(scope.clone(), coverage);
+            }
+            let coverage = &self.coverage[&scope];
+            wanted.extend(coverage.paths.iter().cloned());
+            if coverage.incomplete {
+                self.failed.insert(scope.clone());
+            }
+            for (module, common) in &coverage.modules {
+                self.parents.insert(module.clone(), scope.clone());
+                if self
+                    .repositories
+                    .insert(module.clone(), common.clone())
+                    .is_none()
+                {
+                    scopes.push(module.clone());
+                }
             }
         }
+        self.coverage
+            .retain(|root, _| self.repositories.contains_key(root));
         let commons: BTreeSet<_> = self.repositories.values().cloned().collect();
         for common in commons {
             let result = (|| -> io::Result<()> {
@@ -178,7 +214,14 @@ impl WatchSet {
                 }
                 Ok(())
             })();
-            complete &= result.is_ok();
+            if result.is_err() {
+                self.failed.extend(
+                    self.repositories
+                        .iter()
+                        .filter(|(_, id)| **id == common)
+                        .map(|(root, _)| root.clone()),
+                );
+            }
         }
         self.paths.retain(|path| {
             if wanted.contains(path) {
@@ -187,7 +230,7 @@ impl WatchSet {
             let _ = self.watcher.as_mut().unwrap().unwatch(path);
             false
         });
-        complete
+        self.failed.is_empty()
     }
 
     pub(super) async fn update(
@@ -195,16 +238,18 @@ impl WatchSet {
         targets: &Targets,
         events: Events,
         mut rebuild: bool,
+        retry: bool,
         mailbox: Mailbox,
     ) -> (BTreeSet<PathBuf>, bool) {
         let mut dirty = BTreeSet::new();
-        if rebuild {
-            dirty.extend(targets.keys().cloned());
+        let mut refresh = BTreeSet::new();
+        if retry {
+            refresh.extend(self.failed.iter().cloned());
+            dirty.extend(self.failed.iter().cloned());
         }
         let mut candidates: BTreeMap<&PathBuf, Vec<PathBuf>> = BTreeMap::new();
         for (path, directory) in events {
             if path.as_os_str().is_empty() {
-                dirty.extend(targets.keys().cloned());
                 rebuild = true;
                 continue;
             }
@@ -231,13 +276,21 @@ impl WatchSet {
                             .filter(|(_, id)| *id == common)
                             .map(|(root, _)| root.clone()),
                     );
-                    rebuild |= change == Some(crate::git_watch::Change::Topology)
+                    if change == Some(crate::git_watch::Change::Topology)
                         || directory
                         || path.is_dir()
                         || matches!(
                             admin_path.to_str(),
                             Some("info/exclude" | "config" | "config.worktree")
+                        )
+                    {
+                        refresh.extend(
+                            self.repositories
+                                .iter()
+                                .filter(|(_, id)| *id == common)
+                                .map(|(root, _)| root.clone()),
                         );
+                    }
                 }
                 continue;
             }
@@ -251,7 +304,7 @@ impl WatchSet {
             };
             if &path == root || path.file_name() == Some(OsStr::new(".gitignore")) {
                 dirty.insert(root.clone());
-                rebuild = true;
+                refresh.insert(root.clone());
                 continue;
             }
             let relative = path.strip_prefix(root).unwrap().to_owned();
@@ -266,7 +319,7 @@ impl WatchSet {
                     Ok(ignored) if ignored.contains(&directory_path) => {}
                     _ => {
                         dirty.insert(root.clone());
-                        rebuild = true;
+                        refresh.insert(root.clone());
                     }
                 }
             } else {
@@ -281,6 +334,21 @@ impl WatchSet {
                 dirty.insert(root.clone());
             }
         }
+        if rebuild || self.watcher.is_none() {
+            dirty.extend(targets.keys().cloned());
+            self.coverage.clear();
+            refresh.extend(targets.keys().cloned());
+        }
+        // Replacing a checkout may replace all nested submodule inodes too.
+        for module in self.parents.keys() {
+            if self
+                .parents
+                .get(module)
+                .is_some_and(|p| refresh.contains(p))
+            {
+                refresh.insert(module.clone());
+            }
+        }
         for path in dirty.clone() {
             let mut scope = &path;
             while let Some(parent) = self.parents.get(scope) {
@@ -288,7 +356,11 @@ impl WatchSet {
                 scope = parent;
             }
         }
-        let complete = !rebuild || self.reconcile(targets, mailbox).await;
+        let complete = if rebuild || retry || !refresh.is_empty() {
+            self.reconcile(targets, mailbox, &refresh).await
+        } else {
+            self.failed.is_empty()
+        };
         (dirty, complete)
     }
 }
@@ -349,7 +421,11 @@ mod tests {
         ]);
         let mailbox = Mailbox::default();
         let mut watches = WatchSet::default();
-        assert!(watches.reconcile(&targets, mailbox.clone()).await);
+        assert!(
+            watches
+                .reconcile(&targets, mailbox.clone(), &BTreeSet::new())
+                .await
+        );
         assert!(watches.paths.contains(&main.join("src/:visible")));
         assert!(watches.paths.contains(&linked));
         assert!(!watches.paths.contains(&main.join("checkouts")));
@@ -372,20 +448,20 @@ mod tests {
         );
         let events = Events::from([(main.join(":file.ignored"), false)]);
         let (dirty, _) = watches
-            .update(&targets, events, false, mailbox.clone())
+            .update(&targets, events, false, false, mailbox.clone())
             .await;
         assert!(dirty.is_empty());
 
         let events = Events::from([(linked.join("tracked"), false)]);
         let (dirty, _) = watches
-            .update(&targets, events, false, mailbox.clone())
+            .update(&targets, events, false, false, mailbox.clone())
             .await;
         assert_eq!(dirty, BTreeSet::from([linked.clone()]));
 
         fs::write(&rules, b"checkouts/\n").unwrap();
         let events = Events::from([(rules, false)]);
         let (dirty, complete) = watches
-            .update(&targets, events, false, mailbox.clone())
+            .update(&targets, events, false, false, mailbox.clone())
             .await;
         assert!(complete);
         assert_eq!(dirty, BTreeSet::from([main.clone()]));
@@ -397,6 +473,7 @@ mod tests {
                 &targets,
                 Events::from([(exclude, false)]),
                 false,
+                false,
                 mailbox.clone(),
             )
             .await;
@@ -407,16 +484,77 @@ mod tests {
                 &targets,
                 Events::from([(common.join("refs/heads/main"), false)]),
                 false,
+                false,
                 mailbox.clone(),
             )
             .await;
         assert_eq!(dirty, BTreeSet::from([main.clone(), linked.clone()]));
 
         let targets = Targets::from([(main.clone(), common)]);
-        assert!(watches.reconcile(&targets, mailbox.clone()).await);
+        assert!(
+            watches
+                .reconcile(&targets, mailbox.clone(), &BTreeSet::new())
+                .await
+        );
         assert!(!watches.paths.contains(&linked));
-        assert!(watches.reconcile(&Targets::new(), mailbox).await);
+        assert!(
+            watches
+                .reconcile(&Targets::new(), mailbox, &BTreeSet::new())
+                .await
+        );
         assert!(watches.paths.is_empty() && watches.watcher.is_none());
+    }
+
+    #[tokio::test]
+    async fn retry_only_walks_and_dirties_incomplete_checkouts() {
+        let fixture = tempfile::tempdir().unwrap();
+        let healthy = fixture.path().join("healthy");
+        let missing = fixture.path().join("missing");
+        fs::create_dir(&healthy).unwrap();
+        git(&healthy, &["init", "-qb", "main"]);
+        let targets = Targets::from([
+            (healthy.clone(), healthy.join(".git")),
+            (missing.clone(), missing.join(".git")),
+        ]);
+        let mailbox = Mailbox::default();
+        let mut watches = WatchSet::default();
+        let (_, complete) = watches
+            .update(&targets, Events::new(), true, false, mailbox.clone())
+            .await;
+        assert!(!complete);
+
+        // Hold back the new directory event. An unnecessary walk would register it.
+        let nested = healthy.join("nested");
+        fs::create_dir(&nested).unwrap();
+        let (dirty, complete) = watches
+            .update(&targets, Events::new(), false, true, mailbox.clone())
+            .await;
+        assert!(!complete);
+        assert_eq!(dirty, BTreeSet::from([missing.clone()]));
+        assert!(!watches.paths.contains(&nested));
+
+        let (dirty, complete) = watches
+            .update(
+                &targets,
+                Events::from([(nested.clone(), true)]),
+                false,
+                false,
+                mailbox.clone(),
+            )
+            .await;
+        assert!(!complete);
+        assert_eq!(dirty, BTreeSet::from([healthy]));
+        assert!(watches.paths.contains(&nested));
+
+        fs::create_dir(&missing).unwrap();
+        git(&missing, &["init", "-qb", "main"]);
+        let (dirty, complete) = watches
+            .update(&targets, Events::new(), false, true, mailbox)
+            .await;
+        assert!(complete);
+        assert_eq!(dirty, BTreeSet::from([missing.clone()]));
+        assert!(watches.paths.contains(&missing));
+        assert!(watches.paths.contains(&nested));
     }
 
     #[tokio::test]
@@ -434,12 +572,17 @@ mod tests {
         let targets = Targets::from([(root.to_owned(), root.join(".git"))]);
         let mut watches = WatchSet::default();
         let mailbox = Mailbox::default();
-        assert!(watches.reconcile(&targets, mailbox.clone()).await);
+        assert!(
+            watches
+                .reconcile(&targets, mailbox.clone(), &BTreeSet::new())
+                .await
+        );
         assert!(watches.paths.contains(&module.join("src")));
         let (dirty, _) = watches
             .update(
                 &targets,
                 Events::from([(module.join("src/tracked"), false)]),
+                false,
                 false,
                 mailbox,
             )

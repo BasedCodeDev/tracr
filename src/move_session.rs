@@ -90,6 +90,12 @@ fn unfinished_live_moves(state: &Path) -> Result<Vec<(PathBuf, LiveJournal)>, St
     Ok(pending)
 }
 
+pub(crate) fn live_in_tree(state: &Path, root: &Path) -> Result<bool, String> {
+    Ok(unfinished_live_moves(state)?
+        .iter()
+        .any(|(_, j)| j.old.starts_with(root) || j.destination.starts_with(root)))
+}
+
 pub(crate) fn has_pending_live(state: &Path, key: &SessionKey) -> Result<bool, String> {
     Ok(unfinished_live_moves(state)?
         .iter()
@@ -302,7 +308,9 @@ async fn move_single(
     target: PathBuf,
 ) -> Result<(), String> {
     let old = session.cwd.as_deref().ok_or("Session has no directory")?;
-    let coordination = crate::folder_move::lock(state)?;
+    let coordination = crate::folder_move::lock_for_family(state)?;
+    crate::family_relink::check_key(state, &session.key)?;
+    crate::family_relink::check_paths(state, old, &target)?;
     let mut pending = unfinished_live_moves(state)?
         .into_iter()
         .filter(|(_, journal)| journal.key == session.key);
@@ -424,16 +432,16 @@ async fn move_family(
     {
         return Err("Session is no longer in --from; refusing to move it.".into());
     }
-    if family_relink::pending(state)?.is_some() {
+    if let Err(e) = family_relink::check_key(state, &session.key) {
         report.status = "unresolved".into();
-        report.journal = Some(family_relink::path(state));
-        return Err("Inspect the unfinished family relink with tracr recover list.".into());
+        return Err(e);
     }
     if request.live && (session.archived || session.attached_to_thread_id.is_some()) {
         return Err("--live requires an unarchived root session.".into());
     }
     if old == target {
-        let _guard = crate::folder_move::lock(state)?;
+        let _guard = crate::folder_move::lock_for_family(state)?;
+        family_relink::check_key(state, &session.key)?;
         if request.live {
             let mut client = OperationalClient::connect(binary, source.clone()).await?;
             client.validate_server_home(&source.home)?;
@@ -509,7 +517,7 @@ async fn move_family(
         return Ok(());
     }
     report.status = "unresolved".into();
-    report.journal = Some(family_relink::path(state));
+    report.journal = Some(plan.path(state));
     family_relink::execute(binary, source, state, plan, false).await?;
     report.status = "moved".into();
     report.process_result = processes.finish(&source.home).await.text;
@@ -619,7 +627,10 @@ async fn live(
     if session.archived {
         return Err("Archived sessions cannot be moved live.".into());
     }
-    if crate::folder_move::pending(state)?.is_some() || !relocation::pending(state)?.is_empty() {
+    if relocation::pending(state)?
+        .iter()
+        .any(|j| j.preview.key == session.key)
+    {
         return Err("Recover unfinished folder/session relocations before moving live.".into());
     }
     let target = report.destination.as_path();
@@ -627,6 +638,7 @@ async fn live(
     // Override-free resume attaches to the existing runtime; it starts no model turn.
     let before = settings(client, &request.id).await?;
     let old = session.cwd.as_deref().ok_or("Session has no directory")?;
+    crate::family_relink::check_paths(state, old, target)?;
     if before["thread"]["id"] != request.id
         || before["cwd"].as_str() != old.to_str()
         || before["thread"]["createdAt"].as_i64() != Some(session.created_at)

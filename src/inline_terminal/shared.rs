@@ -572,7 +572,15 @@ impl Manager {
         });
         let displaying = self.active.is_some();
         let notifiable = client.borrow().notification_fd().is_some() && !self.input_backlogged();
-        let period = Duration::from_millis(if displaying && !notifiable { 30 } else { 180 });
+        // Output and handoff notifications clear last_poll immediately. Reduce
+        // only the periodic catalog transfer for unfocused notification clients.
+        let period = Duration::from_millis(if displaying && !notifiable {
+            30
+        } else if self.background && notifiable {
+            750
+        } else {
+            180
+        });
         if (self.preview && self.sessions.is_empty())
             || (self.last_polled_active == self.active
                 && self.last_poll.is_some_and(|last| last.elapsed() < period))

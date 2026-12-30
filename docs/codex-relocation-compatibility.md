@@ -80,15 +80,23 @@ unarchive/update/rearchive and archive restoration verification.
 
 Profile provenance is read from the supplied regular rollout file beneath the
 canonical configured sessions/archive directory, with identity checks, bounded
-metadata-only parsing (8 MiB record, 256 MiB file, five-second waiting), and pinned
+metadata parsing and a 30-second settings read deadline. Oversized JSONL records
+stream through a metadata projection after a 1 MiB prefix. Plain and compressed
+rollouts use the same decoder. The reader checks file identity, length and
+modification time again after parsing. Tracr preserves the pinned
 owned-settings/legacy-checkpoint precedence. Messages are not retained. Re-read
 before writer acquisition; a custom profile silently falling back to a built-in
 must never authorize a move. Built-in workspace protections for `.git`, `.agents`,
 `.codex` and `.aws` rebind to the new root in the verified native cases.
 
 Private journals use 0600 files in a 0700 directory and record checkpoints before
-mutation. Coordination locks serialize operations. `u` performs guarded recovery;
-changed identity, paths, settings, profiles or source configuration prevent it.
+mutation. Coordination locks serialize writes. Family journals are keyed by operation ID
+and exclusive journals by source and session. A pending family owns its nested
+root recovery. An equivalent named workspace can be verified for a spawned
+child at the original path when the parent turn still uses that workspace.
+Tracr compares normalized filesystem grants, network, model, provider and
+approval settings before allowing recovery. Press `u` for guarded recovery.
+Changes to identity, paths, grants or source configuration still block recovery.
 Journal format 1 remains readable with additive profile/permission-validation
 fields. Old journals cannot implicitly authorize built-in or custom-policy changes.
 

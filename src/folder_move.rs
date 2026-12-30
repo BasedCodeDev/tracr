@@ -289,7 +289,7 @@ impl Drop for CoordinationLock {
 }
 pub(crate) fn lock(state: &Path) -> Result<CoordinationLock> {
     let guard = lock_for_family(state)?;
-    if crate::family_relink::pending(state)?.is_some() {
+    if !crate::family_relink::pending(state)?.is_empty() {
         return Err(
             "Inspect the unfinished family relink with tracr recover list or in the workspace."
                 .into(),
@@ -509,7 +509,9 @@ pub async fn preview(
     state: &Path,
 ) -> Result<Plan> {
     let (directory, parent) = validate_paths(&old, &target, state, &sources)?;
-    if pending(state)?.is_some() || !r::pending(state)?.is_empty() {
+    crate::family_relink::check_tree(state, &old)?;
+    crate::family_relink::check_tree(state, &target)?;
+    if pending(state)?.is_some() {
         return Err("Recover unfinished relocations before moving a folder.".into());
     }
     let records = inventory(&sources).await?;
@@ -753,13 +755,12 @@ async fn execute_inner(
     recovery: bool,
     tx: &UnboundedSender<String>,
 ) -> Result<()> {
-    let _lock = lock(state)?;
+    let _lock = lock_for_family(state)?;
     if plan.sources != sources {
         return Err("Configured Codex sources changed. Restore them before recovery or create a fresh preview.".into());
     }
-    if !r::pending(state)?.is_empty() {
-        return Err("Recover unfinished single-session relocations first.".into());
-    }
+    crate::family_relink::check_tree(state, &plan.old)?;
+    crate::family_relink::check_tree(state, &plan.target)?;
     let mut j = if recovery {
         let saved = pending(state)?.ok_or("No unfinished folder move")?;
         if serde_json::to_value(&saved.plan).map_err(|e| e.to_string())?

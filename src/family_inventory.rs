@@ -475,6 +475,106 @@ pub async fn revalidate(binary: &Path, source: &SourceConfig, reviewed: &[Member
     Ok(())
 }
 
+/// Inventory for worktree closure. The browser intentionally omits some
+/// agents. Union both archive partitions, rollout IDs and loaded IDs, then
+/// resolve hidden records through Codex rather than trusting historic cwd.
+pub(crate) async fn closure_members(
+    binary: &Path,
+    source: &SourceConfig,
+    root: &Path,
+    expected: &BTreeSet<String>,
+) -> Result<Vec<Member>> {
+    let mut rpc = Rpc::start(binary, &source.home)
+        .await
+        .map_err(|e| e.to_string())?;
+    let result = async {
+        let mut snapshot = Snapshot::load(&mut rpc, &source.home).await?;
+        for (row, archived) in page_threads(&mut rpc, None, true).await? {
+            let id = row["id"]
+                .as_str()
+                .ok_or("Missing indexed thread ID")?
+                .to_owned();
+            snapshot.rows.entry(id).or_default().push((row, archived));
+        }
+        let mut owner = OperationalClient::connect(binary, source.clone())
+            .await
+            .map_err(|e| {
+                format!(
+                    "Cannot verify loaded sessions in {}: {e}",
+                    source.home.display()
+                )
+            })?;
+        owner.validate_server_home(&source.home)?;
+        let loaded = owner.closure_snapshot().await?;
+        let mut ids: BTreeSet<_> = snapshot
+            .rows
+            .keys()
+            .chain(snapshot.rollouts.keys())
+            .chain(expected)
+            .cloned()
+            .collect();
+        let mut live = BTreeMap::new();
+        for (key, session) in loaded {
+            let cwd = session
+                .cwd
+                .ok_or_else(|| format!("Loaded session {} has no directory.", key.native_id))?;
+            if crate::move_worktree::contains(root, &cwd)? || expected.contains(&key.native_id) {
+                if session.summary.is_none() {
+                    return Err(format!(
+                        "Loaded conversation {} is unsaved or unverifiable in {}.",
+                        key.native_id,
+                        cwd.display()
+                    ));
+                }
+                ids.insert(key.native_id.clone());
+            }
+            live.insert(key.native_id, cwd);
+        }
+        let mut members = Vec::new();
+        for id in ids {
+            if !expected.contains(&id)
+                && !live
+                    .get(&id)
+                    .map(|p| crate::move_worktree::contains(root, p))
+                    .transpose()?
+                    .unwrap_or(false)
+                && let Some(rows) = snapshot.rows.get(&id)
+            {
+                let mut matched = false;
+                for (row, _) in rows {
+                    if is_guardian(row) {
+                        continue;
+                    }
+                    let cwd = row["cwd"]
+                        .as_str()
+                        .ok_or_else(|| format!("Missing directory for {id}"))?;
+                    matched |= crate::move_worktree::contains(root, Path::new(cwd))?;
+                }
+                if !matched {
+                    continue;
+                }
+            }
+            let Some(member) = snapshot
+                .member(binary, &mut rpc, source, &id)
+                .await
+                .map_err(|e| format!("Cannot verify {id}: {e}"))?
+            else {
+                continue;
+            };
+            if live.get(&id).is_some_and(|p| p != &member.target) {
+                return Err(format!("Loaded and saved directories disagree for {id}."));
+            }
+            if expected.contains(&id) || crate::move_worktree::contains(root, &member.target)? {
+                members.push(member)
+            }
+        }
+        Ok(members)
+    }
+    .await;
+    rpc.close().await;
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

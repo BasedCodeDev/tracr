@@ -602,9 +602,7 @@ pub(super) mod tests {
                 .live
                 .insert(key.clone(), RuntimeStatus::Idle);
             turns.observe(browser.observed_statuses(), None).unwrap();
-            turns
-                .refresh(&mut browser.unseen_completions, None)
-                .unwrap();
+            turns.refresh(&mut browser.unseen_completions).unwrap();
             assert_eq!(browser.runtime_status(&key), RuntimeStatus::Idle);
 
             view.drawer_open = true;
@@ -711,6 +709,7 @@ pub(super) mod tests {
             assert!(view.visible_conversation(browser, true).is_none());
             view.drawer_open = false;
             view.open_sessions = Some(picker);
+            assert!(view.finished_prompt(browser).is_none());
             assert!(view.visible_conversation(browser, true).is_none());
             view.open_sessions = None;
             assert!(view.visible_conversation(browser, false).is_none());
@@ -718,17 +717,93 @@ pub(super) mod tests {
             assert!(view.visible_conversation(browser, true).is_none());
             view.terminals.get_mut().visible = true;
             let visible = view.visible_conversation(browser, true);
-            std::mem::swap(view.terminals.get_mut(), owner);
             assert_eq!(visible.as_ref(), Some(&key));
-            turns
-                .refresh(&mut browser.unseen_completions, visible.as_ref())
-                .unwrap();
+            turns.refresh(&mut browser.unseen_completions).unwrap();
+            let mut prompt = super::super::finished::Prompt::default();
+            prompt.sync(view.finished_prompt(browser));
+            assert_eq!(prompt.displayed, Some((key.clone(), 1)));
+            use ratatui::style::Modifier;
+            for (background, foreground, dim) in [
+                (Some([255; 3]), Color::Rgb(219, 219, 219), false),
+                (Some([0; 3]), Color::Rgb(35, 35, 35), false),
+                (None, Color::DarkGray, true),
+            ] {
+                view.terminal_background = background;
+                display
+                    .draw(|frame| super::super::draw(frame, browser, view))
+                    .unwrap();
+                let buffer = display.backend().buffer();
+                let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+                assert!(text.contains("✓ Finished"));
+                assert!(text.contains("Esc Back to chat"));
+                // The outer edge, including the terminal footer, must match other dialogs.
+                let area = buffer.area;
+                for (index, cell) in buffer.content.iter().enumerate() {
+                    let (x, y) = buffer.pos_of(index);
+                    if x == 0 || y == 0 || x + 1 == area.right() || y + 1 == area.bottom() {
+                        assert_eq!((cell.fg, cell.bg), (foreground, Color::Reset), "at {x},{y}");
+                        assert_eq!(cell.modifier.contains(Modifier::DIM), dim);
+                    }
+                }
+                assert!(buffer.content.iter().any(|cell| {
+                    cell.fg == Color::Cyan && !cell.modifier.contains(Modifier::DIM)
+                }));
+            }
+            use crossterm::event::{Event, KeyModifiers, MouseEvent, MouseEventKind};
+            let mut enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+            for event in [
+                Event::Paste("draft".into()),
+                Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::ScrollDown,
+                    column: 0,
+                    row: 0,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)),
+            ] {
+                assert!(prompt.consume(&event, true, &mut turns).unwrap());
+            }
+            assert!(
+                prompt
+                    .consume(&Event::Key(enter), false, &mut turns)
+                    .unwrap()
+            );
+            turns.refresh(&mut browser.unseen_completions).unwrap();
+            assert!(browser.unseen_completions.contains_key(&key));
+            assert!(
+                prompt
+                    .consume(&Event::Key(enter), true, &mut turns)
+                    .unwrap()
+            );
+            prompt.sync(None);
+            for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+                enter.kind = kind;
+                assert!(
+                    prompt
+                        .consume(&Event::Key(enter), true, &mut turns)
+                        .unwrap()
+                );
+            }
+            enter.kind = KeyEventKind::Press;
+            assert!(
+                !prompt
+                    .consume(&Event::Key(enter), true, &mut turns)
+                    .unwrap()
+            );
+            turns.refresh(&mut browser.unseen_completions).unwrap();
             assert_eq!(
                 browser
                     .display_status(&key, browser.runtime_status(&key))
                     .label(),
                 Some("Idle")
             );
+            display
+                .draw(|frame| super::super::draw(frame, browser, view))
+                .unwrap();
+            let restored = &display.backend().buffer()[(0, 0)];
+            assert!(!restored.modifier.contains(Modifier::DIM));
+            assert_ne!(restored.fg, Color::DarkGray);
+            std::mem::swap(view.terminals.get_mut(), owner);
         });
     }
 

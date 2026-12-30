@@ -34,6 +34,18 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Preview or move every saved conversation in a checkout (JSON output).
+    MoveWorktreeSessions {
+        #[arg(long, value_parser = clap::builder::OsStringValueParser::new().try_map(parse_folder))]
+        from: PathBuf,
+        #[arg(long, value_parser = clap::builder::OsStringValueParser::new().try_map(parse_folder))]
+        to: PathBuf,
+        #[arg(long)]
+        dry_run: bool,
+        /// JSON is always emitted.
+        #[arg(long)]
+        json: bool,
+    },
     /// Inspect and resume interrupted session moves (JSON output).
     Recover {
         #[command(subcommand)]
@@ -204,6 +216,27 @@ async fn run(cli: Cli, launched: std::time::Instant) -> Result<u8, Box<dyn std::
             None,
         )
     };
+    if let Some(Command::MoveWorktreeSessions {
+        from, to, dry_run, ..
+    }) = command
+    {
+        let binary = if cli.codex_bin.components().count() > 1 {
+            config::absolute_path(&cli.codex_bin, &env.cwd)?
+        } else {
+            cli.codex_bin
+        };
+        let report = tracr::move_worktree::run(
+            &binary,
+            &config.codex_sources,
+            &config.state_dir,
+            &env.cwd.join(from),
+            &env.cwd.join(to),
+            dry_run,
+        )
+        .await;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(if report["error"].is_null() { 0 } else { 1 });
+    }
     if let Some(Command::Recover { command }) = command {
         let binary = if cli.codex_bin.components().count() > 1 {
             config::absolute_path(&cli.codex_bin, &env.cwd)?
@@ -526,7 +559,9 @@ async fn window_main() -> ExitCode {
     };
     let json_command = matches!(
         &cli.command,
-        Some(Command::Recover { .. } | Command::Skill { .. })
+        Some(
+            Command::MoveWorktreeSessions { .. } | Command::Recover { .. } | Command::Skill { .. }
+        )
     );
     let move_destination = match &cli.command {
         Some(Command::MoveSession { destination, .. }) => Some(destination.clone()),

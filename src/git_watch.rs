@@ -281,6 +281,28 @@ impl Monitor {
 mod tests {
     use super::*;
     use notify::event::{AccessKind, DataChange, MetadataKind};
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reads_do_not_wake_the_native_watcher() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index");
+        std::fs::write(&path, "original").unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut watcher = notify::recommended_watcher(move |event| {
+            let _ = tx.send(event);
+        })
+        .unwrap();
+        watcher
+            .watch(dir.path(), RecursiveMode::NonRecursive)
+            .unwrap();
+        for _ in 0..100 {
+            std::fs::read(&path).unwrap();
+        }
+        std::fs::write(&path, "changed").unwrap();
+        let event = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        assert!(matches!(event.kind, EventKind::Modify(_)), "{event:?}");
+    }
+
     #[test]
     fn bursts_are_bounded_and_busy_retains_one_followup() {
         let start = Instant::now();

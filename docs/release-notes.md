@@ -1,10 +1,11 @@
-# Tracr v0.8.1
+# Tracr v0.9.0
 
-- Run Tracr on Windows x64 with native hosted terminals. Linux builds are available for x86_64 and ARM64.
-- Press **F5** to launch a checkout preview. A pulsing green ▶ marks the session as **Reviewing** across updated Tracr windows. Waiting and Error take priority so you can respond to the agent. Escape hides the review and F5 brings it back.
-- Return to recent sessions using the history in each Tracr view.
-- Inspect interrupted session moves with `tracr recover list` and preview a recovery before resuming it.
+- Scroll large Git histories and browse long session lists with less rendering work.
+- Run multiple Linux windows with fewer repeated Codex polls and filesystem watches. Matching windows share background monitoring and another window takes over when the owner exits.
+- Review finished replies across windows. Press Esc or Return to mark a reply read, or F5 to open a checkout preview. Switch between the reply and command output with Tab.
+- See pending questions and activity from attached chats in window status.
+- Preview and move worktree sessions before closeout with `tracr move-worktree-sessions`. Start with `--dry-run --json` to review the affected conversations.
 
-[Install or update Tracr](https://basedcodedev.github.io/tracr/#install). Install Codex separately. The installers verify checksums and install the bundled Tracr skill by default. Set `TRACR_INSTALL_SKILL=0` to skip the skill.
+[Install or update Tracr](https://basedcodedev.github.io/tracr/#install) on Linux x86_64, Linux ARM64 or Windows x64. Install Codex separately. The installers verify checksums and install the bundled Tracr skill by default. Set `TRACR_INSTALL_SKILL=0` to skip the skill.
 
-This preview uses terminal host protocol 8. If Tracr reports a protocol mismatch, finish sessions on the older host and close its windows before reopening Tracr. Existing processes do not upgrade in place.
+Existing windows continue running their current version. Reopen them when convenient to pick up the changes.

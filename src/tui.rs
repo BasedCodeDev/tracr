@@ -30,6 +30,7 @@ const TERMINAL_UPDATE_WARNING: &str =
     "Terminal updates degraded · Reopen Tracr to restore notifications";
 
 mod activity;
+mod finished;
 mod open_highlight;
 mod session_history;
 mod stop_rows;
@@ -567,6 +568,7 @@ type SessionRowsCache = (
 #[doc(hidden)]
 #[derive(Default)]
 pub struct BrowserRowsCache {
+    workspace: std::cell::RefCell<Option<WorkspaceRows>>,
     folders: std::cell::RefCell<Option<FolderPaneCache>>,
     sessions: std::cell::RefCell<Option<SessionRowsCache>>,
 }
@@ -1728,14 +1730,10 @@ fn refresh_recovery(state: Option<&std::path::Path>, view: &mut View) -> Option<
     view.recovery_available = false;
     let state = state?;
     let result = (|| {
-        if crate::family_relink::pending(state)?.is_some() {
-            return Ok((1, false));
-        }
-        let relocations = crate::relocation::pending(state)
-            .map_err(|e| format!("Cannot inspect relocation journals: {e}"))?;
+        let queue = crate::move_session::recovery::queue(state)?;
         let folder = crate::folder_move::pending(state)
             .map_err(|e| format!("Cannot inspect folder-move journal: {e}"))?;
-        Ok::<_, String>((relocations.len(), folder.is_some()))
+        Ok::<_, String>((queue.len(), folder.is_some()))
     })();
     match result {
         Ok((count, folder)) => {
@@ -2049,13 +2047,29 @@ fn draw_rail(frame: &mut Frame<'_>, area: Rect, mode: LayoutMode, title: &str) {
 }
 
 static ENHANCED_INPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-fn reset_input() {
+fn reset_input() -> bool {
     if ENHANCED_INPUT.swap(false, std::sync::atomic::Ordering::Relaxed) {
         let _ = execute!(io::stdout(), crossterm::style::Print("\x1b[<u"));
+        return true;
+    }
+    false
+}
+fn discard_pending_reports() {
+    // Key releases generated before the terminal processed the keyboard pop
+    // can still be queued on the tty. Never flush after returning it to the shell.
+    #[cfg(unix)]
+    {
+        // A panic hook may have already restored the terminal before Drop.
+        if terminal::is_raw_mode_enabled().unwrap_or(false) {
+            // SAFETY: tcflush only operates on the active terminal's input queue.
+            unsafe { libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH) };
+        }
     }
 }
 fn restore() {
-    reset_input();
+    if reset_input() {
+        discard_pending_reports();
+    }
     let _ = terminal::disable_raw_mode();
     let _ = execute!(
         io::stdout(),
@@ -2102,8 +2116,10 @@ impl Drop for ShutdownSignals {
     }
 }
 
+#[derive(Default)]
 struct TerminalGuard {
     active: bool,
+    pending_reports: bool,
 }
 impl TerminalGuard {
     fn enhanced(&mut self, supported: bool) -> io::Result<()> {
@@ -2126,8 +2142,14 @@ impl TerminalGuard {
         execute!(io::stdout(), crossterm::style::Print("\x1b[?u\x1b[c"))?;
         Ok(())
     }
+    fn stop_reporting(&mut self) {
+        self.pending_reports |= reset_input();
+    }
     fn suspend(&mut self) -> io::Result<()> {
-        reset_input();
+        self.stop_reporting();
+        if std::mem::take(&mut self.pending_reports) {
+            discard_pending_reports();
+        }
         terminal::disable_raw_mode()?;
         execute!(
             io::stdout(),
@@ -2144,6 +2166,9 @@ impl TerminalGuard {
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         if self.active {
+            if self.pending_reports {
+                discard_pending_reports();
+            }
             restore();
         }
     }
@@ -2781,6 +2806,19 @@ pub fn draw(frame: &mut Frame<'_>, browser: &Browser, view: &View) {
 }
 
 fn draw_frame(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mut mouse::HitMap) {
+    let mut prompt = finished::Prompt::default();
+    prompt.sync(view.finished_prompt(browser));
+    draw_frame_with_prompt(frame, browser, view, hits, &prompt);
+}
+
+fn draw_frame_with_prompt(
+    frame: &mut Frame<'_>,
+    browser: &Browser,
+    view: &View,
+    hits: &mut mouse::HitMap,
+    prompt: &finished::Prompt,
+) {
+    let finished = prompt.displayed.is_some();
     view.activity_animation
         .begin_frame(std::time::Instant::now(), indicator_color(view));
     view.open_highlight.row.set(None);
@@ -2813,7 +2851,7 @@ fn draw_frame(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mut 
             frame,
             browser,
             view,
-            !view.drawer_open && modal.is_none(),
+            !view.drawer_open && modal.is_none() && !finished,
             hits,
         );
     } else if !view.drawer_open {
@@ -2825,6 +2863,16 @@ fn draw_frame(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mut 
             Rect::new(0, area.height.saturating_sub(1), 11, 1),
             mouse::Target::Drawer,
         );
+    }
+    if finished {
+        hits.block(area, mouse::Target::Barrier);
+        crate::modal::draw_overlay(
+            frame,
+            view.terminal_background,
+            Some(&view.activity_animation),
+            |frame| prompt.draw(frame, browser, view),
+        );
+        return;
     }
     hits.terminal(view);
     if view.drawer_open {
@@ -2888,7 +2936,14 @@ fn draw_frame(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mut 
                         match control {
                             crate::modal::Control::Bounds => {}
                             crate::modal::Control::Scroll(metrics) => {
-                                hits.surface(rect, mouse::Surface::Dialog(owner), metrics)
+                                let surface = if owner == DialogOwner::Review
+                                    && view.checkout_preview.is_output_area(rect)
+                                {
+                                    mouse::Surface::PreviewOutput
+                                } else {
+                                    mouse::Surface::Dialog(owner)
+                                };
+                                hits.surface(rect, surface, metrics)
                             }
                             _ => hits.add(rect, mouse::Target::Dialog(owner, control, guard)),
                         }
@@ -3259,17 +3314,14 @@ fn draw_browser(frame: &mut Frame<'_>, browser: &Browser, view: &View, hits: &mu
             let height = usize::from(inner.height);
             view.history.page.set(height.max(1));
             let mut presentation = view.git_sessions.borrow_mut();
-            let mut width = usize::from(inner.width.saturating_sub(2));
-            presentation.width = Some(width);
-            presentation.sync_with_retained(browser, &view.history, view.stop_rows.sessions());
-            let mut range = presentation.range(height);
+            let (width, mut range) = presentation.fit(
+                browser,
+                &view.history,
+                || view.stop_rows.sessions(),
+                usize::from(inner.width.saturating_sub(2)),
+                height,
+            );
             let scrolling = presentation.rows.len() > range.len();
-            if scrolling && width > 0 {
-                width -= 1;
-                presentation.width = Some(width);
-                presentation.sync_with_retained(browser, &view.history, view.stop_rows.sessions());
-                range = presentation.range(height);
-            }
             let manual = view.mouse_scroll.get(mouse::Surface::Git);
             let visible = height;
             if let Some(top) = manual {
@@ -6552,26 +6604,63 @@ fn search_index(
         })
 }
 
-fn search_rows(browser: &Browser, view: &View) -> Vec<crate::domain::SessionSummary> {
+type SearchRows = std::rc::Rc<Vec<crate::domain::SessionSummary>>;
+type Families = std::rc::Rc<Vec<crate::subagents::Row>>;
+
+struct WorkspaceRows {
+    revision: u64,
+    workspace: Option<crate::workspace::Workspace>,
+    folder: FolderFilter,
+    path: Option<PathBuf>,
+    archived: bool,
+    query: String,
+    rows: SearchRows,
+    families: Families,
+}
+
+fn search_rows(browser: &Browser, view: &View) -> SearchRows {
     search_presentation(browser, view, view.workspace_search_visible()).0
 }
 
-fn search_presentation(
-    browser: &Browser,
-    view: &View,
-    workspace: bool,
-) -> (
-    Vec<crate::domain::SessionSummary>,
-    Vec<crate::subagents::Row>,
-) {
+fn search_presentation(browser: &Browser, view: &View, workspace: bool) -> (SearchRows, Families) {
     if !workspace {
-        return (browser.search_results(&view.search_query), Vec::new());
+        return (
+            browser.search_results(&view.search_query).into(),
+            Families::default(),
+        );
     }
     let folder = workspace_folder(browser, view);
+    // Deep search completions can change matches without a catalog revision.
+    let cacheable = browser.view_cache_enabled()
+        && (!browser.deep_search || view.search_query.trim().is_empty());
+    if cacheable
+        && let Some(saved) = &*view.browser_rows.workspace.borrow()
+        && saved.revision == browser.view_revision
+        && saved.workspace == view.workspace.active
+        && saved.folder == browser.folder
+        && saved.path == folder
+        && saved.archived == browser.include_archived
+        && saved.query == view.search_query
+    {
+        return (saved.rows.clone(), saved.families.clone());
+    }
     let scope = workspace_search_scope(view, &browser.folder, folder.as_deref());
     let sessions = browser.search_results_in(&view.search_query, scope);
-    let rows = crate::subagents::workspace_layout(&sessions);
-    (order_sessions(sessions, &rows), rows)
+    let families: Families = crate::subagents::workspace_layout(&sessions).into();
+    let rows: SearchRows = order_sessions(sessions, &families).into();
+    if cacheable {
+        *view.browser_rows.workspace.borrow_mut() = Some(WorkspaceRows {
+            revision: browser.view_revision,
+            workspace: view.workspace.active.clone(),
+            folder: browser.folder.clone(),
+            path: folder,
+            archived: browser.include_archived,
+            query: view.search_query.clone(),
+            rows: rows.clone(),
+            families: families.clone(),
+        });
+    }
+    (rows, families)
 }
 
 fn draw_workspace_sessions(
@@ -6986,10 +7075,76 @@ fn draw_search_body(
             || sessions_worktree(browser, view, s.cwd.as_deref()),
         )
     };
+    let target = |i: usize| {
+        if let Some(session) = results.get(i) {
+            if workspace {
+                if open_session_worktree_end(row_width).is_some()
+                    && let Some(cwd) = &session.cwd
+                    && let Some(checkout) = session_checkout(browser, cwd)
+                {
+                    view.search_repositories
+                        .borrow_mut()
+                        .insert(checkout.inventory.common_dir.clone());
+                }
+                mouse::Target::Session(session.key.clone())
+            } else {
+                mouse::Target::Search(session.key.clone())
+            }
+        } else {
+            mouse::Target::TerminalRow(terminals[i - results.len()].id)
+        }
+    };
+    let surface = if workspace {
+        mouse::Surface::Sessions
+    } else {
+        mouse::Surface::Search
+    };
+    let track = if bordered {
+        scrollbar::inside_border_track(results_area, body)
+    } else {
+        scrollbar::border_track(results_area, body)
+    };
+    frame.render_widget(result_block, results_area);
+    let selection_hidden = workspace && view.search_control != 4;
+    let symbol = if selection_hidden { "  " } else { "> " };
+    let highlight = if selection_hidden {
+        Style::default()
+    } else {
+        selection_style(
+            matches!(view.search_control, 0 | 4),
+            view.terminal_background,
+        )
+    };
+    // Plain workspace results occupy exactly one line. Avoid building styled
+    // widgets outside the viewport. Excerpts and stop feedback retain the
+    // variable-height layout below.
+    let total = results.len() + terminals.len();
+    let single = workspace && !show_progress && view.stop_rows.is_empty() && result_height > 0;
+    let manual = hits.offsets.get(surface);
+    let first = if single {
+        let last = total.saturating_sub(result_height);
+        let mut top = view.search_offset.get().min(last);
+        if let Some(i) = index {
+            top = top.min(i).max((i + 1).saturating_sub(result_height));
+        }
+        if manual.is_none() {
+            view.search_offset.set(top);
+        }
+        manual.unwrap_or(top).min(last)
+    } else {
+        0
+    };
+    let end = if single {
+        total.min(first + result_height)
+    } else {
+        total
+    };
     let mut open_item = None;
     let mut items: Vec<_> = results
         .iter()
         .enumerate()
+        .take(end)
+        .skip(first)
         .map(|(index, s)| {
             let prefix = row_prefix(index);
             let location = view.terminals.borrow().session_location(&s.key);
@@ -7051,50 +7206,88 @@ fn draw_search_body(
             ListItem::new(lines)
         })
         .collect();
-    items.extend(terminals.iter().enumerate().map(|(i, t)| {
-        if workspace && t.location == SessionLocation::Here {
-            open_item = Some(results.len() + i);
-        }
-        let [marker, gap] = session_indicator(view, t.location);
-        if let Some(feedback) = t.key.as_ref().and_then(|key| view.stop_rows.get(key)) {
-            return ListItem::new(feedback.lines(
-                vec![marker, gap],
-                &t.title,
-                usize::from(body.width.saturating_sub(2)),
-            ));
-        }
-        let [status, title] = conversation_spans(t.status.clone(), &t.title, 0);
-        ListItem::new(session_columns(
-            Line::from(vec![marker, gap, status, title]),
-            row_width,
-            show_age.then(|| "—".into()),
-            || sessions_worktree(browser, view, Some(&t.folder)),
-        ))
-    }));
-    let target = |i: usize| {
-        if let Some(session) = results.get(i) {
-            if workspace {
-                if open_session_worktree_end(row_width).is_some()
-                    && let Some(cwd) = &session.cwd
-                    && let Some(checkout) = session_checkout(browser, cwd)
-                {
-                    view.search_repositories
-                        .borrow_mut()
-                        .insert(checkout.inventory.common_dir.clone());
+    items.extend(
+        terminals
+            .iter()
+            .enumerate()
+            .take(end.saturating_sub(results.len()))
+            .skip(first.saturating_sub(results.len()))
+            .map(|(i, t)| {
+                if workspace && t.location == SessionLocation::Here {
+                    open_item = Some(results.len() + i);
                 }
-                mouse::Target::Session(session.key.clone())
-            } else {
-                mouse::Target::Search(session.key.clone())
-            }
-        } else {
-            mouse::Target::TerminalRow(terminals[i - results.len()].id)
+                let [marker, gap] = session_indicator(view, t.location);
+                if let Some(feedback) = t.key.as_ref().and_then(|key| view.stop_rows.get(key)) {
+                    return ListItem::new(feedback.lines(
+                        vec![marker, gap],
+                        &t.title,
+                        usize::from(body.width.saturating_sub(2)),
+                    ));
+                }
+                let [status, title] = conversation_spans(t.status.clone(), &t.title, 0);
+                ListItem::new(session_columns(
+                    Line::from(vec![marker, gap, status, title]),
+                    row_width,
+                    show_age.then(|| "—".into()),
+                    || sessions_worktree(browser, view, Some(&t.folder)),
+                ))
+            }),
+    );
+    if single {
+        let mut page = view.search_page.borrow_mut();
+        page.height = result_height;
+        if page.starts.len() != total || page.starts.last() != total.checked_sub(1).as_ref() {
+            page.starts = (0..total).collect();
         }
-    };
-    let surface = if workspace {
-        mouse::Surface::Sessions
-    } else {
-        mouse::Surface::Search
-    };
+        let selected = index
+            .filter(|&i| (first..end).contains(&i))
+            .map(|i| i - first);
+        frame.render_stateful_widget(
+            List::new(items)
+                .highlight_spacing(ratatui::widgets::HighlightSpacing::Always)
+                .highlight_style(highlight)
+                .highlight_symbol(symbol),
+            body,
+            &mut ListState::default().with_selected(selected),
+        );
+        for i in first..end {
+            let y = i - first;
+            hits.row(body, y, 1, target(i));
+            if let Some(session) = results.get(i)
+                && view
+                    .activity_animation
+                    .supports(browser.runtime_status(&session.key))
+            {
+                let title = workspace_line(
+                    session,
+                    row_prefix(i),
+                    view.terminals.borrow().session_location(&session.key),
+                );
+                view.activity_animation.mark(
+                    &title,
+                    Rect::new(body.x + 2, body.y + y as u16, title_width, 1),
+                    0,
+                    i,
+                );
+            }
+            if open_item == Some(i) && (selection_hidden || index != Some(i)) && body.width > 0 {
+                view.open_highlight.row.set(Some(Rect::new(
+                    body.x,
+                    body.y + y as u16,
+                    body.width,
+                    1,
+                )));
+            }
+        }
+        hits.bar(
+            frame,
+            mouse::ListViewport::new(body, track, surface),
+            total,
+            result_height,
+            first,
+        );
+        return;
+    }
     let lines = scrollbar::ListLines::new(&items);
     let mut state = ListState::default()
         .with_offset(view.search_offset.get())
@@ -7102,22 +7295,6 @@ fn draw_search_body(
     view.search_page
         .borrow_mut()
         .set_items(result_height, &items);
-    let track = if bordered {
-        scrollbar::inside_border_track(results_area, body)
-    } else {
-        scrollbar::border_track(results_area, body)
-    };
-    frame.render_widget(result_block, results_area);
-    let selection_hidden = workspace && view.search_control != 4;
-    let symbol = if selection_hidden { "  " } else { "> " };
-    let highlight = if selection_hidden {
-        Style::default()
-    } else {
-        selection_style(
-            matches!(view.search_control, 0 | 4),
-            view.terminal_background,
-        )
-    };
     if !hits.manual_list(
         frame,
         mouse::ListViewport::new(body, track, surface).with_symbol(symbol),
@@ -8489,7 +8666,7 @@ fn selected_saved_row(browser: &Browser, view: &View) -> Option<crate::domain::S
         let rows = search_rows(browser, view);
         let terminals = workspace_terminals(browser, view, &rows);
         let index = search_index(view, &rows, &terminals)?;
-        return rows.into_iter().nth(index);
+        return rows.get(index).cloned();
     }
     selected_session(browser)
 }
@@ -11308,11 +11485,12 @@ pub async fn run_with_browser_settings(
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err("interactive browsing requires a terminal; use 'tracr list'".into());
     }
-    let mut guard = TerminalGuard { active: false };
+    let mut guard = TerminalGuard::default();
     let terminal_setup = trace.span("ui_terminal_setup");
     guard.activate()?;
     let mut input_reader = crate::terminal_input::Reader::default();
     let mut outer_focused = true;
+    let mut prompt = finished::Prompt::default();
     let mut clipboard_copy: Option<(
         bool,
         tokio::task::JoinHandle<std::result::Result<(), String>>,
@@ -11482,7 +11660,7 @@ pub async fn run_with_browser_settings(
         }
     }
     let mut git_discovery = crate::git_discovery::Controller::default();
-    let mut status_monitor = crate::worktree_status::Monitor::default();
+    let mut status_monitor = crate::worktree_status::SharedMonitor::default();
     let mut git_watch = crate::git_watch::Monitor::default();
     let mut next_search_retry = std::time::Instant::now();
     let mut activity_watches = activity::RepositoryWatches::default();
@@ -11536,6 +11714,10 @@ pub async fn run_with_browser_settings(
                     clipboard_copy = Some((branch, tokio::spawn(crate::clipboard::copy(text))));
                 }
             }
+            if outer_focused && view.terminals.get_mut().background {
+                view.terminals.get_mut().wake_display_poll();
+            }
+            view.terminals.get_mut().background = !outer_focused;
             let display_notice = host.borrow_mut().take_display_notification();
             if display_notice != DisplayNotice::Idle {
                 view.terminals.get_mut().wake_display_poll();
@@ -11662,6 +11844,7 @@ pub async fn run_with_browser_settings(
             view.select_dialog_area(view.drawer_open);
             if input_monitor.poll(&mut browser, view.open_sessions.is_some()).await { idle.wake(); }
             let mut session_metadata_changed = false;
+            let mut pending_selection = None;
             for _ in 0..100 {
                 match discovery.rx.try_recv() {
                     Ok(update) => {
@@ -11678,7 +11861,9 @@ pub async fn run_with_browser_settings(
                             session_metadata_changed |= paths_changed;
                             candidates_dirty |= paths_changed; folder_checks_dirty |= paths_changed;
                             let live = matches!(&update, crate::browser::Update::Live { .. } | crate::browser::Update::StandaloneLive { .. });
-                            browser.apply(update); idle.wake();
+                            browser.apply_deferred(update, &mut pending_selection);
+                            if live { browser.finish_updates(&mut pending_selection); }
+                            idle.wake();
                             if live && let Err(error) = completions.observe(browser.observed_statuses(), view.visible_conversation(&browser, outer_focused).as_ref()) {
                                 view.message = Some(format!("Session completion history: {error}"));
                             }
@@ -11690,6 +11875,7 @@ pub async fn run_with_browser_settings(
                     Err(_) => break,
                 }
             }
+            browser.finish_updates(&mut pending_selection);
             let context_changed = view.terminals.get_mut().tick_titles(&browser).await;
             if terminal_changed || context_changed || session_metadata_changed {
                 let hosted = view.terminals.get_mut().hosted_sessions(&browser);
@@ -11701,8 +11887,7 @@ pub async fn run_with_browser_settings(
                     idle.wake();
                 }
             }
-            let visible = view.visible_conversation(&browser, outer_focused);
-            match completions.refresh(&mut browser.unseen_completions, visible.as_ref()) {
+            match completions.refresh(&mut browser.unseen_completions) {
                 Ok(true) => { browser.invalidate_views(); idle.wake(); }
                 Ok(false) => (),
                 Err(error) => { view.message = Some(format!("Session completion history: {error}")); }
@@ -11713,6 +11898,7 @@ pub async fn run_with_browser_settings(
                 view.message.get_or_insert(notice);
                 idle.wake();
             }
+            if prompt.poll(&browser).await { idle.wake(); }
             if view.checkout_preview.needs_poll() {
                 let review_captures_input = view.review_captures_input();
                 let preview_feedback_visible = outer_focused && view.terminal_focused();
@@ -12140,7 +12326,7 @@ pub async fn run_with_browser_settings(
                             discovery.refresh(&mut browser);
                         }
                         Err(error) => {
-                            let pending=relocation_state.as_deref().is_some_and(|s|crate::family_relink::pending(s).map_or(true,|p|p.is_some()));
+                            let pending=relocation_state.as_deref().is_some_and(|s|crate::family_relink::pending(s).map_or(true,|p|!p.is_empty()));
                             show_relink_failure(&mut view,error.into(),pending);
                             browser.invalidate_git();
                             discovery.refresh(&mut browser);
@@ -12288,15 +12474,19 @@ pub async fn run_with_browser_settings(
             if let Some(picker) = &view.open_sessions {
                 picker.age_deadline.set(None);
             }
+            if let Err(error) = completions.watch(view.visible_conversation(&browser, outer_focused).as_ref()) {
+                view.message = Some(format!("Session completion history: {error}"));
+            }
+            prompt.sync(if outer_focused { view.finished_prompt(&browser) } else { None });
             let mut animation_deadline = None;
             let mut hits = mouse::HitMap::default();
             terminal.draw(|frame| {
-                draw_frame(frame, &browser, &view, &mut hits);
-                animation_deadline = view.activity_animation.finish(frame, std::time::Instant::now());
+                draw_frame_with_prompt(frame, &browser, &view, &mut hits, &prompt);
+                animation_deadline = view.activity_animation.finish(frame, std::time::Instant::now()).filter(|_| outer_focused);
             })?;
             if crate::inline_terminal::kitty::supported() {
                 let terminals = view.terminals.borrow();
-                let images = if view.drawer_open || view.checkout_modal().is_some() || view.workflow_modal().is_some() {
+                let images = if prompt.displayed.is_some() || view.drawer_open || view.checkout_modal().is_some() || view.workflow_modal().is_some() {
                     None
                 } else {
                     terminals.graphics_view()
@@ -12345,7 +12535,7 @@ pub async fn run_with_browser_settings(
             }
             // Title animation also runs between draws, including when unfocused.
             let _ = window_title.tick(std::time::Instant::now());
-            let busy = view.workspace.resolving() || view.session_preview.borrow().active() || clipboard_copy.is_some() || !view.terminals.borrow().is_empty() || browser.loading() || git_discovery.pending() || view.history.loading() || pending.iter().any(Option::is_some) || relink_task.iter().any(Option::is_some) || folder_task.iter().any(Option::is_some)
+            let busy = view.workspace.resolving() || view.session_preview.borrow().active() || clipboard_copy.is_some() || (!view.terminals.borrow().is_empty() && (outer_focused || host.borrow().notification_fd().is_none() || view.terminals.borrow().input_backlogged())) || browser.loading() || git_discovery.pending() || view.history.loading() || pending.iter().any(Option::is_some) || relink_task.iter().any(Option::is_some) || folder_task.iter().any(Option::is_some)
                 || view.relink.is_some() || view.folder_move.is_some() || view.worktree_create.is_some() || view.discard.is_some() || view.single_stop.is_some() || view.session_release.is_some()
                 || view.error_dialog.as_ref().is_some_and(|dialog| dialog.copy_task.is_some())
                 || view.info.as_ref().is_some_and(|info| info.dialog.copy_task.is_some());
@@ -12360,7 +12550,7 @@ pub async fn run_with_browser_settings(
             }
             guard.enhanced(input_reader.enhanced())?;
             let review_captures_input = view.review_captures_input();
-            let terminal_focus = outer_focused && view.terminal_focused()
+            let terminal_focus = prompt.displayed.is_none() && outer_focused && view.terminal_focused()
                 && !view.checkout_preview.has_dialog() && !review_captures_input;
             if let Err(error) = view.terminals.borrow_mut().sync_focus(terminal_focus) { view.message = Some(error.to_string()); }
             let backlogged = !review_captures_input && view.terminals.borrow().input_backlogged();
@@ -12384,7 +12574,23 @@ pub async fn run_with_browser_settings(
                     }
                     *key = normalized;
                 }
-                if view.continuation_input(&incoming) {
+                if outer_focused && prompt.clicked_run(&incoming) {
+                    if let Err(error) = prompt.preview(&browser, &mut view, false, &mut completions) {
+                        view.message = Some(format!("Could not mark reply as read: {error}"));
+                    }
+                    idle.wake();
+                    continue;
+                }
+                match prompt.consume(&incoming, outer_focused, &mut completions) {
+                    Ok(false) => {}
+                    Ok(true) => { idle.wake(); continue; }
+                    Err(error) => {
+                        view.message = Some(format!("Could not mark reply as read: {error}"));
+                        idle.wake();
+                        continue;
+                    }
+                }
+                if prompt.displayed.is_none() && view.continuation_input(&incoming) {
                     idle.wake();
                     continue;
                 }
@@ -12474,6 +12680,15 @@ pub async fn run_with_browser_settings(
                     if view.terminal_focused() && matches!(&incoming, Event::Key(key) if key.code == KeyCode::Char('b') && key.modifiers == KeyModifiers::CONTROL) {
                         if matches!(&incoming, Event::Key(key) if key.kind == KeyEventKind::Press) {
                             view.select_workspace_mode(&mut browser, 1);
+                        }
+                        continue;
+                    }
+                    if prompt.displayed.is_some() && let Event::Key(key) = incoming {
+                        if outer_focused && key.kind == KeyEventKind::Press && key.code == KeyCode::F(5)
+                            && matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT)
+                            && let Err(error) = prompt.preview(&browser, &mut view, key.modifiers == KeyModifiers::SHIFT, &mut completions)
+                        {
+                            view.message = Some(format!("Could not mark reply as read: {error}"));
                         }
                         continue;
                     }
@@ -12791,8 +13006,14 @@ pub async fn run_with_browser_settings(
                             refresh_recovery(relocation_state.as_deref(), &mut view);
                             if !view.recovery_available { continue; }
                             let Some(state)=&relocation_state else{view.message=Some("No persistent state directory.".into());continue};
-                            match crate::family_relink::pending(state) {
-                                Ok(Some(plan)) => {
+                            let queue=match crate::move_session::recovery::queue(state){Ok(v)=>v,Err(e)=>{view.message=Some(e);continue;}};
+                            let folder=match crate::folder_move::pending(state){Ok(j)=>j,Err(e)=>{view.message=Some(e);continue;}};
+                            let total=queue.len()+usize::from(folder.is_some());
+                            let crate::move_session::recovery::Queue{families,singles:journals,live}=queue;
+                            let index=view.recovery_index%total.max(1);
+                            view.recovery_index=(index+1)%total.max(1);
+                            view.folder_move=None;view.relink=None;
+                            if let Some(plan)=families.get(index).cloned(){
                                     let session=plan.selected().clone();
                                     let input=plan.destination().display().to_string();
                                     let state=state.clone();
@@ -12803,26 +13024,19 @@ pub async fn run_with_browser_settings(
                                     }));
                                     continue;
                                 }
-                                Err(error)=>{view.message=Some(error);continue;}
-                                Ok(None)=>{}
+                            let index=index-families.len();
+                            if let Some(id)=index.checked_sub(journals.len()).and_then(|i|live.get(i)) {
+                                view.message=Some(format!("Live move awaiting verification. Run tracr recover preview {id}"));
+                                continue;
                             }
-                            let folder=match crate::folder_move::pending(state){Ok(j)=>j,Err(e)=>{view.message=Some(e);continue;}};
-                            let count=match crate::relocation::pending(state){Ok(j)=>j.len(),Err(e)=>{view.message=Some(e);continue;}};
-                            let total=count+usize::from(folder.is_some());
-                            let index=view.recovery_index%total.max(1);
-                            view.recovery_index=(index+1)%total.max(1);
-                            view.folder_move=None;view.relink=None;
-                            if index==count {
+                            if index==journals.len()+live.len() {
                                 if let Some(j)=folder{view.folder_move=Some(crate::folder_move_ui::Modal::recover(j));continue;}
                             }
-                            match crate::relocation::pending(state){
-                                Ok(journals)=>if let Some(j)=journals.get(index){
+                            if let Some(j)=journals.get(index){
                                     let p=j.preview.clone();
                                     let session=crate::domain::SessionSummary{key:p.key.clone(),title:"Unfinished relocation".into(),cwd:Some(p.old.clone()),created_at:p.created_at,updated_at:0,archived:p.archived,can_accept_direct_input:None,source_kind:None,attached_to_thread_id:None,subagent:None,git:None};
-                                    view.relink=Some(RelinkModal{standalone:None,session,input:p.target.display().to_string(),picker:None,preview:Some(p),family:None,recovery:true,busy:false,executing:false,error:Some(format!("Recorded phase: {}. Enter attempts guarded completion. u cycles through {} unfinished operation(s).",j.phase,journals.len())),fork:false});
-                                }else{view.message=Some("No unfinished relocations.".into());},
-                                Err(e)=>view.message=Some(e),
-                            }
+                                    view.relink=Some(RelinkModal{standalone:None,session,input:p.target.display().to_string(),picker:None,preview:Some(p),family:None,recovery:true,busy:false,executing:false,error:Some(format!("Recorded phase: {}. Enter attempts guarded completion. u cycles through {} unfinished operation(s).",j.phase,total)),fork:false});
+                                }else{view.message=Some("No unfinished relocations.".into());}
                         }
                         Action::RefreshTerminals | Action::StopTerminals => {
                             let Some(modal)=view.relink.as_mut() else {continue};
@@ -13119,6 +13333,9 @@ pub async fn run_with_browser_settings(
         Ok(())
     }
     .await;
+    // Stop generating key events as soon as we stop reading them. Background
+    // cleanup can outlast the release of the keys that closed the window.
+    guard.stop_reporting();
     pointer.invalidate(&mut view);
     view.workspace.shutdown().await;
     view.checkout_preview.shutdown().await;
@@ -15618,18 +15835,82 @@ mod cleanup_tests {
     }
 
     #[test]
+    fn pending_question_interrupts_hosted_review_and_resumes_after_answer() {
+        use crate::browser::{HostedSession, NativeWaiting, Update};
+        let mut browser = entry_fixture(1, 1);
+        let key = browser.visible()[0].key.clone();
+        browser.reviewing.insert(key.clone());
+        browser.set_hosted_sessions(
+            [(
+                key.clone(),
+                HostedSession {
+                    folder: "/tmp".into(),
+                    title: "Agent".into(),
+                    status: Some(RuntimeStatus::Running),
+                },
+            )]
+            .into(),
+        );
+        for pending in [true, false] {
+            let status = if pending {
+                RuntimeStatus::Waiting {
+                    approval: false,
+                    input: true,
+                }
+            } else {
+                RuntimeStatus::Running
+            };
+            browser.apply(Update::StandaloneLive {
+                generation: browser.generation,
+                source: 0,
+                poll_started: std::time::Instant::now(),
+                threads: [(key.clone(), (status, None))].into(),
+                waiting: pending
+                    .then(|| {
+                        (
+                            key.clone(),
+                            NativeWaiting {
+                                call_id: "ask".into(),
+                                first_observed_ns: None,
+                            },
+                        )
+                    })
+                    .into_iter()
+                    .collect(),
+            });
+            let display = browser.display_status(&key, browser.runtime_status(&key));
+            assert_eq!(
+                display.label(),
+                Some(if pending {
+                    "Waiting for input"
+                } else {
+                    "Reviewing"
+                })
+            );
+            assert_eq!(display.reviewing, !pending);
+        }
+    }
+
+    #[test]
     fn reviewing_yields_to_blockers_then_reveals_the_unseen_result() {
         use crate::activity_animation::{Indicator, REVIEWING};
         let mut browser = entry_fixture(1, 1);
         let key = browser.visible()[0].key.clone();
         browser.reviewing.insert(key.clone());
-        browser.unseen_completions.insert(key.clone());
+        browser.unseen_completions.insert(key.clone(), 1);
         let view = folder_view();
         for (runtime, rank) in [
             (
                 RuntimeStatus::Waiting {
                     approval: true,
                     input: false,
+                },
+                0,
+            ),
+            (
+                RuntimeStatus::Waiting {
+                    approval: false,
+                    input: true,
                 },
                 0,
             ),
@@ -17356,7 +17637,7 @@ mod cleanup_tests {
         let family = ordered.iter().position(|row| row.key == parent).unwrap();
         let descendants: Vec<_> = ordered
             .iter()
-            .zip(&families)
+            .zip(families.iter())
             .skip(family + 1)
             .take_while(|(_, row)| row.depth > 0)
             .map(|(session, row)| (&session.key, row.depth))
@@ -17406,7 +17687,7 @@ mod cleanup_tests {
                 })
                 .collect::<Vec<_>>()
         };
-        browser.unseen_completions.insert(child.clone());
+        browser.unseen_completions.insert(child.clone(), 1);
         let expanded = graph(&browser, &view);
         assert!(expanded.iter().any(|(key, depth, group, status)| {
             key == &parent
@@ -18640,6 +18921,37 @@ mod cleanup_tests {
     }
 
     #[test]
+    fn workspace_viewport_tracks_selection_and_invalidates_cached_results() {
+        let mut browser = entry_fixture(500, 1);
+        browser.enable_view_cache();
+        let mut view = View::default();
+        seed_workspace(&browser, &mut view);
+        view.select_workspace_mode(&mut browser, 1);
+        let rows = search_rows(&browser, &view);
+        assert!(std::rc::Rc::ptr_eq(&rows, &search_rows(&browser, &view)));
+        view.search_control = 4;
+        view.search_selected = Some(rows[499].key.clone());
+        let mut display = Terminal::new(ratatui::backend::TestBackend::new(100, 20)).unwrap();
+        display
+            .draw(|frame| {
+                draw_workspace_sessions(
+                    frame,
+                    frame.area(),
+                    &browser,
+                    &view,
+                    &mut mouse::HitMap::default(),
+                );
+            })
+            .unwrap();
+        assert!(view.search_offset.get() > 470);
+        assert_eq!(view.search_page.borrow().starts.len(), 500);
+        browser.invalidate_views();
+        assert!(!std::rc::Rc::ptr_eq(&rows, &search_rows(&browser, &view)));
+        view.search_query = "no match".to_owned();
+        assert!(search_rows(&browser, &view).is_empty());
+    }
+
+    #[test]
     fn sessions_search_routes_printable_keys_actions_and_control_focus() {
         let mut browser = entry_fixture(2, 1);
         let mut view = View::default();
@@ -19540,11 +19852,32 @@ mod cleanup_tests {
     #[ignore]
     fn guard_child() {
         let result = std::panic::catch_unwind(|| -> io::Result<()> {
-            let mut guard = TerminalGuard { active: false };
+            let mut guard = TerminalGuard::default();
             guard.activate()?;
             guard.enhanced(true)?;
+            guard.stop_reporting();
+            #[cfg(unix)]
+            {
+                // Leave the simulated quit-key releases unread, just like the
+                // interval between the last input event and terminal cleanup.
+                let mut fd = libc::pollfd {
+                    fd: 0,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: fd is a single valid poll descriptor.
+                assert_eq!(unsafe { libc::poll(&mut fd, 1, 5000) }, 1);
+            }
             guard.suspend()?;
             guard.activate()?;
+            #[cfg(unix)]
+            {
+                // Check before a second shutdown could flush the same input.
+                let mut queued: libc::c_int = 0;
+                // SAFETY: FIONREAD writes one integer to the supplied pointer.
+                assert_eq!(unsafe { libc::ioctl(0, libc::FIONREAD, &mut queued) }, 0);
+                assert_eq!(queued, 0);
+            }
             guard.enhanced(true)?;
             if std::env::var("TRACR_TEST_CLEANUP").as_deref() == Ok("panic") {
                 panic!("simulated failure after terminal activation");
