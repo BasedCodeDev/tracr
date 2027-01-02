@@ -1,4 +1,4 @@
-# Tracr v0.9.2
+# Tracr v0.9.3
 
 - Move a session to another worktree without reopening its terminal. The window title, worktree label and Git monitoring follow the new checkout.
 - Press F5 to review the destination launcher or Shift+F5 to edit it. If another checkout's preview is running, choose **Stop and continue** to switch or **Cancel** to keep it running.

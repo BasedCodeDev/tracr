@@ -14,7 +14,7 @@ On Linux x86_64 or ARM64:
 curl -fsSL https://raw.githubusercontent.com/BasedCodeDev/tracr/main/install.sh | sh
 ```
 
-The current Linux preview is [v0.9.1](https://github.com/BasedCodeDev/tracr/releases/tag/v0.9.1).
+The current Linux preview is [v0.9.3](https://github.com/BasedCodeDev/tracr/releases/tag/v0.9.3).
 You can also [install from source](#install-from-source).
 
 The installer downloads the preview binary, verifies SHA-256 checksums, and
@@ -40,7 +40,7 @@ On **Windows 10 (1809 or newer) or Windows 11, x64**, run this in PowerShell to 
 & ([scriptblock]::Create((Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/BasedCodeDev/tracr/main/install.ps1').Content))
 ```
 
-The Windows installer selects preview **v0.9.1**, verifies the binary and license notices,
+The Windows installer selects preview **v0.9.3**, verifies the binary and license notices,
 and adds `%LOCALAPPDATA%\Programs\tracr` to your user PATH. Install Codex separately,
 then run `tracr .` from your project in Windows Terminal. Rerun the same command to update.
 If Windows reports that the executable is in use, close Tracr and its hosted sessions and retry.
@@ -55,7 +55,7 @@ Hyprland window activation and inspection of standalone Linux process groups are
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/BasedCodeDev/tracr/main/install.sh | \
-  TRACR_INSTALL_DIR="$HOME/bin" TRACR_VERSION=v0.9.1 sh
+  TRACR_INSTALL_DIR="$HOME/bin" TRACR_VERSION=v0.9.3 sh
 ```
 
 Installation directories must be absolute. License notices are saved in
