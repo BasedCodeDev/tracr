@@ -77,6 +77,15 @@ pub struct Controller {
     started: bool,
     completion: Option<Completion>,
     pending_review: Option<(Owner, Review)>,
+    switching: Option<SwitchRequest>,
+}
+
+struct SwitchRequest {
+    target: Owner,
+    start: Start,
+    review: Review,
+    // After confirmation, wait for the old process group to exit.
+    dialog: Option<Dialog>,
 }
 
 struct Completion {
@@ -112,40 +121,78 @@ impl Controller {
         self.config = config;
     }
 
-    pub(crate) fn press_checkout(&mut self, folder: PathBuf, key: Option<SessionKey>, edit: bool) {
-        self.begin(
-            Owner { key, folder },
-            if edit { Start::Edit } else { Start::Review },
-            Review::default(),
-        );
+    pub(crate) fn different_checkout(
+        &self,
+        browser: &crate::browser::Browser,
+        target: &Owner,
+    ) -> bool {
+        matches!(&self.state, Some(State::Running { owner, root, .. })
+            if owner.folder != target.folder && browser.checkout_root(&target.folder).unwrap_or(&target.folder) != root)
     }
 
-    pub(crate) fn can_preview_finished(&self, target: &Owner, edit: bool) -> bool {
+    pub(crate) fn can_preview_finished(
+        &self,
+        browser: &crate::browser::Browser,
+        target: &Owner,
+        edit: bool,
+    ) -> bool {
         match &self.state {
             None => true,
             Some(State::Running {
                 owner, execution, ..
-            }) => !edit && owner == target && execution.running_pid().is_some(),
+            }) => {
+                self.switching.is_none()
+                    && execution.running_pid().is_some()
+                    && (self.different_checkout(browser, target) || (!edit && owner == target))
+            }
             _ => false,
         }
     }
 
-    pub(crate) fn open_finished_preview(&mut self, owner: Owner, review: Review, edit: bool) {
-        if !edit && self.show_running_checkout() {
-            // The hidden preview may still be showing the previous turn's reply.
-            if let Some(State::Running {
-                review: current, ..
-            }) = &mut self.state
+    pub(crate) fn press_checkout(
+        &mut self,
+        browser: &crate::browser::Browser,
+        owner: Owner,
+        finished: Option<Review>,
+        edit: bool,
+    ) {
+        if self.switching.is_some() {
+            return;
+        }
+        if self.different_checkout(browser, &owner)
+            && let Some(State::Running {
+                root, execution, ..
+            }) = &self.state
+        {
+            let dialog = execution
+                .can_stop()
+                .then(|| Dialog::Switch(dialogs::Switch::new(root, &owner.folder)));
+            self.switching = Some(SwitchRequest {
+                target: owner,
+                start: if edit { Start::Edit } else { Start::Review },
+                review: finished.unwrap_or_default(),
+                dialog,
+            });
+            return;
+        }
+        if self.show_running_checkout() {
+            if let Some(review) = finished
+                && let Some(State::Running {
+                    review: current, ..
+                }) = &mut self.state
             {
                 *current = review;
             }
             return;
         }
-        self.begin(
-            owner,
-            if edit { Start::Edit } else { Start::Launch },
-            review,
-        );
+        let start = if edit {
+            Start::Edit
+        } else if finished.is_some() {
+            Start::Launch
+        } else {
+            Start::Review
+        };
+        self.begin(owner, start, finished.unwrap_or_default());
     }
 
     fn begin(&mut self, owner: Owner, start: Start, review: Review) {
@@ -255,7 +302,10 @@ impl Controller {
     }
 
     pub(crate) fn has_dialog(&self) -> bool {
-        matches!(self.state, Some(State::Dialog(..) | State::Saving(..)))
+        self.switching
+            .as_ref()
+            .is_some_and(|request| request.dialog.is_some())
+            || matches!(self.state, Some(State::Dialog(..) | State::Saving(..)))
     }
 
     pub(crate) fn checkout_branch<'a>(
@@ -341,6 +391,13 @@ impl Controller {
     }
 
     pub(crate) fn draw_dialog(&self, frame: &mut Frame<'_>, keys: &dyn Fn(&str) -> String) {
+        if let Some(dialog) = self
+            .switching
+            .as_ref()
+            .and_then(|request| request.dialog.as_ref())
+        {
+            return dialog.draw(frame, keys);
+        }
         match &self.state {
             Some(State::Dialog(_, dialog)) => dialog.draw(frame, keys),
             Some(State::Saving(_, editor, ..)) => editor.draw(frame, true, keys),
@@ -384,10 +441,17 @@ impl Controller {
     }
 
     pub(crate) fn focus_mouse_control(&mut self, control: &crate::modal::Control) -> bool {
-        if let Some(State::Dialog(_, dialog)) = &mut self.state {
-            dialog.mouse_focus(control)
-        } else {
-            false
+        self.dialog_mut()
+            .is_some_and(|dialog| dialog.mouse_focus(control))
+    }
+
+    fn dialog_mut(&mut self) -> Option<&mut Dialog> {
+        if let Some(request) = &mut self.switching {
+            return request.dialog.as_mut();
+        }
+        match &mut self.state {
+            Some(State::Dialog(_, dialog)) => Some(dialog),
+            _ => None,
         }
     }
 
@@ -396,20 +460,32 @@ impl Controller {
     }
 
     pub(crate) fn scroll_to(&mut self, top: u16, output: bool) {
-        match &mut self.state {
-            Some(State::Dialog(_, dialog)) => dialog.scroll_to(top),
-            Some(State::Running { review, .. }) => review.scroll_to(output, top),
-            _ => {}
+        if let Some(dialog) = self.dialog_mut() {
+            dialog.scroll_to(top);
+        } else if let Some(State::Running { review, .. }) = &mut self.state {
+            review.scroll_to(output, top);
         }
     }
 
     pub(crate) fn input(&mut self, event: Event) {
-        let Some(State::Dialog(_, dialog)) = &mut self.state else {
+        let Some(action) = self.dialog_mut().and_then(|dialog| dialog.input(event)) else {
             return;
         };
-        let Some(action) = dialog.input(event) else {
+        if let Some(request) = &mut self.switching {
+            if matches!(action, Action::Switch)
+                && let Some(State::Running {
+                    execution, review, ..
+                }) = &mut self.state
+            {
+                request.dialog = None;
+                execution.stop();
+                review.stop_loading();
+            } else {
+                request.review.stop_loading();
+                self.switching = None;
+            }
             return;
-        };
+        }
         let Some(State::Dialog(owner, dialog)) = self.state.take() else {
             unreachable!("dialog owns input");
         };
@@ -541,6 +617,10 @@ impl Controller {
                     unreachable!("finished command must own the task");
                 };
                 execution.wait().await;
+                if let Some(request) = self.switching.take() {
+                    self.begin(request.target, request.start, request.review);
+                    return true;
+                }
                 let snapshot = execution.snapshot();
                 match snapshot.status {
                     ExecutionStatus::Completed if execution.can_stop() => {
@@ -604,6 +684,9 @@ impl Controller {
     }
 
     pub async fn shutdown(&mut self) {
+        if let Some(mut request) = self.switching.take() {
+            request.review.stop_loading();
+        }
         self.clear_pending_review();
         match self.state.take() {
             Some(State::Resolving(_, _, task)) => task.abort(),

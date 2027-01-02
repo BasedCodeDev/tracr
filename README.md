@@ -1289,6 +1289,10 @@ latest line until you scroll up. Scroll back to the bottom to resume following.
 Escape returns to the previous view
 and leaves the preview running, clearing **Reviewing** for that session.
 F5 reopens the review and attempts to focus the application on Hyprland.
+If you move the session to another checkout, the window title, F5 and Shift+F5
+follow the session once Tracr receives its new directory. If a preview is still
+running in the previous checkout, choose **Stop and continue** to switch to
+the new checkout’s review or editor. **Cancel** keeps the old preview running.
 Switching to another application leaves Reviewing active. If the agent needs
 input or approval, or reports an error, the review steps aside so you can
 respond. It returns automatically when the interruption clears, without

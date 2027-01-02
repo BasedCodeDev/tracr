@@ -833,7 +833,7 @@ impl Browser {
         self.selected = selected;
         self.reconcile(0);
     }
-    fn checkout_root(&self, path: &std::path::Path) -> Option<&std::path::Path> {
+    pub(crate) fn checkout_root(&self, path: &std::path::Path) -> Option<&std::path::Path> {
         match self.ownership.get(path).and_then(|r| r.effective()) {
             Some(crate::git_discovery::Outcome::Repository { root, .. }) => root.as_deref(),
             _ => None,
@@ -1549,6 +1549,15 @@ impl Browser {
         })
     }
 
+    // A live move can reach thread/read before the next saved inventory refresh.
+    pub(crate) fn terminal_session_folder(&self, key: &SessionKey) -> Option<&std::path::Path> {
+        self.sources
+            .iter()
+            .find_map(|source| source.live_folders.get(key))
+            .map(PathBuf::as_path)
+            .or_else(|| self.session_folder(key).filter(|path| path.is_absolute()))
+    }
+
     pub(crate) fn session_folder(&self, key: &SessionKey) -> Option<&std::path::Path> {
         self.session_record(key)
             .and_then(|session| session.cwd.as_deref())
@@ -2127,7 +2136,6 @@ impl Browser {
                     || state.live_error != *error
                     || if error.is_some() {
                         !state.live.is_empty()
-                            || !state.live_folders.is_empty()
                             || !state.live_sessions.is_empty()
                             || !state.unsaved_live_sessions.is_empty()
                     } else {
@@ -2224,11 +2232,12 @@ impl Browser {
                 } else {
                     BTreeMap::new()
                 };
-                self.sources[source].live_folders = if error.is_none() {
-                    folders
-                } else {
-                    BTreeMap::new()
-                };
+                // A failed poll says nothing about relocation. Keep the last observed
+                // paths until a successful snapshot replaces them. live_checked
+                // still prevents inferring a terminal identity from stale paths.
+                if error.is_none() {
+                    self.sources[source].live_folders = folders;
+                }
                 self.sources[source].live_sessions = if error.is_none() {
                     sessions
                 } else {

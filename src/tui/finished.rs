@@ -87,9 +87,10 @@ impl Prompt {
         }
         if turns.acknowledge(key, *generation)? {
             view.transferred_workspace.preview_covered = false;
-            view.checkout_preview.open_finished_preview(
+            view.checkout_preview.press_checkout(
+                browser,
                 owner,
-                std::mem::take(&mut self.review),
+                Some(std::mem::take(&mut self.review)),
                 edit,
             );
         }
@@ -171,11 +172,12 @@ impl Prompt {
             return;
         };
         let title = terminals.display_title(session, browser);
+        let folder = terminals.context_folder(session, browser);
         let checkout = browser
             .repositories
             .values()
             .flat_map(|repo| repo.worktrees.iter().map(move |tree| (repo, tree)))
-            .filter(|(_, tree)| session.folder.starts_with(&tree.path))
+            .filter(|(_, tree)| folder.starts_with(&tree.path))
             .max_by_key(|(_, tree)| tree.path.components().count());
         let branch = checkout
             .and_then(|(_, tree)| tree.branch.as_deref())
@@ -213,7 +215,10 @@ impl Prompt {
             return;
         }
         let key = view.bindings.hint("preview.open", "F5");
-        let action = if existing.is_some() {
+        let switching = view.checkout_preview.different_checkout(browser, &owner);
+        let action = if switching {
+            "Switch preview"
+        } else if existing.is_some() {
             "Show preview"
         } else {
             "Run"
@@ -244,7 +249,7 @@ impl Prompt {
             ),
             run_area,
         );
-        if existing.is_none() {
+        if existing.is_none() || switching {
             let edit = format!(
                 "{} Edit command",
                 view.bindings.hint("preview.setup", "Shift+F5")
@@ -274,7 +279,8 @@ fn preview_available(
     owner: &crate::checkout_preview::Owner,
     edit: bool,
 ) -> bool {
-    view.checkout_preview.can_preview_finished(owner, edit)
+    view.checkout_preview
+        .can_preview_finished(browser, owner, edit)
         && !matches!(
             browser
                 .ownership

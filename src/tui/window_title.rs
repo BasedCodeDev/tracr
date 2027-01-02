@@ -22,12 +22,7 @@ fn title(browser: &Browser, view: &View) -> (String, Indicator) {
         .active
         .and_then(|id| terminals.open_terminals().find(|s| s.id == id));
     let folder = active
-        .map(|s| {
-            terminals
-                .context_key(s, browser)
-                .and_then(|key| browser.session_folder(key))
-                .unwrap_or(s.folder.as_path())
-        })
+        .map(|s| terminals.context_folder(s, browser))
         .or(match &browser.folder {
             super::FolderFilter::Path(path) => Some(path.as_path()),
             _ => browser.launch_folder.as_deref(),
@@ -354,6 +349,252 @@ impl Drop for WindowTitle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn live_folder(browser: &mut Browser, key: &crate::domain::SessionKey, folder: &Path) {
+        browser.apply(crate::browser::Update::Live {
+            generation: browser.generation,
+            source: 0,
+            poll_started: Instant::now(),
+            statuses: [(key.clone(), crate::domain::RuntimeStatus::Idle)].into(),
+            folders: [(key.clone(), folder.to_owned())].into(),
+            sessions: Default::default(),
+            unsaved: Default::default(),
+            titles: Default::default(),
+            error: None,
+        });
+    }
+
+    #[tokio::test]
+    async fn open_terminal_follows_live_then_saved_relocation() {
+        use crate::browser::Update;
+        let mut browser = super::super::cleanup_tests::entry_fixture(1, 1);
+        let mut row = browser.visible()[0].clone();
+        let key = row.key.clone();
+        let mut view = View::default();
+        view.terminals
+            .get_mut()
+            .launch(
+                &crate::domain::LaunchCommand {
+                    executable: "/bin/sleep".into(),
+                    args: vec!["30".into()],
+                    cwd: row.cwd.clone().unwrap(),
+                    env: vec![],
+                },
+                Some(key.clone()),
+                "fixture".into(),
+            )
+            .unwrap();
+        let id = view.terminals.borrow().active;
+        assert!(title(&browser, &view).0.starts_with("tmp"));
+        let destination = tempfile::tempdir().unwrap();
+        let folder = destination.path();
+        live_folder(&mut browser, &key, folder);
+        let generation = browser.generation;
+        let failed = || Update::Live {
+            generation,
+            source: 0,
+            poll_started: Instant::now(),
+            statuses: Default::default(),
+            folders: Default::default(),
+            sessions: Default::default(),
+            unsaved: Default::default(),
+            titles: Default::default(),
+            error: Some("poll failed".into()),
+        };
+        browser.apply(failed());
+        assert!(!browser.update_changes(&failed()));
+        assert!(browser.sole_live_context_key(folder).is_none());
+        assert!(
+            title(&browser, &view)
+                .0
+                .starts_with(folder.file_name().unwrap().to_str().unwrap())
+        );
+        super::super::preview_shortcut(&browser, &mut view, false);
+        assert_eq!(
+            view.checkout_preview.checkout_owner().unwrap().folder,
+            folder
+        );
+        view.checkout_preview.shutdown().await;
+
+        live_folder(&mut browser, &key, Path::new("/recovered"));
+        assert!(title(&browser, &view).0.starts_with("recovered"));
+        browser.begin_refresh();
+        row.cwd = Some(folder.to_owned());
+        browser.apply(Update::Page {
+            generation: browser.generation,
+            source: 0,
+            sessions: vec![row],
+            warnings: vec![],
+        });
+        browser.apply(Update::Finished {
+            generation: browser.generation,
+            source: 0,
+            error: None,
+        });
+        super::super::preview_shortcut(&browser, &mut view, true);
+        let owner = view.checkout_preview.checkout_owner().unwrap();
+        assert_eq!(owner.folder, folder);
+        assert_eq!(owner.key, Some(key));
+        assert_eq!(view.terminals.borrow().active, id);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn relocation_switches_running_preview_to_destination_launcher() {
+        use super::super::preview_shortcut;
+        use crossterm::event::{Event, KeyCode};
+        use std::{fs, time::Duration};
+
+        async fn wait_for(view: &mut View, ready: impl Fn(&View) -> bool) {
+            tokio::time::timeout(Duration::from_secs(8), async {
+                while !ready(view) {
+                    view.checkout_preview.update(true).await;
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+
+        fn dialog(view: &View) -> String {
+            let mut screen =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+            screen
+                .draw(|frame| view.checkout_preview.draw_dialog(frame, &str::to_owned))
+                .unwrap();
+            screen
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect()
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let a = root.join("original");
+        let b = root.join("destination");
+        fs::create_dir(&a).unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .current_dir(&a)
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.org",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        git(&["commit", "--allow-empty", "-m", "fixture"]);
+        git(&["worktree", "add", "--detach", "../destination"]);
+        let config = root.join("config.toml");
+        for (path, marker) in [(&a, "first"), (&b, "second")] {
+            crate::checkout_preview::set_override(
+                path,
+                &config,
+                vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    format!("pwd -P > {marker} && exec sleep 30"),
+                ],
+            )
+            .await
+            .unwrap();
+        }
+
+        let mut browser = super::super::cleanup_tests::entry_fixture(1, 1);
+        let key = browser.visible()[0].key.clone();
+        let mut view = View::default();
+        view.checkout_preview.set_config(Some(config));
+        view.terminals
+            .get_mut()
+            .launch(
+                &crate::domain::LaunchCommand {
+                    executable: "/bin/sleep".into(),
+                    args: vec!["30".into()],
+                    cwd: a.clone(),
+                    env: vec![],
+                },
+                Some(key.clone()),
+                "fixture".into(),
+            )
+            .unwrap();
+        let terminal = view.terminals.borrow().active;
+        live_folder(&mut browser, &key, &a);
+        preview_shortcut(&browser, &mut view, false);
+        wait_for(&mut view, |v| v.checkout_preview.has_dialog()).await;
+        let screen = dialog(&view);
+        assert!(screen.contains("first"), "{screen}");
+        view.checkout_preview
+            .input(Event::Key(KeyCode::Enter.into()));
+        wait_for(&mut view, |v| {
+            a.join("first").exists() && v.checkout_preview.reviewing().is_some()
+        })
+        .await;
+        let original = view.checkout_preview.reviewing().unwrap().1;
+        view.checkout_preview.hide_checkout_run();
+        preview_shortcut(&browser, &mut view, false);
+        assert_eq!(view.checkout_preview.reviewing().unwrap().1, original);
+        view.checkout_preview.hide_checkout_run();
+
+        live_folder(&mut browser, &key, &b);
+        preview_shortcut(&browser, &mut view, true);
+        assert!(dialog(&view).contains("Stop and continue"));
+        view.checkout_preview.input(Event::Key(KeyCode::Esc.into()));
+        assert_eq!(view.checkout_preview.checkout_root(), Some(a.as_path()));
+        live_folder(&mut browser, &key, &a);
+        preview_shortcut(&browser, &mut view, false);
+        assert_eq!(view.checkout_preview.reviewing().unwrap().1, original);
+        view.checkout_preview.hide_checkout_run();
+        live_folder(&mut browser, &key, &b);
+        preview_shortcut(&browser, &mut view, false);
+        assert!(dialog(&view).contains("Stop and continue"));
+        for code in [KeyCode::Tab, KeyCode::Enter] {
+            view.checkout_preview.input(Event::Key(code.into()));
+        }
+        wait_for(&mut view, |v| v.checkout_preview.has_dialog()).await;
+        let screen = dialog(&view);
+        assert!(screen.contains("second"), "{screen}");
+        assert!(!b.join("second").exists());
+        view.checkout_preview
+            .input(Event::Key(KeyCode::Enter.into()));
+        wait_for(&mut view, |_| {
+            fs::read_to_string(b.join("second")).is_ok_and(|cwd| cwd.trim() == b.to_str().unwrap())
+        })
+        .await;
+        assert_eq!(view.checkout_preview.checkout_root(), Some(b.as_path()));
+
+        view.checkout_preview.hide_checkout_run();
+        live_folder(&mut browser, &key, &a);
+        preview_shortcut(&browser, &mut view, true);
+        assert!(dialog(&view).contains("Stop and continue"));
+        for code in [KeyCode::Tab, KeyCode::Enter] {
+            view.checkout_preview.input(Event::Key(code.into()));
+        }
+        wait_for(&mut view, |v| v.checkout_preview.has_dialog()).await;
+        let screen = dialog(&view);
+        assert!(
+            screen.contains("Edit preview") && screen.contains("first"),
+            "{screen}"
+        );
+        assert_eq!(view.checkout_preview.checkout_owner().unwrap().folder, a);
+        assert_eq!(view.terminals.borrow().active, terminal);
+        view.checkout_preview.shutdown().await;
+    }
+
     #[test]
     fn indicator_ignores_unrelated_terminals() {
         use crate::domain::RuntimeStatus;

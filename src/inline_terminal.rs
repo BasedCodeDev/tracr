@@ -678,6 +678,26 @@ impl Manager {
         (!ambiguous).then_some(key)
     }
 
+    // Keep the PTY launch folder intact for host ownership and process cleanup.
+    pub(crate) fn context_folder<'a>(
+        &'a self,
+        session: &'a Session,
+        browser: &'a Browser,
+    ) -> &'a std::path::Path {
+        self.context_key(session, browser)
+            .and_then(|key| browser.terminal_session_folder(key))
+            .unwrap_or(&session.folder)
+    }
+
+    pub(crate) fn active_context_folder<'a>(
+        &'a self,
+        browser: &'a Browser,
+    ) -> Option<&'a std::path::Path> {
+        let id = self.active?;
+        let session = self.open_terminals().find(|session| session.id == id)?;
+        Some(self.context_folder(session, browser))
+    }
+
     pub(crate) fn unidentified_codex_terminals<'a>(
         &'a self,
         browser: &'a Browser,

@@ -1,10 +1,8 @@
-# Tracr v0.9.1
+# Tracr v0.9.2
 
-- Scroll large Git histories and browse long session lists with less rendering work.
-- Run multiple Linux windows with fewer repeated Codex polls and filesystem watches. Matching windows share background monitoring and another window takes over when the owner exits.
-- Review finished replies across windows. Press Esc or Return to mark a reply read, or F5 to open a checkout preview. Switch between the reply and command output with Tab.
-- See pending questions and activity from attached chats in window status.
-- Preview and move worktree sessions before closeout with `tracr move-worktree-sessions`. Start with `--dry-run --json` to review the affected conversations.
+- Move a session to another worktree without reopening its terminal. The window title, worktree label and Git monitoring follow the new checkout.
+- Press F5 to review the destination launcher or Shift+F5 to edit it. If another checkout's preview is running, choose **Stop and continue** to switch or **Cancel** to keep it running.
+- Keep the last known session location during temporary interruptions to live status updates.
 
 [Install or update Tracr](https://basedcodedev.github.io/tracr/#install) on Linux x86_64, Linux ARM64 or Windows x64. Install Codex separately. The installers verify checksums and install the bundled Tracr skill by default. Set `TRACR_INSTALL_SKILL=0` to skip the skill.
 

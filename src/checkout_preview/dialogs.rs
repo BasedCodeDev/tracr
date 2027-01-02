@@ -16,6 +16,7 @@ use std::{cell::Cell, sync::Arc};
 use tokio::task::JoinHandle;
 
 pub(super) enum Action {
+    Switch,
     Close,
     Launch,
     Retry,
@@ -25,6 +26,7 @@ pub(super) enum Action {
 }
 
 pub(super) enum Dialog {
+    Switch(Switch),
     Confirm(Box<Confirmation>),
     Edit(Box<Editor>),
     Failure(Failure),
@@ -33,6 +35,7 @@ pub(super) enum Dialog {
 impl Dialog {
     pub fn draw(&self, frame: &mut Frame<'_>, keys: &dyn Fn(&str) -> String) {
         match self {
+            Self::Switch(dialog) => dialog.draw(frame, keys),
             Self::Confirm(dialog) => dialog.draw(frame, keys),
             Self::Edit(dialog) => dialog.draw(frame, false, keys),
             Self::Failure(dialog) => dialog.draw(frame, keys),
@@ -98,6 +101,12 @@ impl Dialog {
                     return false;
                 };
             }
+            (Self::Switch(d), Button(_, label)) => {
+                let Some(i) = Switch::BUTTONS.iter().position(|b| b.label == *label) else {
+                    return false;
+                };
+                d.scroll.focus = i;
+            }
             (Self::Confirm(d), Button(_, label)) => {
                 let Some(i) = Confirmation::BUTTONS.iter().position(|b| b.label == *label) else {
                     return false;
@@ -117,6 +126,7 @@ impl Dialog {
 
     pub(super) fn scroll_to(&mut self, top: u16) {
         match self {
+            Self::Switch(d) => d.scroll.value = top,
             Self::Confirm(d) => d.scroll.value = top,
             Self::Failure(d) => d.scroll.value = top,
             Self::Edit(_) => {}
@@ -129,6 +139,7 @@ impl Dialog {
                 None
             }
             (Self::Edit(dialog), Event::Key(key)) => dialog.key(key),
+            (Self::Switch(d), Event::Key(key)) => d.scroll.key(key, &Switch::BUTTONS),
             (Self::Confirm(dialog), Event::Key(key)) => dialog.key(key),
             (Self::Failure(dialog), Event::Key(key)) => dialog.key(key),
             _ => None,
@@ -555,6 +566,7 @@ const CLEAR: [Button<bool>; 2] = [
 
 #[derive(Clone, Copy)]
 enum Choice {
+    Switch,
     Launch,
     Retry,
     Edit,
@@ -583,6 +595,7 @@ struct Scroll {
 }
 
 enum PreviewDialog<'a> {
+    Switch,
     Launch {
         header: Option<(&'a str, Option<&'a str>)>,
     },
@@ -612,6 +625,7 @@ impl Scroll {
             KeyCode::PageDown => self.value = self.value.saturating_add(6).min(self.limit.get()),
             _ => {
                 return select(key, buttons, &mut self.focus).map(|choice| match choice {
+                    Choice::Switch => Action::Switch,
                     Choice::Launch => Action::Launch,
                     Choice::Retry => Action::Retry,
                     Choice::Edit => Action::Edit,
@@ -635,6 +649,7 @@ impl Scroll {
                 Confirmation::BUTTONS.as_slice(),
                 header,
             ),
+            PreviewDialog::Switch => ("Switch checkout preview?", Switch::BUTTONS.as_slice(), None),
             PreviewDialog::Failure => ("Preview failed", Failure::BUTTONS.as_slice(), None),
         };
         let branch = header.and_then(|(_, branch)| branch);
@@ -698,6 +713,39 @@ impl Scroll {
             "Tab select · Esc close"
         };
         modal::static_body(frame, regions.hints, keys(hint));
+    }
+}
+
+pub(super) struct Switch {
+    message: String,
+    scroll: Scroll,
+}
+
+impl Switch {
+    const BUTTONS: [Button<Choice>; 2] = [
+        button(Choice::Close, "Cancel", true, false),
+        button(Choice::Switch, "Stop and continue", true, true),
+    ];
+
+    pub fn new(current: &std::path::Path, target: &std::path::Path) -> Self {
+        use crate::browser::safe_text;
+        Self {
+            message: format!(
+                "Stop the preview running in {}?\n\nContinue to preview setup or review in {}. Cancel keeps the current preview running.",
+                safe_text(&current.display().to_string()),
+                safe_text(&target.display().to_string())
+            ),
+            scroll: Scroll::default(),
+        }
+    }
+
+    fn draw(&self, frame: &mut Frame<'_>, keys: &dyn Fn(&str) -> String) {
+        self.scroll.draw(
+            frame,
+            PreviewDialog::Switch,
+            |_| modal::wrapped_body(self.message.clone()),
+            keys,
+        );
     }
 }
 

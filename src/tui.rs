@@ -1717,7 +1717,7 @@ impl View {
             .find(|terminal| terminal.id == id)?;
         (!terminal.is_closing()).then(|| crate::checkout_preview::Owner {
             key: terminals.context_key(terminal, browser).cloned(),
-            folder: terminal.folder.clone(),
+            folder: terminals.context_folder(terminal, browser).to_owned(),
         })
     }
 
@@ -3038,8 +3038,8 @@ fn draw_fullscreen_terminal(
     }
     let mut terminals = view.terminals.borrow_mut();
     let label = terminals
-        .active_folder()
-        .and_then(|folder| crate::inline_terminal::WorktreeLabel::for_folder(browser, &folder));
+        .active_context_folder(browser)
+        .and_then(|folder| crate::inline_terminal::WorktreeLabel::for_folder(browser, folder));
     terminals.draw_with_worktree(frame, area, focused, false, label.as_ref(), None);
     let mut reminder = view.drawer_reminder.get();
     let visible = reminder.visible(
@@ -6488,7 +6488,7 @@ fn displayed_folder(browser: &Browser, view: &View, displayed: Option<u64>) -> O
         .open_terminals()
         .find(|session| session.id == id)?;
     match terminals.context_key(session, browser) {
-        Some(key) => browser.session_folder(key).map(Path::to_path_buf),
+        Some(key) => browser.terminal_session_folder(key).map(Path::to_path_buf),
         None => Some(session.folder.clone()),
     }
 }
@@ -7826,9 +7826,13 @@ fn draw_pane_targets(
         1 => {
             let drawer_visible = view.drawer_visible();
             let focused = view.context() == 1;
-            let label = view.terminals.borrow().active_folder().and_then(|folder| {
-                crate::inline_terminal::WorktreeLabel::for_folder(browser, &folder)
-            });
+            let label = view
+                .terminals
+                .borrow()
+                .active_context_folder(browser)
+                .and_then(|folder| {
+                    crate::inline_terminal::WorktreeLabel::for_folder(browser, folder)
+                });
             if !view.drawer_open
                 && view.terminals.borrow_mut().draw_with_worktree(
                     frame,
@@ -9069,9 +9073,6 @@ fn preview_shortcut(browser: &Browser, view: &mut View, edit: bool) -> Action {
     {
         return Action::Continue;
     }
-    if view.checkout_preview.show_running_checkout() {
-        return Action::Continue;
-    }
     let target = view
         .checkout_preview_owner(browser)
         .map(|owner| (owner.folder, owner.key))
@@ -9088,8 +9089,13 @@ fn preview_shortcut(browser: &Browser, view: &mut View, edit: bool) -> Action {
             _ => None,
         });
     if let Some((folder, key)) = target {
-        view.checkout_preview.press_checkout(folder, key, edit);
-    } else {
+        view.checkout_preview.press_checkout(
+            browser,
+            crate::checkout_preview::Owner { folder, key },
+            None,
+            edit,
+        );
+    } else if !view.checkout_preview.show_running_checkout() {
         view.message = Some("Select a checkout to launch its preview.".into());
     }
     Action::Continue
@@ -11941,7 +11947,7 @@ pub async fn run_with_browser_settings(
             }
             status_tick.finish("ok", None);
             let now = std::time::Instant::now();
-            let active_folder = view.terminals.borrow().active_folder();
+            let active_folder = view.terminals.borrow().active_context_folder(&browser).map(Path::to_owned);
             if terminal_folder != active_folder {
                 terminal_folder = active_folder;
                 candidates_dirty = true;
